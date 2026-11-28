@@ -181,6 +181,9 @@ pub struct GitHubView {
     /// The row whose unresolved review threads are being read for the
     /// assistant, from its menu's Address Unresolved Comments.
     addressing: Option<list_actions::RowTarget>,
+    /// Bumped each time the view is left, so a read started before that
+    /// cannot act afterwards.
+    left_epoch: u64,
     write_busy: bool,
     must_reload: bool,
     view_mode: ViewMode,
@@ -295,6 +298,7 @@ impl GitHubView {
             pending_list: None,
             row_writes: BTreeMap::new(),
             addressing: None,
+            left_epoch: 0,
             write_busy: false,
             must_reload: false,
             view_mode: ViewMode::Card,
@@ -331,6 +335,7 @@ impl GitHubView {
             }
             self.resume_workbench(cx);
         } else {
+            self.left_epoch = self.left_epoch.wrapping_add(1);
             self.sync_generation = self.sync_generation.wrapping_add(1);
             self.cancel_read();
             self.selection.invalidate();

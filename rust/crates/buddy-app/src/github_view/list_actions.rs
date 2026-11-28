@@ -279,8 +279,10 @@ impl GitHubView {
 
     /// Electron's Address Unresolved Comments: read the PR's unresolved
     /// review threads as the list's account, then send the assistant
-    /// Electron's prompt with them and the premium model. A reply for a list
-    /// that no longer shows the PR, or shows another account, is dropped.
+    /// Electron's prompt with them, the premium model and that account, which
+    /// the turn must run as. A reply that arrives after the GitHub view was
+    /// left, its route changed, or its list no longer shows the PR for that
+    /// account sends nothing.
     fn address_comments(&mut self, target: &RowTarget, pull: &ListedPull, cx: &mut Context<Self>) {
         let client = self.clients.for_account(target.account.clone());
         let pull = pull.target.clone();
@@ -291,11 +293,14 @@ impl GitHubView {
         self.status = Some(format!("Reading the unresolved review threads of {name}…"));
         let rx = Runtime::global(cx).spawn(address_comments::read(client, pull.clone()));
         let target = target.clone();
+        let (route, left) = (self.route.clone(), self.left_epoch);
         cx.spawn(async move |this, cx| {
             let result = rx.await;
             this.update(cx, |this, cx| {
                 this.addressing = None;
-                this.status = Some(if this.current_listed(&target).is_none() {
+                this.status = Some(if !this.active || this.left_epoch != left || this.route != route {
+                    format!("Address Unresolved Comments for {name} was not sent: the pull request list was left before its review threads were read.")
+                } else if this.current_listed(&target).is_none() {
                     "This pull request is no longer in the shown list.".into()
                 } else {
                     match result {
@@ -305,6 +310,7 @@ impl GitHubView {
                                 crate::copilot_view::chat::AssistantPrompt {
                                     prompt: address_comments::prompt(&pull),
                                     model: Some(model),
+                                    account: Some(target.account.username().to_string()),
                                     context: Some(unresolved.context),
                                     context_label: Some(label.clone()),
                                 },

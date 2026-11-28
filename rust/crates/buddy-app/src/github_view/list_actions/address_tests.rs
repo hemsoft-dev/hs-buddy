@@ -116,6 +116,8 @@ fn list_view(
                 view.change_account(Some(account("First")), cx);
                 view.navigate(Route::Pulls(PrMode::NeedsReview), cx);
                 show(&mut view, threads);
+                // Shown in the shell, as when the row is right-clicked.
+                view.active = true;
                 view
             });
             entity = Some(view.clone());
@@ -196,6 +198,8 @@ fn address_unresolved_comments_sends_electrons_prompt_with_the_unresolved_thread
     let prompt = &sent[0];
     assert_eq!(prompt.prompt, address_comments::prompt(&target()));
     assert_eq!(prompt.model.as_deref(), Some("premium-fixture"));
+    // The turn must run as the account that read the threads.
+    assert_eq!(prompt.account.as_deref(), Some("First"));
     assert_eq!(
         prompt.context_label.as_deref(),
         Some("1 unresolved review thread")
@@ -276,8 +280,11 @@ fn an_open_menu_reads_the_row_as_the_list_shows_it_and_drops_a_stale_reply(
             view.run_row_action(&open, RowAction::AddressComments, cx);
             assert!(view.addressing.is_some());
             // Another account's list holds the same PR before the read ends.
+            // (Inactive meanwhile only so the fixture is not asked to load.)
+            view.active = false;
             view.change_account(Some(account("Second")), cx);
             view.navigate(Route::Pulls(PrMode::NeedsReview), cx);
+            view.active = true;
             show(view, 1);
         })
     });
@@ -331,4 +338,55 @@ fn a_failed_thread_read_is_shown_and_sends_nothing(cx: &mut gpui_kit::TestAppCon
         );
         assert_eq!(entry(view), ("Address Unresolved Comments".into(), true));
     });
+}
+
+#[gpui_kit::test]
+fn a_read_that_finishes_after_the_list_was_left_sends_nothing(cx: &mut gpui_kit::TestAppContext) {
+    let transport = Threads::new(vec![thread("PRRT_open", false, "Please rename")]);
+    let view = list_view(cx, transport.clone(), 1);
+    let sent = sent(cx, &view);
+    // Another section is shown while the read runs, then GitHub again.
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            let open = view.row_target(&listed(view)).unwrap();
+            view.run_row_action(&open, RowAction::AddressComments, cx);
+            view.set_active(false, cx);
+            view.active = true;
+        })
+    });
+    cx.run_until_parked();
+    assert!(
+        sent.borrow().is_empty(),
+        "never sent after the view was left"
+    );
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert_eq!(
+            view.status.as_deref(),
+            Some(
+                "Address Unresolved Comments for team/private #7 was not sent: the pull request list was left before its review threads were read."
+            )
+        );
+        assert!(view.addressing.is_none());
+    });
+    // Another PR list is opened while the read runs: the PR may be listed
+    // there too, but the list it was chosen from was left.
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            show(view, 1);
+            let open = view.row_target(&listed(view)).unwrap();
+            view.run_row_action(&open, RowAction::AddressComments, cx);
+            // (Inactive meanwhile only so the fixture is not asked to load.)
+            view.active = false;
+            view.navigate(Route::Pulls(PrMode::MyPrs), cx);
+            view.active = true;
+            show(view, 1);
+        })
+    });
+    cx.run_until_parked();
+    assert!(
+        sent.borrow().is_empty(),
+        "never sent after the route changed"
+    );
+    assert_eq!(transport.calls.lock().unwrap().len(), 2);
 }

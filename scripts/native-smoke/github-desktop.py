@@ -350,21 +350,31 @@ def list_menu_actions(theme):
 
 def address_comments_actions():
     """Right-click #8, choose Address Unresolved Comments, and wait for the
-    opened assistant to show Electron's prompt. The scene has no Copilot
-    account, so the turn does not start and the prompt stays in the box."""
+    opened assistant to show Electron's prompt. The turn runs as fixture-one,
+    the list's account, which has no Copilot sign-in on the runner, so it
+    fails to authenticate; the prompt shows as the turn's message, or in the
+    queued block while its model is checked."""
     return [("sidebar", "Needs Review"), ("wait_content", LIST_ROW),
         ("content_menu", LIST_ROW), ("wait_text", ADDRESS_ENTRY), ("content", ADDRESS_ENTRY),
         ("wait_text", ADDRESS_PROMPT), ("sleep", 1), ("capture", "address-comments-dark")]
 
 
+def graphql_operation(request):
+    """'query' or 'mutation': the fixture records each GraphQL request's text
+    up to its first parenthesis, which starts with the operation type."""
+    return request.get("query", "").strip().split(" ", 1)[0]
+
+
 def require_address_reads(requests):
     """The entry reads review threads as the listed account and writes
-    nothing. The fixture records a GraphQL read by its operation name only."""
+    nothing: no REST write and no GraphQL operation but a query."""
     reads = [request for request in requests if "NativePullThreads" in request.get("query", "")]
     if not reads or any(request["account"] != "fixture-one" for request in reads):
         raise RuntimeError("Address Unresolved Comments did not read the review threads as the listed account")
     if any(request["method"] != "GET" and request["path"] != "/graphql" for request in requests):
         raise RuntimeError("Address Unresolved Comments wrote to GitHub")
+    if any(request["path"] == "/graphql" and graphql_operation(request) != "query" for request in requests):
+        raise RuntimeError("Address Unresolved Comments wrote to GitHub through a GraphQL mutation")
 
 
 def qualify_address_comments(driver, config, api):

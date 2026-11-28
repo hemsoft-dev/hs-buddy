@@ -1805,6 +1805,7 @@ mod tests {
             model: Some("claude-opus-4.6".into()),
             context: Some("Thread context".into()),
             context_label: Some("1 unresolved review thread".into()),
+            account: None,
         };
         visual.update(|window, cx| {
             shell.update(cx, |shell, cx| {
@@ -1823,11 +1824,11 @@ mod tests {
             );
             let assistant = shell.read(cx).assistant.read(cx);
             assert_eq!(
-                assistant.injected_state(cx),
-                (
+                assistant.queued_state(),
+                Some((
                     "Address the unresolved review comments on PR #7".into(),
-                    Some(Some("claude-opus-4.6".into()))
-                )
+                    Some("claude-opus-4.6".into())
+                ))
             );
         });
         assert!(element_bounds(&mut visual, "assistant-panel").size.width > gpui_kit::px(0.0));

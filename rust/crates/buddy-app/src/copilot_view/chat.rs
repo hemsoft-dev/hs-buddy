@@ -82,6 +82,11 @@ pub(crate) struct ChatView {
     badge: Badge,
     /// A prompt another view sent that has not started a turn yet.
     injected: Option<inject::Pending>,
+    /// Numbers each injected prompt, so a late catalogue read for a prompt
+    /// that was discarded meanwhile is dropped.
+    inject_seq: u64,
+    catalogue: inject::Loader,
+    starter: inject::Starter,
 }
 
 #[path = "chat_inject.rs"]
@@ -168,6 +173,9 @@ impl ChatView {
             recent: Recent::default(),
             badge: Badge::default(),
             injected: None,
+            inject_seq: 0,
+            catalogue: inject::loader(),
+            starter: inject::starter(),
         }
     }
     pub fn set_default_account(&mut self, account: Option<String>, cx: &mut Context<Self>) {
@@ -419,6 +427,23 @@ impl ChatView {
         ) -> Result<(RunHandle, F), buddy_core::copilot_runs::Failure>,
         record_review_run: impl FnOnce(&gpui_kit::App),
     ) {
+        self.send_turn(saved, false, window, cx, start, record_review_run);
+    }
+    /// One turn: the message box's text, or with `queued` the injected
+    /// prompt waiting above it, whose model and context apply to its turn
+    /// only and which leaves the message box as it is.
+    fn send_turn<F: std::future::Future<Output = ()> + Send + 'static>(
+        &mut self,
+        saved: bool,
+        queued: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        start: impl FnOnce(
+            RunOptions,
+            &RecordOptions,
+        ) -> Result<(RunHandle, F), buddy_core::copilot_runs::Failure>,
+        record_review_run: impl FnOnce(&gpui_kit::App),
+    ) {
         if self.models_loading
             || self.review_loading
             || (!saved && self.review.is_some())
@@ -432,19 +457,32 @@ impl ChatView {
         }) {
             return;
         }
-        let text = self.prompt.read(cx).value().trim().to_string();
+        let field_account = self.account.read(cx).value().trim().to_string();
+        let (text, injected_model, injected_context) = if queued {
+            let Some(pending) = self.injected.as_ref().filter(|_| !saved) else {
+                return;
+            };
+            // Never as another account than the one that read its data.
+            if pending
+                .account
+                .as_deref()
+                .is_some_and(|required| !required.eq_ignore_ascii_case(&field_account))
+            {
+                return;
+            }
+            (
+                pending.prompt.trim().to_string(),
+                pending.model(),
+                pending.context.clone(),
+            )
+        } else {
+            (self.prompt.read(cx).value().trim().to_string(), None, None)
+        };
         if text.is_empty() && self.review.is_none() {
             return;
         }
         self.refresh_sidebar_context(cx);
         self.retain_answer(false);
-        // An injected prompt's model and context apply to the turn it starts.
-        let (injected_model, injected_context) = self
-            .injected
-            .as_ref()
-            .filter(|_| !saved)
-            .map(|injected| (injected.model.clone(), injected.context.clone()))
-            .unwrap_or_default();
         let mut full = self.conversation_prompt(&text);
         if let Some(context) = injected_context {
             full.push_str("\n\n");
@@ -462,7 +500,7 @@ impl ChatView {
                 .review
                 .as_ref()
                 .map(|review| review.snapshot.account.clone())
-                .unwrap_or_else(|| self.account.read(cx).value().trim().into()),
+                .unwrap_or(field_account),
             model: injected_model.unwrap_or_else(|| self.model.read(cx).value().trim().into()),
             review: self
                 .review
@@ -505,7 +543,7 @@ impl ChatView {
         }
         let mut updates = run.subscribe();
         self.run = Some(run);
-        let injected = if saved { None } else { self.injected.take() };
+        let injected = if queued { self.injected.take() } else { None };
         self.messages.push(Message {
             user: true,
             partial: false,
@@ -525,8 +563,10 @@ impl ChatView {
             self.conversation_scroll.scroll_to_bottom();
         }
         let generation = self.generation;
-        self.prompt
-            .update(cx, |prompt, cx| prompt.set_value("", window, cx));
+        if !queued {
+            self.prompt
+                .update(cx, |prompt, cx| prompt.set_value("", window, cx));
+        }
         Runtime::global(cx).spawn_detached(future);
         cx.spawn(async move |this, cx| {
             // A saved run refreshes Recent and the badge when its record is
@@ -601,13 +641,15 @@ impl ChatView {
         }
         self.models_loading = true;
         self.error = None;
-        let requested = account.clone();
-        let rx = Runtime::global(cx)
-            .spawn(async move { buddy_core::copilot_models::list(&requested).await });
+        let rx = Runtime::global(cx).spawn((self.catalogue)(account.clone()));
         cx.spawn(async move |this, cx| {
             let result = rx.await;
             this.update(cx, |this, cx| {
                 this.models_loading = false;
+                // Every chat checks an injected prompt's model against it.
+                if let Ok(Ok(models)) = &result {
+                    inject::ModelCatalogue::store(cx, &account, models.clone());
+                }
                 if this.account.read(cx).value().trim() == account {
                     match result {
                         Ok(Ok(models)) => {
@@ -1013,6 +1055,7 @@ impl Render for ChatView {
                     .as_ref()
                     .map(|context| div().text_color(muted).child(context.summary.clone())),
             )
+            .children(self.queued_block(busy, cx))
             .child(div().text_color(muted).child(if self.review.is_some() {
                 "Optional review instructions"
             } else {
@@ -1032,11 +1075,6 @@ impl Render for ChatView {
             } else {
                 "Enter sends without saving · Shift+Enter adds a newline"
             }))
-            .children(
-                self.injected
-                    .as_ref()
-                    .map(|injected| div().text_sm().text_color(muted).child(injected.note())),
-            )
             .children(self.sidebar_context.is_none().then(|| {
                 self.category_picker(busy || self.models_loading || self.review_loading, cx)
             }))

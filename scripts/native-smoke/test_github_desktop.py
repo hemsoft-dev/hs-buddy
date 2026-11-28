@@ -431,13 +431,22 @@ class InstalledEvidence(unittest.TestCase):
         write = dict(method='POST', path='/repos/fixture-org/native-demo/issues/8/comments', account='fixture-one',
             query='', body=dict(body='x'))
         # A read from before the scene, by another account, does not count.
+        mutation = dict(self.THREAD_READ, query='mutation NativeResolve')
+        # A list reload's query, with its fragment after it, is a read.
+        reload = dict(self.THREAD_READ, query='\nquery NativePullRequests')
         for requests, message in (([], 'did not read'), ([dict(self.THREAD_READ, account='fixture-two')], 'did not read'),
-                ([self.THREAD_READ, write], 'wrote')):
+                ([self.THREAD_READ, write], 'wrote'), ([self.THREAD_READ, reload, mutation], 'GraphQL mutation')):
             with self.subTest(requests=requests):
                 _, _, raised, restored = self.run_address_comments(requests)
                 self.assertIsInstance(raised, RuntimeError)
                 self.assertIn(message, str(raised))
                 self.assertTrue(restored)
+
+    def test_list_reloads_and_thread_reads_are_queries(self):
+        reload = dict(self.THREAD_READ, query='\nquery NativePullRequests')
+        _, _, raised, _ = self.run_address_comments([self.THREAD_READ, reload])
+        self.assertIsNone(raised)
+        self.assertEqual(desktop.graphql_operation(dict(query='mutation NativeReply')), 'mutation')
 
     def test_a_failed_address_comments_drive_still_restores_the_configuration(self):
         failure = RuntimeError('menu did not open')
