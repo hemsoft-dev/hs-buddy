@@ -2,6 +2,7 @@ use super::super::address_fixture::{Review, Thread, thread};
 use super::*;
 use buddy_core::github::{AccountScope, GitHubClients, RepositoryRef};
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 fn pull() -> PullRef {
     PullRef::new(RepositoryRef::parse("team/private").unwrap(), 7).unwrap()
@@ -32,7 +33,8 @@ fn read_review(review: Review) -> (Result<Found, GitHubError>, Vec<String>) {
     let review = Arc::new(review);
     let client = GitHubClients::with_transport(review.clone())
         .for_account(AccountScope::new("First", "team").unwrap());
-    let result = futures::executor::block_on(read(client, pull(), HEAD.into()));
+    let click = Click::new(&Arc::new(AtomicU64::new(0)));
+    let result = futures::executor::block_on(read(client, pull(), HEAD.into(), click));
     (result, review.reads())
 }
 
@@ -108,7 +110,7 @@ fn resolved_threads_comments_are_never_requested() {
 }
 
 #[test]
-fn reading_stops_at_the_budget_and_counts_what_was_left_out() {
+fn a_thread_too_large_for_the_room_left_is_skipped_and_later_ones_still_fit() {
     let long = "x".repeat(40 * 1024);
     let mut third = thread("PRRT_3", false, &[&long, "never fetched"]);
     third.page = 1;
@@ -118,41 +120,118 @@ fn reading_stops_at_the_budget_and_counts_what_was_left_out() {
         third,
         thread("PRRT_4", false, &["short"]),
     ]]));
-    // The third thread outgrows the room left with its first page; its
-    // second page and the fourth thread are never requested.
+    // The third thread outgrows the room left with its first page, so its
+    // second page is never requested; the fourth still fits and is read.
     assert_eq!(
         reads,
         [
             "threads page 0",
             "comments of PRRT_1 page 0",
             "comments of PRRT_2 page 0",
-            "comments of PRRT_3 page 0"
+            "comments of PRRT_3 page 0",
+            "comments of PRRT_4 page 0"
         ]
     );
     let unresolved = threads(result);
     assert!(unresolved.context.len() <= CONTEXT_LIMIT + 300);
     assert_eq!(
         unresolved.label(),
-        "2 of 4 unresolved review threads (src/lib.rs)"
+        "3 of 4 unresolved review threads (src/lib.rs)"
     );
     let records = parsed(&unresolved.context);
-    assert_eq!(records.iter().filter(|r| r["kind"] == "thread").count(), 2);
+    assert_eq!(records.iter().filter(|r| r["kind"] == "thread").count(), 3);
+    assert!(unresolved.context.contains("short"));
     let last = records.last().unwrap();
     assert_eq!(last["kind"], "omitted");
-    assert_eq!(last["threads"], 2);
+    assert_eq!(last["threads"], 1);
     assert_eq!(last["readFailed"], false);
 }
 
-/// J5: not one unresolved thread fits, so there is nothing to send.
 #[test]
-fn a_first_thread_too_large_for_the_budget_sends_nothing() {
+fn once_the_budget_is_used_no_further_request_is_made() {
+    let fill = "x".repeat(CONTEXT_LIMIT - 900);
+    let (result, reads) = read_review(Review::new(vec![vec![
+        thread("PRRT_1", false, &[&fill]),
+        thread("PRRT_2", false, &["short"]),
+        thread("PRRT_3", false, &["short"]),
+    ]]));
+    // After the first, less than a record's room is left.
+    assert_eq!(reads, ["threads page 0", "comments of PRRT_1 page 0"]);
+    let unresolved = threads(result);
+    assert_eq!(
+        unresolved.label(),
+        "1 of 3 unresolved review threads (src/lib.rs)"
+    );
+}
+
+/// A first thread too large for the budget is left out; a smaller second
+/// one is still sent (J5 holds: something fits).
+#[test]
+fn a_first_thread_too_large_for_the_budget_is_left_out_and_the_next_is_sent() {
     let huge = "x".repeat(CONTEXT_LIMIT + 1);
     let (result, reads) = read_review(Review::new(vec![vec![
         thread("PRRT_1", false, &[&huge]),
         thread("PRRT_2", false, &["short"]),
     ]]));
+    assert_eq!(
+        reads,
+        [
+            "threads page 0",
+            "comments of PRRT_1 page 0",
+            "comments of PRRT_2 page 0"
+        ]
+    );
+    let unresolved = threads(result);
+    assert_eq!(
+        unresolved.label(),
+        "1 of 2 unresolved review threads (src/lib.rs)"
+    );
+    assert!(!unresolved.context.contains(&huge[..100]));
+    let records = parsed(&unresolved.context);
+    assert_eq!(records.last().unwrap()["threads"], 1);
+}
+
+/// J5: when not one unresolved thread fits, there is nothing to send.
+#[test]
+fn when_every_thread_is_too_large_nothing_is_sent() {
+    let huge = "x".repeat(CONTEXT_LIMIT + 1);
+    let (result, _) = read_review(Review::new(vec![vec![
+        thread("PRRT_1", false, &[&huge]),
+        thread("PRRT_2", false, &[&huge]),
+    ]]));
     assert_eq!(result.unwrap(), Found::TooLarge { count: 2 });
-    assert_eq!(reads, ["threads page 0", "comments of PRRT_1 page 0"]);
+}
+
+#[test]
+fn a_moved_head_sends_nothing() {
+    let mut review = Review::new(vec![vec![thread("PRRT_1", false, &["x"])]]);
+    review.head = "1111111111111111111111111111111111111111";
+    let (result, reads) = read_review(review);
+    assert_eq!(
+        result.unwrap(),
+        Found::HeadMoved {
+            head: "1111111111111111111111111111111111111111".into()
+        }
+    );
+    assert_eq!(
+        reads,
+        ["threads page 0"],
+        "no comment is read for another head"
+    );
+}
+
+/// J4: a click invalidated before the next request stops the read there.
+#[test]
+fn an_invalidated_click_makes_no_further_request() {
+    let review = Arc::new(Review::new(vec![vec![thread("PRRT_1", false, &["x"])]]));
+    let client = GitHubClients::with_transport(review.clone())
+        .for_account(AccountScope::new("First", "team").unwrap());
+    let generation = Arc::new(AtomicU64::new(0));
+    let click = Click::new(&generation);
+    generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let result = futures::executor::block_on(read(client, pull(), HEAD.into(), click));
+    assert_eq!(result.unwrap(), Found::Stale);
+    assert!(review.reads().is_empty());
 }
 
 #[test]

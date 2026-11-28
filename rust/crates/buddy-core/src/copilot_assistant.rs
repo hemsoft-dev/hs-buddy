@@ -70,6 +70,10 @@ struct State {
     /// Bumped each time the run or a storage retry stops being busy.
     settled: u64,
     cleanup_warning: bool,
+    /// The Copilot session accepted the prompt: it acknowledged the send or
+    /// produced an event. Never cleared, so a watcher that sees only the run's
+    /// settled state still learns it, however its updates were merged.
+    accepted: bool,
 }
 impl State {
     fn settle(&mut self) {
@@ -187,6 +191,11 @@ impl RunHandle {
             cleanup_warning: state.cleanup_warning,
         }
     }
+    /// Whether the Copilot session accepted the prompt at any point, even if
+    /// the run has since ended or failed.
+    pub fn accepted(&self) -> bool {
+        lock(&self.shared.state).accepted
+    }
     /// Whether the run has a saved record and is still busy, without copying
     /// its output. A watcher compares it with the last one it acted on.
     pub fn activity(&self) -> Activity {
@@ -296,6 +305,7 @@ pub fn start_with(
             busy: true,
             settled: 0,
             cleanup_warning: false,
+            accepted: false,
         }),
         runtime: Mutex::new(None),
         updates,
@@ -526,22 +536,32 @@ async fn run_transport(
             _=&mut deadline=>{runtime.force_stop();return Err(Failure::IncompleteStream);}
             result=&mut sending, if !acknowledged=>{
                 if !matches!(result,Ok(Ok(_))) {runtime.force_stop();return Err(Failure::SendUnknown);}
-                acknowledged=true;lock(&shared.state).progress=Progress::Running;shared.changed();
+                acknowledged=true;accept(shared);
             }
             event=events.recv()=>{
                 let event=match event {Ok(event)=>event,Err(_)=>{runtime.force_stop();return Err(Failure::IncompleteStream);}};
                 let action=apply_event(&mut lock(&shared.state).execution,send.key,&event);
                 match action {
                     EventAction::Ignored=>{},
-                    EventAction::Changed=>{lock(&shared.state).progress=Progress::Running;shared.changed();}
+                    EventAction::Changed=>accept(shared),
                     // A final message followed by idle proves completion even
                     // when its earlier send acknowledgement has not arrived.
-                    EventAction::Finished=>{shared.changed();return Ok(());}
+                    EventAction::Finished=>{lock(&shared.state).accepted=true;shared.changed();return Ok(());}
                     EventAction::AbortRequired=>{runtime.force_stop();return Err(Failure::IncompleteStream);}
                 }
             }
         }
     }
+}
+
+/// The session accepted the prompt: running from now on, and accepted for good.
+fn accept(shared: &Shared) {
+    {
+        let mut state = lock(&shared.state);
+        state.progress = Progress::Running;
+        state.accepted = true;
+    }
+    shared.changed();
 }
 
 async fn abort_turn(shared: &Shared, session: &Session) -> Result<(), Failure> {

@@ -1,6 +1,5 @@
 use super::super::*;
-use super::{AssistantPrompt, Loader, Starter};
-use buddy_core::copilot_assistant::Snapshot;
+use super::{AssistantPrompt, Loader, Starter, Submission};
 use buddy_core::copilot_models::Model;
 use buddy_core::copilot_runs::Failure;
 use futures::future::BoxFuture;
@@ -66,6 +65,8 @@ fn chat(
                             summary: "Pull Request #9 in other/private".into(),
                             kind: "pr-detail",
                             details: PAGE.into(),
+                            // Loaded as the sidebar's own account.
+                            account: Some(SIDEBAR.into()),
                         },
                         cx,
                     );
@@ -165,38 +166,25 @@ fn inject(
     cx.run_until_parked();
 }
 
-fn snapshot(progress: Progress, busy: bool, failure: Option<Failure>) -> Snapshot {
-    Snapshot {
-        phase: if failure.is_some() {
-            Phase::Failed
-        } else {
-            Phase::Sending
-        },
-        progress,
-        output: String::new(),
-        failure,
-        result_id: None,
-        save: SaveState::NotRequested,
-        busy,
-        cleanup_warning: false,
+/// The session accepted the prompt.
+fn accepted() -> Submission {
+    Submission {
+        accepted: true,
+        busy: true,
+        failure: None,
     }
 }
 
-/// The session accepted the prompt.
-fn accepted() -> Snapshot {
-    snapshot(Progress::Running, true, None)
-}
-
 /// Sign-in failed before anything reached the session.
-fn refused() -> Snapshot {
-    snapshot(
-        Progress::Finished,
-        false,
-        Some(Failure::AuthenticationRequired),
-    )
+fn refused() -> Submission {
+    Submission {
+        accepted: false,
+        busy: false,
+        failure: Some(Failure::AuthenticationRequired),
+    }
 }
 
-fn report(cx: &mut gpui_kit::TestAppContext, view: &Entity<ChatView>, snapshot: Snapshot) {
+fn report(cx: &mut gpui_kit::TestAppContext, view: &Entity<ChatView>, snapshot: Submission) {
     cx.update(|cx| view.update(cx, |view, cx| view.report_run(&snapshot, cx)));
 }
 
@@ -608,4 +596,163 @@ fn clear_drops_the_queued_payload_so_no_later_send_carries_it(cx: &mut gpui_kit:
     assert!(!sent[0].prompt.contains("THREADCONTEXT"));
     assert!(sent[0].prompt.ends_with("User: Next question"));
     assert_eq!(sent[0].context.model, "gpt-4.1");
+}
+
+/// J3: the session acknowledged the prompt, then the stream closed before
+/// any output; the run's updates merged, so the settled report is the only
+/// one seen. Its acceptance is still the run's, so it is history, once.
+#[gpui_kit::test]
+fn an_acknowledgement_merged_into_the_closing_report_still_counts_once(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    setup(cx);
+    let (handle, view) = chat(cx, true);
+    let turns = record_turns(cx, &view, false);
+    catalogue(cx, &view, Some(&["claude-opus-4.6"]));
+    inject(
+        cx,
+        handle,
+        &view,
+        injected(Some("claude-opus-4.6"), Some(LIST)),
+    );
+    let closed = Submission {
+        accepted: true,
+        busy: false,
+        failure: Some(Failure::IncompleteStream),
+    };
+    report(cx, &view, closed);
+    report(
+        cx,
+        &view,
+        Submission {
+            accepted: true,
+            busy: false,
+            failure: Some(Failure::IncompleteStream),
+        },
+    );
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert!(view.queued_state().is_none(), "never offered again");
+        assert_eq!(view.user_turns(), 1);
+    });
+    assert_eq!(turns.seen.borrow().len(), 1);
+}
+
+/// J3: a lost send acknowledgement leaves delivery unknown: the payload is
+/// never sent again; only Discard is offered.
+#[gpui_kit::test]
+fn a_send_whose_outcome_is_unknown_is_never_sent_again(cx: &mut gpui_kit::TestAppContext) {
+    setup(cx);
+    let (handle, view) = chat(cx, true);
+    let turns = record_turns(cx, &view, false);
+    catalogue(cx, &view, Some(&["claude-opus-4.6"]));
+    inject(
+        cx,
+        handle,
+        &view,
+        injected(Some("claude-opus-4.6"), Some(LIST)),
+    );
+    report(
+        cx,
+        &view,
+        Submission {
+            accepted: false,
+            busy: false,
+            failure: Some(Failure::SendUnknown),
+        },
+    );
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |view, cx| view.send_queued(window, cx))
+    })
+    .unwrap();
+    assert_eq!(turns.seen.borrow().len(), 1, "never sent again");
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert_eq!(view.user_turns(), 0);
+        assert!(view.queued_state().is_some());
+        assert!(
+            view.error
+                .as_deref()
+                .unwrap()
+                .starts_with("Delivery of the queued prompt is unknown")
+        );
+    });
+    cx.update_window(handle, |_, window, cx| {
+        use gpui_kit::test::TestWindowExt as _;
+        window.render_frame(cx);
+        assert!(
+            window.try_find("assistant-send-queued").is_none(),
+            "no Send button"
+        );
+        assert!(window.try_find("assistant-discard-queued").is_some());
+    })
+    .unwrap();
+    cx.update(|cx| view.update(cx, |view, cx| view.discard_queued(cx)));
+    cx.update(|cx| assert!(view.read(cx).queued_state().is_none()));
+}
+
+/// J6: a typed turn carries the page on screen only when the page was
+/// loaded as the account the conversation runs as.
+#[gpui_kit::test]
+fn a_typed_turn_carries_the_page_only_when_it_was_loaded_as_the_conversations_account(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    setup(cx);
+    let (handle, view) = chat(cx, true);
+    let turns = record_turns(cx, &view, false);
+    let typed = |cx: &mut gpui_kit::TestAppContext, text: &str| {
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                assert!(view.send_typed(text, window, cx));
+                view.finish_run();
+            })
+        })
+        .unwrap();
+    };
+    // The conversation runs as A; the page on screen was loaded as B.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |view, cx| {
+            view.apply_defaults(window, cx);
+            view.account
+                .update(cx, |state, cx| state.set_value(LIST, window, cx));
+        })
+    })
+    .unwrap();
+    typed(cx, "A follow-up");
+    {
+        let seen = turns.seen.borrow();
+        let request = &seen[0];
+        assert_eq!(request.context.account, LIST);
+        assert!(!request.prompt.contains(PAGE), "nothing of B's page");
+        assert!(
+            !request.prompt.contains("other/private"),
+            "not even its name"
+        );
+    }
+    cx.update(|cx| {
+        assert_eq!(
+            view.read(cx).notice.as_deref(),
+            Some(
+                "This page was loaded as sidebar-account, so it was not shared with this conversation, which runs as list-account."
+            )
+        );
+    });
+    // The page is loaded as A now: it is included, as before.
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.set_sidebar_context(
+                crate::assistant_context::AssistantContext {
+                    summary: "Pull Request #9 in other/private".into(),
+                    kind: "pr-detail",
+                    details: PAGE.into(),
+                    account: Some(LIST.to_uppercase()),
+                },
+                cx,
+            )
+        })
+    });
+    typed(cx, "Another follow-up");
+    let seen = turns.seen.borrow();
+    assert!(seen[1].prompt.contains(PAGE), "the account's own page");
+    cx.update(|cx| assert!(view.read(cx).notice.is_none()));
 }

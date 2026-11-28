@@ -4,6 +4,7 @@
 use super::data::ListedPull;
 use super::*;
 use buddy_core::github::{ConfirmedWrite, PullRef, RequestTicket, WriteReceipt};
+use std::sync::atomic::Ordering;
 
 #[cfg(test)]
 mod address_tests;
@@ -285,10 +286,12 @@ impl GitHubView {
     /// `copilot_view::chat::inject`): the account, the PR and the head the
     /// list shows, the prompt and both models are taken at the click.
     ///
-    /// J4: the click's generation is invalidated by any route, list or
-    /// account change and by leaving the view; a read completing under an
-    /// older generation does nothing. J5: nothing is sent when no
-    /// unresolved thread fits the context budget.
+    /// J4: the click's generation is invalidated by any route change, list
+    /// read (Refresh included), account change and by leaving the view. The
+    /// read checks it before each request and stops when it is stale; one
+    /// completing under an older generation does nothing. J5: nothing is
+    /// sent when no unresolved thread fits the context budget. The read also
+    /// checks that the PR's head is still the one the list showed.
     fn address_comments(&mut self, target: &RowTarget, pull: &ListedPull, cx: &mut Context<Self>) {
         let client = self.clients.for_account(target.account.clone());
         let head = pull.head_sha.clone();
@@ -299,15 +302,20 @@ impl GitHubView {
         let account = target.account.username().to_string();
         let name = format!("{} #{}", pull.repository.full_name(), pull.number);
         let subject = format!("{name} at {}", head.get(..7).unwrap_or(head.as_str()));
-        self.address_generation = self.address_generation.wrapping_add(1);
-        let generation = self.address_generation;
+        self.address_generation.fetch_add(1, Ordering::SeqCst);
+        let click = address_comments::Click::new(&self.address_generation);
         self.addressing = Some(target.clone());
         self.status = Some(format!("Reading the unresolved review threads of {name}…"));
-        let rx = Runtime::global(cx).spawn(address_comments::read(client, pull.clone(), head));
+        let rx = Runtime::global(cx).spawn(address_comments::read(
+            client,
+            pull.clone(),
+            head,
+            click.clone(),
+        ));
         cx.spawn(async move |this, cx| {
             let result = rx.await;
             this.update(cx, |this, cx| {
-                if this.address_generation != generation {
+                if !click.current() {
                     return;
                 }
                 this.addressing = None;
@@ -331,8 +339,14 @@ impl GitHubView {
                         format!("{name} has no unresolved review comments.")
                     }
                     Ok(Ok(address_comments::Found::TooLarge { count })) => format!(
-                        "Nothing was sent: {name}'s first unresolved review thread is too large for the assistant's context budget ({count} unresolved). Open it on GitHub."
+                        "Nothing was sent: none of {name}'s {count} unresolved review threads fits the assistant's context budget. Open them on GitHub."
                     ),
+                    Ok(Ok(address_comments::Found::HeadMoved { head })) => format!(
+                        "Nothing was sent: {name} changed since the list was read (its head is now {}). Refresh the list and choose Address Unresolved Comments again.",
+                        head.get(..7).unwrap_or(head.as_str())
+                    ),
+                    // Unreachable while the click is current; nothing to say.
+                    Ok(Ok(address_comments::Found::Stale)) => return,
                     Ok(Err(error)) => error.to_string(),
                     Err(_) => "Reading the review threads stopped. Try again.".into(),
                 });
@@ -347,7 +361,7 @@ impl GitHubView {
     /// J4: a route, list or account change, or leaving the view, ends the
     /// current click's read; its completion will do nothing.
     pub(super) fn invalidate_addressing(&mut self) {
-        self.address_generation = self.address_generation.wrapping_add(1);
+        self.address_generation.fetch_add(1, Ordering::SeqCst);
         if self.addressing.take().is_some() {
             self.status = Some(
                 "Address Unresolved Comments stopped: the pull request list changed before its review threads were read. Choose it again."

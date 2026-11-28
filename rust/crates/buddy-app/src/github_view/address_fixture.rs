@@ -5,6 +5,9 @@ use futures::channel::oneshot;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
+/// The head the fixture PR's list row shows.
+pub(super) const HEAD: &str = "abcdef0123456789abcdef0123456789abcdef01";
+
 pub(super) struct Thread {
     pub id: &'static str,
     pub resolved: bool,
@@ -52,6 +55,8 @@ impl Gates {
 pub(super) struct Review {
     pub repository: &'static str,
     pub number: u64,
+    /// The PR's current head, which both reads report.
+    pub head: &'static str,
     pub pages: Vec<Vec<Thread>>,
     pub fail: Option<usize>,
     pub reads: Mutex<Vec<String>>,
@@ -63,6 +68,7 @@ impl Review {
         Self {
             repository: "team/private",
             number: 7,
+            head: HEAD,
             pages,
             fail: None,
             reads: Mutex::default(),
@@ -105,6 +111,7 @@ impl Review {
                 .collect();
             let next = (index + 1 < self.pages.len()).then(|| format!("p{}", index + 1));
             return Ok(serde_json::json!({"data": {"repository": {"pullRequest": {
+                "headRefOid": self.head,
                 "reviewThreads": {"pageInfo": {"hasNextPage": next.is_some(), "endCursor": next},
                     "nodes": nodes}
             }}}}));
@@ -134,7 +141,8 @@ impl Review {
                 .collect();
             let next = (end < thread.bodies.len()).then(|| format!("c{}", page + 1));
             return Ok(serde_json::json!({"data": {"node": {
-                "pullRequest": {"number": self.number, "repository": {"nameWithOwner": self.repository}},
+                "pullRequest": {"number": self.number, "headRefOid": self.head,
+                    "repository": {"nameWithOwner": self.repository}},
                 "comments": {"pageInfo": {"hasNextPage": next.is_some(), "endCursor": next},
                     "nodes": nodes}
             }}}));

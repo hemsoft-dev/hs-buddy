@@ -471,6 +471,7 @@ class InstalledEvidence(unittest.TestCase):
         status, value, _ = api.respond('fixture-one', 'POST', '/graphql',
             dict(query=query, variables=dict(owner='fixture-org', repo='native-demo', number=8, after=None)))
         self.assertEqual(status, 200)
+        self.assertEqual(value['data']['repository']['pullRequest']['headRefOid'], backend.SHA)
         nodes = value['data']['repository']['pullRequest']['reviewThreads']['nodes']
         self.assertEqual([(node['id'], node['isResolved'], node['path']) for node in nodes],
             [('PRRT_eight_done', True, 'src/pagination.rs'), ('PRRT_eight', False, 'src/pagination.rs')])
@@ -481,6 +482,7 @@ class InstalledEvidence(unittest.TestCase):
             dict(query='query NativeAddressThreadComments($id:ID!) {x}', variables=dict(id='PRRT_eight', after=None)))
         node = value['data']['node']
         self.assertEqual(node['pullRequest']['number'], 8)
+        self.assertEqual(node['pullRequest']['headRefOid'], backend.SHA)
         self.assertEqual(node['comments']['nodes'][0]['body'], backend.ADDRESS_COMMENT)
 
     def test_a_failed_address_comments_drive_still_restores_the_configuration(self):

@@ -6,13 +6,11 @@ use super::super::address_fixture::{Gates, Review, thread};
 use super::super::tests::account;
 use super::address_tests::{HEAD, list_view, listed, show, show_list};
 use super::*;
-use crate::copilot_view::chat::{AssistantPrompt, ChatView, Loader, Starter};
-use buddy_core::copilot_assistant::{
-    self as copilot_assistant, Progress, RunOptions, SaveState, Snapshot,
-};
+use crate::copilot_view::chat::{AssistantPrompt, ChatView, Loader, Starter, Submission};
+use buddy_core::copilot_assistant::{self as copilot_assistant, RunOptions};
 use buddy_core::copilot_backend::RecordOptions;
 use buddy_core::copilot_models::Model;
-use buddy_core::copilot_runs::{Failure, Phase};
+use buddy_core::copilot_runs::Failure;
 use futures::future::BoxFuture;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -34,24 +32,8 @@ impl Rng {
     }
 }
 
-const PAGE: &str = "PRIVATE-PAGE";
-
-fn snapshot(progress: Progress, busy: bool, failure: Option<Failure>) -> Snapshot {
-    Snapshot {
-        phase: if failure.is_some() {
-            Phase::Failed
-        } else {
-            Phase::Sending
-        },
-        progress,
-        output: String::new(),
-        failure,
-        result_id: None,
-        save: SaveState::NotRequested,
-        busy,
-        cleanup_warning: false,
-    }
-}
+const PAGE: &str = "PRIVATE-PAGE-";
+const TYPED: &str = "Typed question";
 
 struct Harness {
     github: Entity<GitHubView>,
@@ -69,6 +51,8 @@ struct Harness {
     live: Rc<Cell<bool>>,
     /// Accepted submissions in the current conversation.
     accepted: usize,
+    /// Typed turns started in the current conversation.
+    typed: usize,
     pages: usize,
     _temp: Rc<tempfile::TempDir>,
 }
@@ -156,6 +140,7 @@ impl Harness {
             fail_next,
             live,
             accepted: 0,
+            typed: 0,
             pages: 0,
             _temp: temp,
         }
@@ -256,11 +241,11 @@ impl Harness {
                 let before = cx.update(|cx| self.chat.read(cx).queued_state());
                 match self.submitting(cx) {
                     Some(true) => {
-                        let refused = snapshot(
-                            Progress::Finished,
-                            false,
-                            Some(Failure::AuthenticationRequired),
-                        );
+                        let refused = Submission {
+                            accepted: false,
+                            busy: false,
+                            failure: Some(Failure::AuthenticationRequired),
+                        };
                         cx.update(|cx| {
                             self.chat
                                 .update(cx, |chat, cx| chat.report_run(&refused, cx))
@@ -280,7 +265,11 @@ impl Harness {
                 self.fail_next.set(false);
                 match self.submitting(cx) {
                     Some(true) => {
-                        let accepted = snapshot(Progress::Running, true, None);
+                        let accepted = Submission {
+                            accepted: true,
+                            busy: true,
+                            failure: None,
+                        };
                         cx.update(|cx| {
                             self.chat.update(cx, |chat, cx| {
                                 chat.report_run(&accepted, cx);
@@ -296,6 +285,24 @@ impl Harness {
             10 => {
                 cx.update(|cx| self.chat.update(cx, |chat, cx| chat.clear_conversation(cx)));
                 self.accepted = 0;
+                self.typed = 0;
+            }
+            // A typed question, sent with whatever page is on screen (J6).
+            12 => {
+                self.pages += 1;
+                let text = format!("{TYPED} {}", self.pages);
+                let started = cx
+                    .update_window(self.chat_window, |_, window, cx| {
+                        self.chat.update(cx, |chat, cx| {
+                            let started = chat.send_typed(&text, window, cx);
+                            if started {
+                                chat.finish_run();
+                            }
+                            started
+                        })
+                    })
+                    .unwrap();
+                self.typed += usize::from(started);
             }
             _ => cx.update(|cx| {
                 self.chat
@@ -340,6 +347,23 @@ impl Harness {
     fn check(&mut self, cx: &mut gpui_kit::TestAppContext, trace: &str) {
         let requests = self.requests.borrow();
         for request in &requests[self.checked..] {
+            // J6: a page is in a request only when it was loaded as the
+            // account the request runs as.
+            for shown in request.prompt.split(PAGE).skip(1) {
+                let page_account = shown.split_whitespace().next().unwrap_or_default();
+                assert!(
+                    page_account.eq_ignore_ascii_case(&request.context.account),
+                    "{trace}: a page loaded as {page_account} went into a request as {}",
+                    request.context.account
+                );
+            }
+            let last = request.prompt.rsplit("\nUser: ").next().unwrap_or_default();
+            if last.starts_with(TYPED) {
+                // A typed turn's history: one entry per acceptance.
+                let copies = request.prompt.matches("Please rename the helper").count();
+                assert_eq!(copies, self.accepted, "{trace}: typed history copies");
+                continue;
+            }
             // J1 and J2: each request is exactly one frozen payload, run as
             // its account, with nothing from the page shown.
             let frozen = self.payloads.iter().any(|payload| {
@@ -365,18 +389,21 @@ impl Harness {
             let chat = self.chat.read(cx);
             assert_eq!(
                 chat.user_turns(),
-                self.accepted,
-                "{trace}: one entry per acceptance"
+                self.accepted + self.typed,
+                "{trace}: one entry per acceptance or typed turn"
             );
         });
     }
 }
 
+/// A page loaded as First or Second in turn; its text names that account.
 fn page(n: usize) -> crate::assistant_context::AssistantContext {
+    let account = if n % 2 == 0 { "First" } else { "Second" };
     crate::assistant_context::AssistantContext {
         summary: format!("Pull Request #{n} in other/private"),
         kind: "pr-detail",
-        details: format!("{PAGE} {n}"),
+        details: format!("{PAGE}{account} {n}"),
+        account: Some(account.into()),
     }
 }
 
@@ -404,7 +431,7 @@ fn injected_turns_keep_j1_to_j5_through_seeded_sequences(cx: &mut gpui_kit::Test
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
         let mut trace = format!("seed {seed}:");
         for _ in 0..40 {
-            let action = rng.below(12);
+            let action = rng.below(13);
             trace.push_str(&format!(" {action}"));
             harness.step(action, cx);
             harness.check(cx, &trace);

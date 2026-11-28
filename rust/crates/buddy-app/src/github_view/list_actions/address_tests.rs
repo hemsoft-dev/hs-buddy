@@ -1,5 +1,5 @@
 //! The row menu's Address Unresolved Comments (usePRContextMenu.ts:140).
-use super::super::address_fixture::{Review, thread};
+use super::super::address_fixture::{Gates, Review, thread};
 use super::super::tests::{account, setup};
 use super::*;
 use crate::copilot_view::chat::AssistantPrompt;
@@ -244,7 +244,7 @@ fn a_thread_too_large_for_the_budget_sends_nothing(cx: &mut gpui_kit::TestAppCon
         assert_eq!(
             view.read(cx).status.as_deref(),
             Some(
-                "Nothing was sent: team/private #7's first unresolved review thread is too large for the assistant's context budget (1 unresolved). Open it on GitHub."
+                "Nothing was sent: none of team/private #7's 1 unresolved review threads fits the assistant's context budget. Open them on GitHub."
             )
         );
     });
@@ -377,5 +377,109 @@ fn a_failed_thread_read_is_shown_and_sends_nothing(cx: &mut gpui_kit::TestAppCon
             Some(GitHubError::Network.to_string().as_str())
         );
         assert_eq!(entry(view), ("Address Unresolved Comments".into(), true));
+    });
+}
+
+/// J4: Refresh starts a list read, which ends the click at once; a list
+/// read that fails ends it too.
+#[gpui_kit::test]
+fn refresh_or_a_failed_list_read_during_a_thread_read_ends_the_click(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let gates = Arc::new(Gates::default());
+    let mut review = Review::new(vec![vec![thread("PRRT_open", false, &["Please rename"])]]);
+    review.gates = Some(gates.clone());
+    let review = Arc::new(review);
+    let view = list_view(cx, review.clone(), 1);
+    let sent = sent(cx, &view);
+    // Refresh while the read waits.
+    click(cx, &view);
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.load(true, false, cx);
+            assert!(view.addressing.is_none(), "Refresh ended the click");
+        })
+    });
+    while gates.release() {
+        cx.run_until_parked();
+    }
+    assert!(sent.borrow().is_empty());
+    // A list read under way when the click starts, which then fails.
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            show(view, 1);
+            view.load(true, false, cx);
+            show(view, 1);
+            let open = view.row_target(&listed(view)).unwrap();
+            view.run_row_action(&open, RowAction::AddressComments, cx);
+            assert!(view.addressing.is_some());
+        })
+    });
+    // The list read was asked for first, so it fails first.
+    assert!(gates.release());
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert!(
+            view.read(cx).addressing.is_none(),
+            "the failed read ended it"
+        )
+    });
+    while gates.release() {
+        cx.run_until_parked();
+    }
+    assert!(sent.borrow().is_empty());
+    // The click's read stopped before asking for comments.
+    assert!(
+        review
+            .reads()
+            .iter()
+            .all(|read| !read.starts_with("comments")),
+        "{:?}",
+        review.reads()
+    );
+}
+
+/// J4: an invalidated click stops issuing requests.
+#[gpui_kit::test]
+fn an_invalidated_click_makes_no_further_requests(cx: &mut gpui_kit::TestAppContext) {
+    let gates = Arc::new(Gates::default());
+    let mut review = Review::new(vec![vec![thread("PRRT_open", false, &["Please rename"])]]);
+    review.gates = Some(gates.clone());
+    let review = Arc::new(review);
+    let view = list_view(cx, review.clone(), 1);
+    let sent = sent(cx, &view);
+    click(cx, &view);
+    assert_eq!(gates.waiting(), 1, "the thread states are asked for");
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.set_active(false, cx);
+            view.active = true;
+        })
+    });
+    assert!(gates.release());
+    cx.run_until_parked();
+    assert_eq!(gates.waiting(), 0, "no comment request follows");
+    assert_eq!(review.reads(), ["threads page 0"]);
+    assert!(sent.borrow().is_empty());
+}
+
+#[gpui_kit::test]
+fn a_head_that_moved_since_the_list_was_read_sends_nothing(cx: &mut gpui_kit::TestAppContext) {
+    let mut review = Review::new(vec![vec![thread("PRRT_open", false, &["Please rename"])]]);
+    review.head = "1111111111111111111111111111111111111111";
+    let review = Arc::new(review);
+    let view = list_view(cx, review.clone(), 1);
+    let sent = sent(cx, &view);
+    click(cx, &view);
+    cx.run_until_parked();
+    assert!(sent.borrow().is_empty());
+    assert_eq!(review.reads(), ["threads page 0"]);
+    cx.update(|cx| {
+        assert_eq!(
+            view.read(cx).status.as_deref(),
+            Some(
+                "Nothing was sent: team/private #7 changed since the list was read (its head is now 1111111). Refresh the list and choose Address Unresolved Comments again."
+            )
+        );
     });
 }

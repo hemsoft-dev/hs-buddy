@@ -93,11 +93,15 @@ pub(crate) struct ChatView {
 mod inject;
 pub(crate) use inject::AssistantPrompt;
 #[cfg(test)]
-pub(crate) use inject::{Loader, Starter};
+pub(crate) use inject::{Loader, Starter, Submission};
 
 /// The preamble of a chat turn without a captured review or page context.
 const DEFAULT_PREAMBLE: &str =
     "Answer using the supplied conversation. Format the response as Markdown.\n";
+
+/// The preamble of a sidebar turn whose page was loaded as another account
+/// (J6): nothing of that page, not even its name.
+const WITHHELD_PREAMBLE: &str = "You are Buddy Assistant, an expert AI helper embedded in HemSoft Buddy.\nThe page on screen belongs to another GitHub account, so none of it is shared here.\n\nAnswer using the supplied conversation. Format the response as Markdown.\n";
 
 /// The assistant helper and its private state directory.
 pub(super) fn assistant_paths() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
@@ -367,18 +371,20 @@ impl ChatView {
         }
     }
 
-    fn conversation_prompt(&self, text: &str) -> String {
-        let preamble = self
-            .review
-            .as_ref()
-            .map(|review| review.prompt.clone())
-            .unwrap_or_else(|| {
-                self.sidebar_context
-                    .as_ref()
-                    .map(|context| context.preamble())
-                    .unwrap_or_else(|| DEFAULT_PREAMBLE.into())
-            });
-        self.history_prompt(&preamble, text, None)
+    /// The one place a typed turn's request is built, and so the one place
+    /// page context can enter it. J6: the sidebar's page goes in only when
+    /// its data was loaded as `account`, the account the turn runs as;
+    /// otherwise it is left out and the notice to show is returned.
+    fn conversation_prompt(&self, text: &str, account: &str) -> (String, Option<String>) {
+        let (preamble, withheld) = match (&self.review, &self.sidebar_context) {
+            (Some(review), _) => (review.prompt.clone(), None),
+            (None, Some(context)) => match context.preamble_for(account) {
+                Ok(preamble) => (preamble, None),
+                Err(notice) => (WITHHELD_PREAMBLE.to_string(), Some(notice)),
+            },
+            (None, None) => (DEFAULT_PREAMBLE.to_string(), None),
+        };
+        (self.history_prompt(&preamble, text, None), withheld)
     }
 
     /// `preamble`, this conversation's turns, then the new turn and any
@@ -494,15 +500,24 @@ impl ChatView {
         if text.is_empty() && self.review.is_none() {
             return;
         }
-        let full = if let Some(turn) = &queued_turn {
+        // The account the turn runs as: a captured review's, or the field's.
+        let run_account = self
+            .review
+            .as_ref()
+            .map(|review| review.snapshot.account.clone())
+            .unwrap_or(field_account);
+        let (full, withheld) = if let Some(turn) = &queued_turn {
             // Never the live page context: the turn may run after the user
             // has moved to a page another account can see.
             self.retain_answer(false);
-            self.history_prompt(DEFAULT_PREAMBLE, &text, turn.context.as_deref())
+            (
+                self.history_prompt(DEFAULT_PREAMBLE, &text, turn.context.as_deref()),
+                None,
+            )
         } else {
             self.refresh_sidebar_context(cx);
             self.retain_answer(false);
-            self.conversation_prompt(&text)
+            self.conversation_prompt(&text, &run_account)
         };
         if full.len() > 256 * 1024 {
             self.error = Some(
@@ -512,11 +527,7 @@ impl ChatView {
             return;
         }
         let context = RunContext {
-            account: self
-                .review
-                .as_ref()
-                .map(|review| review.snapshot.account.clone())
-                .unwrap_or(field_account),
+            account: run_account,
             model: match &queued_turn {
                 Some(turn) => turn.model.clone(),
                 None => self.model.read(cx).value().trim().into(),
@@ -582,7 +593,8 @@ impl ChatView {
             });
         }
         self.error = None;
-        self.notice = None;
+        // J6: say when the page on screen was left out of the request.
+        self.notice = withheld;
         self.generation = uuid::Uuid::new_v4();
         if self.sidebar_context.is_some() {
             self.conversation_scroll.scroll_to_bottom();
@@ -1474,10 +1486,13 @@ mod sidebar_tests {
                         summary: "Pull Request #823 in hemsoft-dev/hs-buddy".into(),
                         kind: "pr-detail",
                         details: "Visible synthetic PR description".into(),
+                        account: Some("fixture-account".into()),
                     },
                     cx,
                 );
-                let prompt = view.conversation_prompt("Summarize this PR");
+                let (prompt, withheld) =
+                    view.conversation_prompt("Summarize this PR", "fixture-account");
+                assert!(withheld.is_none());
                 assert!(prompt.contains("#823 in hemsoft-dev/hs-buddy"));
                 assert!(prompt.contains("Visible synthetic PR description"));
                 assert!(prompt.contains("User: Previous question"));
@@ -1522,7 +1537,8 @@ mod sidebar_tests {
             assert!(view.run.is_none());
             assert!(
                 !view
-                    .conversation_prompt("New question")
+                    .conversation_prompt("New question", "")
+                    .0
                     .contains("Previous question")
             );
             assert!(

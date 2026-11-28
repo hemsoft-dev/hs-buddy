@@ -189,13 +189,14 @@ class GitHubBackend:
                     dict(id=ADDRESS_THREAD, isResolved=False, isOutdated=False, path=ADDRESS_PATH, line=3)]
                     if variables.get("number") == 8 else
                     [dict(id="PRRT_fixture", isResolved=False, isOutdated=False, path="src/navigation.rs", line=1)])
-                return ok(dict(data=dict(repository=dict(pullRequest=dict(reviewThreads=connection(nodes))))))
+                # The head the list shows, so the read can tell it has not moved.
+                return ok(dict(data=dict(repository=dict(pullRequest=dict(headRefOid=SHA, reviewThreads=connection(nodes))))))
             if "NativeAddressThreadComments(" in query:
                 thread = variables.get("id")
                 number = 8 if thread in (ADDRESS_THREAD, ADDRESS_RESOLVED) else 7
                 note = ADDRESS_COMMENT if thread == ADDRESS_THREAD else "Resolved fixture note."
                 nodes = [dict(author=dict(login="fixture-reviewer"), body=note, diffHunk="@@ -1 +1 @@")]
-                return ok(dict(data=dict(node=dict(pullRequest=dict(number=number, repository=dict(nameWithOwner=REPO)),
+                return ok(dict(data=dict(node=dict(pullRequest=dict(number=number, headRefOid=SHA, repository=dict(nameWithOwner=REPO)),
                     comments=connection(nodes)))))
             if "NativePullThreads(" in query:
                 value = connection([dict(id="PRRT_fixture", isResolved=False, isOutdated=False, path="src/navigation.rs", line=1, diffSide="RIGHT", comments=connection([comment()]))])

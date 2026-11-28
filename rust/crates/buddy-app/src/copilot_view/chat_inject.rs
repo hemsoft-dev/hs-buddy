@@ -36,10 +36,10 @@
 use super::{ChatView, premium_badge};
 use crate::runtime::Runtime;
 use crate::zoom::zpx;
-use buddy_core::copilot_assistant::{self, Progress, RunHandle, RunOptions, Snapshot};
+use buddy_core::copilot_assistant::{self, RunHandle, RunOptions};
 use buddy_core::copilot_backend::RecordOptions;
 use buddy_core::copilot_models::Model;
-use buddy_core::copilot_runs::{Failure, Phase};
+use buddy_core::copilot_runs::Failure;
 use futures::future::BoxFuture;
 use gpui_kit::StatefulInteractiveElement as _;
 use gpui_kit::base::Disableable as _;
@@ -142,6 +142,9 @@ pub(super) struct Pending {
     choice: ModelChoice,
     /// A run carrying it has started; J3 keeps it queued until accepted.
     pub(super) submitting: bool,
+    /// The send's outcome was lost (`SendUnknown`): Copilot may have it, so
+    /// it is never sent again; only Discard is offered.
+    unknown: bool,
 }
 
 /// What a queued turn sends: only the frozen payload (J1, J2).
@@ -159,6 +162,7 @@ impl Pending {
             return None;
         };
         if self.submitting
+            || self.unknown
             || !self
                 .payload
                 .account
@@ -188,17 +192,24 @@ impl Pending {
     }
 }
 
-/// J3: the run shows the session accepted the prompt.
-fn submitted(snapshot: &Snapshot) -> bool {
-    snapshot.progress == Progress::Running
-        || !snapshot.output.is_empty()
-        || matches!(
-            snapshot.phase,
-            Phase::Streaming
-                | Phase::Completed
-                | Phase::AwaitingPersistence
-                | Phase::PersistenceFailed
-        )
+/// What a run carrying the queued payload reports (J3). `accepted` is the
+/// run's own record that the session accepted the prompt, kept for good, so
+/// it holds however the run's updates were merged.
+pub(crate) struct Submission {
+    pub accepted: bool,
+    pub busy: bool,
+    pub failure: Option<Failure>,
+}
+
+impl Submission {
+    fn of(run: &RunHandle) -> Self {
+        let snapshot = run.snapshot();
+        Self {
+            accepted: run.accepted() || !snapshot.output.is_empty(),
+            busy: snapshot.busy,
+            failure: snapshot.failure,
+        }
+    }
 }
 
 impl ChatView {
@@ -268,6 +279,7 @@ impl ChatView {
                 context_label: prompt.context_label,
             },
             submitting: false,
+            unknown: false,
         });
         self.error = None;
         self.notice = None;
@@ -357,7 +369,8 @@ impl ChatView {
         let Some(pending) = &self.injected else {
             return;
         };
-        if pending.submitting || matches!(pending.choice, ModelChoice::Checking) {
+        if pending.submitting || pending.unknown || matches!(pending.choice, ModelChoice::Checking)
+        {
             return;
         }
         let required = pending.payload.account.clone();
@@ -415,19 +428,22 @@ impl ChatView {
     /// J3: after each run update. An accepted payload leaves the queue as one
     /// history entry; a run that ended without acceptance hands it back.
     pub(crate) fn observe_injected(&mut self, cx: &mut Context<Self>) {
-        let Some(snapshot) = self
+        let Some(submission) = self
             .injected
             .as_ref()
             .filter(|pending| pending.submitting)
             .and(self.run.as_ref())
-            .map(RunHandle::snapshot)
+            .map(Submission::of)
         else {
             return;
         };
-        self.observe_submission(&snapshot, cx);
+        self.observe_submission(&submission, cx);
     }
 
-    pub(super) fn observe_submission(&mut self, snapshot: &Snapshot, cx: &mut Context<Self>) {
+    /// Consumes the acceptance once: the payload leaves the queue as one
+    /// history entry and is no longer submitting, so a later report finds
+    /// nothing to do.
+    pub(super) fn observe_submission(&mut self, snapshot: &Submission, cx: &mut Context<Self>) {
         if !self
             .injected
             .as_ref()
@@ -435,7 +451,7 @@ impl ChatView {
         {
             return;
         }
-        if submitted(snapshot) {
+        if snapshot.accepted {
             let Some(pending) = self.injected.take() else {
                 return;
             };
@@ -449,17 +465,32 @@ impl ChatView {
             });
             cx.notify();
         } else if !snapshot.busy {
+            let unknown = snapshot.failure == Some(Failure::SendUnknown);
             if let Some(pending) = &mut self.injected {
                 pending.submitting = false;
+                pending.unknown = unknown;
             }
-            // The run never reached the session: nothing of it is history.
+            // The run was not accepted: nothing of it is history.
             self.run = None;
-            self.error = Some(snapshot.failure.map_or_else(
-                || "The queued prompt was not submitted. Send it again.".into(),
-                |failure| failure.to_string(),
-            ));
+            self.error = Some(if unknown {
+                "Delivery of the queued prompt is unknown: Copilot may have received it. It will not be sent again; check the conversation, then discard it.".into()
+            } else {
+                snapshot.failure.map_or_else(
+                    || "The queued prompt was not submitted. Send it again.".into(),
+                    |failure| failure.to_string(),
+                )
+            });
             cx.notify();
         }
+    }
+
+    /// Shows `notice` ahead of any the assistant already shows.
+    pub(crate) fn add_notice(&mut self, notice: String, cx: &mut Context<Self>) {
+        self.notice = Some(match self.notice.take() {
+            Some(shown) => format!("{notice} {shown}"),
+            None => notice,
+        });
+        cx.notify();
     }
 
     /// Drops the queued payload, unless a run carrying it is under way.
@@ -487,7 +518,9 @@ impl ChatView {
         let theme = cx.theme();
         let (muted, border) = (theme.muted_foreground, theme.border);
         let waiting = pending.submitting || matches!(pending.choice, ModelChoice::Checking);
-        let mut title = String::from(if pending.submitting {
+        let mut title = String::from(if pending.unknown {
+            "Queued prompt · delivery unknown"
+        } else if pending.submitting {
             "Queued prompt · sending"
         } else {
             "Queued prompt"
@@ -525,15 +558,16 @@ impl ChatView {
                     h_flex()
                         .flex_wrap()
                         .gap_2()
-                        .child(
+                        // After a lost send acknowledgement it is never sent again.
+                        .children((!pending.unknown).then(|| {
                             Button::new("assistant-send-queued")
                                 .label("Send queued prompt")
                                 .primary()
                                 .disabled(busy || waiting)
                                 .on_click(
                                     cx.listener(|this, _, window, cx| this.send_queued(window, cx)),
-                                ),
-                        )
+                                )
+                        }))
                         .child(
                             Button::new("assistant-discard-queued")
                                 .label("Discard")
@@ -561,13 +595,17 @@ impl ChatView {
         self.catalogue = catalogue;
     }
 
+    pub(crate) fn notice_text(&self) -> Option<&str> {
+        self.notice.as_deref()
+    }
+
     /// The user's turns in the conversation.
     pub(crate) fn user_turns(&self) -> usize {
         self.messages.iter().filter(|message| message.user).count()
     }
 
     /// Reports `snapshot` as the running turn's state, as its updates do.
-    pub(crate) fn report_run(&mut self, snapshot: &Snapshot, cx: &mut Context<Self>) {
+    pub(crate) fn report_run(&mut self, snapshot: &Submission, cx: &mut Context<Self>) {
         self.observe_submission(snapshot, cx);
     }
 
@@ -588,6 +626,29 @@ impl ChatView {
 
     pub(crate) fn press_discard_queued(&mut self, cx: &mut Context<Self>) {
         self.discard_queued(cx);
+    }
+
+    /// Types `text` and presses Send: a typed turn, started by the test
+    /// starter. Returns whether it started.
+    pub(crate) fn send_typed(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let text = text.to_string();
+        self.prompt
+            .update(cx, |state, cx| state.set_value(text, window, cx));
+        let before = self.messages.len();
+        let start = self.starter.clone();
+        self.send_with(
+            false,
+            window,
+            cx,
+            move |options, record| start(options, record),
+            Self::record_review_run,
+        );
+        self.messages.len() > before
     }
 
     /// Types `model` into the Model field.

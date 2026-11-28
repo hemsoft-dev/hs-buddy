@@ -184,7 +184,7 @@ pub struct GitHubView {
     /// assistant, from its menu's Address Unresolved Comments.
     addressing: Option<list_actions::RowTarget>,
     /// J4: the current Address Unresolved Comments click's generation.
-    address_generation: u64,
+    address_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
     write_busy: bool,
     must_reload: bool,
     view_mode: ViewMode,
@@ -299,7 +299,7 @@ impl GitHubView {
             pending_list: None,
             row_writes: BTreeMap::new(),
             addressing: None,
-            address_generation: 0,
+            address_generation: Default::default(),
             write_busy: false,
             must_reload: false,
             view_mode: ViewMode::Card,
@@ -594,6 +594,8 @@ impl GitHubView {
         if !self.active {
             return;
         }
+        // J4: any list read, Refresh included, ends the current click.
+        self.invalidate_addressing();
         self.cancel_read();
         self.pending = None;
         self.selection
@@ -705,7 +707,10 @@ impl GitHubView {
                 }
                 self.update_write_guard();
             }
-            Err(error) => self.error = Some(error.to_string()),
+            Err(error) => {
+                self.invalidate_addressing();
+                self.error = Some(error.to_string());
+            }
         }
         shown
     }
@@ -1288,6 +1293,11 @@ impl GitHubView {
             kind,
             summary,
             details,
+            // Every route's data, its summary included, is this account's.
+            account: self
+                .account
+                .as_ref()
+                .map(|account| account.username().to_string()),
         }
     }
 }
