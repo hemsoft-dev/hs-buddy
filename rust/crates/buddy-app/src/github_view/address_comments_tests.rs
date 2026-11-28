@@ -161,7 +161,7 @@ fn read_pages(
     (result, reads)
 }
 
-fn records(context: &str) -> Vec<serde_json::Value> {
+fn parsed(context: &str) -> Vec<serde_json::Value> {
     assert!(context.starts_with(PREAMBLE));
     context
         .lines()
@@ -185,7 +185,7 @@ fn only_unresolved_threads_are_read_with_every_comment() {
     assert_eq!(unresolved.label(), "2 unresolved review threads");
     assert!(unresolved.context.contains("this assistant has no tools"));
     assert!(!unresolved.context.contains("RESOLVEDTEXT"));
-    let records = records(&unresolved.context);
+    let records = parsed(&unresolved.context);
     assert_eq!(records.len(), 5, "{records:?}");
     assert_eq!(records[0]["kind"], "thread");
     assert_eq!(records[0]["path"], "src/lib.rs");
@@ -232,7 +232,7 @@ fn reading_stops_at_the_budget_and_counts_what_was_left_out() {
     let unresolved = result.unwrap().unwrap();
     assert!(unresolved.context.len() <= CONTEXT_LIMIT + 300);
     assert_eq!(unresolved.label(), "4 or more unresolved review threads");
-    let records = records(&unresolved.context);
+    let records = parsed(&unresolved.context);
     assert_eq!(records.iter().filter(|r| r["kind"] == "thread").count(), 2);
     let last = records.last().unwrap();
     assert_eq!(last["kind"], "omitted");
@@ -254,7 +254,7 @@ fn a_later_failed_read_keeps_what_was_read() {
     assert_eq!(reads, ["threads page 0", "threads page 1"]);
     let unresolved = result.unwrap().unwrap();
     assert_eq!(unresolved.label(), "1 or more unresolved review threads");
-    let records = records(&unresolved.context);
+    let records = parsed(&unresolved.context);
     assert_eq!(records[1]["body"], "Please rename");
     let last = records.last().unwrap();
     assert_eq!(last["kind"], "omitted");
@@ -273,7 +273,7 @@ fn a_later_failed_read_keeps_what_was_read() {
     assert_eq!(reads, ["threads page 0", "comments of PRRT_2"]);
     let unresolved = result.unwrap().unwrap();
     assert_eq!(unresolved.label(), "2 or more unresolved review threads");
-    let records = records(&unresolved.context);
+    let records = parsed(&unresolved.context);
     assert_eq!(records[1]["body"], "Kept");
     assert!(!unresolved.context.contains("Seen"));
     assert_eq!(records.last().unwrap()["threads"], 1);
