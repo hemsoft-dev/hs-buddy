@@ -351,7 +351,7 @@ impl BuddyApp {
                 );
             }
         };
-        let saved = Settings::update(cx, &open);
+        let saved = Settings::update(cx, open);
         let result = if saved && Settings::global(cx).config.ui.assistant_open {
             Ok(())
         } else {

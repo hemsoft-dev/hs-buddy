@@ -398,7 +398,11 @@ impl Harness {
 
 /// A page loaded as First or Second in turn; its text names that account.
 fn page(n: usize) -> crate::assistant_context::AssistantContext {
-    let account = if n % 2 == 0 { "First" } else { "Second" };
+    let account = if n.is_multiple_of(2) {
+        "First"
+    } else {
+        "Second"
+    };
     crate::assistant_context::AssistantContext {
         summary: format!("Pull Request #{n} in other/private"),
         kind: "pr-detail",
