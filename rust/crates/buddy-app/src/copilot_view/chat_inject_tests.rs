@@ -45,6 +45,17 @@ fn chat(
         gpui_kit::open_window(Default::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut view = ChatView::new(window, cx);
+                // The section chat's badge reads a configured account's
+                // quota through gh; these tests make no network reads.
+                view.badge.fetch = Rc::new(|_: buddy_core::config::GitHubAccount| {
+                    Box::pin(futures::future::ready(
+                        Err("No quota in tests.".to_string()),
+                    ))
+                        as BoxFuture<
+                            'static,
+                            Result<buddy_core::copilot_usage::PremiumQuota, String>,
+                        >
+                });
                 if sidebar {
                     view.set_sidebar_context(
                         crate::assistant_context::AssistantContext::section(None),
