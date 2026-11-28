@@ -93,7 +93,7 @@ pub(crate) struct ChatView {
 mod inject;
 pub(crate) use inject::AssistantPrompt;
 #[cfg(test)]
-pub(crate) use inject::{Loader, Payload, Starter};
+pub(crate) use inject::{Loader, Starter};
 
 /// The preamble of a chat turn without a captured review or page context.
 const DEFAULT_PREAMBLE: &str =

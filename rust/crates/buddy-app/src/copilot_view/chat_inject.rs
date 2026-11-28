@@ -419,7 +419,7 @@ impl ChatView {
             .injected
             .as_ref()
             .filter(|pending| pending.submitting)
-            .and_then(|_| self.run.as_ref())
+            .and(self.run.as_ref())
             .map(RunHandle::snapshot)
         else {
             return;
