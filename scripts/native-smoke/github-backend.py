@@ -11,6 +11,11 @@ from loopback_http import LoopbackHTTPServer
 NOW = "2026-10-15T12:00:00Z"
 SHA = "a" * 40
 REPO = "fixture-org/native-demo"
+# #8's review threads for Address Unresolved Comments: only #8 has this path.
+ADDRESS_PATH = "src/pagination.rs"
+ADDRESS_THREAD = "PRRT_eight"
+ADDRESS_RESOLVED = "PRRT_eight_done"
+ADDRESS_COMMENT = "Keep the page cursor when the list reloads."
 # A personal (User) namespace: its overview shows Electron's current workbench.
 PERSON = "fixture-person"
 PERSONAL_REPO = PERSON + "/workbench-demo"
@@ -117,7 +122,9 @@ class GitHubBackend:
                 # Record identity, never an arbitrary authorization value.
                 with owner.lock:
                     owner.requests.append(dict(method=self.command, path=self.path, account=account,
-                        query=(body or {}).get("query", "").split("(")[0], body=body if self.path != "/graphql" else None))
+                        query=(body or {}).get("query", "").split("(")[0], body=body if self.path != "/graphql" else None,
+                        # Which pull request or thread a GraphQL read targets.
+                        variables=(body or {}).get("variables") if self.path == "/graphql" else None))
                     status, response, headers = owner.respond(account, self.command, self.path, body)
                 payload = json.dumps(response).encode()
                 self.send_response(status)
@@ -175,6 +182,21 @@ class GitHubBackend:
                 return ok(dict(data=dict(organization=dict(teams=connection([dict(slug="native-team", name="Native Team", description="Fixture team", url="https://github.com/orgs/fixture-org/teams/native-team")])))))
             if "NativeThreadComments(" in query:
                 return ok(dict(data=dict(node=dict(pullRequest=dict(number=7, repository=dict(nameWithOwner=REPO)), comments=connection([comment()])))))
+            if "NativeAddressThreads(" in query:
+                # Address Unresolved Comments' thread states: #8 has a resolved
+                # thread and an unresolved one on its own path.
+                nodes = ([dict(id=ADDRESS_RESOLVED, isResolved=True, isOutdated=False, path=ADDRESS_PATH, line=2),
+                    dict(id=ADDRESS_THREAD, isResolved=False, isOutdated=False, path=ADDRESS_PATH, line=3)]
+                    if variables.get("number") == 8 else
+                    [dict(id="PRRT_fixture", isResolved=False, isOutdated=False, path="src/navigation.rs", line=1)])
+                return ok(dict(data=dict(repository=dict(pullRequest=dict(reviewThreads=connection(nodes))))))
+            if "NativeAddressThreadComments(" in query:
+                thread = variables.get("id")
+                number = 8 if thread in (ADDRESS_THREAD, ADDRESS_RESOLVED) else 7
+                note = ADDRESS_COMMENT if thread == ADDRESS_THREAD else "Resolved fixture note."
+                nodes = [dict(author=dict(login="fixture-reviewer"), body=note, diffHunk="@@ -1 +1 @@")]
+                return ok(dict(data=dict(node=dict(pullRequest=dict(number=number, repository=dict(nameWithOwner=REPO)),
+                    comments=connection(nodes)))))
             if "NativePullThreads(" in query:
                 value = connection([dict(id="PRRT_fixture", isResolved=False, isOutdated=False, path="src/navigation.rs", line=1, diffSide="RIGHT", comments=connection([comment()]))])
                 return ok(dict(data=dict(repository=dict(pullRequest=dict(reviewThreads=value)))))

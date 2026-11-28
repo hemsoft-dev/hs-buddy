@@ -337,9 +337,12 @@ LIST_ROW_UNDER_MENU = "#8 Paginated"
 LIST_MENU = ("Request AI Review|Request al Review", "Request Copilot Review", "Address Unresolved",
     "Approve", "Copy Link", "Unbookmark native-demo")
 ADDRESS_ENTRY = "Address Unresolved Comments"
-# The first words of Electron's buildAddressCommentsPrompt (assistantPrompts.ts:8),
-# which the menu entry sends to the assistant.
-ADDRESS_PROMPT = "Address the unresolved"
+# The assistant's queued block. The scene's account has no Copilot sign-in on
+# the runner, so the turn is refused before the session accepts it and the
+# payload stays queued (J3): its header names the pull request, and its note
+# the path of #8's unresolved thread, which no other fixture PR has.
+QUEUED = "Queued prompt"
+ADDRESS_THREAD_PATH = github_backend.ADDRESS_PATH.rsplit("/", 1)[1]
 
 
 def list_menu_actions(theme):
@@ -350,13 +353,14 @@ def list_menu_actions(theme):
 
 def address_comments_actions():
     """Right-click #8, choose Address Unresolved Comments, and wait for the
-    opened assistant to show Electron's prompt. The turn runs as fixture-one,
-    the list's account, which has no Copilot sign-in on the runner, so it
-    fails to authenticate; the prompt shows as the turn's message, or in the
-    queued block while its model is checked."""
+    opened assistant's queued block with #8's payload. The turn, as
+    fixture-one, is refused at sign-in, so the payload stays queued."""
     return [("sidebar", "Needs Review"), ("wait_content", LIST_ROW),
         ("content_menu", LIST_ROW), ("wait_text", ADDRESS_ENTRY), ("content", ADDRESS_ENTRY),
-        ("wait_text", ADDRESS_PROMPT), ("sleep", 1), ("capture", "address-comments-dark")]
+        # The note's path is one OCR word with its parenthesis and folder,
+        # so the wait is on the header and the capture is checked for it.
+        ("wait_text", QUEUED), ("sleep", 2),
+        ("capture", "address-comments-dark")]
 
 
 def graphql_operation(request):
@@ -366,11 +370,17 @@ def graphql_operation(request):
 
 
 def require_address_reads(requests):
-    """The entry reads review threads as the listed account and writes
-    nothing: no REST write and no GraphQL operation but a query."""
-    reads = [request for request in requests if "NativePullThreads" in request.get("query", "")]
-    if not reads or any(request["account"] != "fixture-one" for request in reads):
-        raise RuntimeError("Address Unresolved Comments did not read the review threads as the listed account")
+    """The entry reads #8's thread states, then the comments of its one
+    unresolved thread only, as the listed account, and writes nothing."""
+    states = [request for request in requests if "NativeAddressThreads" in request.get("query", "")]
+    if not states or any(request["account"] != "fixture-one"
+            or request.get("variables", {}) != dict(owner="fixture-org", repo="native-demo", number=8, after=None)
+            for request in states):
+        raise RuntimeError("Address Unresolved Comments did not read #8's review threads as the listed account")
+    comments = [request for request in requests if "NativeAddressThreadComments" in request.get("query", "")]
+    if not comments or any(request["account"] != "fixture-one"
+            or (request.get("variables") or {}).get("id") != github_backend.ADDRESS_THREAD for request in comments):
+        raise RuntimeError("Address Unresolved Comments read comments other than #8's unresolved thread")
     if any(request["method"] != "GET" and request["path"] != "/graphql" for request in requests):
         raise RuntimeError("Address Unresolved Comments wrote to GitHub")
     if any(request["path"] == "/graphql" and graphql_operation(request) != "query" for request in requests):
@@ -385,7 +395,7 @@ def qualify_address_comments(driver, config, api):
     try:
         reset_section(config)
         directory = driver.drive("address-comments-dark", address_comments_actions(), record=True)
-        check(directory / "address-comments-dark.png", "Copilot Assistant", ADDRESS_PROMPT)
+        check(directory / "address-comments-dark.png", "Copilot Assistant", QUEUED, ADDRESS_THREAD_PATH)
         require_address_reads(api.requests[start:])
     finally:
         config.write_text(saved, encoding="utf-8")

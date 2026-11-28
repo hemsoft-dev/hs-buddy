@@ -92,6 +92,12 @@ pub(crate) struct ChatView {
 #[path = "chat_inject.rs"]
 mod inject;
 pub(crate) use inject::AssistantPrompt;
+#[cfg(test)]
+pub(crate) use inject::{Loader, Payload, Starter};
+
+/// The preamble of a chat turn without a captured review or page context.
+const DEFAULT_PREAMBLE: &str =
+    "Answer using the supplied conversation. Format the response as Markdown.\n";
 
 /// The assistant helper and its private state directory.
 pub(super) fn assistant_paths() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
@@ -362,7 +368,7 @@ impl ChatView {
     }
 
     fn conversation_prompt(&self, text: &str) -> String {
-        let mut full = self
+        let preamble = self
             .review
             .as_ref()
             .map(|review| review.prompt.clone())
@@ -370,11 +376,15 @@ impl ChatView {
                 self.sidebar_context
                     .as_ref()
                     .map(|context| context.preamble())
-                    .unwrap_or_else(|| {
-                        "Answer using the supplied conversation. Format the response as Markdown.\n"
-                            .into()
-                    })
+                    .unwrap_or_else(|| DEFAULT_PREAMBLE.into())
             });
+        self.history_prompt(&preamble, text, None)
+    }
+
+    /// `preamble`, this conversation's turns, then the new turn and any
+    /// context it carries.
+    fn history_prompt(&self, preamble: &str, text: &str, context: Option<&str>) -> String {
+        let mut full = preamble.to_string();
         for message in &self.messages {
             full.push_str(if message.user {
                 "\nUser: "
@@ -391,6 +401,10 @@ impl ChatView {
         }
         full.push_str("\nUser: ");
         full.push_str(text);
+        if let Some(context) = context {
+            full.push_str("\n\n");
+            full.push_str(context);
+        }
         full
     }
 
@@ -458,36 +472,38 @@ impl ChatView {
             return;
         }
         let field_account = self.account.read(cx).value().trim().to_string();
-        let (text, injected_model, injected_context) = if queued {
-            let Some(pending) = self.injected.as_ref().filter(|_| !saved) else {
+        // J1/J2 (see `inject`): a queued turn is built from its frozen
+        // payload and this conversation's own history only.
+        let queued_turn = if queued {
+            let Some(turn) = self
+                .injected
+                .as_ref()
+                .filter(|_| !saved)
+                .and_then(|pending| pending.turn(&field_account))
+            else {
                 return;
             };
-            // Never as another account than the one that read its data.
-            if pending
-                .account
-                .as_deref()
-                .is_some_and(|required| !required.eq_ignore_ascii_case(&field_account))
-            {
-                return;
-            }
-            (
-                pending.prompt.trim().to_string(),
-                pending.model(),
-                pending.context.clone(),
-            )
+            Some(turn)
         } else {
-            (self.prompt.read(cx).value().trim().to_string(), None, None)
+            None
+        };
+        let text = match &queued_turn {
+            Some(turn) => turn.prompt.clone(),
+            None => self.prompt.read(cx).value().trim().to_string(),
         };
         if text.is_empty() && self.review.is_none() {
             return;
         }
-        self.refresh_sidebar_context(cx);
-        self.retain_answer(false);
-        let mut full = self.conversation_prompt(&text);
-        if let Some(context) = injected_context {
-            full.push_str("\n\n");
-            full.push_str(&context);
-        }
+        let full = if let Some(turn) = &queued_turn {
+            // Never the live page context: the turn may run after the user
+            // has moved to a page another account can see.
+            self.retain_answer(false);
+            self.history_prompt(DEFAULT_PREAMBLE, &text, turn.context.as_deref())
+        } else {
+            self.refresh_sidebar_context(cx);
+            self.retain_answer(false);
+            self.conversation_prompt(&text)
+        };
         if full.len() > 256 * 1024 {
             self.error = Some(
                 "This conversation is too large for another turn. Start a new conversation.".into(),
@@ -501,7 +517,10 @@ impl ChatView {
                 .as_ref()
                 .map(|review| review.snapshot.account.clone())
                 .unwrap_or(field_account),
-            model: injected_model.unwrap_or_else(|| self.model.read(cx).value().trim().into()),
+            model: match &queued_turn {
+                Some(turn) => turn.model.clone(),
+                None => self.model.read(cx).value().trim().into(),
+            },
             review: self
                 .review
                 .as_ref()
@@ -543,19 +562,25 @@ impl ChatView {
         }
         let mut updates = run.subscribe();
         self.run = Some(run);
-        let injected = if queued { self.injected.take() } else { None };
-        self.messages.push(Message {
-            user: true,
-            partial: false,
-            unconfirmed: false,
-            text: if text.is_empty() {
-                "Review the captured pull request.".into()
-            } else {
-                text
-            },
-            note: injected.as_ref().map(inject::Pending::note),
-            context: injected.and_then(|injected| injected.context),
-        });
+        if queued {
+            // J3: it stays queued until the session confirms submission.
+            if let Some(pending) = &mut self.injected {
+                pending.submitting = true;
+            }
+        } else {
+            self.messages.push(Message {
+                user: true,
+                partial: false,
+                unconfirmed: false,
+                text: if text.is_empty() {
+                    "Review the captured pull request.".into()
+                } else {
+                    text
+                },
+                note: None,
+                context: None,
+            });
+        }
         self.error = None;
         self.notice = None;
         self.generation = uuid::Uuid::new_v4();
@@ -579,6 +604,7 @@ impl ChatView {
                             if this.sidebar_context.is_some() {
                                 this.conversation_scroll.scroll_to_bottom();
                             }
+                            this.observe_injected(cx);
                             let now = saved
                                 .then(|| this.run.as_ref().map(RunHandle::activity))
                                 .flatten();

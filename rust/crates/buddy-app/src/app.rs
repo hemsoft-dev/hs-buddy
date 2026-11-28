@@ -1806,6 +1806,8 @@ mod tests {
             context: Some("Thread context".into()),
             context_label: Some("1 unresolved review thread".into()),
             account: None,
+            fallback_model: None,
+            subject: Some("team/private #7".into()),
         };
         visual.update(|window, cx| {
             shell.update(cx, |shell, cx| {
@@ -1823,13 +1825,14 @@ mod tests {
                     .assistant_open
             );
             let assistant = shell.read(cx).assistant.read(cx);
+            let (payload, submitting) = assistant.queued_state().unwrap();
+            assert!(!submitting);
             assert_eq!(
-                assistant.queued_state(),
-                Some((
-                    "Address the unresolved review comments on PR #7".into(),
-                    Some("claude-opus-4.6".into())
-                ))
+                payload.prompt,
+                "Address the unresolved review comments on PR #7"
             );
+            assert_eq!(payload.requested.as_deref(), Some("claude-opus-4.6"));
+            assert_eq!(payload.subject.as_deref(), Some("team/private #7"));
         });
         assert!(element_bounds(&mut visual, "assistant-panel").size.width > gpui_kit::px(0.0));
     }

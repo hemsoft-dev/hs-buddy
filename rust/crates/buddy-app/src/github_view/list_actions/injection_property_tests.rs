@@ -1,0 +1,417 @@
+//! Seeded sequences of user actions and completions around Address
+//! Unresolved Comments, checking the injected-turn invariants J1 to J5
+//! (`copilot_view::chat::inject`) after every step. A plain generator keeps
+//! each seed reproducible without another dependency.
+use super::super::address_fixture::{Gates, Review, thread};
+use super::super::tests::account;
+use super::address_tests::{HEAD, list_view, listed, show, show_list};
+use super::*;
+use crate::copilot_view::chat::{AssistantPrompt, ChatView, Loader, Starter};
+use buddy_core::copilot_assistant::{
+    self as copilot_assistant, Progress, RunOptions, SaveState, Snapshot,
+};
+use buddy_core::copilot_backend::RecordOptions;
+use buddy_core::copilot_models::Model;
+use buddy_core::copilot_runs::{Failure, Phase};
+use futures::future::BoxFuture;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::Arc;
+
+/// xorshift64*: deterministic per seed.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+const PAGE: &str = "PRIVATE-PAGE";
+
+fn snapshot(progress: Progress, busy: bool, failure: Option<Failure>) -> Snapshot {
+    Snapshot {
+        phase: if failure.is_some() {
+            Phase::Failed
+        } else {
+            Phase::Sending
+        },
+        progress,
+        output: String::new(),
+        failure,
+        result_id: None,
+        save: SaveState::NotRequested,
+        busy,
+        cleanup_warning: false,
+    }
+}
+
+struct Harness {
+    github: Entity<GitHubView>,
+    chat: Entity<ChatView>,
+    chat_window: gpui_kit::AnyWindowHandle,
+    gates: Arc<Gates>,
+    /// Emitted payloads, with whether their click was still current.
+    emitted: Rc<RefCell<Vec<(AssistantPrompt, bool)>>>,
+    /// Every payload ever emitted, for matching requests.
+    payloads: Vec<AssistantPrompt>,
+    requests: Rc<RefCell<Vec<RunOptions>>>,
+    checked: usize,
+    fail_next: Rc<Cell<bool>>,
+    /// The current click has not been invalidated.
+    live: Rc<Cell<bool>>,
+    /// Accepted submissions in the current conversation.
+    accepted: usize,
+    pages: usize,
+    _temp: Rc<tempfile::TempDir>,
+}
+
+impl Harness {
+    fn new(cx: &mut gpui_kit::TestAppContext) -> Self {
+        let gates = Arc::new(Gates::default());
+        let mut review = Review::new(vec![vec![
+            thread("PRRT_done", true, &["RESOLVEDTEXT"]),
+            thread("PRRT_open", false, &["Please rename the helper"]),
+        ]]);
+        review.gates = Some(gates.clone());
+        let github = list_view(cx, Arc::new(review), 1);
+        let (chat_window, chat) = cx.update(|cx| {
+            let mut config = Settings::global(cx).config.clone();
+            config.copilot.premium_model = "premium-a".into();
+            config.copilot.model = "fallback-a".into();
+            cx.set_global(Settings::new(config));
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| ChatView::new(window, cx))
+            })
+            .unwrap()
+        });
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        let fail_next = Rc::new(Cell::new(false));
+        let temp = Rc::new(tempfile::tempdir().unwrap());
+        let (record, failing, dir) = (requests.clone(), fail_next.clone(), temp.clone());
+        let starter: Starter = Rc::new(move |options: RunOptions, _: &RecordOptions| {
+            let started = if failing.get() {
+                Err(Failure::InvalidContext)
+            } else {
+                copilot_assistant::start(RunOptions {
+                    context: options.context.clone(),
+                    prompt: options.prompt.clone(),
+                    saved: false,
+                    review: None,
+                    backend: None,
+                    executable: dir.path().join("never-start.exe"),
+                    owned_directory: dir.path().join("must-remain-absent"),
+                })
+                .map(|(run, _driver)| (run, Box::pin(async {}) as BoxFuture<'static, ()>))
+            };
+            record.borrow_mut().push(options);
+            started
+        });
+        let held = gates.clone();
+        let catalogue: Loader = Rc::new(move |_account| {
+            let held = held.hold();
+            Box::pin(async move {
+                let _ = held.await;
+                Ok(vec![Model {
+                    id: "premium-a".into(),
+                    name: "Premium A".into(),
+                }])
+            }) as BoxFuture<'static, Result<Vec<Model>, &'static str>>
+        });
+        cx.update(|cx| {
+            chat.update(cx, |chat, cx| {
+                chat.set_injection_hooks(starter, catalogue);
+                chat.set_sidebar_context(page(0), cx);
+            })
+        });
+        let emitted = Rc::new(RefCell::new(Vec::new()));
+        let live = Rc::new(Cell::new(false));
+        cx.update(|cx| {
+            let (emitted, live) = (emitted.clone(), live.clone());
+            cx.subscribe(&github, move |_, event: &GitHubEvent, _| {
+                if let GitHubEvent::SendAssistantPrompt(prompt) = event {
+                    emitted
+                        .borrow_mut()
+                        .push((prompt.clone(), live.replace(false)));
+                }
+            })
+            .detach();
+        });
+        Self {
+            github,
+            chat,
+            chat_window,
+            gates,
+            emitted,
+            payloads: Vec::new(),
+            requests,
+            checked: 0,
+            fail_next,
+            live,
+            accepted: 0,
+            pages: 0,
+            _temp: temp,
+        }
+    }
+
+    fn click(&mut self, cx: &mut gpui_kit::TestAppContext) {
+        let started = cx.update(|cx| {
+            self.github.update(cx, |view, cx| {
+                let pull = listed(view);
+                let enabled = view
+                    .menu_entries(&pull)
+                    .iter()
+                    .any(|entry| entry.action == RowAction::AddressComments && entry.enabled);
+                if enabled {
+                    let open = view.row_target(&pull).unwrap();
+                    view.run_row_action(&open, RowAction::AddressComments, cx);
+                }
+                enabled
+            })
+        });
+        if started {
+            self.live.set(true);
+        }
+    }
+
+    /// J4: any of these ends the current click.
+    fn invalidate(
+        &mut self,
+        cx: &mut gpui_kit::TestAppContext,
+        change: impl FnOnce(&mut GitHubView, &mut Context<GitHubView>),
+    ) {
+        cx.update(|cx| self.github.update(cx, change));
+        self.live.set(false);
+    }
+
+    fn submitting(&self, cx: &mut gpui_kit::TestAppContext) -> Option<bool> {
+        cx.update(|cx| {
+            self.chat
+                .read(cx)
+                .queued_state()
+                .map(|(_, submitting)| submitting)
+        })
+    }
+
+    fn step(&mut self, action: u64, cx: &mut gpui_kit::TestAppContext) {
+        match action {
+            // A click, or a second click while one is under way.
+            0 | 1 => self.click(cx),
+            // Another account's list.
+            2 => self.invalidate(cx, |view, cx| {
+                let other = if view.account == Some(account("First")) {
+                    "Second"
+                } else {
+                    "First"
+                };
+                view.active = false;
+                view.change_account(Some(account(other)), cx);
+                view.navigate(Route::Pulls(PrMode::NeedsReview), cx);
+                view.active = true;
+                show(view, 1);
+            }),
+            // Another list, then back to it.
+            3 => self.invalidate(cx, |view, cx| {
+                show_list(view, PrMode::MyPrs, cx);
+                show_list(view, PrMode::NeedsReview, cx);
+            }),
+            // Another section, then GitHub again.
+            4 => self.invalidate(cx, |view, cx| {
+                view.set_active(false, cx);
+                view.active = true;
+            }),
+            // Another page, and everything a frozen payload must not read.
+            5 => {
+                self.pages += 1;
+                let n = self.pages;
+                cx.update(|cx| {
+                    let mut config = Settings::global(cx).config.clone();
+                    config.copilot.premium_model = format!("premium-{n}");
+                    config.copilot.model = format!("fallback-{n}");
+                    cx.set_global(Settings::new(config));
+                });
+                cx.update_window(self.chat_window, |_, window, cx| {
+                    self.chat.update(cx, |chat, cx| {
+                        chat.set_sidebar_context(page(n), cx);
+                        chat.type_model(&format!("typed-{n}"), window, cx);
+                    })
+                })
+                .unwrap();
+            }
+            // A held read or catalogue lookup completes.
+            6 | 7 => {
+                self.gates.release();
+            }
+            // The run fails before the session accepts the prompt, or the
+            // queued block's Send starts one that fails at once.
+            8 => {
+                self.fail_next.set(true);
+                let before = cx.update(|cx| self.chat.read(cx).queued_state());
+                match self.submitting(cx) {
+                    Some(true) => {
+                        let refused = snapshot(
+                            Progress::Finished,
+                            false,
+                            Some(Failure::AuthenticationRequired),
+                        );
+                        cx.update(|cx| {
+                            self.chat
+                                .update(cx, |chat, cx| chat.report_run(&refused, cx))
+                        });
+                        // J3: back in the queue unchanged.
+                        let after = cx.update(|cx| self.chat.read(cx).queued_state());
+                        let (payload, _) = before.unwrap();
+                        assert_eq!(after, Some((payload, false)));
+                    }
+                    Some(false) => self.press_send(cx),
+                    None => {}
+                }
+            }
+            // The session accepts the prompt and the turn finishes, or the
+            // queued block's Send starts one.
+            9 => {
+                self.fail_next.set(false);
+                match self.submitting(cx) {
+                    Some(true) => {
+                        let accepted = snapshot(Progress::Running, true, None);
+                        cx.update(|cx| {
+                            self.chat.update(cx, |chat, cx| {
+                                chat.report_run(&accepted, cx);
+                                chat.finish_run();
+                            })
+                        });
+                        self.accepted += 1;
+                    }
+                    Some(false) => self.press_send(cx),
+                    None => {}
+                }
+            }
+            10 => {
+                cx.update(|cx| self.chat.update(cx, |chat, cx| chat.clear_conversation(cx)));
+                self.accepted = 0;
+            }
+            _ => cx.update(|cx| {
+                self.chat
+                    .update(cx, |chat, cx| chat.press_discard_queued(cx))
+            }),
+        }
+        cx.run_until_parked();
+        self.deliver(cx);
+        cx.run_until_parked();
+    }
+
+    fn press_send(&mut self, cx: &mut gpui_kit::TestAppContext) {
+        cx.update_window(self.chat_window, |_, window, cx| {
+            self.chat
+                .update(cx, |chat, cx| chat.press_send_queued(window, cx))
+        })
+        .unwrap();
+    }
+
+    /// The shell hands each emitted payload to the assistant.
+    fn deliver(&mut self, cx: &mut gpui_kit::TestAppContext) {
+        let emitted: Vec<_> = self.emitted.borrow_mut().drain(..).collect();
+        for (prompt, live) in emitted {
+            // J4: only a current click's read sends.
+            assert!(live, "a stale completion emitted a payload");
+            // J5: a payload carries at least one unresolved thread.
+            assert!(
+                prompt
+                    .context
+                    .as_deref()
+                    .is_some_and(|context| context.contains("Please rename the helper"))
+            );
+            self.payloads.push(prompt.clone());
+            cx.update_window(self.chat_window, |_, window, cx| {
+                self.chat
+                    .update(cx, |chat, cx| chat.inject(prompt, window, cx))
+            })
+            .unwrap();
+        }
+    }
+
+    fn check(&mut self, cx: &mut gpui_kit::TestAppContext, trace: &str) {
+        let requests = self.requests.borrow();
+        for request in &requests[self.checked..] {
+            // J1 and J2: each request is exactly one frozen payload, run as
+            // its account, with nothing from the page shown.
+            let frozen = self.payloads.iter().any(|payload| {
+                request.prompt.ends_with(&format!(
+                    "User: {}\n\n{}",
+                    payload.prompt,
+                    payload.context.as_deref().unwrap()
+                )) && Some(&request.context.account) == payload.account.as_ref()
+                    && (Some(&request.context.model) == payload.model.as_ref()
+                        || Some(&request.context.model) == payload.fallback_model.as_ref())
+            });
+            assert!(frozen, "{trace}: a request left its frozen payload");
+            assert!(!request.prompt.contains(PAGE), "{trace}: live page context");
+            assert!(request.prompt.contains(HEAD), "{trace}: the clicked head");
+            assert!(!request.prompt.contains("RESOLVEDTEXT"), "{trace}");
+            // J3: the history it carries holds one entry per acceptance.
+            let copies = request.prompt.matches("Please rename the helper").count();
+            assert_eq!(copies, self.accepted + 1, "{trace}: history copies");
+        }
+        self.checked = requests.len();
+        drop(requests);
+        cx.update(|cx| {
+            let chat = self.chat.read(cx);
+            assert_eq!(
+                chat.user_turns(),
+                self.accepted,
+                "{trace}: one entry per acceptance"
+            );
+        });
+    }
+}
+
+fn page(n: usize) -> crate::assistant_context::AssistantContext {
+    crate::assistant_context::AssistantContext {
+        summary: format!("Pull Request #{n} in other/private"),
+        kind: "pr-detail",
+        details: format!("{PAGE} {n}"),
+    }
+}
+
+impl Harness {
+    /// Completes everything still held (stale reads still do nothing), then
+    /// starts a new conversation.
+    fn settle(&mut self, cx: &mut gpui_kit::TestAppContext, trace: &str) {
+        while self.gates.waiting() > 0 {
+            self.gates.release();
+            cx.run_until_parked();
+            self.deliver(cx);
+            cx.run_until_parked();
+            self.check(cx, trace);
+        }
+        self.step(10, cx);
+        self.live.set(false);
+        self.check(cx, trace);
+    }
+}
+
+#[gpui_kit::test]
+fn injected_turns_keep_j1_to_j5_through_seeded_sequences(cx: &mut gpui_kit::TestAppContext) {
+    let mut harness = Harness::new(cx);
+    for seed in 1..=24u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let mut trace = format!("seed {seed}:");
+        for _ in 0..40 {
+            let action = rng.below(12);
+            trace.push_str(&format!(" {action}"));
+            harness.step(action, cx);
+            harness.check(cx, &trace);
+        }
+        harness.settle(cx, &trace);
+    }
+    // The sequences reached every outcome they check.
+    assert!(!harness.payloads.is_empty(), "no payload was ever sent");
+    assert!(harness.checked > 0, "no turn was ever started");
+}

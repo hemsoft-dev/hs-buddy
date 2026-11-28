@@ -1,5 +1,6 @@
 use super::super::*;
 use super::{AssistantPrompt, Loader, Starter};
+use buddy_core::copilot_assistant::Snapshot;
 use buddy_core::copilot_models::Model;
 use buddy_core::copilot_runs::Failure;
 use futures::future::BoxFuture;
@@ -12,6 +13,8 @@ const CONTEXT: &str = "THREADCONTEXT src/lib.rs: please rename";
 const LIST: &str = "list-account";
 /// The sidebar's own account, from Settings.
 const SIDEBAR: &str = "sidebar-account";
+/// What the sidebar shows of the page; an injected turn never carries it.
+const PAGE: &str = "PRIVATE-PAGE-DETAILS";
 
 fn configured(username: &str) -> buddy_core::config::GitHubAccount {
     buddy_core::config::GitHubAccount {
@@ -36,7 +39,8 @@ fn setup(cx: &mut gpui_kit::TestAppContext) {
     });
 }
 
-/// A chat, never drawn, as a closed assistant is; `sidebar` is the assistant.
+/// A chat, never drawn, as a closed assistant is; `sidebar` is the
+/// assistant, showing a private page.
 fn chat(
     cx: &mut gpui_kit::TestAppContext,
     sidebar: bool,
@@ -58,7 +62,11 @@ fn chat(
                 });
                 if sidebar {
                     view.set_sidebar_context(
-                        crate::assistant_context::AssistantContext::section(None),
+                        crate::assistant_context::AssistantContext {
+                            summary: "Pull Request #9 in other/private".into(),
+                            kind: "pr-detail",
+                            details: PAGE.into(),
+                        },
                         cx,
                     );
                 }
@@ -73,24 +81,28 @@ fn injected(model: Option<&str>, account: Option<&str>) -> AssistantPrompt {
     AssistantPrompt {
         prompt: PROMPT.into(),
         model: model.map(Into::into),
+        fallback_model: Some("fallback-model".into()),
         account: account.map(Into::into),
+        subject: Some("team/private #7 at abcdef0".into()),
         context: Some(CONTEXT.into()),
-        context_label: Some("1 unresolved review thread".into()),
+        context_label: Some("1 unresolved review thread (src/lib.rs)".into()),
     }
 }
 
-/// Every turn started, recorded; each stays busy and starts nothing.
+/// Every turn started, recorded; a started one stays busy and runs nothing.
 struct Turns {
     seen: Rc<RefCell<Vec<RunOptions>>>,
+    fail: Rc<std::cell::Cell<bool>>,
     _temp: Rc<tempfile::TempDir>,
 }
 
 fn record_turns(cx: &mut gpui_kit::TestAppContext, view: &Entity<ChatView>, fail: bool) -> Turns {
     let seen = Rc::new(RefCell::new(Vec::new()));
+    let fails = Rc::new(std::cell::Cell::new(fail));
     let temp = Rc::new(tempfile::tempdir().unwrap());
-    let (record, dir) = (seen.clone(), temp.clone());
+    let (record, dir, failing) = (seen.clone(), temp.clone(), fails.clone());
     let starter: Starter = Rc::new(move |options: RunOptions, _: &RecordOptions| {
-        let started = if fail {
+        let started = if failing.get() {
             Err(Failure::InvalidContext)
         } else {
             copilot_assistant::start(RunOptions {
@@ -108,7 +120,11 @@ fn record_turns(cx: &mut gpui_kit::TestAppContext, view: &Entity<ChatView>, fail
         started
     });
     cx.update(|cx| view.update(cx, |view, _| view.starter = starter));
-    Turns { seen, _temp: temp }
+    Turns {
+        seen,
+        fail: fails,
+        _temp: temp,
+    }
 }
 
 /// The catalogue each read returns, and the accounts read.
@@ -149,8 +165,43 @@ fn inject(
     cx.run_until_parked();
 }
 
+fn snapshot(progress: Progress, busy: bool, failure: Option<Failure>) -> Snapshot {
+    Snapshot {
+        phase: if failure.is_some() {
+            Phase::Failed
+        } else {
+            Phase::Sending
+        },
+        progress,
+        output: String::new(),
+        failure,
+        result_id: None,
+        save: SaveState::NotRequested,
+        busy,
+        cleanup_warning: false,
+    }
+}
+
+/// The session accepted the prompt.
+fn accepted() -> Snapshot {
+    snapshot(Progress::Running, true, None)
+}
+
+/// Sign-in failed before anything reached the session.
+fn refused() -> Snapshot {
+    snapshot(
+        Progress::Finished,
+        false,
+        Some(Failure::AuthenticationRequired),
+    )
+}
+
+fn report(cx: &mut gpui_kit::TestAppContext, view: &Entity<ChatView>, snapshot: Snapshot) {
+    cx.update(|cx| view.update(cx, |view, cx| view.report_run(&snapshot, cx)));
+}
+
 #[gpui_kit::test]
-fn an_injected_prompt_runs_as_the_account_that_read_its_data_with_its_model_and_context(
+fn an_injected_turn_sends_only_its_frozen_payload_as_its_account(
     cx: &mut gpui_kit::TestAppContext,
 ) {
     setup(cx);
@@ -163,48 +214,121 @@ fn an_injected_prompt_runs_as_the_account_that_read_its_data_with_its_model_and_
         &view,
         injected(Some("claude-opus-4.6"), Some(LIST)),
     );
-    let seen = turns.seen.borrow();
-    assert_eq!(seen.len(), 1, "one turn starts at once, as in Electron");
-    let options = &seen[0];
-    assert!(!options.saved, "Electron's assistant turn is not saved");
-    // Not the sidebar's Settings account: the one that read the threads.
-    assert_eq!(options.context.account, LIST);
-    assert_eq!(options.context.model, "claude-opus-4.6");
-    assert_eq!(
-        *reads.borrow(),
-        [LIST],
-        "the model is checked for that account"
-    );
-    assert!(
-        options
-            .prompt
-            .ends_with(&format!("User: {PROMPT}\n\n{CONTEXT}")),
-        "{}",
-        options.prompt
-    );
+    {
+        let seen = turns.seen.borrow();
+        assert_eq!(seen.len(), 1, "one turn starts at once, as in Electron");
+        let options = &seen[0];
+        assert!(!options.saved, "Electron's assistant turn is not saved");
+        // Not the sidebar's Settings account: the one that read the threads.
+        assert_eq!(options.context.account, LIST);
+        assert_eq!(options.context.model, "claude-opus-4.6");
+        assert_eq!(
+            *reads.borrow(),
+            [LIST],
+            "the model is checked for that account"
+        );
+        // J2: the default preamble and the payload; never the page shown.
+        assert_eq!(
+            options.prompt,
+            format!("{DEFAULT_PREAMBLE}\nUser: {PROMPT}\n\n{CONTEXT}")
+        );
+        assert!(!options.prompt.contains(PAGE));
+    }
+    // J3: queued until the session accepts it.
     cx.update(|cx| {
         let view = view.read(cx);
-        assert!(view.run.is_some() && view.injected.is_none());
+        assert_eq!(view.user_turns(), 0);
+        assert!(view.queued_state().unwrap().1, "submitting");
+    });
+    report(cx, &view, accepted());
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert!(view.queued_state().is_none());
+        assert_eq!(view.user_turns(), 1);
         let message = &view.messages[0];
         assert_eq!(message.text, PROMPT, "the context is not shown");
         assert_eq!(
             message.note.as_deref(),
             Some(
-                "Model: claude-opus-4.6 · as list-account · with 1 unresolved review thread as context"
+                "Model: claude-opus-4.6 · as list-account · with 1 unresolved review thread (src/lib.rs) as context"
             )
         );
         // The model applies to this turn only, as Electron's per-message model.
         assert_eq!(view.model.read(cx).value(), "gpt-4.1");
         assert_eq!(view.prompt.read(cx).value(), "");
-        assert!(
-            view.conversation_prompt("And the next one?")
-                .contains("THREADCONTEXT")
-        );
     });
+    // Accepted again later does not add another entry.
+    report(cx, &view, accepted());
+    cx.update(|cx| assert_eq!(view.read(cx).user_turns(), 1));
+}
+
+/// J3: a run that ends before the session accepts the prompt hands it back
+/// unchanged and adds nothing, so a retry carries no earlier copies.
+#[gpui_kit::test]
+fn a_failed_start_returns_the_payload_and_retries_never_accumulate(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    setup(cx);
+    let (handle, view) = chat(cx, true);
+    let turns = record_turns(cx, &view, false);
+    catalogue(cx, &view, Some(&["claude-opus-4.6"]));
+    inject(
+        cx,
+        handle,
+        &view,
+        injected(Some("claude-opus-4.6"), Some(LIST)),
+    );
+    let queued = cx.update(|cx| view.read(cx).queued_state().unwrap().0);
+    for attempt in 0..2 {
+        report(cx, &view, refused());
+        cx.update(|cx| {
+            let view = view.read(cx);
+            assert_eq!(
+                view.queued_state(),
+                Some((queued.clone(), false)),
+                "{attempt}"
+            );
+            assert_eq!(view.user_turns(), 0);
+            assert!(view.run.is_none());
+            assert_eq!(
+                view.error.as_deref(),
+                Some(Failure::AuthenticationRequired.to_string().as_str())
+            );
+        });
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |view, cx| view.send_queued(window, cx))
+        })
+        .unwrap();
+    }
+    // A start that fails at once keeps it too.
+    report(cx, &view, refused());
+    turns.fail.set(true);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |view, cx| view.send_queued(window, cx))
+    })
+    .unwrap();
+    cx.update(|cx| assert_eq!(view.read(cx).queued_state(), Some((queued.clone(), false))));
+    turns.fail.set(false);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |view, cx| view.send_queued(window, cx))
+    })
+    .unwrap();
+    report(cx, &view, accepted());
+    let seen = turns.seen.borrow();
+    assert_eq!(seen.len(), 5);
+    for options in seen.iter() {
+        assert_eq!(
+            options.prompt.matches(CONTEXT).count(),
+            1,
+            "no earlier copies"
+        );
+        assert_eq!(options.context.account, LIST);
+    }
+    cx.update(|cx| assert_eq!(view.read(cx).user_turns(), 1));
 }
 
 #[gpui_kit::test]
-fn a_conversation_under_another_account_never_sends_the_prompt(cx: &mut gpui_kit::TestAppContext) {
+fn a_conversation_under_another_account_never_sends_the_payload(cx: &mut gpui_kit::TestAppContext) {
     setup(cx);
     let (handle, view) = chat(cx, true);
     let turns = record_turns(cx, &view, false);
@@ -248,10 +372,7 @@ fn a_conversation_under_another_account_never_sends_the_prompt(cx: &mut gpui_kit
                 "This prompt carries data read as list-account, but this conversation runs as sidebar-account, so it was not sent. Clear the conversation and send the request again to run it as list-account."
             )
         );
-        assert_eq!(
-            view.queued_state(),
-            Some((PROMPT.into(), Some("claude-opus-4.6".into())))
-        );
+        assert_eq!(view.queued_state().unwrap().0.account, LIST);
     });
     // An account that is not configured cannot run the turn either.
     cx.update(|cx| view.update(cx, |view, cx| view.new_conversation(cx)));
@@ -294,19 +415,13 @@ fn the_sidebar_checks_the_model_against_the_catalogue_another_chat_loaded(
         injected(Some("claude-opus-4.6"), Some(LIST)),
     );
     assert!(reads.borrow().is_empty(), "the shared catalogue is used");
-    assert_eq!(turns.seen.borrow()[0].context.model, "gpt-4.1");
+    // The frozen fallback, not whatever the Model field shows.
+    assert_eq!(turns.seen.borrow()[0].context.model, "fallback-model");
     cx.update(|cx| {
-        let view = sidebar.read(cx);
         assert_eq!(
-            view.notice.as_deref(),
+            sidebar.read(cx).notice.as_deref(),
             Some(
-                "claude-opus-4.6 is not offered to list-account, so this prompt uses the Model field's model."
-            )
-        );
-        assert_eq!(
-            view.messages[0].note.as_deref(),
-            Some(
-                "Model: the Model field's model · as list-account · with 1 unresolved review thread as context"
+                "claude-opus-4.6 is not offered to list-account, so this prompt uses fallback-model."
             )
         );
     });
@@ -322,11 +437,14 @@ fn the_sidebar_checks_the_model_against_the_catalogue_another_chat_loaded(
 }
 
 #[gpui_kit::test]
-fn a_catalogue_that_cannot_be_read_gives_way_to_the_model_field(cx: &mut gpui_kit::TestAppContext) {
+fn a_catalogue_that_cannot_be_read_gives_way_to_the_frozen_fallback(
+    cx: &mut gpui_kit::TestAppContext,
+) {
     setup(cx);
     let (handle, view) = chat(cx, true);
     let turns = record_turns(cx, &view, false);
     let reads = catalogue(cx, &view, None);
+    // The Model field changes after the payload arrived; it is not read.
     inject(
         cx,
         handle,
@@ -334,29 +452,19 @@ fn a_catalogue_that_cannot_be_read_gives_way_to_the_model_field(cx: &mut gpui_ki
         injected(Some("claude-opus-4.6"), Some(LIST)),
     );
     assert_eq!(*reads.borrow(), [LIST]);
-    assert_eq!(turns.seen.borrow()[0].context.model, "gpt-4.1");
+    assert_eq!(turns.seen.borrow()[0].context.model, "fallback-model");
     cx.update(|cx| {
         assert_eq!(
             view.read(cx).notice.as_deref(),
             Some(
-                "The models offered to list-account could not be checked, so this prompt uses the Model field's model."
+                "The models offered to list-account could not be checked, so this prompt uses fallback-model."
             )
         );
     });
-    // Without a model nothing is checked.
-    cx.update(|cx| {
-        view.update(cx, |view, cx| {
-            view.new_conversation(cx);
-            view.run = None;
-        })
-    });
-    inject(cx, handle, &view, injected(Some("  "), Some(LIST)));
-    assert_eq!(reads.borrow().len(), 1);
-    assert_eq!(turns.seen.borrow()[1].context.model, "gpt-4.1");
 }
 
 #[gpui_kit::test]
-fn a_draft_and_a_queued_prompt_are_never_replaced(cx: &mut gpui_kit::TestAppContext) {
+fn a_draft_and_a_queued_payload_are_never_replaced(cx: &mut gpui_kit::TestAppContext) {
     setup(cx);
     let (handle, view) = chat(cx, true);
     let turns = record_turns(cx, &view, true);
@@ -366,7 +474,7 @@ fn a_draft_and_a_queued_prompt_are_never_replaced(cx: &mut gpui_kit::TestAppCont
         prompt.update(cx, |state, cx| state.set_value("Half-written", window, cx))
     })
     .unwrap();
-    // The turn cannot start: the prompt waits in its own block.
+    // The turn cannot start: the payload waits in its own block.
     inject(
         cx,
         handle,
@@ -374,19 +482,16 @@ fn a_draft_and_a_queued_prompt_are_never_replaced(cx: &mut gpui_kit::TestAppCont
         injected(Some("claude-opus-4.6"), Some(LIST)),
     );
     assert_eq!(turns.seen.borrow().len(), 1);
-    cx.update(|cx| {
+    let queued = cx.update(|cx| {
         let view = view.read(cx);
         assert_eq!(prompt.read(cx).value(), "Half-written");
         assert_eq!(
             view.error.as_deref(),
             Some(Failure::InvalidContext.to_string().as_str())
         );
-        assert_eq!(
-            view.queued_state(),
-            Some((PROMPT.into(), Some("claude-opus-4.6".into())))
-        );
+        view.queued_state().unwrap()
     });
-    // A second prompt is refused; the first stays queued.
+    // A second payload is refused; the first stays queued.
     let mut second = injected(None, Some(LIST));
     second.prompt = "A second prompt".into();
     inject(cx, handle, &view, second);
@@ -394,10 +499,7 @@ fn a_draft_and_a_queued_prompt_are_never_replaced(cx: &mut gpui_kit::TestAppCont
     cx.update(|cx| {
         let view = view.read(cx);
         assert_eq!(prompt.read(cx).value(), "Half-written");
-        assert_eq!(
-            view.queued_state(),
-            Some((PROMPT.into(), Some("claude-opus-4.6".into())))
-        );
+        assert_eq!(view.queued_state(), Some(queued.clone()));
         assert_eq!(
             view.notice.as_deref(),
             Some("Another prompt is already queued. Send or discard it before sending a new one.")
@@ -424,6 +526,7 @@ fn a_started_injection_leaves_the_draft_and_a_busy_assistant_queues_the_next(
         &view,
         injected(Some("claude-opus-4.6"), Some(LIST)),
     );
+    report(cx, &view, accepted());
     assert_eq!(turns.seen.borrow().len(), 1);
     cx.update(|cx| assert_eq!(prompt.read(cx).value(), "Half-written"));
     // Still responding: Electron drops the prompt; native queues it.
@@ -441,7 +544,7 @@ fn a_started_injection_leaves_the_draft_and_a_busy_assistant_queues_the_next(
 }
 
 #[gpui_kit::test]
-fn clear_drops_the_queued_prompt_so_no_later_send_carries_it(cx: &mut gpui_kit::TestAppContext) {
+fn clear_drops_the_queued_payload_so_no_later_send_carries_it(cx: &mut gpui_kit::TestAppContext) {
     setup(cx);
     let (handle, view) = chat(cx, true);
     let turns = record_turns(cx, &view, true);
@@ -463,7 +566,7 @@ fn clear_drops_the_queued_prompt_so_no_later_send_carries_it(cx: &mut gpui_kit::
         );
     });
     // The queued block's Send does nothing now, and a typed message goes out
-    // without the dropped prompt's context or model.
+    // without the dropped payload's context or model.
     let sent = Rc::new(RefCell::new(Vec::new()));
     let record = sent.clone();
     let temp = tempfile::tempdir().unwrap();

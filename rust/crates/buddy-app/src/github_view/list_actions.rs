@@ -8,6 +8,8 @@ use buddy_core::github::{ConfirmedWrite, PullRef, RequestTicket, WriteReceipt};
 #[cfg(test)]
 mod address_tests;
 #[cfg(test)]
+mod injection_property_tests;
+#[cfg(test)]
 mod tests;
 
 /// Where a confirmation prepared from a PR list row came from. The write is
@@ -278,49 +280,61 @@ impl GitHubView {
     }
 
     /// Electron's Address Unresolved Comments: read the PR's unresolved
-    /// review threads as the list's account, then send the assistant
-    /// Electron's prompt with them, the premium model and that account, which
-    /// the turn must run as. A reply that arrives after the GitHub view was
-    /// left, its route changed, or its list no longer shows the PR for that
-    /// account sends nothing.
+    /// review threads as the list's account and send the assistant
+    /// Electron's prompt with them. The payload is frozen here (J1, see
+    /// `copilot_view::chat::inject`): the account, the PR and the head the
+    /// list shows, the prompt and both models are taken at the click.
+    ///
+    /// J4: the click's generation is invalidated by any route, list or
+    /// account change and by leaving the view; a read completing under an
+    /// older generation does nothing. J5: nothing is sent when no
+    /// unresolved thread fits the context budget.
     fn address_comments(&mut self, target: &RowTarget, pull: &ListedPull, cx: &mut Context<Self>) {
         let client = self.clients.for_account(target.account.clone());
+        let head = pull.head_sha.clone();
         let pull = pull.target.clone();
         // Electron reads `copilot.premiumModel` when the entry is clicked.
-        let model = Settings::global(cx).config.copilot.premium_model.clone();
+        let copilot = &Settings::global(cx).config.copilot;
+        let (model, fallback) = (copilot.premium_model.clone(), copilot.model.clone());
+        let account = target.account.username().to_string();
         let name = format!("{} #{}", pull.repository.full_name(), pull.number);
+        let subject = format!("{name} at {}", head.get(..7).unwrap_or(head.as_str()));
+        self.address_generation = self.address_generation.wrapping_add(1);
+        let generation = self.address_generation;
         self.addressing = Some(target.clone());
         self.status = Some(format!("Reading the unresolved review threads of {name}…"));
-        let rx = Runtime::global(cx).spawn(address_comments::read(client, pull.clone()));
-        let target = target.clone();
-        let (route, left) = (self.route.clone(), self.left_epoch);
+        let rx = Runtime::global(cx).spawn(address_comments::read(client, pull.clone(), head));
         cx.spawn(async move |this, cx| {
             let result = rx.await;
             this.update(cx, |this, cx| {
+                if this.address_generation != generation {
+                    return;
+                }
                 this.addressing = None;
-                this.status = Some(if !this.active || this.left_epoch != left || this.route != route {
-                    format!("Address Unresolved Comments for {name} was not sent: the pull request list was left before its review threads were read.")
-                } else if this.current_listed(&target).is_none() {
-                    "This pull request is no longer in the shown list.".into()
-                } else {
-                    match result {
-                        Ok(Ok(Some(unresolved))) => {
-                            let label = unresolved.label();
-                            cx.emit(GitHubEvent::SendAssistantPrompt(
-                                crate::copilot_view::chat::AssistantPrompt {
-                                    prompt: address_comments::prompt(&pull),
-                                    model: Some(model),
-                                    account: Some(target.account.username().to_string()),
-                                    context: Some(unresolved.context),
-                                    context_label: Some(label.clone()),
-                                },
-                            ));
-                            format!("Sent to Copilot Assistant · {name} · {label}")
-                        }
-                        Ok(Ok(None)) => format!("{name} has no unresolved review comments."),
-                        Ok(Err(error)) => error.to_string(),
-                        Err(_) => "Reading the review threads stopped. Try again.".into(),
+                this.status = Some(match result {
+                    Ok(Ok(address_comments::Found::Threads(unresolved))) => {
+                        let label = unresolved.label();
+                        cx.emit(GitHubEvent::SendAssistantPrompt(
+                            crate::copilot_view::chat::AssistantPrompt {
+                                prompt: address_comments::prompt(&pull),
+                                model: Some(model),
+                                fallback_model: Some(fallback),
+                                account: Some(account),
+                                subject: Some(subject),
+                                context: Some(unresolved.context),
+                                context_label: Some(label.clone()),
+                            },
+                        ));
+                        format!("Sent to Copilot Assistant · {name} · {label}")
                     }
+                    Ok(Ok(address_comments::Found::Nothing)) => {
+                        format!("{name} has no unresolved review comments.")
+                    }
+                    Ok(Ok(address_comments::Found::TooLarge { count })) => format!(
+                        "Nothing was sent: {name}'s first unresolved review thread is too large for the assistant's context budget ({count} unresolved). Open it on GitHub."
+                    ),
+                    Ok(Err(error)) => error.to_string(),
+                    Err(_) => "Reading the review threads stopped. Try again.".into(),
                 });
                 cx.notify();
             })
@@ -328,6 +342,18 @@ impl GitHubView {
         })
         .detach();
         cx.notify();
+    }
+
+    /// J4: a route, list or account change, or leaving the view, ends the
+    /// current click's read; its completion will do nothing.
+    pub(super) fn invalidate_addressing(&mut self) {
+        self.address_generation = self.address_generation.wrapping_add(1);
+        if self.addressing.take().is_some() {
+            self.status = Some(
+                "Address Unresolved Comments stopped: the pull request list changed before its review threads were read. Choose it again."
+                    .into(),
+            );
+        }
     }
 
     /// Open the PR page's confirmation for a write from a list row.

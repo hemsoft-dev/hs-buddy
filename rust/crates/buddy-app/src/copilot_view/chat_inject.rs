@@ -3,36 +3,72 @@
 //! the assistant and the prompt starts a turn there with the sender's model.
 //! It is the assistant's own send path, so nothing else runs a chat turn.
 //!
+//! An injected turn keeps these invariants. J1 to J3 are enforced here, J4
+//! and J5 by the sender (`github_view::list_actions` and
+//! `github_view::address_comments`):
+//!
+//! - **J1 Frozen payload.** At the click the sender captures the account,
+//!   the pull request (repository, number, head), the prompt, the model and
+//!   its fallback, and the review context. [`Payload`] holds them unchanged;
+//!   nothing in it is read again from the GitHub view, the page the
+//!   assistant shows or the assistant's fields. The catalogue lookup only
+//!   chooses between the two frozen models.
+//! - **J2 No live context.** An injected turn's request is the default
+//!   preamble, this conversation's own history (which runs as the payload's
+//!   account, or the turn is refused) and the payload. It never carries the
+//!   sidebar's page context or anything else derived from the current view.
+//! - **J3 Queued until submitted.** The payload leaves the queue only when
+//!   the run reports that the Copilot session accepted the prompt; it then
+//!   adds exactly one history entry. A failure before that (sign-in, session,
+//!   start, cancellation) puts it back in the queue unchanged and adds no
+//!   history, so a retry never carries earlier copies.
+//! - **J4 One generation per click.** Each click has a generation that any
+//!   route, list or account change or leaving the view invalidates; a read
+//!   that completes under an older one does nothing. Here, a catalogue
+//!   lookup for a payload that was discarded meanwhile does nothing.
+//! - **J5 Nothing empty.** A payload is only sent when it carries at least
+//!   one unresolved thread.
+//!
 //! Electron sends the prompt at once and leaves the message box alone. Native
-//! does the same; a prompt that cannot start its turn yet waits in its own
-//! queued block above the box, never in it, so a draft is never replaced.
+//! does the same; a payload that cannot start yet waits in its own queued
+//! block above the box, never in it, so a draft is never replaced, and a
+//! second payload is refused while one waits.
 use super::{ChatView, premium_badge};
 use crate::runtime::Runtime;
-use buddy_core::copilot_assistant::{self, RunHandle, RunOptions};
+use crate::zoom::zpx;
+use buddy_core::copilot_assistant::{self, Progress, RunHandle, RunOptions, Snapshot};
 use buddy_core::copilot_backend::RecordOptions;
 use buddy_core::copilot_models::Model;
-use buddy_core::copilot_runs::Failure;
+use buddy_core::copilot_runs::{Failure, Phase};
 use futures::future::BoxFuture;
+use gpui_kit::StatefulInteractiveElement as _;
 use gpui_kit::base::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
-use gpui_kit::{App, Context, IntoElement, ParentElement, Styled, Window, div};
+use gpui_kit::{
+    App, Context, InteractiveElement as _, IntoElement, ParentElement, Styled, Window, div,
+};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-/// Electron's event detail, `{ prompt, model }`, the account that read what
-/// the prompt carries, and the context native adds because its assistant has
-/// no tools to read GitHub itself.
+/// What a sender captures at the click (J1), in Electron's event detail
+/// `{ prompt, model }` plus what native adds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AssistantPrompt {
     /// The turn's text, shown in the conversation as the user's message.
     pub prompt: String,
     /// The model for this turn only, as Electron's `sendMessage(prompt,
-    /// model)` uses it. `None` or empty keeps the Model field's model.
+    /// model)` uses it.
     pub model: Option<String>,
-    /// The GitHub account that read `context`. The turn runs as exactly this
-    /// account or is not sent.
+    /// The model used when the account is not offered `model`, or it cannot
+    /// be checked. `None` takes the Model field's as the payload arrives.
+    pub fallback_model: Option<String>,
+    /// The GitHub account that read `context`; the turn runs as exactly this
+    /// account or is not sent. `None` takes the account field's as the
+    /// payload arrives.
     pub account: Option<String>,
+    /// What the payload is about, such as `owner/repo #8 at abc1234`.
+    pub subject: Option<String>,
     /// Read by the model after the prompt, on this and later turns; the
     /// conversation does not show it.
     pub context: Option<String>,
@@ -63,14 +99,14 @@ impl ModelCatalogue {
 }
 
 /// Reads an account's model catalogue; tests replace it.
-pub(super) type Loader = Rc<dyn Fn(String) -> BoxFuture<'static, Result<Vec<Model>, &'static str>>>;
+pub(crate) type Loader = Rc<dyn Fn(String) -> BoxFuture<'static, Result<Vec<Model>, &'static str>>>;
 
 pub(super) fn loader() -> Loader {
     Rc::new(|account| Box::pin(async move { buddy_core::copilot_models::list(&account).await }))
 }
 
-/// Starts a queued prompt's turn; tests replace it.
-pub(super) type Starter =
+/// Starts a queued payload's turn; tests replace it.
+pub(crate) type Starter =
     Rc<dyn Fn(RunOptions, &RecordOptions) -> Result<(RunHandle, BoxFuture<'static, ()>), Failure>>;
 
 pub(super) fn starter() -> Starter {
@@ -80,55 +116,94 @@ pub(super) fn starter() -> Starter {
     })
 }
 
+/// J1: everything an injected turn sends, fixed when it arrives.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Payload {
+    pub prompt: String,
+    pub requested: Option<String>,
+    pub fallback: String,
+    pub account: String,
+    pub subject: Option<String>,
+    pub context: Option<String>,
+    pub context_label: Option<String>,
+}
+
 enum ModelChoice {
     /// The account's catalogue is being read before the model is chosen.
     Checking,
-    /// The sent model, or `None` for the Model field's.
-    Chosen(Option<String>),
+    /// One of the payload's two models.
+    Chosen(String),
 }
 
-/// An injected prompt that has not started its turn: the assistant was busy,
-/// its model was still being checked, or the turn could not start.
+/// A payload waiting for its turn, or for the session to accept it.
 pub(super) struct Pending {
     id: u64,
-    pub(super) prompt: String,
-    requested: Option<String>,
+    payload: Payload,
     choice: ModelChoice,
-    pub(super) account: Option<String>,
+    /// A run carrying it has started; J3 keeps it queued until accepted.
+    pub(super) submitting: bool,
+}
+
+/// What a queued turn sends: only the frozen payload (J1, J2).
+pub(super) struct Turn {
+    pub(super) prompt: String,
+    pub(super) model: String,
     pub(super) context: Option<String>,
-    context_label: Option<String>,
 }
 
 impl Pending {
-    /// The model the turn uses; `None` is the Model field's.
-    pub(super) fn model(&self) -> Option<String> {
-        match &self.choice {
-            ModelChoice::Chosen(model) => model.clone(),
-            ModelChoice::Checking => None,
+    /// The turn, when its model is chosen and this conversation runs as the
+    /// payload's account.
+    pub(super) fn turn(&self, conversation_account: &str) -> Option<Turn> {
+        let ModelChoice::Chosen(model) = &self.choice else {
+            return None;
+        };
+        if self.submitting
+            || !self
+                .payload
+                .account
+                .eq_ignore_ascii_case(conversation_account)
+        {
+            return None;
         }
+        Some(Turn {
+            prompt: self.payload.prompt.trim().to_string(),
+            model: model.clone(),
+            context: self.payload.context.clone(),
+        })
     }
 
-    /// The line shown under the turn and under the queued prompt.
+    /// The line shown under the turn and in the queued block.
     pub(super) fn note(&self) -> String {
-        let model = match (&self.choice, &self.requested) {
+        let model = match (&self.choice, &self.payload.requested) {
             (ModelChoice::Checking, Some(requested)) => format!("checking {requested}…"),
-            (ModelChoice::Chosen(Some(model)), _) => model.clone(),
-            _ => "the Model field's model".into(),
+            (ModelChoice::Chosen(model), _) => model.clone(),
+            (ModelChoice::Checking, None) => self.payload.fallback.clone(),
         };
-        let mut note = format!("Model: {model}");
-        if let Some(account) = &self.account {
-            note.push_str(&format!(" · as {account}"));
-        }
-        if let Some(label) = &self.context_label {
+        let mut note = format!("Model: {model} · as {}", self.payload.account);
+        if let Some(label) = &self.payload.context_label {
             note.push_str(&format!(" · with {label} as context"));
         }
         note
     }
 }
 
+/// J3: the run shows the session accepted the prompt.
+fn submitted(snapshot: &Snapshot) -> bool {
+    snapshot.progress == Progress::Running
+        || !snapshot.output.is_empty()
+        || matches!(
+            snapshot.phase,
+            Phase::Streaming
+                | Phase::Completed
+                | Phase::AwaitingPersistence
+                | Phase::PersistenceFailed
+        )
+}
+
 impl ChatView {
-    /// Queue another view's prompt and send it at once if the assistant can
-    /// take it. A prompt already queued is never replaced.
+    /// Queue another view's payload and send it at once if the assistant can
+    /// take it. A payload already waiting is never replaced.
     pub(crate) fn inject(
         &mut self,
         prompt: AssistantPrompt,
@@ -147,11 +222,13 @@ impl ChatView {
         // and model a new conversation would show.
         self.apply_defaults(window, cx);
         let busy = self.run.as_ref().is_some_and(|run| run.snapshot().busy);
-        // A conversation not yet started switches to the account that read
-        // the prompt's data. One under way keeps its account; the send below
-        // then refuses rather than run as another account.
-        if let Some(required) = prompt.account.as_deref()
-            && self.messages.is_empty()
+        let account = prompt
+            .account
+            .unwrap_or_else(|| self.account.read(cx).value().trim().to_string());
+        // A conversation not yet started switches to the payload's account.
+        // One under way keeps its account; the send then refuses rather than
+        // run as another account.
+        if self.messages.is_empty()
             && self.review.is_none()
             && !busy
             && !self
@@ -159,29 +236,38 @@ impl ChatView {
                 .read(cx)
                 .value()
                 .trim()
-                .eq_ignore_ascii_case(required)
+                .eq_ignore_ascii_case(&account)
         {
-            let required = required.to_string();
+            let account = account.clone();
             self.account
-                .update(cx, |state, cx| state.set_value(required, window, cx));
+                .update(cx, |state, cx| state.set_value(account, window, cx));
         }
         let requested = prompt
             .model
             .map(|model| model.trim().to_string())
             .filter(|model| !model.is_empty());
+        let fallback = prompt
+            .fallback_model
+            .map(|model| model.trim().to_string())
+            .filter(|model| !model.is_empty())
+            .unwrap_or_else(|| self.model.read(cx).value().trim().to_string());
         self.inject_seq += 1;
         self.injected = Some(Pending {
             id: self.inject_seq,
-            prompt: prompt.prompt,
-            choice: if requested.is_some() {
-                ModelChoice::Checking
-            } else {
-                ModelChoice::Chosen(None)
+            choice: match &requested {
+                Some(_) => ModelChoice::Checking,
+                None => ModelChoice::Chosen(fallback.clone()),
             },
-            requested,
-            account: prompt.account,
-            context: prompt.context,
-            context_label: prompt.context_label,
+            payload: Payload {
+                prompt: prompt.prompt,
+                requested,
+                fallback,
+                account,
+                subject: prompt.subject,
+                context: prompt.context,
+                context_label: prompt.context_label,
+            },
+            submitting: false,
         });
         self.error = None;
         self.notice = None;
@@ -189,36 +275,25 @@ impl ChatView {
         cx.notify();
     }
 
-    /// The account the queued prompt's turn runs as.
-    fn queued_account(&self, cx: &App) -> String {
-        self.injected
-            .as_ref()
-            .and_then(|pending| pending.account.clone())
-            .unwrap_or_else(|| self.account.read(cx).value().trim().to_string())
-    }
-
-    /// Check the sent model against the account's catalogue, read once if no
-    /// chat has loaded it, then send. A model the catalogue does not list,
-    /// or one that cannot be checked, gives way to the Model field's.
+    /// Check the requested model against the account's catalogue, read once
+    /// if no chat has loaded it, then send. A model the catalogue does not
+    /// list, or one that cannot be checked, gives way to the frozen fallback.
     fn choose_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(pending) = &self.injected else {
             return;
         };
-        let (id, Some(requested)) = (pending.id, pending.requested.clone()) else {
+        let (id, account) = (pending.id, pending.payload.account.clone());
+        let ModelChoice::Checking = pending.choice else {
             self.send_queued(window, cx);
             return;
         };
-        if !matches!(pending.choice, ModelChoice::Checking) {
-            self.send_queued(window, cx);
-            return;
-        }
-        let account = self.queued_account(cx);
+        let requested = pending.payload.requested.clone().unwrap_or_default();
         if let Some(offered) = ModelCatalogue::offers(cx, &account, &requested) {
-            self.chosen(id, Some(offered), &account, window, cx);
+            self.chosen(id, Some(offered), window, cx);
             return;
         }
         if account.is_empty() || !cx.has_global::<Runtime>() {
-            self.chosen(id, None, &account, window, cx);
+            self.chosen(id, None, window, cx);
             return;
         }
         let rx = Runtime::global(cx).spawn((self.catalogue)(account.clone()));
@@ -233,7 +308,7 @@ impl ChatView {
                     }
                     _ => None,
                 };
-                this.chosen(id, offered, &account, window, cx);
+                this.chosen(id, offered, window, cx);
             })
             .ok();
         })
@@ -244,68 +319,72 @@ impl ChatView {
         &mut self,
         id: u64,
         offered: Option<bool>,
-        account: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // The prompt was discarded or sent while its catalogue loaded.
+        // J4: the payload was discarded or replaced while its catalogue loaded.
         let Some(pending) = self.injected.as_mut().filter(|pending| pending.id == id) else {
             return;
         };
-        let requested = pending.requested.clone().unwrap_or_default();
-        let shown = if account.is_empty() {
-            "this account"
+        let payload = &pending.payload;
+        let requested = payload.requested.clone().unwrap_or_default();
+        let shown = if payload.account.is_empty() {
+            "this account".to_string()
         } else {
-            account
+            payload.account.clone()
         };
+        let fallback = payload.fallback.clone();
         pending.choice = match offered {
-            Some(true) => ModelChoice::Chosen(Some(requested)),
+            Some(true) => ModelChoice::Chosen(requested),
             Some(false) => {
                 self.notice = Some(format!(
-                    "{requested} is not offered to {shown}, so this prompt uses the Model field's model."
+                    "{requested} is not offered to {shown}, so this prompt uses {fallback}."
                 ));
-                ModelChoice::Chosen(None)
+                ModelChoice::Chosen(fallback)
             }
             None => {
                 self.notice = Some(format!(
-                    "The models offered to {shown} could not be checked, so this prompt uses the Model field's model."
+                    "The models offered to {shown} could not be checked, so this prompt uses {fallback}."
                 ));
-                ModelChoice::Chosen(None)
+                ModelChoice::Chosen(fallback)
             }
         };
         self.send_queued(window, cx);
     }
 
-    /// Send the queued prompt as the account that read its data, or keep it
-    /// queued and say why.
+    /// Send the queued payload as its account, or keep it queued and say why.
     pub(super) fn send_queued(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(pending) = &self.injected else {
             return;
         };
-        if matches!(pending.choice, ModelChoice::Checking) {
+        if pending.submitting || matches!(pending.choice, ModelChoice::Checking) {
             return;
         }
+        let required = pending.payload.account.clone();
         let shown = self.account.read(cx).value().trim().to_string();
-        if let Some(required) = pending.account.clone() {
-            if !shown.eq_ignore_ascii_case(&required) {
-                let shown = if shown.is_empty() {
-                    "no account".into()
-                } else {
-                    shown
-                };
-                self.error = Some(format!(
-                    "This prompt carries data read as {required}, but this conversation runs as {shown}, so it was not sent. Clear the conversation and send the request again to run it as {required}."
-                ));
-                cx.notify();
-                return;
-            }
-            if premium_badge::configured(&required, cx).is_none() {
-                self.error = Some(format!(
-                    "{required} is not a configured GitHub account, so this prompt was not sent."
-                ));
-                cx.notify();
-                return;
-            }
+        if !shown.eq_ignore_ascii_case(&required) {
+            let shown = if shown.is_empty() {
+                "no account".into()
+            } else {
+                shown
+            };
+            self.error = Some(format!(
+                "This prompt carries data read as {required}, but this conversation runs as {shown}, so it was not sent. Clear the conversation and send the request again to run it as {required}."
+            ));
+            cx.notify();
+            return;
+        }
+        if premium_badge::configured(&required, cx).is_none() {
+            let required = if required.is_empty() {
+                "No account".into()
+            } else {
+                required
+            };
+            self.error = Some(format!(
+                "{required} is not a configured GitHub account, so this prompt was not sent."
+            ));
+            cx.notify();
+            return;
         }
         let notice = self.notice.take();
         self.error = None;
@@ -318,20 +397,87 @@ impl ChatView {
             move |options, record| start(options, record),
             Self::record_review_run,
         );
-        if self.injected.is_none() {
-            self.notice = notice;
-        } else if self.error.is_none() {
-            self.notice = Some(notice.unwrap_or_else(|| {
+        let started = self
+            .injected
+            .as_ref()
+            .is_some_and(|pending| pending.submitting);
+        self.notice = if started || self.error.is_some() {
+            notice
+        } else {
+            Some(notice.unwrap_or_else(|| {
                 "The assistant is still responding. Send the queued prompt once the response finishes."
                     .into()
-            }));
-        } else {
-            self.notice = notice;
-        }
+            }))
+        };
         cx.notify();
     }
 
-    /// The queued prompt, its model and context line, and its actions.
+    /// J3: after each run update. An accepted payload leaves the queue as one
+    /// history entry; a run that ended without acceptance hands it back.
+    pub(crate) fn observe_injected(&mut self, cx: &mut Context<Self>) {
+        let Some(snapshot) = self
+            .injected
+            .as_ref()
+            .filter(|pending| pending.submitting)
+            .and_then(|_| self.run.as_ref())
+            .map(RunHandle::snapshot)
+        else {
+            return;
+        };
+        self.observe_submission(&snapshot, cx);
+    }
+
+    pub(super) fn observe_submission(&mut self, snapshot: &Snapshot, cx: &mut Context<Self>) {
+        if !self
+            .injected
+            .as_ref()
+            .is_some_and(|pending| pending.submitting)
+        {
+            return;
+        }
+        if submitted(snapshot) {
+            let Some(pending) = self.injected.take() else {
+                return;
+            };
+            self.messages.push(super::Message {
+                user: true,
+                partial: false,
+                unconfirmed: false,
+                text: pending.payload.prompt.trim().to_string(),
+                note: Some(pending.note()),
+                context: pending.payload.context,
+            });
+            cx.notify();
+        } else if !snapshot.busy {
+            if let Some(pending) = &mut self.injected {
+                pending.submitting = false;
+            }
+            // The run never reached the session: nothing of it is history.
+            self.run = None;
+            self.error = Some(snapshot.failure.map_or_else(
+                || "The queued prompt was not submitted. Send it again.".into(),
+                |failure| failure.to_string(),
+            ));
+            cx.notify();
+        }
+    }
+
+    /// Drops the queued payload, unless a run carrying it is under way.
+    pub(super) fn discard_queued(&mut self, cx: &mut Context<Self>) {
+        if self
+            .injected
+            .as_ref()
+            .is_some_and(|pending| !pending.submitting)
+        {
+            self.injected = None;
+            self.notice = None;
+            self.error = None;
+            cx.notify();
+        }
+    }
+
+    /// The queued payload: what it is about, its model and context line, the
+    /// prompt and its actions.
     pub(super) fn queued_block(
         &self,
         busy: bool,
@@ -340,7 +486,16 @@ impl ChatView {
         let pending = self.injected.as_ref()?;
         let theme = cx.theme();
         let (muted, border) = (theme.muted_foreground, theme.border);
-        let checking = matches!(pending.choice, ModelChoice::Checking);
+        let waiting = pending.submitting || matches!(pending.choice, ModelChoice::Checking);
+        let mut title = String::from(if pending.submitting {
+            "Queued prompt · sending"
+        } else {
+            "Queued prompt"
+        });
+        if let Some(subject) = &pending.payload.subject {
+            title.push_str(" · ");
+            title.push_str(subject);
+        }
         Some(
             v_flex()
                 .gap_1()
@@ -348,9 +503,24 @@ impl ChatView {
                 .border_1()
                 .border_color(border)
                 .rounded_md()
-                .child(div().text_color(muted).child("Queued prompt"))
-                .child(div().whitespace_normal().child(pending.prompt.clone()))
-                .child(div().text_sm().text_color(muted).child(pending.note()))
+                .child(div().whitespace_normal().text_color(muted).child(title))
+                .child(
+                    div()
+                        .whitespace_normal()
+                        .text_sm()
+                        .text_color(muted)
+                        .child(pending.note()),
+                )
+                // The whole prompt shows once it is sent; here it scrolls,
+                // so the block stays small beside the conversation.
+                .child(
+                    div()
+                        .id("assistant-queued-prompt")
+                        .max_h(zpx(84.0))
+                        .overflow_y_scroll()
+                        .whitespace_normal()
+                        .child(pending.payload.prompt.clone()),
+                )
                 .child(
                     h_flex()
                         .flex_wrap()
@@ -359,7 +529,7 @@ impl ChatView {
                             Button::new("assistant-send-queued")
                                 .label("Send queued prompt")
                                 .primary()
-                                .disabled(busy || checking)
+                                .disabled(busy || waiting)
                                 .on_click(
                                     cx.listener(|this, _, window, cx| this.send_queued(window, cx)),
                                 ),
@@ -367,12 +537,8 @@ impl ChatView {
                         .child(
                             Button::new("assistant-discard-queued")
                                 .label("Discard")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.injected = None;
-                                    this.notice = None;
-                                    this.error = None;
-                                    cx.notify();
-                                })),
+                                .disabled(pending.submitting)
+                                .on_click(cx.listener(|this, _, _, cx| this.discard_queued(cx))),
                         ),
                 )
                 .into_any_element(),
@@ -382,11 +548,53 @@ impl ChatView {
 
 #[cfg(test)]
 impl ChatView {
-    /// The queued prompt and the model it was sent with, if one waits.
-    pub(crate) fn queued_state(&self) -> Option<(String, Option<String>)> {
+    /// The queued payload and whether a run carrying it has started.
+    pub(crate) fn queued_state(&self) -> Option<(Payload, bool)> {
         self.injected
             .as_ref()
-            .map(|pending| (pending.prompt.clone(), pending.requested.clone()))
+            .map(|pending| (pending.payload.clone(), pending.submitting))
+    }
+
+    /// Tests start turns and read catalogues without the runtime.
+    pub(crate) fn set_injection_hooks(&mut self, starter: Starter, catalogue: Loader) {
+        self.starter = starter;
+        self.catalogue = catalogue;
+    }
+
+    /// The user's turns in the conversation.
+    pub(crate) fn user_turns(&self) -> usize {
+        self.messages.iter().filter(|message| message.user).count()
+    }
+
+    /// Reports `snapshot` as the running turn's state, as its updates do.
+    pub(crate) fn report_run(&mut self, snapshot: &Snapshot, cx: &mut Context<Self>) {
+        self.observe_submission(snapshot, cx);
+    }
+
+    /// The running turn finished, as a driven run would.
+    pub(crate) fn finish_run(&mut self) {
+        self.run = None;
+    }
+
+    /// The Clear button.
+    pub(crate) fn clear_conversation(&mut self, cx: &mut Context<Self>) {
+        self.new_conversation(cx);
+    }
+
+    /// The queued block's Send and Discard buttons.
+    pub(crate) fn press_send_queued(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.send_queued(window, cx);
+    }
+
+    pub(crate) fn press_discard_queued(&mut self, cx: &mut Context<Self>) {
+        self.discard_queued(cx);
+    }
+
+    /// Types `model` into the Model field.
+    pub(crate) fn type_model(&mut self, model: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let model = model.to_string();
+        self.model
+            .update(cx, |state, cx| state.set_value(model, window, cx));
     }
 }
 

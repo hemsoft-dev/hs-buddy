@@ -1,5 +1,7 @@
 //! Native GitHub workspace. Reads cancel on navigation; writes retain their receipt.
 mod address_comments;
+#[cfg(test)]
+mod address_fixture;
 mod controls;
 mod data;
 mod list_actions;
@@ -181,9 +183,8 @@ pub struct GitHubView {
     /// The row whose unresolved review threads are being read for the
     /// assistant, from its menu's Address Unresolved Comments.
     addressing: Option<list_actions::RowTarget>,
-    /// Bumped each time the view is left, so a read started before that
-    /// cannot act afterwards.
-    left_epoch: u64,
+    /// J4: the current Address Unresolved Comments click's generation.
+    address_generation: u64,
     write_busy: bool,
     must_reload: bool,
     view_mode: ViewMode,
@@ -298,7 +299,7 @@ impl GitHubView {
             pending_list: None,
             row_writes: BTreeMap::new(),
             addressing: None,
-            left_epoch: 0,
+            address_generation: 0,
             write_busy: false,
             must_reload: false,
             view_mode: ViewMode::Card,
@@ -335,7 +336,7 @@ impl GitHubView {
             }
             self.resume_workbench(cx);
         } else {
-            self.left_epoch = self.left_epoch.wrapping_add(1);
+            self.invalidate_addressing();
             self.sync_generation = self.sync_generation.wrapping_add(1);
             self.cancel_read();
             self.selection.invalidate();
@@ -346,6 +347,7 @@ impl GitHubView {
     pub fn clear_cache(&mut self, cx: &mut Context<Self>) {
         self.clients.clear();
         self.data = None;
+        self.invalidate_addressing();
         self.pending = None;
         self.selection.invalidate();
         if self.active {
@@ -431,6 +433,7 @@ impl GitHubView {
             self.pending = None;
             self.data = None;
             self.error = None;
+            self.invalidate_addressing();
             self.selection.invalidate();
             if self.active {
                 self.load(false, false, cx);
@@ -449,6 +452,7 @@ impl GitHubView {
         self.pending = None;
         self.status = None;
         self.error = None;
+        self.invalidate_addressing();
         self.clear_inputs = true;
         self.update_write_guard();
         self.selection
@@ -579,6 +583,7 @@ impl GitHubView {
         self.status = None;
         self.data = None;
         self.error = None;
+        self.invalidate_addressing();
         self.update_write_guard();
         self.selection
             .select(self.account.clone(), self.route.key());
@@ -670,6 +675,8 @@ impl GitHubView {
         let mut shown = None;
         match result {
             Ok(mut data) => {
+                // The list's rows are replaced or extended.
+                self.invalidate_addressing();
                 if self.route == Route::Organization && !request.more {
                     shown = Some(std::mem::take(&mut data.repositories));
                 }
@@ -988,6 +995,7 @@ impl GitHubView {
                                 this.route = route;
                                 this.data = None;
                                 this.pending = None;
+                                this.invalidate_addressing();
                                 this.clear_inputs = true;
                                 this.selection
                                     .select(this.account.clone(), this.route.key());
