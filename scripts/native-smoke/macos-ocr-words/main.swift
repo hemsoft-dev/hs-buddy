@@ -12,7 +12,11 @@ struct Word: Encodable {
     let line: String
 }
 
-enum OcrFailure: Error { case invalidImage, invalidBounds }
+// The helper returns every recognized token with an in-image box, or fails
+// the whole frame. It never drops a token it could not place: a lost word
+// could hide a competing control or a scope anchor, and the caller would
+// see no difference.
+enum OcrFailure: Error { case invalidImage, invalidBounds(String) }
 
 var stage = "image-input"
 var pixelSize = "unknown"
@@ -43,25 +47,50 @@ do {
         for token in text.split(whereSeparator: { $0.isWhitespace }) {
             stage = "token-box-lookup"
             guard let bounds = try candidate.boundingBox(for: token.startIndex..<token.endIndex) else {
-                throw OcrFailure.invalidBounds
+                throw OcrFailure.invalidBounds("missing")
             }
             let box = bounds.boundingBox
             stage = "token-box-validation"
             guard box.minX.isFinite, box.minY.isFinite,
                   box.width.isFinite, box.height.isFinite,
-                  box.width >= 0, box.height >= 0,
-                  box.minX >= 0, box.minY >= 0, box.maxX <= 1, box.maxY <= 1
-            else { throw OcrFailure.invalidBounds }
+                  box.width >= 0, box.height >= 0
+            else { throw OcrFailure.invalidBounds("nonfinite") }
+            // Vision can report a box a hair outside the unit square for a
+            // glyph at the image edge. On the hosted Intel Mac that failed
+            // whole Copilot frames (runs 46108218952 and 46207711024), and
+            // every content label then fell back to Tesseract. Accept an
+            // overshoot of at most 1%; anything farther out fails the frame,
+            // checked before any token is skipped.
+            let slack: CGFloat = 0.01
+            let overshoot = max(-box.minX, -box.minY, box.maxX - 1, box.maxY - 1, 0)
+            guard overshoot <= slack else {
+                // The size of the overshoot, never the text or position.
+                throw OcrFailure.invalidBounds(String(format: "outside(%.4f)", Double(overshoot)))
+            }
             // Vision on macOS 15 can return a token with zero visible area.
-            // It cannot locate a control. Keep the other measured words; the
-            // caller still requires the complete label at a unique location.
-            if box.width == 0 || box.height == 0 { continue }
+            // It covers no pixels, so it can neither locate a control nor be
+            // a visible competing one. Skipped exactly as before this change:
+            // only inside the image. Out there it fails the frame, since no
+            // clamping can give it an area.
+            if box.width == 0 || box.height == 0 {
+                guard overshoot == 0 else {
+                    throw OcrFailure.invalidBounds(String(format: "outside(%.4f)", Double(overshoot)))
+                }
+                continue
+            }
+            // Clamp the accepted overshoot. A positive-area box that clamps
+            // to nothing lay wholly outside the image and fails the frame.
+            let minX = max(0, box.minX), minY = max(0, box.minY)
+            let maxX = min(1, box.maxX), maxY = min(1, box.maxY)
+            guard maxX > minX, maxY > minY else {
+                throw OcrFailure.invalidBounds(String(format: "outside(%.4f)", Double(overshoot)))
+            }
             words.append(Word(
                 text: String(token),
-                left: box.minX * Double(image.width),
-                top: (1 - box.maxY) * Double(image.height),
-                width: box.width * Double(image.width),
-                height: box.height * Double(image.height),
+                left: minX * Double(image.width),
+                top: (1 - maxY) * Double(image.height),
+                width: (maxX - minX) * Double(image.width),
+                height: (maxY - minY) * Double(image.height),
                 line: String(line)
             ))
         }
