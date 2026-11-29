@@ -304,30 +304,14 @@ impl Harness {
                 self.accepted = 0;
                 self.typed = 0;
             }
-            // A typed question, sent with whatever page is on screen (J6),
-            // possibly before an injected run that settled is reconciled.
-            12 => {
-                let submitting = self.submitting(cx) == Some(true);
-                self.pages += 1;
-                let text = format!("{TYPED} {}", self.pages);
-                let started = cx
-                    .update_window(self.chat_window, |_, window, cx| {
-                        self.chat.update(cx, |chat, cx| {
-                            let started = chat.send_typed(&text, window, cx);
-                            if started {
-                                chat.finish_run();
-                            }
-                            started
-                        })
-                    })
-                    .unwrap();
-                self.typed += usize::from(started);
-                self.typed_over_submission |= started && submitting;
-            }
-            // The injected run settles before any update reconciles it.
+            // A typed question, sent with whatever page is on screen (J6).
+            12 => self.typed_send(cx),
+            // The injected run settles, and a typed question arrives before
+            // any update reconciles it (J3).
             13 => {
                 if self.submitting(cx) == Some(true) {
                     cx.update(|cx| self.chat.update(cx, |chat, _| chat.finish_run()));
+                    self.typed_send(cx);
                 }
             }
             _ => cx.update(|cx| {
@@ -338,6 +322,26 @@ impl Harness {
         cx.run_until_parked();
         self.deliver(cx);
         cx.run_until_parked();
+    }
+
+    /// Types a question and sends it; it counts when it started.
+    fn typed_send(&mut self, cx: &mut gpui_kit::TestAppContext) {
+        let submitting = self.submitting(cx) == Some(true);
+        self.pages += 1;
+        let text = format!("{TYPED} {}", self.pages);
+        let started = cx
+            .update_window(self.chat_window, |_, window, cx| {
+                self.chat.update(cx, |chat, cx| {
+                    let started = chat.send_typed(&text, window, cx);
+                    if started {
+                        chat.finish_run();
+                    }
+                    started
+                })
+            })
+            .unwrap();
+        self.typed += usize::from(started);
+        self.typed_over_submission |= started && submitting;
     }
 
     fn press_send(&mut self, cx: &mut gpui_kit::TestAppContext) {
