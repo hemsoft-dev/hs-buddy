@@ -418,7 +418,7 @@ def run_macos_helper(helper, image):
                 raise RuntimeError(f"macOS OCR helper exceeded {limit} s on attempt {attempt}") from error
 
 
-def recognize_macos(image, labels=None, scope=()):
+def recognize_macos(image):
     helper = Path(os.environ.get("BUDDY_SETTINGS_OCR_HELPER", ""))
     if not helper.is_absolute() or not helper.is_file():
         raise RuntimeError("macOS OCR requires an existing absolute compiled helper")
@@ -430,40 +430,7 @@ def recognize_macos(image, labels=None, scope=()):
         details = dict(exitCode=error.returncode, stderr=error.stderr or "")
         image.with_suffix(".ocr-error.json").write_text(json.dumps(details), encoding="utf-8")
         raise RuntimeError(f"macOS OCR helper exited {error.returncode}: {details['stderr'].strip()}") from error
-    return measured_words(json.loads(result.stdout), labels, scope)
-
-
-# Words the scoping rules read besides the label: the menu row and status
-# footer bound content lookups, and the Settings heading bounds field rows.
-CONTENT_SCOPE = ("File", "View", "Help", "PRs", "Schedules", "Jobs")
-FIELD_SCOPE = ("Settings",)
-
-
-def lookup_scope(between=None, content=False, field=False):
-    return tuple(between or ()) + (CONTENT_SCOPE if content else ()) + (FIELD_SCOPE if field else ())
-
-
-def measured_words(words, labels=None, scope=()):
-    """Vision's measured words, without the tokens it could not box.
-
-    The helper reports a token with no usable box as dropped instead of
-    failing the frame. Dropping it silently could hide a competing control
-    or move a scope boundary, so a lookup is refused here when a dropped
-    token matches a word of its label alternatives or of a scope anchor it
-    reads (between anchors, menu row, status footer, Settings heading). The
-    caller then falls back to its other engine as it did when the whole
-    frame failed. Without labels (whole-screen reads), any dropped token
-    still fails the frame."""
-    dropped = [word for word in words if word.get("dropped")]
-    if dropped:
-        if labels is None:
-            raise RuntimeError("macOS OCR could not measure every recognized token")
-        texts = labels.split("|") + list(scope)
-        wanted = {normalize(part) for text in texts for part in text.split()} - {""}
-        # Footer totals can join a count to its label, such as "3PRs".
-        if any(normalize(word["text"]).lstrip("0123456789") in wanted for word in dropped):
-            raise RuntimeError("macOS OCR could not measure a token the requested label uses")
-    return [{key: value for key, value in word.items() if key != "dropped"} for word in words if not word.get("dropped")]
+    return json.loads(result.stdout)
 
 
 def recognize(image, mode=11):
@@ -577,7 +544,7 @@ def locate_image(image, labels, navigation=False, field=False, save_row=False, t
     if native_macos:
         # Stability measurements must not alternate Tesseract glyph boxes
         # with Vision's line boxes for the same stationary control.
-        words = recognize_macos(image, labels, lookup_scope(between, content, field))
+        words = recognize_macos(image)
         # Preserve missing/ambiguous native tokens too, before matching can
         # raise; raw captures alone cannot reproduce another OS's Vision model.
         if image.is_file():
@@ -655,8 +622,8 @@ def locate_image(image, labels, navigation=False, field=False, save_row=False, t
             # Native OCR can read controls that Tesseract's sparse
             # segmentation misses. Use the untouched capture and identical
             # matching rules, never a guessed point or a relaxed label.
-            words = recognize_windows(image) if sys.platform == "win32" \
-                else recognize_macos(image, labels, lookup_scope(between, content, field))
+            engine = recognize_windows if sys.platform == "win32" else recognize_macos
+            words = engine(image)
             image.with_suffix(f".ocr-{sys.platform}.json").write_text(json.dumps(words), encoding="utf-8")
             label = locate_label(words, labels, navigation, field, tab, content=content, between=between)
             if save_row:
