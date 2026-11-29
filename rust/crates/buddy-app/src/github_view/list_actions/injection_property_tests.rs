@@ -134,10 +134,18 @@ impl Harness {
             started
         });
         let held = gates.clone();
+        // Every other lookup fails, so it is not kept and a later payload
+        // waits for its own lookup again (J4's window before the send).
+        let lookups = Rc::new(Cell::new(0u32));
         let catalogue: Loader = Rc::new(move |_account| {
             let held = held.hold();
+            let n = lookups.get();
+            lookups.set(n + 1);
             Box::pin(async move {
                 let _ = held.await;
+                if n.is_multiple_of(2) {
+                    return Err("Model discovery failed.");
+                }
                 Ok(vec![Model {
                     id: "premium-a".into(),
                     name: "Premium A".into(),
@@ -546,6 +554,8 @@ impl Harness {
         self.step(10, cx);
         self.live.set(false);
         self.check(cx, trace);
+        // The next seed starts as a new session, before any catalogue read.
+        cx.update(|cx| self.chat.update(cx, |chat, cx| chat.forget_catalogue(cx)));
     }
 }
 

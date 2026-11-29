@@ -768,6 +768,11 @@ impl ChatView {
         self.messages.len() > before
     }
 
+    /// Every chat's model catalogue is forgotten, as in a new session.
+    pub(crate) fn forget_catalogue(&self, cx: &mut App) {
+        cx.set_global(ModelCatalogue::default());
+    }
+
     /// The Account field's text.
     pub(crate) fn account_text(&self, cx: &App) -> String {
         self.account.read(cx).value().trim().to_string()
