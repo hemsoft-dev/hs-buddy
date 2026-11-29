@@ -55,22 +55,34 @@ do {
                   box.width.isFinite, box.height.isFinite,
                   box.width >= 0, box.height >= 0
             else { throw OcrFailure.invalidBounds("nonfinite") }
-            // Vision on macOS 15 can return a token with zero visible area.
-            // It covers no pixels, so it can neither locate a control nor be
-            // a visible competing one. Skipped, as before this change.
-            if box.width == 0 || box.height == 0 { continue }
             // Vision can report a box a hair outside the unit square for a
             // glyph at the image edge. On the hosted Intel Mac that failed
             // whole Copilot frames (runs 46108218952 and 46207711024), and
-            // every content label then fell back to Tesseract. Clamp an
-            // overshoot of at most 1%, and only when the clamped box keeps a
-            // positive area; anything else still fails the frame.
+            // every content label then fell back to Tesseract. Accept an
+            // overshoot of at most 1%; anything farther out fails the frame,
+            // checked before any token is skipped.
             let slack: CGFloat = 0.01
             let overshoot = max(-box.minX, -box.minY, box.maxX - 1, box.maxY - 1, 0)
+            guard overshoot <= slack else {
+                // The size of the overshoot, never the text or position.
+                throw OcrFailure.invalidBounds(String(format: "outside(%.4f)", Double(overshoot)))
+            }
+            // Vision on macOS 15 can return a token with zero visible area.
+            // It covers no pixels, so it can neither locate a control nor be
+            // a visible competing one. Skipped exactly as before this change:
+            // only inside the image. Out there it fails the frame, since no
+            // clamping can give it an area.
+            if box.width == 0 || box.height == 0 {
+                guard overshoot == 0 else {
+                    throw OcrFailure.invalidBounds(String(format: "outside(%.4f)", Double(overshoot)))
+                }
+                continue
+            }
+            // Clamp the accepted overshoot. A positive-area box that clamps
+            // to nothing lay wholly outside the image and fails the frame.
             let minX = max(0, box.minX), minY = max(0, box.minY)
             let maxX = min(1, box.maxX), maxY = min(1, box.maxY)
-            guard overshoot <= slack, maxX > minX, maxY > minY else {
-                // The size of the overshoot, never the text or position.
+            guard maxX > minX, maxY > minY else {
                 throw OcrFailure.invalidBounds(String(format: "outside(%.4f)", Double(overshoot)))
             }
             words.append(Word(
