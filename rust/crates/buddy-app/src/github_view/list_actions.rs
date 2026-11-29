@@ -337,6 +337,7 @@ impl GitHubView {
                         });
                         cx.emit(GitHubEvent::SendAssistantPrompt(
                             crate::copilot_view::chat::AssistantPrompt {
+                                origin: Some(click.clone()),
                                 prompt: address_comments::prompt(&pull),
                                 model: Some(model),
                                 fallback_model: Some(fallback),
@@ -395,6 +396,9 @@ impl GitHubView {
             }
             Some(InjectOutcome::Refused) => format!(
                 "Not sent: Copilot Assistant already holds a queued prompt. Send or discard it, then choose Address Unresolved Comments for {name} again."
+            ),
+            Some(InjectOutcome::Dropped) => format!(
+                "Not sent: the pull request list changed before the prompt for {name} could be sent."
             ),
             None => {
                 format!("Not sent: the assistant closed before the prompt for {name} reached it.")

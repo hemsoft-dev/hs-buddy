@@ -407,13 +407,14 @@ class InstalledEvidence(unittest.TestCase):
                     raise failure
                 api.requests.extend(requests)
                 return output / name
-            with patch.object(desktop, 'check') as check:
+            with patch.object(desktop, 'check') as check, patch.object(desktop, 'check_column') as column:
                 raised = None
                 try:
                     desktop.qualify_address_comments(Mock(drive=drive), config, api)
                 except Exception as error:
                     raised = error
             restored = config.read_text() == original
+            seen['column'] = column
         return seen, check, raised, restored
 
     def test_address_unresolved_comments_is_chosen_from_the_row_menu_and_shows_the_queued_payload(self):
@@ -428,8 +429,13 @@ class InstalledEvidence(unittest.TestCase):
             ('sleep', 2), ('capture', 'address-comments-dark')])
         check.assert_called_once()
         self.assertEqual(check.call_args.args[0].name, 'address-comments-dark.png')
-        # #8's unresolved thread path, which no other fixture PR has.
-        self.assertEqual(check.call_args.args[1:], ('Copilot Assistant', 'Queued prompt', 'pagination.rs'))
+        self.assertEqual(check.call_args.args[1:], ('Copilot Assistant', 'Queued prompt'))
+        # #8's unresolved thread path, which no other fixture PR has, read in
+        # the queued block's column only.
+        column = seen['column']
+        column.assert_called_once()
+        self.assertEqual(column.call_args.args[0].name, 'address-comments-dark.png')
+        self.assertEqual(column.call_args.args[1:], ('Queued prompt', 'Queued prompt', 'pagination.rs'))
 
     def test_address_unresolved_comments_must_read_pr_8_as_the_list_account_and_write_nothing(self):
         write = dict(method='POST', path='/repos/fixture-org/native-demo/issues/8/comments', account='fixture-one',
@@ -1216,6 +1222,34 @@ class AddressCommentsReading(unittest.TestCase):
         # Nor does the conversation without the queued block.
         with self.assertRaises(RuntimeError):
             self.check(UBUNTU_ADDRESS_READING_00B496B2.replace("queued prompt", ""))
+
+class QueuedBlockColumn(unittest.TestCase):
+    """The tesseract words of the real Ubuntu capture (run 46198297876),
+    replayed through the column check the scene uses."""
+
+    @staticmethod
+    def words():
+        return json.loads((Path(__file__).resolve().parent / 'fixtures' / 'address-comments-queued-words.json').read_text(encoding='utf-8'))['words']
+
+    def check(self, words):
+        with TemporaryDirectory() as temporary, \
+                patch.object(desktop, 'analysis_images', lambda image: iter([image])), \
+                patch.object(desktop.settings.ocr, 'recognize', return_value=words):
+            desktop.check_column(Path(temporary) / 'address-comments-dark.png',
+                desktop.QUEUED, desktop.QUEUED, desktop.ADDRESS_THREAD_PATH)
+
+    def test_the_real_queued_block_shows_8s_thread_path(self):
+        self.check(self.words())
+
+    def test_the_status_lines_copy_of_the_path_does_not_count(self):
+        words = self.words()
+        label = next(word for word in words if word['text'] == 'Queued')
+        # The status line above the block still names the path.
+        self.assertTrue(any('pagination' in word['text'] and word['top'] < label['top'] for word in words))
+        inside = [word for word in words if not ('pagination' in word['text'] and word['top'] >= label['top'])]
+        with self.assertRaisesRegex(RuntimeError, 'one OCR column layout'):
+            self.check(inside)
+
 
 if __name__ == "__main__":
     unittest.main()

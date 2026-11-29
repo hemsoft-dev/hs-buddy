@@ -32,6 +32,9 @@ struct Message {
     context: Option<String>,
     /// A muted line under the turn, such as which model and context it used.
     note: Option<String>,
+    /// J7: the Copilot account the turn ran as. A request carries only the
+    /// turns of the account it runs as.
+    account: String,
 }
 impl Message {
     fn label(&self) -> &'static str {
@@ -82,6 +85,8 @@ pub(crate) struct ChatView {
     badge: Badge,
     /// A prompt another view sent that has not started a turn yet.
     injected: Option<inject::Pending>,
+    /// The account the current run runs as; its answer is that account's.
+    run_account: String,
     /// Numbers each injected prompt, so a late catalogue read for a prompt
     /// that was discarded meanwhile is dropped.
     inject_seq: u64,
@@ -91,7 +96,7 @@ pub(crate) struct ChatView {
 
 #[path = "chat_inject.rs"]
 mod inject;
-pub(crate) use inject::{AssistantPrompt, InjectOutcome};
+pub(crate) use inject::{AssistantPrompt, InjectOutcome, Origin};
 #[cfg(test)]
 pub(crate) use inject::{Loader, Starter, Submission};
 
@@ -128,6 +133,7 @@ impl ChatView {
                     text: previous.output,
                     context: None,
                     note: None,
+                    account: self.run_account.clone(),
                 });
             }
         }
@@ -183,6 +189,7 @@ impl ChatView {
             recent: Recent::default(),
             badge: Badge::default(),
             injected: None,
+            run_account: String::new(),
             inject_seq: 0,
             catalogue: inject::loader(),
             starter: inject::starter(),
@@ -361,6 +368,17 @@ impl ChatView {
         self.sidebar_source = Some(source);
     }
 
+    /// The conversation's account is fixed once it has turns, while a run or
+    /// review is under way, and while a payload is queued, submitting or not
+    /// yet reconciled (J7), so no turn can change account under it.
+    fn account_locked(&self, busy: bool) -> bool {
+        busy || self.models_loading
+            || self.review_loading
+            || self.review.is_some()
+            || !self.messages.is_empty()
+            || self.injected.is_some()
+    }
+
     fn refresh_sidebar_context(&mut self, cx: &gpui_kit::App) {
         if let Some(source) = self
             .sidebar_source
@@ -384,14 +402,28 @@ impl ChatView {
             },
             (None, None) => (DEFAULT_PREAMBLE.to_string(), None),
         };
-        (self.history_prompt(&preamble, text, None), withheld)
+        (
+            self.history_prompt(&preamble, text, None, account),
+            withheld,
+        )
     }
 
-    /// `preamble`, this conversation's turns, then the new turn and any
-    /// context it carries.
-    fn history_prompt(&self, preamble: &str, text: &str, context: Option<&str>) -> String {
+    /// `preamble`, this conversation's turns of `account` (J7: never
+    /// another account's), then the new turn and any context it carries.
+    fn history_prompt(
+        &self,
+        preamble: &str,
+        text: &str,
+        context: Option<&str>,
+        account: &str,
+    ) -> String {
         let mut full = preamble.to_string();
-        for message in &self.messages {
+        let account = account.trim();
+        for message in self
+            .messages
+            .iter()
+            .filter(|message| message.account.eq_ignore_ascii_case(account))
+        {
             full.push_str(if message.user {
                 "\nUser: "
             } else if message.partial {
@@ -526,7 +558,12 @@ impl ChatView {
             // has moved to a page another account can see.
             self.retain_answer(false);
             (
-                self.history_prompt(DEFAULT_PREAMBLE, &text, turn.context.as_deref()),
+                self.history_prompt(
+                    DEFAULT_PREAMBLE,
+                    &text,
+                    turn.context.as_deref(),
+                    &run_account,
+                ),
                 None,
             )
         } else {
@@ -542,7 +579,7 @@ impl ChatView {
             return;
         }
         let context = RunContext {
-            account: run_account,
+            account: run_account.clone(),
             model: match &queued_turn {
                 Some(turn) => turn.model.clone(),
                 None => self.model.read(cx).value().trim().into(),
@@ -588,6 +625,7 @@ impl ChatView {
         }
         let mut updates = run.subscribe();
         self.run = Some(run);
+        self.run_account = run_account.clone();
         if queued {
             // J3: it stays queued until the session confirms submission.
             if let Some(pending) = &mut self.injected {
@@ -605,6 +643,7 @@ impl ChatView {
                 },
                 note: None,
                 context: None,
+                account: run_account,
             });
         }
         self.error = None;
@@ -1079,12 +1118,7 @@ impl Render for ChatView {
                                 220.0
                             }))
                             .child("GitHub account")
-                            .child(Input::new(&self.account).disabled(
-                                busy || self.models_loading
-                                    || self.review_loading
-                                    || self.review.is_some()
-                                    || !self.messages.is_empty(),
-                            )),
+                            .child(Input::new(&self.account).disabled(self.account_locked(busy))),
                     )
                     .children(self.shown_quota().map(|quota| {
                         v_flex()
@@ -1498,6 +1532,7 @@ mod sidebar_tests {
                     text: "Previous question".into(),
                     context: None,
                     note: None,
+                    account: "fixture-account".into(),
                 });
                 view.set_sidebar_context(
                     crate::assistant_context::AssistantContext {

@@ -3,9 +3,11 @@
 //! the assistant and the prompt starts a turn there with the sender's model.
 //! It is the assistant's own send path, so nothing else runs a chat turn.
 //!
-//! An injected turn keeps these invariants. J1 to J3 are enforced here, J4
-//! and J5 by the sender (`github_view::list_actions` and
-//! `github_view::address_comments`):
+//! An injected turn keeps these invariants. J1 to J3 and J7 are enforced
+//! here; J4 by the sender (`github_view::list_actions`) and checked here
+//! again before an automatic send; J5 by `github_view::address_comments`.
+//! J6 (page context only for its own account) is the typed turn's, in
+//! `ChatView::conversation_prompt`:
 //!
 //! - **J1 Frozen payload.** At the click the sender captures the account,
 //!   the pull request (repository, number, head), the prompt, the model and
@@ -25,9 +27,16 @@
 //! - **J4 One generation per click.** Each click has a generation that any
 //!   route, list or account change or leaving the view invalidates; a read
 //!   that completes under an older one does nothing. Here, a catalogue
-//!   lookup for a payload that was discarded meanwhile does nothing.
+//!   lookup for a payload that was discarded meanwhile does nothing, and
+//!   one that completes after its click was invalidated drops the payload
+//!   with a notice instead of sending it.
 //! - **J5 Nothing empty.** A payload is only sent when it carries at least
 //!   one unresolved thread.
+//! - **J7 History bound to its account.** Every history entry records the
+//!   account it was produced under, and a request carries only the entries
+//!   of the account it runs as. The Account field is locked while a payload
+//!   is queued, submitting or not yet reconciled, and once the conversation
+//!   has turns.
 //!
 //! Electron sends the prompt at once and leaves the message box alone. Native
 //! does the same; a payload that cannot start yet waits in its own queued
@@ -50,11 +59,16 @@ use gpui_kit::{
 };
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// What a sender captures at the click (J1), in Electron's event detail
 /// `{ prompt, model }` plus what native adds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AssistantPrompt {
+    /// J4: the click that produced it. Invalidating the click on the sender's
+    /// side ends it here too: it is checked again before an automatic send.
+    pub origin: Option<Origin>,
     /// The turn's text, shown in the conversation as the user's message.
     pub prompt: String,
     /// The model for this turn only, as Electron's `sendMessage(prompt,
@@ -75,6 +89,44 @@ pub(crate) struct AssistantPrompt {
     /// What `context` holds, in words, for the line under the turn.
     pub context_label: Option<String>,
 }
+
+/// J4: the click a payload or read belongs to. The sender's generation is
+/// shared: invalidating the click bumps it, and anything holding this
+/// `Origin` sees the click is no longer current.
+#[derive(Clone)]
+pub(crate) struct Origin {
+    generation: Arc<AtomicU64>,
+    value: u64,
+}
+
+impl Origin {
+    pub(crate) fn new(generation: &Arc<AtomicU64>) -> Self {
+        Self {
+            generation: generation.clone(),
+            value: generation.load(Ordering::SeqCst),
+        }
+    }
+
+    pub(crate) fn current(&self) -> bool {
+        self.generation.load(Ordering::SeqCst) == self.value
+    }
+}
+
+impl std::fmt::Debug for Origin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Origin")
+            .field("current", &self.current())
+            .finish()
+    }
+}
+
+impl PartialEq for Origin {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.generation, &other.generation) && self.value == other.value
+    }
+}
+
+impl Eq for Origin {}
 
 /// The model catalogue each account was last offered, loaded by any chat:
 /// the Copilot section's Load available models fills it for the sidebar too.
@@ -148,6 +200,8 @@ pub(super) struct Pending {
     /// A run ended without proving the prompt never left: Copilot may have
     /// it, so it is never sent again; only Discard is offered.
     unknown: bool,
+    /// J4: the click that produced it, checked before an automatic send.
+    origin: Option<Origin>,
 }
 
 /// What became of a payload handed to the assistant, for the sender to show.
@@ -160,6 +214,8 @@ pub(crate) enum InjectOutcome {
     Queued,
     /// Another payload already waits; this one was not taken.
     Refused,
+    /// Its click was invalidated before it could be sent; it was dropped.
+    Dropped,
 }
 
 /// What a queued turn sends: only the frozen payload (J1, J2).
@@ -300,6 +356,7 @@ impl ChatView {
             submitting: false,
             run: None,
             unknown: false,
+            origin: prompt.origin,
         });
         self.error = None;
         self.notice = None;
@@ -307,8 +364,9 @@ impl ChatView {
         cx.notify();
         match &self.injected {
             Some(pending) if !pending.submitting => InjectOutcome::Queued,
-            // Submitting, or already accepted and in the conversation.
-            _ => InjectOutcome::Started,
+            Some(_) => InjectOutcome::Started,
+            // Nothing is accepted synchronously: its click had ended.
+            None => InjectOutcome::Dropped,
         }
     }
 
@@ -321,7 +379,7 @@ impl ChatView {
         };
         let (id, account) = (pending.id, pending.payload.account.clone());
         let ModelChoice::Checking = pending.choice else {
-            self.send_queued(window, cx);
+            self.send_if_current(window, cx);
             return;
         };
         let requested = pending.payload.requested.clone().unwrap_or_default();
@@ -386,6 +444,31 @@ impl ChatView {
                 ModelChoice::Chosen(fallback)
             }
         };
+        self.send_if_current(window, cx);
+    }
+
+    /// J4: the automatic send, only while the click that produced the payload
+    /// is current. One ended meanwhile (another list, account or refresh)
+    /// drops the payload, with a notice.
+    fn send_if_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let stale = self
+            .injected
+            .as_ref()
+            .and_then(|pending| pending.origin.as_ref())
+            .is_some_and(|origin| !origin.current());
+        if stale {
+            let subject = self
+                .injected
+                .take()
+                .and_then(|pending| pending.payload.subject)
+                .map(|subject| format!(" for {subject}"))
+                .unwrap_or_default();
+            self.notice = Some(format!(
+                "The prompt{subject} was dropped: the pull request list changed before it could be sent. Choose Address Unresolved Comments again."
+            ));
+            cx.notify();
+            return;
+        }
         self.send_queued(window, cx);
     }
 
@@ -489,6 +572,7 @@ impl ChatView {
                 unconfirmed: false,
                 text: pending.payload.prompt.trim().to_string(),
                 note: Some(pending.note()),
+                account: pending.payload.account.clone(),
                 context: pending.payload.context,
             });
             cx.notify();
@@ -682,6 +766,44 @@ impl ChatView {
             Self::record_review_run,
         );
         self.messages.len() > before
+    }
+
+    /// The Account field's text.
+    pub(crate) fn account_text(&self, cx: &App) -> String {
+        self.account.read(cx).value().trim().to_string()
+    }
+
+    /// Whether the Account field takes input now, as the drawn field does.
+    pub(crate) fn account_editable(&self) -> bool {
+        let busy = self.run.as_ref().is_some_and(|run| run.snapshot().busy);
+        !self.account_locked(busy)
+    }
+
+    /// Types `account` into the Account field if it takes input, as the
+    /// drawn field would; returns whether it did.
+    pub(crate) fn type_account(
+        &mut self,
+        account: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.account_editable() {
+            return false;
+        }
+        self.force_account(account, window, cx);
+        true
+    }
+
+    /// Sets the Account field even while it is locked, as a broken lock would.
+    pub(crate) fn force_account(
+        &mut self,
+        account: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let account = account.to_string();
+        self.account
+            .update(cx, |state, cx| state.set_value(account, window, cx));
     }
 
     /// Types `model` into the Model field.

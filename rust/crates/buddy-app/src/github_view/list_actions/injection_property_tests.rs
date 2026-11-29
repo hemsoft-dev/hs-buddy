@@ -1,18 +1,21 @@
 //! Seeded sequences of user actions and completions around Address
-//! Unresolved Comments, checking the injected-turn invariants J1 to J5
+//! Unresolved Comments, checking the injected-turn invariants J1 to J7
 //! (`copilot_view::chat::inject`) after every step. A plain generator keeps
 //! each seed reproducible without another dependency.
 use super::super::address_fixture::{Gates, Review, thread};
 use super::super::tests::account;
 use super::address_tests::{HEAD, list_view, listed, show, show_list};
 use super::*;
-use crate::copilot_view::chat::{AssistantPrompt, ChatView, Loader, Starter, Submission};
+use crate::copilot_view::chat::{
+    AssistantPrompt, ChatView, InjectOutcome, Loader, Origin, Starter, Submission,
+};
 use buddy_core::copilot_assistant::{self as copilot_assistant, RunOptions};
 use buddy_core::copilot_backend::RecordOptions;
 use buddy_core::copilot_models::Model;
 use buddy_core::copilot_runs::Failure;
 use futures::future::BoxFuture;
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -56,13 +59,24 @@ struct Harness {
     emitted: Rc<RefCell<Vec<(AssistantPrompt, bool)>>>,
     /// Every payload ever emitted, for matching requests.
     payloads: Vec<AssistantPrompt>,
-    requests: Rc<RefCell<Vec<RunOptions>>>,
+    /// Every request, with whether a press (not an automatic send) started
+    /// it and whether the queued payload's click was then still current.
+    requests: Rc<RefCell<Vec<(RunOptions, bool, bool)>>>,
     checked: usize,
+    /// A press of Send, typed or queued, is starting a turn.
+    manual: Rc<Cell<bool>>,
+    /// The click of the payload the assistant holds.
+    pending_origin: Rc<RefCell<Option<Origin>>>,
     fail_next: Rc<Cell<bool>>,
     /// The current click has not been invalidated.
     live: Rc<Cell<bool>>,
-    /// Accepted submissions in the current conversation.
+    /// Accepted submissions in the current conversation, in all and per
+    /// account (lower case).
     accepted: usize,
+    accepted_by: HashMap<String, usize>,
+    /// The Account field changed while a payload was queued, submitting or
+    /// not yet reconciled.
+    edited_while_waiting: bool,
     /// Typed turns started in the current conversation.
     typed: usize,
     /// A typed turn started while an injected payload was submitting.
@@ -94,6 +108,9 @@ impl Harness {
         let fail_next = Rc::new(Cell::new(false));
         let temp = Rc::new(tempfile::tempdir().unwrap());
         let (record, failing, dir) = (requests.clone(), fail_next.clone(), temp.clone());
+        let manual = Rc::new(Cell::new(false));
+        let pending_origin: Rc<RefCell<Option<Origin>>> = Rc::new(RefCell::new(None));
+        let (pressed, held_origin) = (manual.clone(), pending_origin.clone());
         let starter: Starter = Rc::new(move |options: RunOptions, _: &RecordOptions| {
             let started = if failing.get() {
                 Err(Failure::InvalidContext)
@@ -109,7 +126,11 @@ impl Harness {
                 })
                 .map(|(run, _driver)| (run, Box::pin(async {}) as BoxFuture<'static, ()>))
             };
-            record.borrow_mut().push(options);
+            let current = held_origin
+                .borrow()
+                .as_ref()
+                .is_none_or(|origin| origin.current());
+            record.borrow_mut().push((options, pressed.get(), current));
             started
         });
         let held = gates.clone();
@@ -151,9 +172,13 @@ impl Harness {
             payloads: Vec::new(),
             requests,
             checked: 0,
+            manual,
+            pending_origin,
             fail_next,
             live,
             accepted: 0,
+            accepted_by: HashMap::new(),
+            edited_while_waiting: false,
             typed: 0,
             typed_over_submission: false,
             pages: 0,
@@ -281,6 +306,8 @@ impl Harness {
                 self.fail_next.set(false);
                 match self.submitting(cx) {
                     Some(true) => {
+                        let account =
+                            cx.update(|cx| self.chat.read(cx).queued_state().unwrap().0.account);
                         let accepted = Submission {
                             accepted: true,
                             dispatched: true,
@@ -294,6 +321,10 @@ impl Harness {
                             })
                         });
                         self.accepted += 1;
+                        *self
+                            .accepted_by
+                            .entry(account.to_ascii_lowercase())
+                            .or_default() += 1;
                     }
                     Some(false) => self.press_send(cx),
                     None => {}
@@ -302,6 +333,7 @@ impl Harness {
             10 => {
                 cx.update(|cx| self.chat.update(cx, |chat, cx| chat.clear_conversation(cx)));
                 self.accepted = 0;
+                self.accepted_by.clear();
                 self.typed = 0;
             }
             // A typed question, sent with whatever page is on screen (J6).
@@ -313,6 +345,27 @@ impl Harness {
                     cx.update(|cx| self.chat.update(cx, |chat, _| chat.finish_run()));
                     self.typed_send(cx);
                 }
+            }
+            // The injected run settles and, before any update reconciles it,
+            // the Account field is edited (J7); at other times, an edit.
+            14 => {
+                if self.submitting(cx) == Some(true) {
+                    cx.update(|cx| self.chat.update(cx, |chat, _| chat.finish_run()));
+                }
+                let waiting = cx.update(|cx| self.chat.read(cx).queued_state().is_some());
+                let edited = cx
+                    .update_window(self.chat_window, |_, window, cx| {
+                        self.chat.update(cx, |chat, cx| {
+                            let other = if chat.account_text(cx) == "First" {
+                                "Second"
+                            } else {
+                                "First"
+                            };
+                            chat.type_account(other, window, cx)
+                        })
+                    })
+                    .unwrap();
+                self.edited_while_waiting |= edited && waiting;
             }
             _ => cx.update(|cx| {
                 self.chat
@@ -329,6 +382,7 @@ impl Harness {
         let submitting = self.submitting(cx) == Some(true);
         self.pages += 1;
         let text = format!("{TYPED} {}", self.pages);
+        self.manual.set(true);
         let started = cx
             .update_window(self.chat_window, |_, window, cx| {
                 self.chat.update(cx, |chat, cx| {
@@ -340,16 +394,19 @@ impl Harness {
                 })
             })
             .unwrap();
+        self.manual.set(false);
         self.typed += usize::from(started);
         self.typed_over_submission |= started && submitting;
     }
 
     fn press_send(&mut self, cx: &mut gpui_kit::TestAppContext) {
+        self.manual.set(true);
         cx.update_window(self.chat_window, |_, window, cx| {
             self.chat
                 .update(cx, |chat, cx| chat.press_send_queued(window, cx))
         })
         .unwrap();
+        self.manual.set(false);
     }
 
     /// The shell hands each emitted payload to the assistant.
@@ -366,17 +423,25 @@ impl Harness {
                     .is_some_and(|context| context.contains("Please rename the helper"))
             );
             self.payloads.push(prompt.clone());
-            cx.update_window(self.chat_window, |_, window, cx| {
-                self.chat
-                    .update(cx, |chat, cx| chat.inject(prompt, window, cx))
-            })
-            .unwrap();
+            let origin = prompt.origin.clone();
+            // The starter reads the held payload's click when it is queued
+            // at once, so it is recorded first; a refused one changes nothing.
+            let previous = self.pending_origin.replace(origin);
+            let outcome = cx
+                .update_window(self.chat_window, |_, window, cx| {
+                    self.chat
+                        .update(cx, |chat, cx| chat.inject(prompt, window, cx))
+                })
+                .unwrap();
+            if outcome == InjectOutcome::Refused {
+                self.pending_origin.replace(previous);
+            }
         }
     }
 
     fn check(&mut self, cx: &mut gpui_kit::TestAppContext, trace: &str) {
         let requests = self.requests.borrow();
-        for request in &requests[self.checked..] {
+        for (request, manual, current) in &requests[self.checked..] {
             // J6: a page is in a request only when it was loaded as the
             // account the request runs as.
             for shown in request.prompt.split(PAGE).skip(1) {
@@ -387,12 +452,23 @@ impl Harness {
                 );
             }
             let last = request.prompt.rsplit("\nUser: ").next().unwrap_or_default();
+            // J7: the history a request carries is its own account's only.
+            let own = self
+                .accepted_by
+                .get(&request.context.account.to_ascii_lowercase())
+                .copied()
+                .unwrap_or_default();
+            let copies = request.prompt.matches("Please rename the helper").count();
             if last.starts_with(TYPED) {
                 // A typed turn's history: one entry per acceptance.
-                let copies = request.prompt.matches("Please rename the helper").count();
-                same!(copies, self.accepted, "{trace}: J3 typed history copies");
+                same!(copies, own, "{trace}: J7 typed history of its own account");
                 continue;
             }
+            // J4: an automatic send only while its click is current.
+            assert!(
+                *manual || *current,
+                "{trace}: J4 a stale click's payload was sent automatically"
+            );
             // J1 and J2: each request is exactly one frozen payload, run as
             // its account, with nothing from the page shown.
             let frozen = self.payloads.iter().any(|payload| {
@@ -417,15 +493,18 @@ impl Harness {
                 !request.prompt.contains("RESOLVEDTEXT"),
                 "{trace}: J1 a resolved thread"
             );
-            // J3: the history it carries holds one entry per acceptance.
-            let copies = request.prompt.matches("Please rename the helper").count();
-            same!(copies, self.accepted + 1, "{trace}: J3 history copies");
+            // J3 and J7: one history entry per acceptance as its account.
+            same!(copies, own + 1, "{trace}: J7 history copies");
         }
         self.checked = requests.len();
         drop(requests);
         assert!(
             !self.typed_over_submission,
             "{trace}: J3 a typed turn replaced a run carrying a payload"
+        );
+        assert!(
+            !self.edited_while_waiting,
+            "{trace}: J7 the account changed while a payload waited"
         );
         cx.update(|cx| {
             let chat = self.chat.read(cx);
@@ -471,13 +550,13 @@ impl Harness {
 }
 
 #[gpui_kit::test]
-fn injected_turns_keep_j1_to_j5_through_seeded_sequences(cx: &mut gpui_kit::TestAppContext) {
+fn injected_turns_keep_j1_to_j7_through_seeded_sequences(cx: &mut gpui_kit::TestAppContext) {
     let mut harness = Harness::new(cx);
     for seed in 1..=24u64 {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
         let mut trace = format!("seed {seed}:");
         for _ in 0..40 {
-            let action = rng.below(14);
+            let action = rng.below(15);
             trace.push_str(&format!(" {action}"));
             harness.step(action, cx);
             harness.check(cx, &trace);

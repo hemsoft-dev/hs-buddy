@@ -1,10 +1,12 @@
 use super::super::*;
-use super::{AssistantPrompt, Loader, Starter, Submission};
+use super::{AssistantPrompt, Loader, Origin, Starter, Submission};
 use buddy_core::copilot_models::Model;
 use buddy_core::copilot_runs::Failure;
 use futures::future::BoxFuture;
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Equality that never prints either side: these values hold account
 /// names, prompts, pull request identities and review context, which test
@@ -92,6 +94,7 @@ fn chat(
 
 fn injected(model: Option<&str>, account: Option<&str>) -> AssistantPrompt {
     AssistantPrompt {
+        origin: None,
         prompt: PROMPT.into(),
         model: model.map(Into::into),
         fallback_model: Some("fallback-model".into()),
@@ -346,6 +349,7 @@ fn a_conversation_under_another_account_never_sends_the_payload(cx: &mut gpui_ki
                 text: "Earlier question".into(),
                 context: None,
                 note: None,
+                account: SIDEBAR.into(),
             });
         })
     })
@@ -939,4 +943,175 @@ fn inject_reports_whether_the_payload_started_waits_or_was_refused(
         outcome(cx, injected(Some("claude-opus-4.6"), Some(LIST))),
         InjectOutcome::Started
     );
+}
+
+/// J7: a request carries only the history of the account it runs as, even
+/// if the Account field were changed under a conversation.
+#[gpui_kit::test]
+fn a_request_carries_only_its_own_accounts_history(cx: &mut gpui_kit::TestAppContext) {
+    setup(cx);
+    let (handle, view) = chat(cx, true);
+    let turns = record_turns(cx, &view, false);
+    catalogue(cx, &view, Some(&["claude-opus-4.6"]));
+    inject(
+        cx,
+        handle,
+        &view,
+        injected(Some("claude-opus-4.6"), Some(LIST)),
+    );
+    report(cx, &view, accepted());
+    cx.update(|cx| {
+        let view = view.read(cx);
+        same!(view.messages[0].account, LIST, "J7 the entry's account");
+        assert!(!view.account_editable(), "J7 a conversation with turns");
+    });
+    // A broken lock lets the field change: the typed turn as the sidebar's
+    // account carries none of the list account's history.
+    cx.update(|cx| view.update(cx, |view, _| view.finish_run()));
+    let started = cx
+        .update_window(handle, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.force_account(SIDEBAR, window, cx);
+                view.send_typed("SIDEBAR-QUESTION", window, cx)
+            })
+        })
+        .unwrap();
+    assert!(started);
+    {
+        let seen = turns.seen.borrow();
+        same!(seen.len(), 2);
+        same!(seen[1].context.account, SIDEBAR);
+        assert!(
+            !seen[1].prompt.contains(CONTEXT),
+            "J7 other account's history"
+        );
+        assert!(
+            !seen[1].prompt.contains(PROMPT),
+            "J7 other account's history"
+        );
+    }
+    cx.update(|cx| {
+        same!(view.read(cx).messages.last().unwrap().account, SIDEBAR);
+        view.update(cx, |view, _| view.finish_run());
+    });
+    // Back as the list account, its own history returns, and not the other's.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |view, cx| {
+            view.force_account(LIST, window, cx);
+            view.send_typed("LIST-QUESTION", window, cx)
+        })
+    })
+    .unwrap();
+    let seen = turns.seen.borrow();
+    same!(seen.len(), 3);
+    same!(seen[2].context.account, LIST);
+    assert!(seen[2].prompt.contains(CONTEXT), "J7 own account's history");
+    assert!(
+        !seen[2].prompt.contains("SIDEBAR-QUESTION"),
+        "J7 other account's history"
+    );
+}
+
+/// J7: the Account field cannot change while a payload is queued,
+/// submitting or not yet reconciled.
+#[gpui_kit::test]
+fn the_account_is_locked_while_a_payload_waits(cx: &mut gpui_kit::TestAppContext) {
+    setup(cx);
+    let (handle, view) = chat(cx, true);
+    let turns = record_turns(cx, &view, false);
+    catalogue(cx, &view, Some(&["claude-opus-4.6"]));
+    cx.update(|cx| assert!(view.read(cx).account_editable(), "a new conversation"));
+    let edit = |cx: &mut gpui_kit::TestAppContext| {
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |view, cx| view.type_account(SIDEBAR, window, cx))
+        })
+        .unwrap()
+    };
+    // Queued, waiting for its model check.
+    let outcome = cx
+        .update_window(handle, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.inject(injected(Some("claude-opus-4.6"), Some(LIST)), window, cx)
+            })
+        })
+        .unwrap();
+    same!(outcome, InjectOutcome::Queued);
+    assert!(!edit(cx), "J7 locked while queued");
+    cx.run_until_parked();
+    same!(turns.seen.borrow().len(), 1);
+    // Submitting, then settled but not reconciled.
+    assert!(!edit(cx), "J7 locked while submitting");
+    cx.update(|cx| view.update(cx, |view, _| view.finish_run()));
+    cx.update(|cx| {
+        assert!(view.read(cx).queued_state().unwrap().1);
+        assert!(
+            !view.read(cx).account_editable(),
+            "J7 locked until reconciled"
+        );
+    });
+    same!(turns.seen.borrow()[0].context.account, LIST);
+    // Returned unsent and discarded: the empty conversation unlocks again.
+    report(cx, &view, refused());
+    assert!(!edit(cx), "J7 locked while returned to the queue");
+    cx.update(|cx| view.update(cx, |view, cx| view.press_discard_queued(cx)));
+    assert!(edit(cx), "unlocked once nothing waits");
+    cx.update(|cx| same!(view.read(cx).account.read(cx).value(), SIDEBAR));
+}
+
+/// J4: a payload whose click was invalidated before the automatic send is
+/// dropped with a notice, whether the click had ended on arrival or while
+/// the model was being checked.
+#[gpui_kit::test]
+fn a_payload_whose_click_ended_is_dropped_not_sent(cx: &mut gpui_kit::TestAppContext) {
+    setup(cx);
+    let (handle, view) = chat(cx, true);
+    let turns = record_turns(cx, &view, false);
+    let reads = catalogue(cx, &view, Some(&["claude-opus-4.6"]));
+    let generation = Arc::new(AtomicU64::new(0));
+    let send = |cx: &mut gpui_kit::TestAppContext, model: Option<&str>| {
+        let mut prompt = injected(model, Some(LIST));
+        prompt.origin = Some(Origin::new(&generation));
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |view, cx| view.inject(prompt, window, cx))
+        })
+        .unwrap()
+    };
+    let dropped = |cx: &mut gpui_kit::TestAppContext| {
+        cx.update(|cx| {
+            let view = view.read(cx);
+            assert!(view.queued_state().is_none(), "J4 dropped");
+            same!(
+                view.notice_text(),
+                Some(
+                    "The prompt for team/private #7 at abcdef0 was dropped: the pull request list changed before it could be sent. Choose Address Unresolved Comments again."
+                )
+            );
+        })
+    };
+    // The model lookup completes after the click was invalidated.
+    same!(send(cx, Some("claude-opus-4.6")), InjectOutcome::Queued);
+    generation.fetch_add(1, Ordering::SeqCst);
+    cx.run_until_parked();
+    same!(reads.borrow().len(), 1, "the lookup ran");
+    assert!(turns.seen.borrow().is_empty(), "J4 nothing sent");
+    dropped(cx);
+    // A click already ended on arrival: nothing is queued or sent.
+    let stale = {
+        let mut prompt = injected(None, Some(LIST));
+        prompt.origin = Some(Origin::new(&generation));
+        generation.fetch_add(1, Ordering::SeqCst);
+        prompt
+    };
+    let outcome = cx
+        .update_window(handle, |_, window, cx| {
+            view.update(cx, |view, cx| view.inject(stale, window, cx))
+        })
+        .unwrap();
+    same!(outcome, InjectOutcome::Dropped);
+    cx.run_until_parked();
+    assert!(turns.seen.borrow().is_empty(), "J4 nothing sent");
+    dropped(cx);
+    // A current click is sent.
+    same!(send(cx, None), InjectOutcome::Started);
+    same!(turns.seen.borrow().len(), 1);
 }

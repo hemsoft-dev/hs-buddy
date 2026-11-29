@@ -395,7 +395,11 @@ def qualify_address_comments(driver, config, api):
     try:
         reset_section(config)
         directory = driver.drive("address-comments-dark", address_comments_actions(), record=True)
-        check(directory / "address-comments-dark.png", "Copilot Assistant", QUEUED, ADDRESS_THREAD_PATH)
+        capture = directory / "address-comments-dark.png"
+        check(capture, "Copilot Assistant", QUEUED)
+        # The path must be in the queued block itself: the status line above
+        # it repeats the path, so only the block's column is read.
+        check_column(capture, QUEUED, QUEUED, ADDRESS_THREAD_PATH)
         require_address_reads(api.requests[start:])
     finally:
         config.write_text(saved, encoding="utf-8")

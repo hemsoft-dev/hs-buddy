@@ -1853,6 +1853,7 @@ mod tests {
         let mut visual = gpui_kit::VisualTestContext::from_window(window, cx);
         visual.update(|window, cx| window.draw(cx).clear(cx));
         let prompt = crate::copilot_view::chat::AssistantPrompt {
+            origin: None,
             prompt: "Address the unresolved review comments on PR #7".into(),
             model: Some("claude-opus-4.6".into()),
             context: Some("Thread context".into()),
@@ -1918,6 +1919,7 @@ mod tests {
         let path = buddy_core::config::config_path().unwrap();
         std::fs::write(buddy_core::config_lock::lock_dir(&path), "held").unwrap();
         let prompt = crate::copilot_view::chat::AssistantPrompt {
+            origin: None,
             prompt: "Address the unresolved review comments on PR #7".into(),
             model: None,
             fallback_model: Some("gpt-4.1".into()),

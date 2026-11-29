@@ -161,18 +161,68 @@ fn a_thread_too_large_for_the_room_left_is_skipped_and_later_ones_still_fit() {
 
 #[test]
 fn once_the_budget_is_used_no_further_request_is_made() {
-    let fill = "x".repeat(CONTEXT_LIMIT - 900);
+    // Probe the exact sizes: the first thread with an empty body, then with
+    // a short second thread after it.
+    let probe = |review: Review| threads(read_review(review).0).context.len();
+    let base = probe(Review::new(vec![vec![thread("PRRT_1", false, &[""])]]));
+    let both = probe(Review::new(vec![vec![
+        thread("PRRT_1", false, &[""]),
+        thread("PRRT_2", false, &["short"]),
+    ]]));
+    assert!(base < both && both < CONTEXT_LIMIT);
+    // The first thread leaves exactly the second one's room: it is read and
+    // kept, and the budget is then used up to the last byte.
+    let fill = "x".repeat(CONTEXT_LIMIT - both);
     let (result, reads) = read_review(Review::new(vec![vec![
         thread("PRRT_1", false, &[&fill]),
         thread("PRRT_2", false, &["short"]),
         thread("PRRT_3", false, &["short"]),
+        thread("PRRT_4", false, &["short"]),
     ]]));
-    // After the first, less than a record's room is left.
-    same!(reads, ["threads page 0", "comments of PRRT_1 page 0"]);
+    same!(
+        reads,
+        [
+            "threads page 0",
+            "comments of PRRT_1 page 0",
+            "comments of PRRT_2 page 0"
+        ]
+    );
     let unresolved = threads(result);
+    assert!(unresolved.context.len() > CONTEXT_LIMIT - 200);
     same!(
         unresolved.label(),
-        "1 of 3 unresolved review threads (src/lib.rs)"
+        "2 of 4 unresolved review threads (src/lib.rs)"
+    );
+}
+
+/// Some room is left after the threads that fit, but every remaining
+/// thread's own record is larger than it: none of them is requested.
+#[test]
+fn a_thread_whose_record_cannot_fit_is_not_requested() {
+    let probe = |review: Review| threads(read_review(review).0).context.len();
+    let both = probe(Review::new(vec![vec![
+        thread("PRRT_1", false, &[""]),
+        thread("PRRT_2", false, &["short"]),
+    ]]));
+    let fill = "x".repeat(CONTEXT_LIMIT - both - 40);
+    let long: &'static str = Box::leak(format!("src/{}.rs", "p".repeat(300)).into_boxed_str());
+    let (result, reads) = read_review(Review::new(vec![vec![
+        thread("PRRT_1", false, &[&fill]),
+        thread("PRRT_2", false, &["short"]),
+        at(long, thread("PRRT_3", false, &["short"])),
+        at(long, thread("PRRT_4", false, &["short"])),
+    ]]));
+    same!(
+        reads,
+        [
+            "threads page 0",
+            "comments of PRRT_1 page 0",
+            "comments of PRRT_2 page 0"
+        ]
+    );
+    same!(
+        threads(result).label(),
+        "2 of 4 unresolved review threads (src/lib.rs)"
     );
 }
 

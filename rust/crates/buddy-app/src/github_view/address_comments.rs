@@ -11,8 +11,6 @@
 //! A resolved thread's comments are never requested.
 use buddy_core::github::{ApiRequest, GitHubClient, GitHubError, PullRef};
 use serde_json::{Value, json};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The thread records the prompt carries, so the turn stays well within the
 /// assistant's 256 KiB conversation limit.
@@ -63,26 +61,10 @@ pub(super) enum Found {
     Threads(Unresolved),
 }
 
-/// J4: the click a read belongs to. Invalidating the click bumps the shared
-/// generation, and the read stops before its next request.
-#[derive(Clone)]
-pub(super) struct Click {
-    generation: Arc<AtomicU64>,
-    value: u64,
-}
-
-impl Click {
-    pub(super) fn new(generation: &Arc<AtomicU64>) -> Self {
-        Self {
-            generation: generation.clone(),
-            value: generation.load(Ordering::SeqCst),
-        }
-    }
-
-    pub(super) fn current(&self) -> bool {
-        self.generation.load(Ordering::SeqCst) == self.value
-    }
-}
+/// J4: the click a read belongs to, the same generation the payload carries
+/// to the assistant. Invalidating the click stops the read before its next
+/// request and the assistant before an automatic send.
+pub(super) use crate::copilot_view::chat::Origin as Click;
 
 /// A PR's unresolved review threads, as the assistant reads them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,8 +106,6 @@ const THREADS_QUERY: &str = "query NativeAddressThreads($owner:String!,$repo:Str
 const COMMENTS_QUERY: &str = "query NativeAddressThreadComments($id:ID!,$first:Int!,$after:String) {node(id:$id) {... on PullRequestReviewThread {id isResolved pullRequest {number headRefOid repository {nameWithOwner}} comments(first:$first,after:$after) {pageInfo {hasNextPage endCursor} nodes {author {login} body diffHunk}}}}}";
 /// Comments per page, tried in turn when GitHub's response is too large.
 const PAGE_SIZES: [usize; 3] = [100, 20, 5];
-/// Below this much room no thread record fits; reading stops there.
-const MIN_ROOM: usize = 512;
 
 struct Thread {
     id: String,
@@ -281,6 +261,10 @@ async fn records(
         "\n{}",
         json!({"kind": "thread", "path": thread.path, "line": thread.line, "outdated": thread.outdated})
     );
+    // The thread's own record must fit before any of its comments is read.
+    if lines.len() > room {
+        return Ok(Records::OverBudget);
+    }
     let (mut after, mut index, mut size) = (None::<String>, 0, 0);
     loop {
         let read = page(
@@ -348,9 +332,9 @@ async fn records(
 
 /// Reads the PR's unresolved review threads, freshly, as the account the
 /// list showed, at the head it showed, and keeps whole threads while the
-/// budget lasts. A thread too large for the room left is left out and the
-/// next ones are still read; once less than a record's room is left, no
-/// further request is made and the rest are counted as left out. A failed
+/// budget lasts. Each thread is measured against the room left: one too
+/// large is left out and the next ones are still read, and one whose own
+/// record no longer fits is left out without a request. A failed
 /// read after a thread was kept keeps it and says so; one before that is the
 /// result. A head that moved, or a click that was invalidated, ends the
 /// read at once with nothing to send.
@@ -379,7 +363,7 @@ pub(super) async fn read(
     let mut paths: Vec<String> = Vec::new();
     for thread in &threads {
         let room = CONTEXT_LIMIT.saturating_sub(text.len());
-        if failure.is_some() || room < MIN_ROOM {
+        if failure.is_some() {
             omitted += 1;
             continue;
         }

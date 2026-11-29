@@ -529,6 +529,10 @@ fn the_list_shows_what_the_assistant_did_with_the_payload(cx: &mut gpui_kit::Tes
             "Not sent: Copilot Assistant already holds a queued prompt. Send or discard it, then choose Address Unresolved Comments for team/private #7 again.",
         ),
         (
+            Some(InjectOutcome::Dropped),
+            "Not sent: the pull request list changed before the prompt for team/private #7 could be sent.",
+        ),
+        (
             None,
             "Not sent: the assistant closed before the prompt for team/private #7 reached it.",
         ),
