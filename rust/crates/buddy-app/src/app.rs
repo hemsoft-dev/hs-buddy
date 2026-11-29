@@ -379,13 +379,17 @@ impl BuddyApp {
         // The assistant reads this shell for its context as it sends, so it
         // sends once this update has finished, if it is still open then.
         let assistant = self.assistant.clone();
+        let github = self.github_view.clone();
         window.defer(cx, move |window, cx| {
+            // The sender shows what the assistant did with its prompt.
+            let subject = prompt.subject.clone();
             if !Settings::global(cx).config.ui.assistant_open {
                 log::warn!("the assistant closed before a prompt reached it; not sent");
+                github.update(cx, |view, cx| view.assistant_took(subject.as_deref(), None, cx));
                 return;
             }
-            assistant.update(cx, |view, cx| {
-                view.inject(prompt, window, cx);
+            let outcome = assistant.update(cx, |view, cx| {
+                let outcome = view.inject(prompt, window, cx);
                 if let Err(error) = opened {
                     view.add_notice(
                         format!(
@@ -394,6 +398,10 @@ impl BuddyApp {
                         cx,
                     );
                 }
+                outcome
+            });
+            github.update(cx, |view, cx| {
+                view.assistant_took(subject.as_deref(), Some(outcome), cx)
             });
         });
         cx.notify();

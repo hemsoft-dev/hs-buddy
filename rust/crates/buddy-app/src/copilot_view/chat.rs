@@ -91,7 +91,7 @@ pub(crate) struct ChatView {
 
 #[path = "chat_inject.rs"]
 mod inject;
-pub(crate) use inject::AssistantPrompt;
+pub(crate) use inject::{AssistantPrompt, InjectOutcome};
 #[cfg(test)]
 pub(crate) use inject::{Loader, Starter, Submission};
 
@@ -477,6 +477,21 @@ impl ChatView {
         }) {
             return;
         }
+        // J3: a run carrying a queued payload is never replaced before it is
+        // reconciled, so no other turn can answer for it.
+        if !queued
+            && self
+                .injected
+                .as_ref()
+                .is_some_and(|pending| pending.submitting)
+        {
+            self.notice = Some(
+                "The assistant is still sending the queued prompt. Send this once it is accepted or returned."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
         let field_account = self.account.read(cx).value().trim().to_string();
         // J1/J2 (see `inject`): a queued turn is built from its frozen
         // payload and this conversation's own history only.
@@ -600,6 +615,9 @@ impl ChatView {
             self.conversation_scroll.scroll_to_bottom();
         }
         let generation = self.generation;
+        if queued && let Some(pending) = &mut self.injected {
+            pending.run = Some(generation);
+        }
         if !queued {
             self.prompt
                 .update(cx, |prompt, cx| prompt.set_value("", window, cx));

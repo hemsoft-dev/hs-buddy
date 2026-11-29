@@ -302,3 +302,75 @@ fn a_failure_with_nothing_usable_is_the_failure() {
         GitHubError::Network.to_string()
     );
 }
+
+/// A thread resolved after the thread states were read is not sent; the
+/// count is of the threads still unresolved.
+#[test]
+fn a_thread_resolved_between_the_reads_is_not_sent() {
+    let mut resolved = at("src/a.rs", thread("PRRT_a", false, &["RESOLVEDSINCE"]));
+    resolved.resolved_later = true;
+    let (result, reads) = read_review(Review::new(vec![vec![
+        resolved,
+        at("src/b.rs", thread("PRRT_b", false, &["Still open"])),
+    ]]));
+    same!(
+        reads,
+        [
+            "threads page 0",
+            "comments of PRRT_a page 0",
+            "comments of PRRT_b page 0"
+        ]
+    );
+    let unresolved = threads(result);
+    same!(unresolved.label(), "1 unresolved review thread (src/b.rs)");
+    assert!(!unresolved.context.contains("RESOLVEDSINCE"));
+    assert!(unresolved.context.contains("Still open"));
+    // When that was the last one, nothing is left to send (J5).
+    let mut resolved = thread("PRRT_a", false, &["RESOLVEDSINCE"]);
+    resolved.resolved_later = true;
+    let (result, _) = read_review(Review::new(vec![vec![resolved]]));
+    same!(result.unwrap(), Found::Nothing);
+}
+
+/// A comments page too large for GitHub's response is asked for again 20,
+/// then 5 at a time; a thread still too large is left out and later
+/// threads are still read.
+#[test]
+fn an_oversized_response_is_read_in_smaller_pages_or_left_out() {
+    let seven: Vec<String> = (0..7).map(|n| format!("comment {n}")).collect();
+    let seven: Vec<&str> = seven.iter().map(String::as_str).collect();
+    let mut smaller = at("src/a.rs", thread("PRRT_a", false, &seven));
+    smaller.max_page = Some(5);
+    let mut oversized = at("src/b.rs", thread("PRRT_b", false, &["OVERSIZED"]));
+    oversized.max_page = Some(0);
+    let (result, reads) = read_review(Review::new(vec![vec![
+        smaller,
+        oversized,
+        at("src/c.rs", thread("PRRT_c", false, &["Small and later"])),
+    ]]));
+    same!(
+        reads,
+        [
+            "threads page 0",
+            "comments of PRRT_a too large at 100",
+            "comments of PRRT_a too large at 20",
+            "comments of PRRT_a page 0",
+            "comments of PRRT_a page 1",
+            "comments of PRRT_b too large at 100",
+            "comments of PRRT_b too large at 20",
+            "comments of PRRT_b too large at 5",
+            "comments of PRRT_c page 0"
+        ]
+    );
+    let unresolved = threads(result);
+    same!(
+        unresolved.label(),
+        "2 of 3 unresolved review threads (src/a.rs, src/c.rs)"
+    );
+    assert!(
+        unresolved.context.contains("comment 6"),
+        "every comment of a"
+    );
+    assert!(unresolved.context.contains("Small and later"));
+    assert!(!unresolved.context.contains("OVERSIZED"));
+}

@@ -51,6 +51,13 @@ impl RowWrite {
     }
 }
 
+/// A payload handed to the assistant, waiting for what it did with it.
+pub(super) struct Handoff {
+    subject: String,
+    name: String,
+    label: String,
+}
+
 /// The entries of Electron's PR card menu, in its order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RowAction {
@@ -322,6 +329,12 @@ impl GitHubView {
                 this.status = Some(match result {
                     Ok(Ok(address_comments::Found::Threads(unresolved))) => {
                         let label = unresolved.label();
+                        // Settled by what the assistant does with it.
+                        this.handoff = Some(Handoff {
+                            subject: subject.clone(),
+                            name: name.clone(),
+                            label: label.clone(),
+                        });
                         cx.emit(GitHubEvent::SendAssistantPrompt(
                             crate::copilot_view::chat::AssistantPrompt {
                                 prompt: address_comments::prompt(&pull),
@@ -333,7 +346,7 @@ impl GitHubView {
                                 context_label: Some(label.clone()),
                             },
                         ));
-                        format!("Sent to Copilot Assistant · {name} · {label}")
+                        format!("Handing to Copilot Assistant · {name} · {label}…")
                     }
                     Ok(Ok(address_comments::Found::Nothing)) => {
                         format!("{name} has no unresolved review comments.")
@@ -355,6 +368,38 @@ impl GitHubView {
             .ok();
         })
         .detach();
+        cx.notify();
+    }
+
+    /// What the assistant did with the payload this list handed it: the
+    /// status says whether it started, waits in the queue or was refused.
+    /// A reply for an earlier hand-off is ignored.
+    pub(crate) fn assistant_took(
+        &mut self,
+        subject: Option<&str>,
+        outcome: Option<crate::copilot_view::chat::InjectOutcome>,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::copilot_view::chat::InjectOutcome;
+        let Some(handoff) = self
+            .handoff
+            .take_if(|handoff| subject == Some(handoff.subject.as_str()))
+        else {
+            return;
+        };
+        let Handoff { name, label, .. } = handoff;
+        self.status = Some(match outcome {
+            Some(InjectOutcome::Started) => format!("Sent to Copilot Assistant · {name} · {label}"),
+            Some(InjectOutcome::Queued) => {
+                format!("Queued in Copilot Assistant · {name} · {label}")
+            }
+            Some(InjectOutcome::Refused) => format!(
+                "Not sent: Copilot Assistant already holds a queued prompt. Send or discard it, then choose Address Unresolved Comments for {name} again."
+            ),
+            None => {
+                format!("Not sent: the assistant closed before the prompt for {name} reached it.")
+            }
+        });
         cx.notify();
     }
 

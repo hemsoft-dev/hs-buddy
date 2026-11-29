@@ -74,6 +74,9 @@ struct State {
     /// produced an event. Never cleared, so a watcher that sees only the run's
     /// settled state still learns it, however its updates were merged.
     accepted: bool,
+    /// The prompt was handed to the session's send: from then on it may have
+    /// reached Copilot, whatever the run reports afterwards. Never cleared.
+    dispatched: bool,
 }
 impl State {
     fn settle(&mut self) {
@@ -196,6 +199,11 @@ impl RunHandle {
     pub fn accepted(&self) -> bool {
         lock(&self.shared.state).accepted
     }
+    /// Whether the prompt was handed to the session's send at any point. A
+    /// run that ends without it proves the prompt never left.
+    pub fn dispatched(&self) -> bool {
+        lock(&self.shared.state).dispatched
+    }
     /// Whether the run has a saved record and is still busy, without copying
     /// its output. A watcher compares it with the last one it acted on.
     pub fn activity(&self) -> Activity {
@@ -306,6 +314,7 @@ pub fn start_with(
             settled: 0,
             cleanup_warning: false,
             accepted: false,
+            dispatched: false,
         }),
         runtime: Mutex::new(None),
         updates,
@@ -522,6 +531,7 @@ async fn run_transport(
         result=runtime.create_session(&send.context.account,&send.context.model)=>result?,
     };
     let mut events = session.subscribe();
+    dispatch(shared);
     // Consume deltas while the send acknowledgement is pending. A slow or lost
     // acknowledgement must not block rendering or overflow the event receiver.
     let sending = tokio::time::timeout(Duration::from_secs(30), session.send(send.prompt));
@@ -552,6 +562,12 @@ async fn run_transport(
             }
         }
     }
+}
+
+/// The prompt is about to be sent: it may reach Copilot from here on.
+fn dispatch(shared: &Shared) {
+    lock(&shared.state).dispatched = true;
+    shared.changed();
 }
 
 /// The session accepted the prompt: running from now on, and accepted for good.

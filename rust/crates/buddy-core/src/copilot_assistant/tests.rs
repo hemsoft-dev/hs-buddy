@@ -372,3 +372,21 @@ fn acceptance_outlives_the_progress_a_shutdown_overwrites() {
     assert!(!snapshot.busy);
     assert!(handle.accepted());
 }
+
+#[test]
+fn a_dispatched_prompt_stays_dispatched_however_the_run_ends() {
+    // PR #1032 round 4: a run that ends without acceptance proves the prompt
+    // never left only when it was never handed to the session's send.
+    let temp = tempfile::tempdir().unwrap();
+    let (handle, future) = start(options(temp.path().join("must-remain-absent"))).unwrap();
+    drop(future);
+    assert!(!handle.dispatched());
+    dispatch(&handle.shared);
+    {
+        let mut state = lock(&handle.shared.state);
+        state.progress = Progress::Finished;
+        state.settle();
+    }
+    assert!(handle.dispatched());
+    assert!(!handle.accepted());
+}

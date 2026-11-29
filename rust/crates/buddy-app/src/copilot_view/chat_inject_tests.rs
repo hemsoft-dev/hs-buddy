@@ -182,6 +182,7 @@ fn inject(
 fn accepted() -> Submission {
     Submission {
         accepted: true,
+        dispatched: true,
         busy: true,
         failure: None,
     }
@@ -191,6 +192,7 @@ fn accepted() -> Submission {
 fn refused() -> Submission {
     Submission {
         accepted: false,
+        dispatched: false,
         busy: false,
         failure: Some(Failure::AuthenticationRequired),
     }
@@ -629,6 +631,7 @@ fn an_acknowledgement_merged_into_the_closing_report_still_counts_once(
     );
     let closed = Submission {
         accepted: true,
+        dispatched: true,
         busy: false,
         failure: Some(Failure::IncompleteStream),
     };
@@ -638,6 +641,7 @@ fn an_acknowledgement_merged_into_the_closing_report_still_counts_once(
         &view,
         Submission {
             accepted: true,
+            dispatched: true,
             busy: false,
             failure: Some(Failure::IncompleteStream),
         },
@@ -669,6 +673,7 @@ fn a_send_whose_outcome_is_unknown_is_never_sent_again(cx: &mut gpui_kit::TestAp
         &view,
         Submission {
             accepted: false,
+            dispatched: true,
             busy: false,
             failure: Some(Failure::SendUnknown),
         },
@@ -767,4 +772,171 @@ fn a_typed_turn_carries_the_page_only_when_it_was_loaded_as_the_conversations_ac
     let seen = turns.seen.borrow();
     assert!(seen[1].prompt.contains(PAGE), "the account's own page");
     cx.update(|cx| assert!(view.read(cx).notice.is_none()));
+}
+
+/// J3: a run that ended without proving the prompt never left (here an
+/// uncertain cancellation after the prompt went to the send) is never
+/// resent; only Discard is offered. One that ended before the send is.
+#[gpui_kit::test]
+fn only_a_run_that_proved_the_prompt_never_left_offers_a_resend(cx: &mut gpui_kit::TestAppContext) {
+    setup(cx);
+    let (handle, view) = chat(cx, true);
+    let turns = record_turns(cx, &view, false);
+    catalogue(cx, &view, Some(&["claude-opus-4.6"]));
+    inject(
+        cx,
+        handle,
+        &view,
+        injected(Some("claude-opus-4.6"), Some(LIST)),
+    );
+    report(
+        cx,
+        &view,
+        Submission {
+            accepted: false,
+            dispatched: true,
+            busy: false,
+            failure: Some(Failure::CancellationUnknown),
+        },
+    );
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |view, cx| view.send_queued(window, cx))
+    })
+    .unwrap();
+    same!(turns.seen.borrow().len(), 1, "never sent again");
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert!(view.queued_state().is_some());
+        assert!(
+            view.error
+                .as_deref()
+                .unwrap()
+                .starts_with("Delivery of the queued prompt is unknown")
+        );
+    });
+    // Not dispatched: proven never to have left, so it may be sent again.
+    cx.update(|cx| view.update(cx, |view, cx| view.new_conversation(cx)));
+    inject(
+        cx,
+        handle,
+        &view,
+        injected(Some("claude-opus-4.6"), Some(LIST)),
+    );
+    report(
+        cx,
+        &view,
+        Submission {
+            accepted: false,
+            dispatched: false,
+            busy: false,
+            failure: Some(Failure::CancellationUnknown),
+        },
+    );
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |view, cx| view.send_queued(window, cx))
+    })
+    .unwrap();
+    same!(turns.seen.borrow().len(), 3, "resent once");
+}
+
+/// J3: while a queued payload is submitting, a typed send waits; it never
+/// replaces the run that carries the payload, and only that run answers.
+#[gpui_kit::test]
+fn a_typed_send_waits_while_a_queued_payload_is_submitting(cx: &mut gpui_kit::TestAppContext) {
+    setup(cx);
+    let (handle, view) = chat(cx, true);
+    let turns = record_turns(cx, &view, false);
+    catalogue(cx, &view, Some(&["claude-opus-4.6"]));
+    inject(
+        cx,
+        handle,
+        &view,
+        injected(Some("claude-opus-4.6"), Some(LIST)),
+    );
+    // The injected run settled, but no update has reconciled it yet.
+    cx.update(|cx| view.update(cx, |view, _| view.finish_run()));
+    let started = cx
+        .update_window(handle, |_, window, cx| {
+            view.update(cx, |view, cx| view.send_typed("A follow-up", window, cx))
+        })
+        .unwrap();
+    assert!(!started, "the typed send waits");
+    same!(turns.seen.borrow().len(), 1);
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert!(
+            view.notice
+                .as_deref()
+                .unwrap()
+                .starts_with("The assistant is still sending")
+        );
+        assert!(view.queued_state().unwrap().1, "still submitting");
+        same!(view.user_turns(), 0);
+    });
+    // Only the run that carried it answers for it, never a later one.
+    let temp = tempfile::tempdir().unwrap();
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            let (run, _driver) = copilot_assistant::start(RunOptions {
+                context: buddy_core::copilot_runs::Context {
+                    account: LIST.into(),
+                    model: "gpt-4.1".into(),
+                    review: None,
+                },
+                prompt: "Another turn".into(),
+                saved: false,
+                review: None,
+                backend: None,
+                executable: temp.path().join("never-start.exe"),
+                owned_directory: temp.path().join("must-remain-absent"),
+            })
+            .unwrap();
+            view.run = Some(run);
+            assert!(
+                view.carrying_run().is_some(),
+                "the carrying run's generation"
+            );
+            view.generation = uuid::Uuid::new_v4();
+            assert!(view.carrying_run().is_none(), "a later run never answers");
+            view.observe_injected(cx);
+            assert!(view.queued_state().unwrap().1, "untouched by another run");
+        })
+    });
+}
+
+/// `inject` tells the sender what became of its payload.
+#[gpui_kit::test]
+fn inject_reports_whether_the_payload_started_waits_or_was_refused(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    setup(cx);
+    let (handle, view) = chat(cx, true);
+    let turns = record_turns(cx, &view, false);
+    // The model is checked first: the payload waits.
+    let reads = catalogue(cx, &view, Some(&["claude-opus-4.6"]));
+    let outcome = |cx: &mut gpui_kit::TestAppContext, prompt| {
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |view, cx| view.inject(prompt, window, cx))
+        })
+        .unwrap()
+    };
+    same!(
+        outcome(cx, injected(Some("claude-opus-4.6"), Some(LIST))),
+        InjectOutcome::Queued
+    );
+    same!(reads.borrow().len(), 1);
+    // Another payload meanwhile is refused.
+    same!(
+        outcome(cx, injected(None, Some(LIST))),
+        InjectOutcome::Refused
+    );
+    cx.run_until_parked();
+    same!(turns.seen.borrow().len(), 1);
+    // With the catalogue known, the turn starts at once.
+    report(cx, &view, accepted());
+    cx.update(|cx| view.update(cx, |view, _| view.finish_run()));
+    same!(
+        outcome(cx, injected(Some("claude-opus-4.6"), Some(LIST))),
+        InjectOutcome::Started
+    );
 }

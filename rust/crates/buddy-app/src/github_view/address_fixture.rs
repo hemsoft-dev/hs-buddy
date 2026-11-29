@@ -15,6 +15,11 @@ pub(super) struct Thread {
     pub bodies: Vec<String>,
     /// Comments per comment page.
     pub page: usize,
+    /// Resolved after the thread states were read: phase two says so.
+    pub resolved_later: bool,
+    /// The most comments one response can hold before GitHub's response is
+    /// too large; `None` for no limit.
+    pub max_page: Option<usize>,
 }
 
 pub(super) fn thread(id: &'static str, resolved: bool, bodies: &[&str]) -> Thread {
@@ -24,6 +29,8 @@ pub(super) fn thread(id: &'static str, resolved: bool, bodies: &[&str]) -> Threa
         path: "src/lib.rs",
         bodies: bodies.iter().map(|body| body.to_string()).collect(),
         page: 100,
+        resolved_later: false,
+        max_page: None,
     }
 }
 
@@ -118,19 +125,27 @@ impl Review {
         }
         if query.contains("NativeAddressThreadComments(") {
             let id = variables["id"].as_str().unwrap_or_default();
-            let page = after.map_or(0, |cursor| cursor[1..].parse::<usize>().unwrap());
-            reads.push(format!("comments of {id} page {page}"));
-            if self.fail == Some(reads.len()) {
-                return Err(GitHubError::Network);
-            }
+            let first = variables["first"].as_u64().unwrap() as usize;
+            let cursor = after.map_or(0, |cursor| cursor[1..].parse::<usize>().unwrap());
             let thread = self
                 .pages
                 .iter()
                 .flatten()
                 .find(|thread| thread.id == id)
                 .ok_or(GitHubError::NotFound)?;
-            let start = page * thread.page;
-            let end = (start + thread.page).min(thread.bodies.len());
+            if thread.max_page.is_some_and(|most| first > most) {
+                reads.push(format!("comments of {id} too large at {first}"));
+                return Err(GitHubError::TooLarge);
+            }
+            // The cursor counts comments, so a smaller page resumes in place.
+            let size = first.min(thread.page).max(1);
+            let page = cursor / size;
+            reads.push(format!("comments of {id} page {page}"));
+            if self.fail == Some(reads.len()) {
+                return Err(GitHubError::Network);
+            }
+            let start = cursor;
+            let end = (start + size).min(thread.bodies.len());
             let nodes: Vec<_> = thread.bodies[start..end]
                 .iter()
                 .enumerate()
@@ -139,8 +154,10 @@ impl Review {
                         "diffHunk": format!("@@ hunk of {} {} @@", thread.id, start + index)})
                 })
                 .collect();
-            let next = (end < thread.bodies.len()).then(|| format!("c{}", page + 1));
+            let next = (end < thread.bodies.len()).then(|| format!("c{end}"));
             return Ok(serde_json::json!({"data": {"node": {
+                "id": thread.id,
+                "isResolved": thread.resolved || thread.resolved_later,
                 "pullRequest": {"number": self.number, "headRefOid": self.head,
                     "repository": {"nameWithOwner": self.repository}},
                 "comments": {"pageInfo": {"hasNextPage": next.is_some(), "endCursor": next},

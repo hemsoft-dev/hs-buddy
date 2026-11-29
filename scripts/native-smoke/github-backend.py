@@ -196,7 +196,8 @@ class GitHubBackend:
                 number = 8 if thread in (ADDRESS_THREAD, ADDRESS_RESOLVED) else 7
                 note = ADDRESS_COMMENT if thread == ADDRESS_THREAD else "Resolved fixture note."
                 nodes = [dict(author=dict(login="fixture-reviewer"), body=note, diffHunk="@@ -1 +1 @@")]
-                return ok(dict(data=dict(node=dict(pullRequest=dict(number=number, headRefOid=SHA, repository=dict(nameWithOwner=REPO)),
+                return ok(dict(data=dict(node=dict(id=thread, isResolved=thread == ADDRESS_RESOLVED,
+                    pullRequest=dict(number=number, headRefOid=SHA, repository=dict(nameWithOwner=REPO)),
                     comments=connection(nodes)))))
             if "NativePullThreads(" in query:
                 value = connection([dict(id="PRRT_fixture", isResolved=False, isOutdated=False, path="src/navigation.rs", line=1, diffSide="RIGHT", comments=connection([comment()]))])

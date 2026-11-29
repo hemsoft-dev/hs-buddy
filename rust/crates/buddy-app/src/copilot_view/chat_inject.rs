@@ -142,9 +142,24 @@ pub(super) struct Pending {
     choice: ModelChoice,
     /// A run carrying it has started; J3 keeps it queued until accepted.
     pub(super) submitting: bool,
-    /// The send's outcome was lost (`SendUnknown`): Copilot may have it, so
-    /// it is never sent again; only Discard is offered.
+    /// The generation of the run carrying it. Only that run answers for it:
+    /// a later run never reports this payload accepted or refused.
+    pub(super) run: Option<uuid::Uuid>,
+    /// A run ended without proving the prompt never left: Copilot may have
+    /// it, so it is never sent again; only Discard is offered.
     unknown: bool,
+}
+
+/// What became of a payload handed to the assistant, for the sender to show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InjectOutcome {
+    /// A turn carrying it started.
+    Started,
+    /// It waits in the queued block (its model is being checked, the
+    /// assistant is busy, or its turn could not start).
+    Queued,
+    /// Another payload already waits; this one was not taken.
+    Refused,
 }
 
 /// What a queued turn sends: only the frozen payload (J1, J2).
@@ -197,6 +212,9 @@ impl Pending {
 /// it holds however the run's updates were merged.
 pub(crate) struct Submission {
     pub accepted: bool,
+    /// The prompt was handed to the session's send, so a run that ends
+    /// without acceptance cannot prove it never reached Copilot.
+    pub dispatched: bool,
     pub busy: bool,
     pub failure: Option<Failure>,
 }
@@ -206,6 +224,7 @@ impl Submission {
         let snapshot = run.snapshot();
         Self {
             accepted: run.accepted() || !snapshot.output.is_empty(),
+            dispatched: run.dispatched(),
             busy: snapshot.busy,
             failure: snapshot.failure,
         }
@@ -220,14 +239,14 @@ impl ChatView {
         prompt: AssistantPrompt,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> InjectOutcome {
         if self.injected.is_some() {
             self.notice = Some(
                 "Another prompt is already queued. Send or discard it before sending a new one."
                     .into(),
             );
             cx.notify();
-            return;
+            return InjectOutcome::Refused;
         }
         // A closed assistant has not been drawn yet: start from the account
         // and model a new conversation would show.
@@ -279,12 +298,18 @@ impl ChatView {
                 context_label: prompt.context_label,
             },
             submitting: false,
+            run: None,
             unknown: false,
         });
         self.error = None;
         self.notice = None;
         self.choose_model(window, cx);
         cx.notify();
+        match &self.injected {
+            Some(pending) if !pending.submitting => InjectOutcome::Queued,
+            // Submitting, or already accepted and in the conversation.
+            _ => InjectOutcome::Started,
+        }
     }
 
     /// Check the requested model against the account's catalogue, read once
@@ -428,16 +453,19 @@ impl ChatView {
     /// J3: after each run update. An accepted payload leaves the queue as one
     /// history entry; a run that ended without acceptance hands it back.
     pub(crate) fn observe_injected(&mut self, cx: &mut Context<Self>) {
-        let Some(submission) = self
-            .injected
-            .as_ref()
-            .filter(|pending| pending.submitting)
-            .and(self.run.as_ref())
-            .map(Submission::of)
-        else {
+        let Some(submission) = self.carrying_run().map(Submission::of) else {
             return;
         };
         self.observe_submission(&submission, cx);
+    }
+
+    /// The run carrying the submitting payload: only that run answers for
+    /// it, never one that started after it.
+    pub(super) fn carrying_run(&self) -> Option<&RunHandle> {
+        self.injected
+            .as_ref()
+            .filter(|pending| pending.submitting && pending.run == Some(self.generation))
+            .and(self.run.as_ref())
     }
 
     /// Consumes the acceptance once: the payload leaves the queue as one
@@ -465,9 +493,14 @@ impl ChatView {
             });
             cx.notify();
         } else if !snapshot.busy {
-            let unknown = snapshot.failure == Some(Failure::SendUnknown);
+            // Resend only when the run proved the prompt never left: it was
+            // not handed to the session's send. Anything later (a lost send
+            // acknowledgement, an uncertain cancellation, a broken stream)
+            // may have reached Copilot.
+            let unknown = snapshot.dispatched;
             if let Some(pending) = &mut self.injected {
                 pending.submitting = false;
+                pending.run = None;
                 pending.unknown = unknown;
             }
             // The run was not accepted: nothing of it is history.

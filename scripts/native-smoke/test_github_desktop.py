@@ -481,6 +481,7 @@ class InstalledEvidence(unittest.TestCase):
         status, value, _ = api.respond('fixture-one', 'POST', '/graphql',
             dict(query='query NativeAddressThreadComments($id:ID!) {x}', variables=dict(id='PRRT_eight', after=None)))
         node = value['data']['node']
+        self.assertEqual((node['id'], node['isResolved']), ('PRRT_eight', False))
         self.assertEqual(node['pullRequest']['number'], 8)
         self.assertEqual(node['pullRequest']['headRefOid'], backend.SHA)
         self.assertEqual(node['comments']['nodes'][0]['body'], backend.ADDRESS_COMMENT)

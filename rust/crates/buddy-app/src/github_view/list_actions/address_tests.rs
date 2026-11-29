@@ -198,7 +198,7 @@ fn address_unresolved_comments_sends_the_frozen_payload_with_the_unresolved_thre
         same!(
             view.status.as_deref(),
             Some(
-                "Sent to Copilot Assistant · team/private #7 · 1 unresolved review thread (src/lib.rs)"
+                "Handing to Copilot Assistant · team/private #7 · 1 unresolved review thread (src/lib.rs)…"
             )
         );
         same!(entry(view), ("Address Unresolved Comments".into(), true));
@@ -501,4 +501,58 @@ fn a_head_that_moved_since_the_list_was_read_sends_nothing(cx: &mut gpui_kit::Te
             )
         );
     });
+}
+
+/// The list says what the assistant did with the payload it handed over:
+/// started, queued or refused. A reply for an earlier hand-off is ignored.
+#[gpui_kit::test]
+fn the_list_shows_what_the_assistant_did_with_the_payload(cx: &mut gpui_kit::TestAppContext) {
+    use crate::copilot_view::chat::InjectOutcome;
+    let review = Arc::new(Review::new(vec![vec![thread(
+        "PRRT_open",
+        false,
+        &["Please rename"],
+    )]]));
+    let view = list_view(cx, review, 1);
+    let sent = sent(cx, &view);
+    let cases = [
+        (
+            Some(InjectOutcome::Started),
+            "Sent to Copilot Assistant · team/private #7 · 1 unresolved review thread (src/lib.rs)",
+        ),
+        (
+            Some(InjectOutcome::Queued),
+            "Queued in Copilot Assistant · team/private #7 · 1 unresolved review thread (src/lib.rs)",
+        ),
+        (
+            Some(InjectOutcome::Refused),
+            "Not sent: Copilot Assistant already holds a queued prompt. Send or discard it, then choose Address Unresolved Comments for team/private #7 again.",
+        ),
+        (
+            None,
+            "Not sent: the assistant closed before the prompt for team/private #7 reached it.",
+        ),
+    ];
+    for (outcome, status) in cases {
+        click(cx, &view);
+        cx.run_until_parked();
+        let subject = sent.borrow().last().unwrap().subject.clone();
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                // Another hand-off's reply changes nothing.
+                let before = view.status.clone();
+                view.assistant_took(Some("other/repo #1 at 0000000"), outcome, cx);
+                same!(view.status, before, "another hand-off's reply");
+                view.assistant_took(subject.as_deref(), outcome, cx);
+                same!(
+                    view.status.as_deref(),
+                    Some(status),
+                    "the assistant's outcome"
+                );
+                // Only the first reply counts.
+                view.assistant_took(subject.as_deref(), Some(InjectOutcome::Started), cx);
+                same!(view.status.as_deref(), Some(status), "a second reply");
+            })
+        });
+    }
 }

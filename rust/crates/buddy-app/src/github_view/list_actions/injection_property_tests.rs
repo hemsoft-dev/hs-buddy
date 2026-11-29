@@ -65,6 +65,8 @@ struct Harness {
     accepted: usize,
     /// Typed turns started in the current conversation.
     typed: usize,
+    /// A typed turn started while an injected payload was submitting.
+    typed_over_submission: bool,
     pages: usize,
     _temp: Rc<tempfile::TempDir>,
 }
@@ -153,6 +155,7 @@ impl Harness {
             live,
             accepted: 0,
             typed: 0,
+            typed_over_submission: false,
             pages: 0,
             _temp: temp,
         }
@@ -255,6 +258,7 @@ impl Harness {
                     Some(true) => {
                         let refused = Submission {
                             accepted: false,
+                            dispatched: false,
                             busy: false,
                             failure: Some(Failure::AuthenticationRequired),
                         };
@@ -279,6 +283,7 @@ impl Harness {
                     Some(true) => {
                         let accepted = Submission {
                             accepted: true,
+                            dispatched: true,
                             busy: true,
                             failure: None,
                         };
@@ -299,8 +304,10 @@ impl Harness {
                 self.accepted = 0;
                 self.typed = 0;
             }
-            // A typed question, sent with whatever page is on screen (J6).
+            // A typed question, sent with whatever page is on screen (J6),
+            // possibly before an injected run that settled is reconciled.
             12 => {
+                let submitting = self.submitting(cx) == Some(true);
                 self.pages += 1;
                 let text = format!("{TYPED} {}", self.pages);
                 let started = cx
@@ -315,6 +322,13 @@ impl Harness {
                     })
                     .unwrap();
                 self.typed += usize::from(started);
+                self.typed_over_submission |= started && submitting;
+            }
+            // The injected run settles before any update reconciles it.
+            13 => {
+                if self.submitting(cx) == Some(true) {
+                    cx.update(|cx| self.chat.update(cx, |chat, _| chat.finish_run()));
+                }
             }
             _ => cx.update(|cx| {
                 self.chat
@@ -405,6 +419,10 @@ impl Harness {
         }
         self.checked = requests.len();
         drop(requests);
+        assert!(
+            !self.typed_over_submission,
+            "{trace}: J3 a typed turn replaced a run carrying a payload"
+        );
         cx.update(|cx| {
             let chat = self.chat.read(cx);
             same!(
@@ -455,7 +473,7 @@ fn injected_turns_keep_j1_to_j5_through_seeded_sequences(cx: &mut gpui_kit::Test
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
         let mut trace = format!("seed {seed}:");
         for _ in 0..40 {
-            let action = rng.below(13);
+            let action = rng.below(14);
             trace.push_str(&format!(" {action}"));
             harness.step(action, cx);
             harness.check(cx, &trace);

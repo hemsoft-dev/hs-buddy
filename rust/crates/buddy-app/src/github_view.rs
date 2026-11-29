@@ -183,6 +183,8 @@ pub struct GitHubView {
     /// The row whose unresolved review threads are being read for the
     /// assistant, from its menu's Address Unresolved Comments.
     addressing: Option<list_actions::RowTarget>,
+    /// The payload last handed to the assistant, until it says what it did.
+    handoff: Option<list_actions::Handoff>,
     /// J4: the current Address Unresolved Comments click's generation.
     address_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
     write_busy: bool,
@@ -299,6 +301,7 @@ impl GitHubView {
             pending_list: None,
             row_writes: BTreeMap::new(),
             addressing: None,
+            handoff: None,
             address_generation: Default::default(),
             write_busy: false,
             must_reload: false,

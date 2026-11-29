@@ -121,7 +121,9 @@ const PREAMBLE: &str = "Buddy read the pull request's unresolved review threads 
 /// Phase one: each thread's state, without its comments, and the PR's head.
 const THREADS_QUERY: &str = "query NativeAddressThreads($owner:String!,$repo:String!,$number:Int!,$after:String) {repository(owner:$owner,name:$repo) {pullRequest(number:$number) {headRefOid reviewThreads(first:100,after:$after) {pageInfo {hasNextPage endCursor} nodes {id isResolved isOutdated path line}}}}}";
 /// Phase two: one unresolved thread's comments, and the PR's head.
-const COMMENTS_QUERY: &str = "query NativeAddressThreadComments($id:ID!,$after:String) {node(id:$id) {... on PullRequestReviewThread {pullRequest {number headRefOid repository {nameWithOwner}} comments(first:100,after:$after) {pageInfo {hasNextPage endCursor} nodes {author {login} body diffHunk}}}}}";
+const COMMENTS_QUERY: &str = "query NativeAddressThreadComments($id:ID!,$first:Int!,$after:String) {node(id:$id) {... on PullRequestReviewThread {id isResolved pullRequest {number headRefOid repository {nameWithOwner}} comments(first:$first,after:$after) {pageInfo {hasNextPage endCursor} nodes {author {login} body diffHunk}}}}}";
+/// Comments per page, tried in turn when GitHub's response is too large.
+const PAGE_SIZES: [usize; 3] = [100, 20, 5];
 /// Below this much room no thread record fits; reading stops there.
 const MIN_ROOM: usize = 512;
 
@@ -254,8 +256,19 @@ async fn unresolved_threads(
     }
 }
 
-/// Phase two for one thread: its records, its comments read page by page.
-/// `None` once they outgrow `room`; later pages are then not requested.
+/// What phase two found for one thread.
+enum Records {
+    Kept(String),
+    /// Too large for the room left; later pages were not requested.
+    OverBudget,
+    /// GitHub's response stayed too large even five comments at a time.
+    Oversized,
+    /// Resolved since phase one listed it: not sent.
+    Resolved,
+}
+
+/// Phase two for one thread: its records, its comments read page by page. A
+/// page too large for GitHub's response is asked for again in smaller pages.
 async fn records(
     client: &GitHubClient,
     click: &Click,
@@ -263,31 +276,46 @@ async fn records(
     head: &str,
     thread: &Thread,
     room: usize,
-) -> Result<Option<String>, Stop> {
+) -> Result<Records, Stop> {
     let mut lines = format!(
         "\n{}",
         json!({"kind": "thread", "path": thread.path, "line": thread.line, "outdated": thread.outdated})
     );
-    let (mut after, mut index) = (None::<String>, 0);
+    let (mut after, mut index, mut size) = (None::<String>, 0, 0);
     loop {
-        let (node, next) = page(
+        let read = page(
             client,
             click,
             COMMENTS_QUERY,
-            json!({"id": thread.id, "after": after}),
+            json!({"id": thread.id, "first": PAGE_SIZES[size], "after": after}),
             "/data/node",
             "comments",
             head,
         )
-        .await?;
-        // The node must be a thread of this pull request.
+        .await;
+        let (node, next) = match read {
+            Err(Stop::Failed(GitHubError::TooLarge)) if size + 1 < PAGE_SIZES.len() => {
+                size += 1;
+                continue;
+            }
+            Err(Stop::Failed(GitHubError::TooLarge)) => return Ok(Records::Oversized),
+            read => read?,
+        };
+        // The node must be this thread of this pull request.
         let repository = node["pullRequest"]["repository"]["nameWithOwner"]
             .as_str()
             .unwrap_or_default();
-        if node["pullRequest"]["number"].as_u64() != Some(pull.number)
+        if node["id"].as_str() != Some(thread.id.as_str())
+            || node["pullRequest"]["number"].as_u64() != Some(pull.number)
             || !repository.eq_ignore_ascii_case(&pull.repository.full_name())
         {
             return Err(GitHubError::InvalidResource.into());
+        }
+        if node["isResolved"]
+            .as_bool()
+            .ok_or(GitHubError::InvalidData)?
+        {
+            return Ok(Records::Resolved);
         }
         for comment in node["comments"]["nodes"]
             .as_array()
@@ -306,14 +334,14 @@ async fn records(
             }
         }
         if lines.len() > room {
-            return Ok(None);
+            return Ok(Records::OverBudget);
         }
         match next {
             Some(next) if after.as_deref() == Some(next.as_str()) => {
                 return Err(GitHubError::InvalidData.into());
             }
             Some(next) => after = Some(next),
-            None => return Ok(Some(lines)),
+            None => return Ok(Records::Kept(lines)),
         }
     }
 }
@@ -346,7 +374,7 @@ pub(super) async fn read(
         "{PREAMBLE}\n{}",
         json!({"kind": "pull", "repository": pull.repository.full_name(), "number": pull.number, "head": head})
     );
-    let (mut included, mut omitted) = (0, 0);
+    let (mut included, mut omitted, mut resolved) = (0, 0, 0);
     let mut failure = None;
     let mut paths: Vec<String> = Vec::new();
     for thread in &threads {
@@ -356,7 +384,7 @@ pub(super) async fn read(
             continue;
         }
         match records(&client, &click, &pull, &head, thread, room).await {
-            Ok(Some(lines)) => {
+            Ok(Records::Kept(lines)) => {
                 text.push_str(&lines);
                 included += 1;
                 if let Some(path) = &thread.path
@@ -365,8 +393,11 @@ pub(super) async fn read(
                     paths.push(path.clone());
                 }
             }
-            // Too large for the room left: skipped, and reading goes on.
-            Ok(None) => omitted += 1,
+            // Too large for the room left, or for GitHub to return: skipped,
+            // and reading goes on.
+            Ok(Records::OverBudget | Records::Oversized) => omitted += 1,
+            // Resolved since it was listed: neither sent nor counted.
+            Ok(Records::Resolved) => resolved += 1,
             Err(Stop::Failed(error)) => {
                 failure = Some(error);
                 omitted += 1;
@@ -375,9 +406,12 @@ pub(super) async fn read(
             Err(Stop::Stale) => return Ok(Found::Stale),
         }
     }
+    let count = count - resolved;
     if included == 0 {
         return match failure {
             Some(error) => Err(error),
+            // Every thread was resolved meanwhile: nothing is left to address.
+            None if count == 0 => Ok(Found::Nothing),
             None => Ok(Found::TooLarge { count }),
         };
     }
