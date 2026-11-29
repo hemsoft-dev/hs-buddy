@@ -1166,6 +1166,34 @@ checked, so this prompt uses the model field's
 """
 
 
+# What tesseract read from address-comments-dark.png on Ubuntu in run
+# 46198297876 (head 00b496b2): the payload held in the queued block after the
+# refused sign-in, with #8's thread path in its note and in the status line.
+UBUNTU_ADDRESS_READING_00B496B2 = """\u00a9 buddy file edit view help
+<> dashboard x -~ github: my prs x -- github: needs review x
+copilot assistant
+needs review
+github account
+model
+fixture-one
+claude-sonnet-4.5
+\u2018sent to copilot assistant - fixture-org/native-demo #8 - 1 unresolved
+review thread (src/pagination.rs)
+pull requests: needsreview
+queued prompt - fixture-org/native-demo #8
+#8 paginated fixture follow-up
+at aaaaaaa
+model: claude-sonnet-4.5 - as fixture-one \u00ab
+with 1 unresolved review thread (src
+ipagination.rs) as context
+address the unresolved review comments on
+pr #8 in fixture-orginative-demo (https:/
+igithub.com/fixture-org/native-demo/pull/8).
+message
+ask a question or enter a prompt
+"""
+
+
 class AddressCommentsReading(unittest.TestCase):
     def check(self, reading):
         with TemporaryDirectory() as root:
@@ -1179,18 +1207,14 @@ class AddressCommentsReading(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.check(UBUNTU_ADDRESS_READING_CDE89F15)
 
-    def test_the_queued_block_with_8s_thread_path_passes(self):
-        # Synthetic: that reading with the queued block's header and note in
-        # the same font and wrapping; to be replaced by the next real capture.
-        queued = UBUNTU_ADDRESS_READING_CDE89F15.replace("a assistant\n",
-            "queued prompt - fixture-org/native-demo #8 at aaaaaaa\n"
-            "model: claude-sonnet-4.5 - as fixture-one - with 1\n"
-            "unresolved review thread (src/pagination.rs) as context\n")
-        self.check(queued)
+    def test_the_real_queued_block_reading_passes(self):
+        self.check(UBUNTU_ADDRESS_READING_00B496B2)
         # Another PR's thread path does not count.
         with self.assertRaises(RuntimeError):
-            self.check(queued.replace("pagination", "navigation"))
-
+            self.check(UBUNTU_ADDRESS_READING_00B496B2.replace("pagination", "navigation"))
+        # Nor does the conversation without the queued block.
+        with self.assertRaises(RuntimeError):
+            self.check(UBUNTU_ADDRESS_READING_00B496B2.replace("queued prompt", ""))
 
 if __name__ == "__main__":
     unittest.main()
