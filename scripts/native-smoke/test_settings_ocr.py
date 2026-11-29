@@ -73,6 +73,17 @@ class LabelGuards(unittest.TestCase):
         self.assertEqual(ocr.find_label([dict(clock, text="10:0"), dict(clock, text="100%", top=81)], "100%")["top"], 81)
         with self.assertRaisesRegex(RuntimeError, "observed 0"):
             ocr.find_label([clock], "110%")
+        # The clock word keeps its place: words on either side of it are not
+        # joined into a label (review round 2), and a group holding it is
+        # not exact for a shorter label.
+        visit, one = dict(clock, text="Visit", left=100), dict(clock, text="1", left=140)
+        with self.assertRaisesRegex(RuntimeError, "observed 0"):
+            ocr.find_label([visit, dict(clock, text="1:0", left=120), one], "Visit 1")
+        self.assertEqual(ocr.find_label([visit, one], "Visit 1")["left"], 100)
+        logged = dict(clock, text="Logged", left=100, line="tempo")
+        prose = dict(logged, text="Logged", left=400, line="other")
+        with self.assertRaisesRegex(RuntimeError, "unambiguously"):
+            ocr.find_label([logged, dict(logged, text="1:51:01", left=150), prose, dict(prose, text="today", left=450)], "Logged")
         # A label that has a colon still matches a token that has one.
         self.assertEqual(ocr.find_label([dict(clock, text="11:07")], "11:07")["left"], clock["left"])
 

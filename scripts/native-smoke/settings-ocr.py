@@ -330,12 +330,13 @@ def find_label(words, label, navigation=False, field=False, exact_line=False, ta
             words = [word for word in words if word["left"] >= content_left]
         except RuntimeError:
             pass
-    if ":" not in label:
-        # normalize() drops punctuation, so the status bar clock "11:0x" reads
-        # as "110x" and matched the browser zoom label "110%" whenever a run
-        # reached it between 11:00 and 11:09 (macOS, run 46241117845). A
-        # clock time is never part of a label without a colon.
-        words = [word for word in words if not CLOCK_TIME.search(word["text"])]
+    # normalize() drops punctuation, so the status bar clock "11:0x" reads as
+    # "110x" and matched the browser zoom label "110%" whenever a run reached
+    # it between 11:00 and 11:09 (macOS, run 46241117845). A clock time is
+    # never part of a label without a colon. Such a word stays in its line,
+    # so grouping, gaps and exact-group ranking are unchanged; only a span
+    # that contains it cannot match.
+    clock_free = ":" not in label
     lines = {}
     for word in words:
         lines.setdefault(word["line"], []).append(word)
@@ -367,6 +368,8 @@ def find_label(words, label, navigation=False, field=False, exact_line=False, ta
             for end in range(start + 1, len(line) + 1):
                 span = line[start:end]
                 if "".join(normalize(word["text"]) for word in span) != wanted:
+                    continue
+                if clock_free and any(CLOCK_TIME.search(word["text"]) for word in span):
                     continue
                 exact = start == 0 and end == len(line)
                 if exact_line and not exact:
