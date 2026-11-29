@@ -70,8 +70,12 @@ jobs:
     # 82-115m when green, and a slow apt mirror pushed Ubuntu past 120m (#931).
     # Unix qualification and each Mac scene have separate, shorter budgets.
     # By 2026-11-26 the ARM job took 168-169m when green (qualification
-    # 109-112m), so its limit is 230m.
-    timeout-minutes: ${{ matrix.os == 'macos-15-intel' && 275 || matrix.os == 'macos-15' && 230 || 160 }}
+    # 109-112m), so its limit is 230m. On 2026-11-29 green Intel jobs took
+    # 272-273m of the old 275m (46273141092, 46273100410): 95-111m before
+    # qualification, whose own step budget is 180m. A slower runner was
+    # cancelled 164m into qualification (46274094553), so the Intel job gets
+    # the 180m step plus 120m before it and upload: 330m.
+    timeout-minutes: ${{ matrix.os == 'macos-15-intel' && 330 || matrix.os == 'macos-15' && 230 || 160 }}
     strategy:
       fail-fast: false
       matrix:
