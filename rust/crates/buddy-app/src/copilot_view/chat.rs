@@ -27,6 +27,14 @@ struct Message {
     partial: bool,
     unconfirmed: bool,
     text: String,
+    /// Read by the model after `text` on every later turn, never shown: the
+    /// review threads an injected prompt carries (see [`inject`]).
+    context: Option<String>,
+    /// A muted line under the turn, such as which model and context it used.
+    note: Option<String>,
+    /// J7: the Copilot account the turn ran as. A request carries only the
+    /// turns of the account it runs as.
+    account: String,
 }
 impl Message {
     fn label(&self) -> &'static str {
@@ -75,7 +83,30 @@ pub(crate) struct ChatView {
     recent: Recent,
     /// Electron's premium usage badge beside the account field.
     badge: Badge,
+    /// A prompt another view sent that has not started a turn yet.
+    injected: Option<inject::Pending>,
+    /// The account the current run runs as; its answer is that account's.
+    run_account: String,
+    /// Numbers each injected prompt, so a late catalogue read for a prompt
+    /// that was discarded meanwhile is dropped.
+    inject_seq: u64,
+    catalogue: inject::Loader,
+    starter: inject::Starter,
 }
+
+#[path = "chat_inject.rs"]
+mod inject;
+pub(crate) use inject::{AssistantPrompt, InjectOutcome, Origin};
+#[cfg(test)]
+pub(crate) use inject::{Loader, Starter, Submission};
+
+/// The preamble of a chat turn without a captured review or page context.
+const DEFAULT_PREAMBLE: &str =
+    "Answer using the supplied conversation. Format the response as Markdown.\n";
+
+/// The preamble of a sidebar turn whose page was loaded as another account
+/// (J6): nothing of that page, not even its name.
+const WITHHELD_PREAMBLE: &str = "You are Buddy Assistant, an expert AI helper embedded in HemSoft Buddy.\nThe page on screen belongs to another GitHub account, so none of it is shared here.\n\nAnswer using the supplied conversation. Format the response as Markdown.\n";
 
 /// The assistant helper and its private state directory.
 pub(super) fn assistant_paths() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
@@ -100,6 +131,9 @@ impl ChatView {
                     partial,
                     unconfirmed,
                     text: previous.output,
+                    context: None,
+                    note: None,
+                    account: self.run_account.clone(),
                 });
             }
         }
@@ -154,6 +188,11 @@ impl ChatView {
             category: Category::General,
             recent: Recent::default(),
             badge: Badge::default(),
+            injected: None,
+            run_account: String::new(),
+            inject_seq: 0,
+            catalogue: inject::loader(),
+            starter: inject::starter(),
         }
     }
     pub fn set_default_account(&mut self, account: Option<String>, cx: &mut Context<Self>) {
@@ -329,6 +368,17 @@ impl ChatView {
         self.sidebar_source = Some(source);
     }
 
+    /// The conversation's account is fixed once it has turns, while a run or
+    /// review is under way, and while a payload is queued, submitting or not
+    /// yet reconciled (J7), so no turn can change account under it.
+    fn account_locked(&self, busy: bool) -> bool {
+        busy || self.models_loading
+            || self.review_loading
+            || self.review.is_some()
+            || !self.messages.is_empty()
+            || self.injected.is_some()
+    }
+
     fn refresh_sidebar_context(&mut self, cx: &gpui_kit::App) {
         if let Some(source) = self
             .sidebar_source
@@ -339,21 +389,41 @@ impl ChatView {
         }
     }
 
-    fn conversation_prompt(&self, text: &str) -> String {
-        let mut full = self
-            .review
-            .as_ref()
-            .map(|review| review.prompt.clone())
-            .unwrap_or_else(|| {
-                self.sidebar_context
-                    .as_ref()
-                    .map(|context| context.preamble())
-                    .unwrap_or_else(|| {
-                        "Answer using the supplied conversation. Format the response as Markdown.\n"
-                            .into()
-                    })
-            });
-        for message in &self.messages {
+    /// The one place a typed turn's request is built, and so the one place
+    /// page context can enter it. J6: the sidebar's page goes in only when
+    /// its data was loaded as `account`, the account the turn runs as;
+    /// otherwise it is left out and the notice to show is returned.
+    fn conversation_prompt(&self, text: &str, account: &str) -> (String, Option<String>) {
+        let (preamble, withheld) = match (&self.review, &self.sidebar_context) {
+            (Some(review), _) => (review.prompt.clone(), None),
+            (None, Some(context)) => match context.preamble_for(account) {
+                Ok(preamble) => (preamble, None),
+                Err(notice) => (WITHHELD_PREAMBLE.to_string(), Some(notice)),
+            },
+            (None, None) => (DEFAULT_PREAMBLE.to_string(), None),
+        };
+        (
+            self.history_prompt(&preamble, text, None, account),
+            withheld,
+        )
+    }
+
+    /// `preamble`, this conversation's turns of `account` (J7: never
+    /// another account's), then the new turn and any context it carries.
+    fn history_prompt(
+        &self,
+        preamble: &str,
+        text: &str,
+        context: Option<&str>,
+        account: &str,
+    ) -> String {
+        let mut full = preamble.to_string();
+        let account = account.trim();
+        for message in self
+            .messages
+            .iter()
+            .filter(|message| message.account.eq_ignore_ascii_case(account))
+        {
             full.push_str(if message.user {
                 "\nUser: "
             } else if message.partial {
@@ -362,9 +432,17 @@ impl ChatView {
                 "\nAssistant: "
             });
             full.push_str(&message.text);
+            if let Some(context) = &message.context {
+                full.push_str("\n\n");
+                full.push_str(context);
+            }
         }
         full.push_str("\nUser: ");
         full.push_str(text);
+        if let Some(context) = context {
+            full.push_str("\n\n");
+            full.push_str(context);
+        }
         full
     }
 
@@ -401,6 +479,23 @@ impl ChatView {
         ) -> Result<(RunHandle, F), buddy_core::copilot_runs::Failure>,
         record_review_run: impl FnOnce(&gpui_kit::App),
     ) {
+        self.send_turn(saved, false, window, cx, start, record_review_run);
+    }
+    /// One turn: the message box's text, or with `queued` the injected
+    /// prompt waiting above it, whose model and context apply to its turn
+    /// only and which leaves the message box as it is.
+    fn send_turn<F: std::future::Future<Output = ()> + Send + 'static>(
+        &mut self,
+        saved: bool,
+        queued: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        start: impl FnOnce(
+            RunOptions,
+            &RecordOptions,
+        ) -> Result<(RunHandle, F), buddy_core::copilot_runs::Failure>,
+        record_review_run: impl FnOnce(&gpui_kit::App),
+    ) {
         if self.models_loading
             || self.review_loading
             || (!saved && self.review.is_some())
@@ -414,13 +509,68 @@ impl ChatView {
         }) {
             return;
         }
-        let text = self.prompt.read(cx).value().trim().to_string();
+        // J3: a run carrying a queued payload is never replaced before it is
+        // reconciled, so no other turn can answer for it.
+        if !queued
+            && self
+                .injected
+                .as_ref()
+                .is_some_and(|pending| pending.submitting)
+        {
+            self.notice = Some(
+                "The assistant is still sending the queued prompt. Send this once it is accepted or returned."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
+        let field_account = self.account.read(cx).value().trim().to_string();
+        // J1/J2 (see `inject`): a queued turn is built from its frozen
+        // payload and this conversation's own history only.
+        let queued_turn = if queued {
+            let Some(turn) = self
+                .injected
+                .as_ref()
+                .filter(|_| !saved)
+                .and_then(|pending| pending.turn(&field_account))
+            else {
+                return;
+            };
+            Some(turn)
+        } else {
+            None
+        };
+        let text = match &queued_turn {
+            Some(turn) => turn.prompt.clone(),
+            None => self.prompt.read(cx).value().trim().to_string(),
+        };
         if text.is_empty() && self.review.is_none() {
             return;
         }
-        self.refresh_sidebar_context(cx);
-        self.retain_answer(false);
-        let full = self.conversation_prompt(&text);
+        // The account the turn runs as: a captured review's, or the field's.
+        let run_account = self
+            .review
+            .as_ref()
+            .map(|review| review.snapshot.account.clone())
+            .unwrap_or(field_account);
+        let (full, withheld) = if let Some(turn) = &queued_turn {
+            // Never the live page context: the turn may run after the user
+            // has moved to a page another account can see.
+            self.retain_answer(false);
+            (
+                self.history_prompt(
+                    DEFAULT_PREAMBLE,
+                    &text,
+                    turn.context.as_deref(),
+                    &run_account,
+                ),
+                None,
+            )
+        } else {
+            self.refresh_sidebar_context(cx);
+            self.retain_answer(false);
+            self.conversation_prompt(&text, &run_account)
+        };
         if full.len() > 256 * 1024 {
             self.error = Some(
                 "This conversation is too large for another turn. Start a new conversation.".into(),
@@ -429,12 +579,11 @@ impl ChatView {
             return;
         }
         let context = RunContext {
-            account: self
-                .review
-                .as_ref()
-                .map(|review| review.snapshot.account.clone())
-                .unwrap_or_else(|| self.account.read(cx).value().trim().into()),
-            model: self.model.read(cx).value().trim().into(),
+            account: run_account.clone(),
+            model: match &queued_turn {
+                Some(turn) => turn.model.clone(),
+                None => self.model.read(cx).value().trim().into(),
+            },
             review: self
                 .review
                 .as_ref()
@@ -476,25 +625,42 @@ impl ChatView {
         }
         let mut updates = run.subscribe();
         self.run = Some(run);
-        self.messages.push(Message {
-            user: true,
-            partial: false,
-            unconfirmed: false,
-            text: if text.is_empty() {
-                "Review the captured pull request.".into()
-            } else {
-                text
-            },
-        });
+        self.run_account = run_account.clone();
+        if queued {
+            // J3: it stays queued until the session confirms submission.
+            if let Some(pending) = &mut self.injected {
+                pending.submitting = true;
+            }
+        } else {
+            self.messages.push(Message {
+                user: true,
+                partial: false,
+                unconfirmed: false,
+                text: if text.is_empty() {
+                    "Review the captured pull request.".into()
+                } else {
+                    text
+                },
+                note: None,
+                context: None,
+                account: run_account,
+            });
+        }
         self.error = None;
-        self.notice = None;
+        // J6: say when the page on screen was left out of the request.
+        self.notice = withheld;
         self.generation = uuid::Uuid::new_v4();
         if self.sidebar_context.is_some() {
             self.conversation_scroll.scroll_to_bottom();
         }
         let generation = self.generation;
-        self.prompt
-            .update(cx, |prompt, cx| prompt.set_value("", window, cx));
+        if queued && let Some(pending) = &mut self.injected {
+            pending.run = Some(generation);
+        }
+        if !queued {
+            self.prompt
+                .update(cx, |prompt, cx| prompt.set_value("", window, cx));
+        }
         Runtime::global(cx).spawn_detached(future);
         cx.spawn(async move |this, cx| {
             // A saved run refreshes Recent and the badge when its record is
@@ -507,6 +673,7 @@ impl ChatView {
                             if this.sidebar_context.is_some() {
                                 this.conversation_scroll.scroll_to_bottom();
                             }
+                            this.observe_injected(cx);
                             let now = saved
                                 .then(|| this.run.as_ref().map(RunHandle::activity))
                                 .flatten();
@@ -543,6 +710,7 @@ impl ChatView {
         self.run = None;
         self.review = None;
         self.apply_review = false;
+        self.injected = None;
         self.messages.clear();
         self.error = None;
         self.notice = None;
@@ -568,13 +736,15 @@ impl ChatView {
         }
         self.models_loading = true;
         self.error = None;
-        let requested = account.clone();
-        let rx = Runtime::global(cx)
-            .spawn(async move { buddy_core::copilot_models::list(&requested).await });
+        let rx = Runtime::global(cx).spawn((self.catalogue)(account.clone()));
         cx.spawn(async move |this, cx| {
             let result = rx.await;
             this.update(cx, |this, cx| {
                 this.models_loading = false;
+                // Every chat checks an injected prompt's model against it.
+                if let Ok(Ok(models)) = &result {
+                    inject::ModelCatalogue::store(cx, &account, models.clone());
+                }
                 if this.account.read(cx).value().trim() == account {
                     match result {
                         Ok(Ok(models)) => {
@@ -646,6 +816,40 @@ impl ChatView {
         cx.notify();
     }
 }
+impl ChatView {
+    /// The account and model a new conversation starts from, applied when it
+    /// is first drawn or, for an injected prompt, before it is sent.
+    fn apply_defaults(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.populate {
+            return;
+        }
+        if self.reset_account || self.account.read(cx).value().is_empty() {
+            // Electron's prompt box starts from Settings > Copilot SDK's
+            // account, and falls back to the active gh login when unset.
+            let configured = Settings::global(cx).config.copilot.gh_account.trim();
+            let account = if configured.is_empty() {
+                self.default_account.clone()
+            } else {
+                Some(configured.to_string())
+            };
+            // A new conversation with nothing to fall back to (the active
+            // login is still unknown) starts empty rather than keeping the
+            // previous account; a later login lookup then fills it.
+            if let Some(account) = account.or_else(|| self.reset_account.then(String::new)) {
+                self.account
+                    .update(cx, |state, cx| state.set_value(account, window, cx));
+            }
+        }
+        if self.model.read(cx).value().is_empty() {
+            let model = Settings::global(cx).config.copilot.model.clone();
+            self.model
+                .update(cx, |state, cx| state.set_value(model, window, cx));
+        }
+        self.populate = false;
+        self.reset_account = false;
+    }
+}
+
 impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.apply_review {
@@ -656,32 +860,7 @@ impl Render for ChatView {
             }
             self.apply_review = false;
         }
-        if self.populate {
-            if self.reset_account || self.account.read(cx).value().is_empty() {
-                // Electron's prompt box starts from Settings > Copilot SDK's
-                // account, and falls back to the active gh login when unset.
-                let configured = Settings::global(cx).config.copilot.gh_account.trim();
-                let account = if configured.is_empty() {
-                    self.default_account.clone()
-                } else {
-                    Some(configured.to_string())
-                };
-                // A new conversation with nothing to fall back to (the active
-                // login is still unknown) starts empty rather than keeping the
-                // previous account; a later login lookup then fills it.
-                if let Some(account) = account.or_else(|| self.reset_account.then(String::new)) {
-                    self.account
-                        .update(cx, |state, cx| state.set_value(account, window, cx));
-                }
-            }
-            if self.model.read(cx).value().is_empty() {
-                let model = Settings::global(cx).config.copilot.model.clone();
-                self.model
-                    .update(cx, |state, cx| state.set_value(model, window, cx));
-            }
-            self.populate = false;
-            self.reset_account = false;
-        }
+        self.apply_defaults(window, cx);
         self.sync_badge(false, cx);
         let theme = cx.theme();
         let muted = theme.muted_foreground;
@@ -790,7 +969,13 @@ impl Render for ChatView {
                     .child(markdown::response(
                         ("copilot-message", index),
                         message.text.clone(),
-                    )),
+                    ))
+                    .children(
+                        message
+                            .note
+                            .clone()
+                            .map(|note| div().text_sm().text_color(muted).child(note)),
+                    ),
             );
         }
         if let Some(state) = &snapshot {
@@ -933,12 +1118,7 @@ impl Render for ChatView {
                                 220.0
                             }))
                             .child("GitHub account")
-                            .child(Input::new(&self.account).disabled(
-                                busy || self.models_loading
-                                    || self.review_loading
-                                    || self.review.is_some()
-                                    || !self.messages.is_empty(),
-                            )),
+                            .child(Input::new(&self.account).disabled(self.account_locked(busy))),
                     )
                     .children(self.shown_quota().map(|quota| {
                         v_flex()
@@ -965,6 +1145,7 @@ impl Render for ChatView {
                     .as_ref()
                     .map(|context| div().text_color(muted).child(context.summary.clone())),
             )
+            .children(self.queued_block(busy, cx))
             .child(div().text_color(muted).child(if self.review.is_some() {
                 "Optional review instructions"
             } else {
@@ -1349,16 +1530,22 @@ mod sidebar_tests {
                     partial: false,
                     unconfirmed: false,
                     text: "Previous question".into(),
+                    context: None,
+                    note: None,
+                    account: "fixture-account".into(),
                 });
                 view.set_sidebar_context(
                     crate::assistant_context::AssistantContext {
                         summary: "Pull Request #823 in hemsoft-dev/hs-buddy".into(),
                         kind: "pr-detail",
                         details: "Visible synthetic PR description".into(),
+                        account: Some("fixture-account".into()),
                     },
                     cx,
                 );
-                let prompt = view.conversation_prompt("Summarize this PR");
+                let (prompt, withheld) =
+                    view.conversation_prompt("Summarize this PR", "fixture-account");
+                assert!(withheld.is_none());
                 assert!(prompt.contains("#823 in hemsoft-dev/hs-buddy"));
                 assert!(prompt.contains("Visible synthetic PR description"));
                 assert!(prompt.contains("User: Previous question"));
@@ -1403,7 +1590,8 @@ mod sidebar_tests {
             assert!(view.run.is_none());
             assert!(
                 !view
-                    .conversation_prompt("New question")
+                    .conversation_prompt("New question", "")
+                    .0
                     .contains("Previous question")
             );
             assert!(

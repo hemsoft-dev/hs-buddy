@@ -350,7 +350,8 @@ class InstalledEvidence(unittest.TestCase):
                 menu = check.call_args_list[0]
                 self.assertEqual(menu.args[0].name, f'pr-list-context-menu-{theme}.png')
                 self.assertEqual(menu.args[1:], (desktop.LIST_ROW_UNDER_MENU, *desktop.LIST_MENU))
-                self.assertEqual(menu.kwargs, dict(absent=('Address Unresolved',)))
+                self.assertEqual(menu.kwargs, {})
+                self.assertIn('Address Unresolved', desktop.LIST_MENU)
                 self.assertEqual(seen['record'], theme == 'dark')
                 if theme == 'dark':
                     # The row's own button, then the PR page's confirmation.
@@ -378,6 +379,122 @@ class InstalledEvidence(unittest.TestCase):
     def test_a_failed_list_drive_still_restores_the_configuration(self):
         failure = RuntimeError('menu did not open')
         _, check, raised, restored = self.run_list_actions('dark', failure=failure)
+        self.assertIs(raised, failure)
+        self.assertTrue(restored)
+        check.assert_not_called()
+
+    THREAD_READ = dict(method='POST', path='/graphql', account='fixture-one', query='query NativeAddressThreads',
+        body=None, variables=dict(owner='fixture-org', repo='native-demo', number=8, after=None))
+    COMMENT_READ = dict(method='POST', path='/graphql', account='fixture-one',
+        query='query NativeAddressThreadComments', body=None, variables=dict(id='PRRT_eight', after=None))
+
+    def run_address_comments(self, requests=(), failure=None):
+        with TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            config = output / 'config.json'
+            original = json.dumps(dict(native=dict(activeSection='dashboard'), ui=dict(assistantOpen=False)))
+            config.write_text(original)
+            api = Mock(requests=[dict(self.THREAD_READ, account='fixture-two')])
+            seen = {}
+            def drive(name, actions, record):
+                seen.update(name=name, actions=actions, record=record,
+                    section=json.loads(config.read_text())['native']['activeSection'])
+                # The opened assistant saves ui.assistantOpen.
+                value = json.loads(config.read_text())
+                value['ui']['assistantOpen'] = True
+                config.write_text(json.dumps(value))
+                if failure:
+                    raise failure
+                api.requests.extend(requests)
+                return output / name
+            with patch.object(desktop, 'check') as check, patch.object(desktop, 'check_column') as column:
+                raised = None
+                try:
+                    desktop.qualify_address_comments(Mock(drive=drive), config, api)
+                except Exception as error:
+                    raised = error
+            restored = config.read_text() == original
+            seen['column'] = column
+        return seen, check, raised, restored
+
+    def test_address_unresolved_comments_is_chosen_from_the_row_menu_and_shows_the_queued_payload(self):
+        seen, check, raised, restored = self.run_address_comments([self.THREAD_READ, self.COMMENT_READ])
+        self.assertIsNone(raised)
+        self.assertTrue(restored, 'the opened assistant is closed again')
+        self.assertEqual(seen['section'], 'github')
+        self.assertTrue(seen['record'])
+        self.assertEqual(seen['actions'], [('sidebar', 'Needs Review'), ('wait_content', desktop.LIST_ROW),
+            ('content_menu', desktop.LIST_ROW), ('wait_text', 'Address Unresolved Comments'),
+            ('content', 'Address Unresolved Comments'), ('wait_text', 'Queued prompt'),
+            ('sleep', 2), ('capture', 'address-comments-dark')])
+        check.assert_called_once()
+        self.assertEqual(check.call_args.args[0].name, 'address-comments-dark.png')
+        self.assertEqual(check.call_args.args[1:], ('Copilot Assistant', 'Queued prompt'))
+        # #8's unresolved thread path, which no other fixture PR has, read in
+        # the queued block's column only.
+        column = seen['column']
+        column.assert_called_once()
+        self.assertEqual(column.call_args.args[0].name, 'address-comments-dark.png')
+        self.assertEqual(column.call_args.args[1:], ('Queued prompt', 'Queued prompt', 'pagination.rs'))
+
+    def test_address_unresolved_comments_must_read_pr_8_as_the_list_account_and_write_nothing(self):
+        write = dict(method='POST', path='/repos/fixture-org/native-demo/issues/8/comments', account='fixture-one',
+            query='', body=dict(body='x'), variables=None)
+        mutation = dict(self.COMMENT_READ, query='mutation NativeResolve')
+        # A list reload's query, with its fragment after it, is a read.
+        reload = dict(self.THREAD_READ, query='\nquery NativePullRequests', variables=dict(query='is:pr'))
+        resolved = dict(self.COMMENT_READ, variables=dict(id='PRRT_eight_done', after=None))
+        cases = (
+            ([], 'did not read #8'),
+            # A read from before the scene, by another account, does not count.
+            ([dict(self.THREAD_READ, account='fixture-two'), self.COMMENT_READ], 'did not read #8'),
+            ([dict(self.THREAD_READ, variables=dict(owner='fixture-org', repo='native-demo', number=7, after=None)),
+                self.COMMENT_READ], 'did not read #8'),
+            ([self.THREAD_READ], 'comments other than'),
+            ([self.THREAD_READ, self.COMMENT_READ, resolved], 'comments other than'),
+            ([self.THREAD_READ, self.COMMENT_READ, write], 'wrote'),
+            ([self.THREAD_READ, self.COMMENT_READ, reload, mutation], 'GraphQL mutation'),
+            ([self.THREAD_READ, self.COMMENT_READ, reload, dict(mutation, query='mutation NativeReply',
+                variables=None)], 'GraphQL mutation'),
+        )
+        for requests, message in cases:
+            with self.subTest(requests=requests):
+                _, _, raised, restored = self.run_address_comments(requests)
+                self.assertIsInstance(raised, RuntimeError)
+                self.assertIn(message, str(raised))
+                self.assertTrue(restored)
+
+    def test_list_reloads_and_thread_reads_are_queries(self):
+        reload = dict(self.THREAD_READ, query='\nquery NativePullRequests', variables=dict(query='is:pr'))
+        _, _, raised, _ = self.run_address_comments([self.THREAD_READ, self.COMMENT_READ, reload])
+        self.assertIsNone(raised)
+        self.assertEqual(desktop.graphql_operation(dict(query='mutation NativeReply')), 'mutation')
+
+    def test_the_fixture_answers_8_with_its_own_thread_and_logs_the_variables(self):
+        backend = desktop.github_backend
+        api = backend.GitHubBackend(accounts=('fixture-one',))
+        query = 'query NativeAddressThreads($owner:String!) {x}'
+        status, value, _ = api.respond('fixture-one', 'POST', '/graphql',
+            dict(query=query, variables=dict(owner='fixture-org', repo='native-demo', number=8, after=None)))
+        self.assertEqual(status, 200)
+        self.assertEqual(value['data']['repository']['pullRequest']['headRefOid'], backend.SHA)
+        nodes = value['data']['repository']['pullRequest']['reviewThreads']['nodes']
+        self.assertEqual([(node['id'], node['isResolved'], node['path']) for node in nodes],
+            [('PRRT_eight_done', True, 'src/pagination.rs'), ('PRRT_eight', False, 'src/pagination.rs')])
+        status, value, _ = api.respond('fixture-one', 'POST', '/graphql',
+            dict(query=query, variables=dict(owner='fixture-org', repo='native-demo', number=7, after=None)))
+        self.assertNotIn('pagination', json.dumps(value))
+        status, value, _ = api.respond('fixture-one', 'POST', '/graphql',
+            dict(query='query NativeAddressThreadComments($id:ID!) {x}', variables=dict(id='PRRT_eight', after=None)))
+        node = value['data']['node']
+        self.assertEqual((node['id'], node['isResolved']), ('PRRT_eight', False))
+        self.assertEqual(node['pullRequest']['number'], 8)
+        self.assertEqual(node['pullRequest']['headRefOid'], backend.SHA)
+        self.assertEqual(node['comments']['nodes'][0]['body'], backend.ADDRESS_COMMENT)
+
+    def test_a_failed_address_comments_drive_still_restores_the_configuration(self):
+        failure = RuntimeError('menu did not open')
+        _, check, raised, restored = self.run_address_comments(failure=failure)
         self.assertIs(raised, failure)
         self.assertTrue(restored)
         check.assert_not_called()
@@ -1001,33 +1118,138 @@ unbookmark native-demo
 """
 
 
+# That reading with the entry native now has, in Electron's place.
+MENU_READING = UBUNTU_MENU_READING.replace("request copilot review...\n",
+    "request copilot review...\naddress unresolved comments\n")
+
+
 class ListMenuReading(unittest.TestCase):
     def check(self, reading, *markers):
         with TemporaryDirectory() as root:
             path = Path(root) / "pr-list-context-menu-dark.png"
             with patch.object(desktop, "analysis_images", lambda image: iter([image])), \
                     patch.object(desktop.settings, "run", return_value=reading):
-                desktop.check(path, *markers, absent=desktop.LIST_MENU_ABSENT)
+                desktop.check(path, *markers)
 
-    def test_the_real_ubuntu_reading_of_the_open_menu_passes(self):
-        self.check(UBUNTU_MENU_READING, desktop.LIST_ROW_UNDER_MENU, *desktop.LIST_MENU)
+    def test_the_ubuntu_reading_of_the_open_menu_passes(self):
+        self.check(MENU_READING, desktop.LIST_ROW_UNDER_MENU, *desktop.LIST_MENU)
 
     def test_the_whole_row_title_is_not_required_under_the_open_menu(self):
         with self.assertRaises(RuntimeError):
-            self.check(UBUNTU_MENU_READING, desktop.LIST_ROW, *desktop.LIST_MENU)
+            self.check(MENU_READING, desktop.LIST_ROW, *desktop.LIST_MENU)
 
     def test_an_alternative_counts_but_a_missing_entry_still_fails(self):
         self.check("request ai review copy link", "Request AI Review|Request al Review", "Copy Link")
         with self.assertRaises(RuntimeError):
-            self.check(UBUNTU_MENU_READING.replace("copy link", ""), desktop.LIST_ROW_UNDER_MENU, *desktop.LIST_MENU)
+            self.check(MENU_READING.replace("copy link", ""), desktop.LIST_ROW_UNDER_MENU, *desktop.LIST_MENU)
         with self.assertRaises(RuntimeError):
-            self.check(UBUNTU_MENU_READING.replace("request al review", "request review"),
+            self.check(MENU_READING.replace("request al review", "request review"),
                 desktop.LIST_ROW_UNDER_MENU, *desktop.LIST_MENU)
 
-    def test_the_left_out_entry_must_stay_absent(self):
-        with self.assertRaisesRegex(RuntimeError, "remained visible"):
-            self.check(UBUNTU_MENU_READING + "address unresolved comments\n",
-                desktop.LIST_ROW_UNDER_MENU, *desktop.LIST_MENU)
+    def test_the_address_unresolved_comments_entry_is_required(self):
+        with self.assertRaises(RuntimeError):
+            self.check(UBUNTU_MENU_READING, desktop.LIST_ROW_UNDER_MENU, *desktop.LIST_MENU)
+
+# What tesseract read from address-comments-dark.png on Ubuntu in run
+# 46192414426 (head cde89f15): the turn had started and been added to the
+# conversation, which scrolled the prompt's first line out of view.
+UBUNTU_ADDRESS_READING_CDE89F15 = """© buddy file edit view help #
+| i (ie 2 fixture-org / fixture-one __fixture-org / fixture-two copilot assistant ger
+needs review (1
+repositories | organization people teams github account model
+4, mark the thread as resolved.
+lu \u2018sent to copilot assistant - fixture-org/native-demo #8 - 1 unresolved
+aol after addressing all threads, push the changes
+and confirm the final status.
+& 5 model: the model field's model - as
+fixture-one - with 1 unresolved review thread
+~ ars wee as context
+a assistant
+#8 paginated fixture follow-up sign in to the selected github account before
+5 > main - updated 2026-10-15t12:00:00z pull requests: needsreview
+ask a question or enter a prompt
+the models offered to fixture-one could not be
+checked, so this prompt uses the model field's
+"""
+
+
+# What tesseract read from address-comments-dark.png on Ubuntu in run
+# 46198297876 (head 00b496b2): the payload held in the queued block after the
+# refused sign-in, with #8's thread path in its note and in the status line.
+UBUNTU_ADDRESS_READING_00B496B2 = """\u00a9 buddy file edit view help
+<> dashboard x -~ github: my prs x -- github: needs review x
+copilot assistant
+needs review
+github account
+model
+fixture-one
+claude-sonnet-4.5
+\u2018sent to copilot assistant - fixture-org/native-demo #8 - 1 unresolved
+review thread (src/pagination.rs)
+pull requests: needsreview
+queued prompt - fixture-org/native-demo #8
+#8 paginated fixture follow-up
+at aaaaaaa
+model: claude-sonnet-4.5 - as fixture-one \u00ab
+with 1 unresolved review thread (src
+ipagination.rs) as context
+address the unresolved review comments on
+pr #8 in fixture-orginative-demo (https:/
+igithub.com/fixture-org/native-demo/pull/8).
+message
+ask a question or enter a prompt
+"""
+
+
+class AddressCommentsReading(unittest.TestCase):
+    def check(self, reading):
+        with TemporaryDirectory() as root:
+            path = Path(root) / "address-comments-dark.png"
+            with patch.object(desktop, "analysis_images", lambda image: iter([image])), \
+                    patch.object(desktop.settings, "run", return_value=reading):
+                desktop.check(path, "Copilot Assistant", desktop.QUEUED, desktop.ADDRESS_THREAD_PATH)
+
+    def test_the_cde89f15_reading_without_a_queued_payload_fails(self):
+        # Neither the queued block nor #8's thread path was on screen.
+        with self.assertRaises(RuntimeError):
+            self.check(UBUNTU_ADDRESS_READING_CDE89F15)
+
+    def test_the_real_queued_block_reading_passes(self):
+        self.check(UBUNTU_ADDRESS_READING_00B496B2)
+        # Another PR's thread path does not count.
+        with self.assertRaises(RuntimeError):
+            self.check(UBUNTU_ADDRESS_READING_00B496B2.replace("pagination", "navigation"))
+        # Nor does the conversation without the queued block.
+        with self.assertRaises(RuntimeError):
+            self.check(UBUNTU_ADDRESS_READING_00B496B2.replace("queued prompt", ""))
+
+class QueuedBlockColumn(unittest.TestCase):
+    """The tesseract words of the real Ubuntu capture (run 46198297876),
+    replayed through the column check the scene uses."""
+
+    @staticmethod
+    def words():
+        return json.loads((Path(__file__).resolve().parent / 'fixtures' / 'address-comments-queued-words.json').read_text(encoding='utf-8'))['words']
+
+    def check(self, words):
+        with TemporaryDirectory() as temporary, \
+                patch.object(desktop, 'analysis_images', lambda image: iter([image])), \
+                patch.object(desktop.settings.ocr, 'recognize', return_value=words):
+            desktop.check_column(Path(temporary) / 'address-comments-dark.png',
+                desktop.QUEUED, desktop.QUEUED, desktop.ADDRESS_THREAD_PATH)
+
+    def test_the_real_queued_block_shows_8s_thread_path(self):
+        self.check(self.words())
+
+    def test_the_status_lines_copy_of_the_path_does_not_count(self):
+        words = self.words()
+        label = next(word for word in words if word['text'] == 'Queued')
+        # The status line above the block still names the path.
+        self.assertTrue(any('pagination' in word['text'] and word['top'] < label['top'] for word in words))
+        inside = [word for word in words if not ('pagination' in word['text'] and word['top'] >= label['top'])]
+        with self.assertRaisesRegex(RuntimeError, 'one OCR column layout'):
+            self.check(inside)
+
 
 if __name__ == "__main__":
     unittest.main()

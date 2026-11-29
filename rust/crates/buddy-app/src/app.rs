@@ -334,6 +334,78 @@ impl BuddyApp {
         });
         cx.refresh_windows();
     }
+    /// Opens the assistant. When `ui.assistantOpen` cannot be saved, it is
+    /// opened for this session only and the save error is returned.
+    fn open_assistant(cx: &mut App) -> Result<(), String> {
+        if Settings::global(cx).config.ui.assistant_open {
+            return Ok(());
+        }
+        let row = cx.try_global::<ShellRow>().and_then(|row| row.0);
+        let open = move |config: &mut buddy_core::config::AppConfig| {
+            if !config.ui.assistant_open {
+                config.ui.assistant_open = true;
+                config.ui.pane_sizes = buddy_core::pane_sizes::after_assistant_toggle(
+                    &config.ui.pane_sizes,
+                    true,
+                    row,
+                );
+            }
+        };
+        let saved = Settings::update(cx, open);
+        let result = if saved && Settings::global(cx).config.ui.assistant_open {
+            Ok(())
+        } else {
+            let error = Settings::global(cx)
+                .save_error
+                .clone()
+                .unwrap_or_else(|| "The configuration could not be saved.".into());
+            open(&mut cx.global_mut::<Settings>().config);
+            Err(error)
+        };
+        cx.refresh_windows();
+        result
+    }
+    /// Electron's `assistant:send-prompt`: another view's prompt, sent by
+    /// the assistant with the sender's model. Electron's event reaches only
+    /// an open assistant; native opens it first, so the prompt is never lost,
+    /// and never hands it to a hidden assistant.
+    pub(crate) fn send_assistant_prompt(
+        &mut self,
+        prompt: crate::copilot_view::chat::AssistantPrompt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let opened = Self::open_assistant(cx);
+        // The assistant reads this shell for its context as it sends, so it
+        // sends once this update has finished, if it is still open then.
+        let assistant = self.assistant.clone();
+        let github = self.github_view.clone();
+        window.defer(cx, move |window, cx| {
+            // The sender shows what the assistant did with its prompt.
+            let subject = prompt.subject.clone();
+            if !Settings::global(cx).config.ui.assistant_open {
+                log::warn!("the assistant closed before a prompt reached it; not sent");
+                github.update(cx, |view, cx| view.assistant_took(subject.as_deref(), None, cx));
+                return;
+            }
+            let outcome = assistant.update(cx, |view, cx| {
+                let outcome = view.inject(prompt, window, cx);
+                if let Err(error) = opened {
+                    view.add_notice(
+                        format!(
+                            "The assistant is open for this session only; opening it could not be saved: {error}"
+                        ),
+                        cx,
+                    );
+                }
+                outcome
+            });
+            github.update(cx, |view, cx| {
+                view.assistant_took(subject.as_deref(), Some(outcome), cx)
+            });
+        });
+        cx.notify();
+    }
     pub(crate) fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let open = !Settings::global(cx).config.ui.terminal_open;
         if Settings::update(cx, |config| config.ui.terminal_open = open) {
@@ -761,6 +833,9 @@ impl BuddyApp {
                     this.copilot_view.update(cx, |view, cx| {
                         view.prepare_review(client.clone(), pull.clone(), cx)
                     });
+                }
+                crate::github_view::GitHubEvent::SendAssistantPrompt(prompt) => {
+                    this.send_assistant_prompt(prompt.clone(), window, cx);
                 }
                 crate::github_view::GitHubEvent::StartRalph(handoff) => {
                     this.set_section(Some(Section::Ralph), cx);
@@ -1757,6 +1832,127 @@ mod tests {
                     .all(|(a, b)| (a - b).abs() <= 1.0),
             "{saved:?} != {expected:?}"
         );
+    }
+
+    /// Electron's `assistant:send-prompt` reaches the assistant, which native
+    /// opens first. No account is known here, so the turn cannot start: the
+    /// prompt and its model wait in the assistant, as after any refused send.
+    #[gpui_kit::test]
+    fn a_sent_prompt_opens_the_assistant_with_the_prompt_and_its_model(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        if status_click_child(
+            "app::tests::a_sent_prompt_opens_the_assistant_with_the_prompt_and_its_model",
+        ) {
+            return;
+        }
+        let mut config = buddy_core::config::AppConfig::default();
+        config.native.active_section = Some("github".into());
+        config.save().unwrap();
+        let (window, shell) = test_shell(cx, config, Default::default(), Some(Section::GitHub));
+        let mut visual = gpui_kit::VisualTestContext::from_window(window, cx);
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        let prompt = crate::copilot_view::chat::AssistantPrompt {
+            origin: None,
+            prompt: "Address the unresolved review comments on PR #7".into(),
+            model: Some("claude-opus-4.6".into()),
+            context: Some("Thread context".into()),
+            context_label: Some("1 unresolved review thread".into()),
+            account: None,
+            fallback_model: None,
+            subject: Some("team/private #7".into()),
+        };
+        visual.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.send_assistant_prompt(prompt, window, cx)
+            })
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        visual.update(|_, cx| {
+            assert!(Settings::global(cx).config.ui.assistant_open);
+            assert!(
+                buddy_core::config::AppConfig::load()
+                    .unwrap()
+                    .ui
+                    .assistant_open
+            );
+            let assistant = shell.read(cx).assistant.read(cx);
+            let (payload, submitting) = assistant.queued_state().unwrap();
+            assert!(!submitting);
+            // Compared without printing: payloads hold prompts and identities.
+            assert!(
+                payload.prompt == "Address the unresolved review comments on PR #7",
+                "the payload's prompt"
+            );
+            assert!(
+                payload.requested.as_deref() == Some("claude-opus-4.6"),
+                "the payload's model"
+            );
+            assert!(
+                payload.subject.as_deref() == Some("team/private #7"),
+                "the payload's pull request"
+            );
+        });
+        assert!(element_bounds(&mut visual, "assistant-panel").size.width > gpui_kit::px(0.0));
+    }
+
+    /// When `ui.assistantOpen` cannot be saved, the assistant still opens for
+    /// this session before the prompt reaches it, and says the save failed.
+    #[gpui_kit::test]
+    fn a_failed_save_still_opens_the_assistant_before_the_prompt_reaches_it(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        if status_click_child(
+            "app::tests::a_failed_save_still_opens_the_assistant_before_the_prompt_reaches_it",
+        ) {
+            return;
+        }
+        let mut config = buddy_core::config::AppConfig::default();
+        config.native.active_section = Some("github".into());
+        config.save().unwrap();
+        let (window, shell) = test_shell(cx, config, Default::default(), Some(Section::GitHub));
+        let mut visual = gpui_kit::VisualTestContext::from_window(window, cx);
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        // A file holds the lock's place: no save can take the lock, while
+        // the configuration itself still reads back unchanged.
+        let path = buddy_core::config::config_path().unwrap();
+        std::fs::write(buddy_core::config_lock::lock_dir(&path), "held").unwrap();
+        let prompt = crate::copilot_view::chat::AssistantPrompt {
+            origin: None,
+            prompt: "Address the unresolved review comments on PR #7".into(),
+            model: None,
+            fallback_model: Some("gpt-4.1".into()),
+            account: None,
+            subject: Some("team/private #7".into()),
+            context: Some("Thread context".into()),
+            context_label: Some("1 unresolved review thread".into()),
+        };
+        visual.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.send_assistant_prompt(prompt, window, cx)
+            })
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        visual.update(|_, cx| {
+            assert!(
+                Settings::global(cx).config.ui.assistant_open,
+                "open in memory"
+            );
+            assert!(Settings::global(cx).save_error.is_some());
+            let assistant = shell.read(cx).assistant.read(cx);
+            assert!(assistant.queued_state().is_some());
+            assert!(
+                assistant
+                    .notice_text()
+                    .unwrap()
+                    .starts_with("The assistant is open for this session only"),
+                "the save-failure notice"
+            );
+        });
+        // Visible before anything could start.
+        assert!(element_bounds(&mut visual, "assistant-panel").size.width > gpui_kit::px(0.0));
     }
 
     #[gpui_kit::test]

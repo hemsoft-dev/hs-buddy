@@ -1,4 +1,7 @@
 //! Native GitHub workspace. Reads cancel on navigation; writes retain their receipt.
+mod address_comments;
+#[cfg(test)]
+mod address_fixture;
 mod controls;
 mod data;
 mod list_actions;
@@ -104,6 +107,9 @@ fn visible_rows(rows: &[data::Row], query: &str, filter: RepositoryFilter) -> Ve
 
 pub enum GitHubEvent {
     PrepareAssistantReview(github::GitHubClient, github::PullRef),
+    /// Open the assistant and send it a prompt, as Electron's
+    /// `assistant:send-prompt` event does.
+    SendAssistantPrompt(crate::copilot_view::chat::AssistantPrompt),
     /// Open the Ralph form for a pull request or issue, as Electron's handoffs do.
     StartRalph(crate::ralph_view::Handoff),
 }
@@ -174,6 +180,13 @@ pub struct GitHubView {
     pending_list: Option<list_actions::ListOrigin>,
     /// The latest write started from each PR list row, per account and PR.
     row_writes: BTreeMap<String, list_actions::RowWrite>,
+    /// The row whose unresolved review threads are being read for the
+    /// assistant, from its menu's Address Unresolved Comments.
+    addressing: Option<list_actions::RowTarget>,
+    /// The payload last handed to the assistant, until it says what it did.
+    handoff: Option<list_actions::Handoff>,
+    /// J4: the current Address Unresolved Comments click's generation.
+    address_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
     write_busy: bool,
     must_reload: bool,
     view_mode: ViewMode,
@@ -287,6 +300,9 @@ impl GitHubView {
             pending: None,
             pending_list: None,
             row_writes: BTreeMap::new(),
+            addressing: None,
+            handoff: None,
+            address_generation: Default::default(),
             write_busy: false,
             must_reload: false,
             view_mode: ViewMode::Card,
@@ -323,6 +339,7 @@ impl GitHubView {
             }
             self.resume_workbench(cx);
         } else {
+            self.invalidate_addressing();
             self.sync_generation = self.sync_generation.wrapping_add(1);
             self.cancel_read();
             self.selection.invalidate();
@@ -333,6 +350,7 @@ impl GitHubView {
     pub fn clear_cache(&mut self, cx: &mut Context<Self>) {
         self.clients.clear();
         self.data = None;
+        self.invalidate_addressing();
         self.pending = None;
         self.selection.invalidate();
         if self.active {
@@ -418,6 +436,7 @@ impl GitHubView {
             self.pending = None;
             self.data = None;
             self.error = None;
+            self.invalidate_addressing();
             self.selection.invalidate();
             if self.active {
                 self.load(false, false, cx);
@@ -436,6 +455,7 @@ impl GitHubView {
         self.pending = None;
         self.status = None;
         self.error = None;
+        self.invalidate_addressing();
         self.clear_inputs = true;
         self.update_write_guard();
         self.selection
@@ -566,6 +586,7 @@ impl GitHubView {
         self.status = None;
         self.data = None;
         self.error = None;
+        self.invalidate_addressing();
         self.update_write_guard();
         self.selection
             .select(self.account.clone(), self.route.key());
@@ -576,6 +597,8 @@ impl GitHubView {
         if !self.active {
             return;
         }
+        // J4: any list read, Refresh included, ends the current click.
+        self.invalidate_addressing();
         self.cancel_read();
         self.pending = None;
         self.selection
@@ -657,6 +680,8 @@ impl GitHubView {
         let mut shown = None;
         match result {
             Ok(mut data) => {
+                // The list's rows are replaced or extended.
+                self.invalidate_addressing();
                 if self.route == Route::Organization && !request.more {
                     shown = Some(std::mem::take(&mut data.repositories));
                 }
@@ -685,7 +710,10 @@ impl GitHubView {
                 }
                 self.update_write_guard();
             }
-            Err(error) => self.error = Some(error.to_string()),
+            Err(error) => {
+                self.invalidate_addressing();
+                self.error = Some(error.to_string());
+            }
         }
         shown
     }
@@ -975,6 +1003,7 @@ impl GitHubView {
                                 this.route = route;
                                 this.data = None;
                                 this.pending = None;
+                                this.invalidate_addressing();
                                 this.clear_inputs = true;
                                 this.selection
                                     .select(this.account.clone(), this.route.key());
@@ -1267,6 +1296,11 @@ impl GitHubView {
             kind,
             summary,
             details,
+            // Every route's data, its summary included, is this account's.
+            account: self
+                .account
+                .as_ref()
+                .map(|account| account.username().to_string()),
         }
     }
 }

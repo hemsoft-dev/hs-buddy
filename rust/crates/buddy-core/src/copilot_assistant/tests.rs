@@ -351,3 +351,42 @@ async fn a_storage_retry_merged_by_the_watch_channel_still_reads_as_changed() {
     assert_ne!(now, seen);
     assert!(!root.exists());
 }
+
+#[test]
+fn acceptance_outlives_the_progress_a_shutdown_overwrites() {
+    // PR #1032 round 3: the driver sets Running on acknowledgement, then
+    // shutdown overwrites the progress. A watcher whose updates merged sees
+    // only the settled state, and must still learn the prompt was accepted.
+    let temp = tempfile::tempdir().unwrap();
+    let (handle, future) = start(options(temp.path().join("must-remain-absent"))).unwrap();
+    drop(future);
+    assert!(!handle.accepted());
+    accept(&handle.shared);
+    {
+        let mut state = lock(&handle.shared.state);
+        state.progress = Progress::Finished;
+        state.settle();
+    }
+    let snapshot = handle.snapshot();
+    assert_eq!(snapshot.progress, Progress::Finished);
+    assert!(!snapshot.busy);
+    assert!(handle.accepted());
+}
+
+#[test]
+fn a_dispatched_prompt_stays_dispatched_however_the_run_ends() {
+    // PR #1032 round 4: a run that ends without acceptance proves the prompt
+    // never left only when it was never handed to the session's send.
+    let temp = tempfile::tempdir().unwrap();
+    let (handle, future) = start(options(temp.path().join("must-remain-absent"))).unwrap();
+    drop(future);
+    assert!(!handle.dispatched());
+    dispatch(&handle.shared);
+    {
+        let mut state = lock(&handle.shared.state);
+        state.progress = Progress::Finished;
+        state.settle();
+    }
+    assert!(handle.dispatched());
+    assert!(!handle.accepted());
+}

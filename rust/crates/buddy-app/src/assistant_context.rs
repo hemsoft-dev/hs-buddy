@@ -6,6 +6,9 @@ pub(crate) struct AssistantContext {
     pub summary: String,
     pub kind: &'static str,
     pub details: String,
+    /// The GitHub account the page's data was loaded as; `None` for a view
+    /// that shows no GitHub data. See [`AssistantContext::preamble_for`].
+    pub account: Option<String>,
 }
 impl AssistantContext {
     pub fn section(section: Option<Section>) -> Self {
@@ -15,6 +18,7 @@ impl AssistantContext {
                 .unwrap_or_else(|| "The user is on the Dashboard screen.".into()),
             kind: "welcome",
             details: String::new(),
+            account: None,
         }
     }
     pub fn suggestions(&self) -> &'static [&'static str] {
@@ -31,6 +35,24 @@ impl AssistantContext {
                 "Show my open PRs",
                 "Help me get started",
             ],
+        }
+    }
+    /// J6: the page context a turn of a conversation running as
+    /// `conversation_account` may carry. A page loaded as another GitHub
+    /// account is withheld whole, its summary included; the error is the
+    /// one-line notice saying so.
+    pub fn preamble_for(&self, conversation_account: &str) -> Result<String, String> {
+        match &self.account {
+            Some(page) if !page.eq_ignore_ascii_case(conversation_account.trim()) => {
+                let conversation = match conversation_account.trim() {
+                    "" => "no account",
+                    account => account,
+                };
+                Err(format!(
+                    "This page was loaded as {page}, so it was not shared with this conversation, which runs as {conversation}."
+                ))
+            }
+            _ => Ok(self.preamble()),
         }
     }
     pub fn preamble(&self) -> String {
