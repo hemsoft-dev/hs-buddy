@@ -4,7 +4,12 @@
 use super::data::ListedPull;
 use super::*;
 use buddy_core::github::{ConfirmedWrite, PullRef, RequestTicket, WriteReceipt};
+use std::sync::atomic::Ordering;
 
+#[cfg(test)]
+mod address_tests;
+#[cfg(test)]
+mod injection_property_tests;
 #[cfg(test)]
 mod tests;
 
@@ -46,13 +51,19 @@ impl RowWrite {
     }
 }
 
-/// The entries of Electron's PR card menu that native has, in its order.
-/// Electron's "Address Unresolved Comments" sends a prompt to the assistant,
-/// which native cannot do yet, so it is left out.
+/// A payload handed to the assistant, waiting for what it did with it.
+pub(super) struct Handoff {
+    subject: String,
+    name: String,
+    label: String,
+}
+
+/// The entries of Electron's PR card menu, in its order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RowAction {
     AiReview,
     RequestCopilot,
+    AddressComments,
     Approve,
     CopyLink,
     Bookmark,
@@ -185,6 +196,19 @@ impl GitHubView {
                 enabled: writable,
                 action: RowAction::RequestCopilot,
             },
+            // Electron labels it with the unresolved count its list read and
+            // disables it at none. Native's list reads only the PR's thread
+            // count, so it is disabled when the PR has no threads at all and
+            // counts the unresolved ones when clicked.
+            MenuEntry {
+                label: if pull.threads == 0 {
+                    "No Unresolved Comments".into()
+                } else {
+                    "Address Unresolved Comments".into()
+                },
+                enabled: self.account.is_some() && pull.threads > 0 && self.addressing.is_none(),
+                action: RowAction::AddressComments,
+            },
             MenuEntry {
                 label: approve.into(),
                 enabled: approve_enabled,
@@ -236,6 +260,7 @@ impl GitHubView {
                     ));
                 }
             }
+            RowAction::AddressComments => self.address_comments(target, pull, cx),
             RowAction::RequestCopilot => self.prepare_listed(
                 WriteAction::RequestCopilot {
                     pull: pull.target.clone(),
@@ -259,6 +284,138 @@ impl GitHubView {
                 cx.notify();
             }
             RowAction::Bookmark => self.bookmark(pull.target.repository.clone(), cx),
+        }
+    }
+
+    /// Electron's Address Unresolved Comments: read the PR's unresolved
+    /// review threads as the list's account and send the assistant
+    /// Electron's prompt with them. The payload is frozen here (J1, see
+    /// `copilot_view::chat::inject`): the account, the PR and the head the
+    /// list shows, the prompt and both models are taken at the click.
+    ///
+    /// J4: the click's generation is invalidated by any route change, list
+    /// read (Refresh included), account change and by leaving the view. The
+    /// read checks it before each request and stops when it is stale; one
+    /// completing under an older generation does nothing. J5: nothing is
+    /// sent when no unresolved thread fits the context budget. The read also
+    /// checks that the PR's head is still the one the list showed.
+    fn address_comments(&mut self, target: &RowTarget, pull: &ListedPull, cx: &mut Context<Self>) {
+        let client = self.clients.for_account(target.account.clone());
+        let head = pull.head_sha.clone();
+        let pull = pull.target.clone();
+        // Electron reads `copilot.premiumModel` when the entry is clicked.
+        let copilot = &Settings::global(cx).config.copilot;
+        let (model, fallback) = (copilot.premium_model.clone(), copilot.model.clone());
+        let account = target.account.username().to_string();
+        let name = format!("{} #{}", pull.repository.full_name(), pull.number);
+        let subject = format!("{name} at {}", head.get(..7).unwrap_or(head.as_str()));
+        self.address_generation.fetch_add(1, Ordering::SeqCst);
+        let click = address_comments::Click::new(&self.address_generation);
+        self.addressing = Some(target.clone());
+        self.status = Some(format!("Reading the unresolved review threads of {name}…"));
+        let rx = Runtime::global(cx).spawn(address_comments::read(
+            client,
+            pull.clone(),
+            head,
+            click.clone(),
+        ));
+        cx.spawn(async move |this, cx| {
+            let result = rx.await;
+            this.update(cx, |this, cx| {
+                if !click.current() {
+                    return;
+                }
+                this.addressing = None;
+                this.status = Some(match result {
+                    Ok(Ok(address_comments::Found::Threads(unresolved))) => {
+                        let label = unresolved.label();
+                        // Settled by what the assistant does with it.
+                        this.handoff = Some(Handoff {
+                            subject: subject.clone(),
+                            name: name.clone(),
+                            label: label.clone(),
+                        });
+                        cx.emit(GitHubEvent::SendAssistantPrompt(
+                            crate::copilot_view::chat::AssistantPrompt {
+                                origin: Some(click.clone()),
+                                prompt: address_comments::prompt(&pull),
+                                model: Some(model),
+                                fallback_model: Some(fallback),
+                                account: Some(account),
+                                subject: Some(subject),
+                                context: Some(unresolved.context),
+                                context_label: Some(label.clone()),
+                            },
+                        ));
+                        format!("Handing to Copilot Assistant · {name} · {label}…")
+                    }
+                    Ok(Ok(address_comments::Found::Nothing)) => {
+                        format!("{name} has no unresolved review comments.")
+                    }
+                    Ok(Ok(address_comments::Found::TooLarge { count })) => format!(
+                        "Nothing was sent: none of {name}'s {count} unresolved review threads fits the assistant's context budget. Open them on GitHub."
+                    ),
+                    Ok(Ok(address_comments::Found::HeadMoved { head })) => format!(
+                        "Nothing was sent: {name} changed since the list was read (its head is now {}). Refresh the list and choose Address Unresolved Comments again.",
+                        head.get(..7).unwrap_or(head.as_str())
+                    ),
+                    // Unreachable while the click is current; nothing to say.
+                    Ok(Ok(address_comments::Found::Stale)) => return,
+                    Ok(Err(error)) => error.to_string(),
+                    Err(_) => "Reading the review threads stopped. Try again.".into(),
+                });
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// What the assistant did with the payload this list handed it: the
+    /// status says whether it started, waits in the queue or was refused.
+    /// A reply for an earlier hand-off is ignored.
+    pub(crate) fn assistant_took(
+        &mut self,
+        subject: Option<&str>,
+        outcome: Option<crate::copilot_view::chat::InjectOutcome>,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::copilot_view::chat::InjectOutcome;
+        let Some(handoff) = self
+            .handoff
+            .take_if(|handoff| subject == Some(handoff.subject.as_str()))
+        else {
+            return;
+        };
+        let Handoff { name, label, .. } = handoff;
+        self.status = Some(match outcome {
+            Some(InjectOutcome::Started) => format!("Sent to Copilot Assistant · {name} · {label}"),
+            Some(InjectOutcome::Queued) => {
+                format!("Queued in Copilot Assistant · {name} · {label}")
+            }
+            Some(InjectOutcome::Refused) => format!(
+                "Not sent: Copilot Assistant already holds a queued prompt. Send or discard it, then choose Address Unresolved Comments for {name} again."
+            ),
+            Some(InjectOutcome::Dropped) => format!(
+                "Not sent: the pull request list changed before the prompt for {name} could be sent."
+            ),
+            None => {
+                format!("Not sent: the assistant closed before the prompt for {name} reached it.")
+            }
+        });
+        cx.notify();
+    }
+
+    /// J4: a route, list or account change, or leaving the view, ends the
+    /// current click's read; its completion will do nothing.
+    pub(super) fn invalidate_addressing(&mut self) {
+        self.address_generation.fetch_add(1, Ordering::SeqCst);
+        if self.addressing.take().is_some() {
+            self.status = Some(
+                "Address Unresolved Comments stopped: the pull request list changed before its review threads were read. Choose it again."
+                    .into(),
+            );
         }
     }
 
