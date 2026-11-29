@@ -4,6 +4,7 @@ import csv
 import json
 import math
 import os
+import re
 import struct
 from pathlib import Path
 import shutil
@@ -295,6 +296,9 @@ def sidebar_target(image, labels):
     return sidebar_label(words, labels, workspace_bottom=bottom)
 
 
+CLOCK_TIME = re.compile(r"\d:\d")
+
+
 def find_label(words, label, navigation=False, field=False, exact_line=False, tab=False, content=False, between=None):
     wanted = normalize(label)
     if not wanted:
@@ -326,6 +330,12 @@ def find_label(words, label, navigation=False, field=False, exact_line=False, ta
             words = [word for word in words if word["left"] >= content_left]
         except RuntimeError:
             pass
+    if ":" not in label:
+        # normalize() drops punctuation, so the status bar clock "11:0x" reads
+        # as "110x" and matched the browser zoom label "110%" whenever a run
+        # reached it between 11:00 and 11:09 (macOS, run 46241117845). A
+        # clock time is never part of a label without a colon.
+        words = [word for word in words if not CLOCK_TIME.search(word["text"])]
     lines = {}
     for word in words:
         lines.setdefault(word["line"], []).append(word)
