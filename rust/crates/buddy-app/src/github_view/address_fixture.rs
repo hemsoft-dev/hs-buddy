@@ -88,13 +88,13 @@ impl Review {
         let mut reads = self.reads.lock().unwrap();
         if query.contains("NativeAddressThreads(") {
             let (owner, name) = self.repository.split_once('/').unwrap();
-            assert_eq!(
+            // Compared without printing the pull request's identity.
+            assert!(
                 (
                     variables["owner"].as_str(),
                     variables["repo"].as_str(),
                     variables["number"].as_u64()
-                ),
-                (Some(owner), Some(name), Some(self.number)),
+                ) == (Some(owner), Some(name), Some(self.number)),
                 "the read targets the clicked pull request"
             );
             let index = after.map_or(0, |cursor| cursor[1..].parse::<usize>().unwrap());

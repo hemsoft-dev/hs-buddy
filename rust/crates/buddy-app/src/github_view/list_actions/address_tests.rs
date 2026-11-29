@@ -6,6 +6,18 @@ use crate::copilot_view::chat::AssistantPrompt;
 use buddy_core::github::{PullSummary, RepositoryRef};
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
+/// Equality that never prints either side: these values hold account
+/// names, prompts, pull request identities and review context, which test
+/// output must not show. A failure names only the check.
+macro_rules! same {
+    ($left:expr, $right:expr $(,)?) => {
+        assert!($left == $right, "values differ (not printed)")
+    };
+    ($left:expr, $right:expr, $($label:tt)+) => {
+        assert!($left == $right, $($label)+)
+    };
+}
+
 pub(super) const HEAD: &str = "abcdef0123456789abcdef0123456789abcdef01";
 
 pub(super) fn target() -> PullRef {
@@ -88,7 +100,7 @@ pub(super) fn listed(view: &GitHubView) -> ListedPull {
 fn entry(view: &GitHubView) -> (String, bool) {
     let entries = view.menu_entries(&listed(view));
     let entry = &entries[2];
-    assert_eq!(entry.action, RowAction::AddressComments);
+    same!(entry.action, RowAction::AddressComments);
     (entry.label.clone(), entry.enabled)
 }
 
@@ -137,15 +149,15 @@ fn address_unresolved_comments_sends_the_frozen_payload_with_the_unresolved_thre
         config.copilot.model = "fallback-fixture".into();
         cx.set_global(Settings::new(config));
         view.update(cx, |view, cx| {
-            assert_eq!(entry(view), ("Address Unresolved Comments".into(), true));
+            same!(entry(view), ("Address Unresolved Comments".into(), true));
             let open = view.row_target(&listed(view)).unwrap();
             view.run_row_action(&open, RowAction::AddressComments, cx);
-            assert_eq!(
+            same!(
                 view.status.as_deref(),
                 Some("Reading the unresolved review threads of team/private #7…")
             );
             // One read at a time.
-            assert_eq!(entry(view), ("Address Unresolved Comments".into(), false));
+            same!(entry(view), ("Address Unresolved Comments".into(), false));
         });
         // J1: later settings do not reach the payload.
         let mut config = Settings::global(cx).config.clone();
@@ -155,41 +167,41 @@ fn address_unresolved_comments_sends_the_frozen_payload_with_the_unresolved_thre
     });
     cx.run_until_parked();
     let sent = sent.borrow();
-    assert_eq!(sent.len(), 1);
+    same!(sent.len(), 1);
     let prompt = &sent[0];
-    assert_eq!(prompt.prompt, address_comments::prompt(&target()));
-    assert_eq!(prompt.model.as_deref(), Some("premium-fixture"));
-    assert_eq!(prompt.fallback_model.as_deref(), Some("fallback-fixture"));
-    assert_eq!(prompt.account.as_deref(), Some("First"));
-    assert_eq!(
+    same!(prompt.prompt, address_comments::prompt(&target()));
+    same!(prompt.model.as_deref(), Some("premium-fixture"));
+    same!(prompt.fallback_model.as_deref(), Some("fallback-fixture"));
+    same!(prompt.account.as_deref(), Some("First"));
+    same!(
         prompt.subject.as_deref(),
         Some("team/private #7 at abcdef0")
     );
-    assert_eq!(
+    same!(
         prompt.context_label.as_deref(),
         Some("1 unresolved review thread (src/lib.rs)")
     );
     let context = prompt.context.as_deref().unwrap();
     assert!(
         context.contains("Please rename UNRESOLVEDTEXT"),
-        "{context}"
+        "the unresolved thread"
     );
     assert!(context.contains(HEAD), "the head the list showed");
     assert!(!context.contains("RESOLVEDTEXT already"));
     // The resolved thread's comments were never requested.
-    assert_eq!(
+    same!(
         review.reads(),
         ["threads page 0", "comments of PRRT_open page 0"]
     );
     cx.update(|cx| {
         let view = view.read(cx);
-        assert_eq!(
+        same!(
             view.status.as_deref(),
             Some(
                 "Sent to Copilot Assistant · team/private #7 · 1 unresolved review thread (src/lib.rs)"
             )
         );
-        assert_eq!(entry(view), ("Address Unresolved Comments".into(), true));
+        same!(entry(view), ("Address Unresolved Comments".into(), true));
     });
 }
 
@@ -206,7 +218,7 @@ fn a_pr_without_threads_offers_none_and_resolved_threads_send_nothing(
     let sent = sent(cx, &view);
     cx.update(|cx| {
         view.update(cx, |view, cx| {
-            assert_eq!(entry(view), ("No Unresolved Comments".into(), false));
+            same!(entry(view), ("No Unresolved Comments".into(), false));
             // A disabled entry does nothing even when reached directly.
             let open = view.row_target(&listed(view)).unwrap();
             view.run_row_action(&open, RowAction::AddressComments, cx);
@@ -217,9 +229,9 @@ fn a_pr_without_threads_offers_none_and_resolved_threads_send_nothing(
     });
     cx.run_until_parked();
     assert!(sent.borrow().is_empty());
-    assert_eq!(review.reads(), ["threads page 0"]);
+    same!(review.reads(), ["threads page 0"]);
     cx.update(|cx| {
-        assert_eq!(
+        same!(
             view.read(cx).status.as_deref(),
             Some("team/private #7 has no unresolved review comments.")
         );
@@ -241,7 +253,7 @@ fn a_thread_too_large_for_the_budget_sends_nothing(cx: &mut gpui_kit::TestAppCon
     cx.run_until_parked();
     assert!(sent.borrow().is_empty());
     cx.update(|cx| {
-        assert_eq!(
+        same!(
             view.read(cx).status.as_deref(),
             Some(
                 "Nothing was sent: none of team/private #7's 1 unresolved review threads fits the assistant's context budget. Open them on GitHub."
@@ -307,7 +319,7 @@ fn a_read_completing_after_its_click_was_invalidated_does_nothing(
                 change(view, cx);
                 assert!(view.addressing.is_none(), "{name}");
                 if name == "left the view" {
-                    assert_eq!(view.status.as_deref(), Some(STOPPED));
+                    same!(view.status.as_deref(), Some(STOPPED));
                 }
                 view.status.clone()
             })
@@ -317,15 +329,19 @@ fn a_read_completing_after_its_click_was_invalidated_does_nothing(
         cx.update(|cx| {
             let view = view.read(cx);
             // The stale reply changed nothing, not even the status.
-            assert_eq!(view.status, status, "{name}");
-            assert_eq!(entry(view), ("Address Unresolved Comments".into(), true));
+            same!(view.status, status, "{name}");
+            same!(entry(view), ("Address Unresolved Comments".into(), true));
         });
     }
-    assert_eq!(review.reads().len(), 10, "each stale click read once");
+    same!(
+        review.reads().len(),
+        0,
+        "a click ended before its read began makes no request"
+    );
     // A click left alone sends.
     click(cx, &view);
     cx.run_until_parked();
-    assert_eq!(sent.borrow().len(), 1);
+    same!(sent.borrow().len(), 1);
 }
 
 #[gpui_kit::test]
@@ -349,7 +365,7 @@ fn another_accounts_list_refuses_the_open_menu(cx: &mut gpui_kit::TestAppContext
             view.active = true;
             show(view, 1);
             view.run_row_action(&open, RowAction::AddressComments, cx);
-            assert_eq!(
+            same!(
                 view.status.as_deref(),
                 Some("This pull request is no longer in the shown list.")
             );
@@ -372,11 +388,11 @@ fn a_failed_thread_read_is_shown_and_sends_nothing(cx: &mut gpui_kit::TestAppCon
     assert!(sent.borrow().is_empty());
     cx.update(|cx| {
         let view = view.read(cx);
-        assert_eq!(
+        same!(
             view.status.as_deref(),
             Some(GitHubError::Network.to_string().as_str())
         );
-        assert_eq!(entry(view), ("Address Unresolved Comments".into(), true));
+        same!(entry(view), ("Address Unresolved Comments".into(), true));
     });
 }
 
@@ -392,7 +408,7 @@ fn refresh_or_a_failed_list_read_during_a_thread_read_ends_the_click(
     let review = Arc::new(review);
     let view = list_view(cx, review.clone(), 1);
     let sent = sent(cx, &view);
-    // Refresh while the read waits.
+    // Refresh as the click starts: the read stops before its first request.
     click(cx, &view);
     cx.update(|cx| {
         view.update(cx, |view, cx| {
@@ -400,10 +416,12 @@ fn refresh_or_a_failed_list_read_during_a_thread_read_ends_the_click(
             assert!(view.addressing.is_none(), "Refresh ended the click");
         })
     });
+    cx.run_until_parked();
     while gates.release() {
         cx.run_until_parked();
     }
     assert!(sent.borrow().is_empty());
+    assert!(review.reads().is_empty(), "no thread read was made");
     // A list read under way when the click starts, which then fails.
     cx.update(|cx| {
         view.update(cx, |view, cx| {
@@ -415,6 +433,7 @@ fn refresh_or_a_failed_list_read_during_a_thread_read_ends_the_click(
             assert!(view.addressing.is_some());
         })
     });
+    cx.run_until_parked();
     // The list read was asked for first, so it fails first.
     assert!(gates.release());
     cx.run_until_parked();
@@ -434,8 +453,7 @@ fn refresh_or_a_failed_list_read_during_a_thread_read_ends_the_click(
             .reads()
             .iter()
             .all(|read| !read.starts_with("comments")),
-        "{:?}",
-        review.reads()
+        "a comment was read after the click ended"
     );
 }
 
@@ -449,7 +467,8 @@ fn an_invalidated_click_makes_no_further_requests(cx: &mut gpui_kit::TestAppCont
     let view = list_view(cx, review.clone(), 1);
     let sent = sent(cx, &view);
     click(cx, &view);
-    assert_eq!(gates.waiting(), 1, "the thread states are asked for");
+    cx.run_until_parked();
+    same!(gates.waiting(), 1, "the thread states are asked for");
     cx.update(|cx| {
         view.update(cx, |view, cx| {
             view.set_active(false, cx);
@@ -458,8 +477,8 @@ fn an_invalidated_click_makes_no_further_requests(cx: &mut gpui_kit::TestAppCont
     });
     assert!(gates.release());
     cx.run_until_parked();
-    assert_eq!(gates.waiting(), 0, "no comment request follows");
-    assert_eq!(review.reads(), ["threads page 0"]);
+    same!(gates.waiting(), 0, "no comment request follows");
+    same!(review.reads(), ["threads page 0"]);
     assert!(sent.borrow().is_empty());
 }
 
@@ -473,9 +492,9 @@ fn a_head_that_moved_since_the_list_was_read_sends_nothing(cx: &mut gpui_kit::Te
     click(cx, &view);
     cx.run_until_parked();
     assert!(sent.borrow().is_empty());
-    assert_eq!(review.reads(), ["threads page 0"]);
+    same!(review.reads(), ["threads page 0"]);
     cx.update(|cx| {
-        assert_eq!(
+        same!(
             view.read(cx).status.as_deref(),
             Some(
                 "Nothing was sent: team/private #7 changed since the list was read (its head is now 1111111). Refresh the list and choose Address Unresolved Comments again."

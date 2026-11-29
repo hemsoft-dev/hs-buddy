@@ -16,6 +16,18 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
+/// Equality that never prints either side: these values hold account
+/// names, prompts, pull request identities and review context, which test
+/// output must not show. A failure names only the check.
+macro_rules! same {
+    ($left:expr, $right:expr $(,)?) => {
+        assert!($left == $right, "values differ (not printed)")
+    };
+    ($left:expr, $right:expr, $($label:tt)+) => {
+        assert!($left == $right, $($label)+)
+    };
+}
+
 /// xorshift64*: deterministic per seed.
 struct Rng(u64);
 
@@ -253,7 +265,7 @@ impl Harness {
                         // J3: back in the queue unchanged.
                         let after = cx.update(|cx| self.chat.read(cx).queued_state());
                         let (payload, _) = before.unwrap();
-                        assert_eq!(after, Some((payload, false)));
+                        same!(after, Some((payload, false)));
                     }
                     Some(false) => self.press_send(cx),
                     None => {}
@@ -353,15 +365,14 @@ impl Harness {
                 let page_account = shown.split_whitespace().next().unwrap_or_default();
                 assert!(
                     page_account.eq_ignore_ascii_case(&request.context.account),
-                    "{trace}: a page loaded as {page_account} went into a request as {}",
-                    request.context.account
+                    "{trace}: J6 a page went into a request run as another account"
                 );
             }
             let last = request.prompt.rsplit("\nUser: ").next().unwrap_or_default();
             if last.starts_with(TYPED) {
                 // A typed turn's history: one entry per acceptance.
                 let copies = request.prompt.matches("Please rename the helper").count();
-                assert_eq!(copies, self.accepted, "{trace}: typed history copies");
+                same!(copies, self.accepted, "{trace}: J3 typed history copies");
                 continue;
             }
             // J1 and J2: each request is exactly one frozen payload, run as
@@ -375,22 +386,31 @@ impl Harness {
                     && (Some(&request.context.model) == payload.model.as_ref()
                         || Some(&request.context.model) == payload.fallback_model.as_ref())
             });
-            assert!(frozen, "{trace}: a request left its frozen payload");
-            assert!(!request.prompt.contains(PAGE), "{trace}: live page context");
-            assert!(request.prompt.contains(HEAD), "{trace}: the clicked head");
-            assert!(!request.prompt.contains("RESOLVEDTEXT"), "{trace}");
+            assert!(frozen, "{trace}: J1 a request left its frozen payload");
+            assert!(
+                !request.prompt.contains(PAGE),
+                "{trace}: J2 live page context"
+            );
+            assert!(
+                request.prompt.contains(HEAD),
+                "{trace}: J1 the clicked head"
+            );
+            assert!(
+                !request.prompt.contains("RESOLVEDTEXT"),
+                "{trace}: J1 a resolved thread"
+            );
             // J3: the history it carries holds one entry per acceptance.
             let copies = request.prompt.matches("Please rename the helper").count();
-            assert_eq!(copies, self.accepted + 1, "{trace}: history copies");
+            same!(copies, self.accepted + 1, "{trace}: J3 history copies");
         }
         self.checked = requests.len();
         drop(requests);
         cx.update(|cx| {
             let chat = self.chat.read(cx);
-            assert_eq!(
+            same!(
                 chat.user_turns(),
                 self.accepted + self.typed,
-                "{trace}: one entry per acceptance or typed turn"
+                "{trace}: J3 one entry per acceptance or typed turn"
             );
         });
     }

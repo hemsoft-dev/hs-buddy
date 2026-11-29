@@ -6,6 +6,18 @@ use futures::future::BoxFuture;
 use std::cell::RefCell;
 use std::rc::Rc;
 
+/// Equality that never prints either side: these values hold account
+/// names, prompts, pull request identities and review context, which test
+/// output must not show. A failure names only the check.
+macro_rules! same {
+    ($left:expr, $right:expr $(,)?) => {
+        assert!($left == $right, "values differ (not printed)")
+    };
+    ($left:expr, $right:expr, $($label:tt)+) => {
+        assert!($left == $right, $($label)+)
+    };
+}
+
 const PROMPT: &str = "Address the unresolved review comments on PR #7 in team/private.";
 const CONTEXT: &str = "THREADCONTEXT src/lib.rs: please rename";
 /// The list's account, which read the threads.
@@ -204,19 +216,19 @@ fn an_injected_turn_sends_only_its_frozen_payload_as_its_account(
     );
     {
         let seen = turns.seen.borrow();
-        assert_eq!(seen.len(), 1, "one turn starts at once, as in Electron");
+        same!(seen.len(), 1, "one turn starts at once, as in Electron");
         let options = &seen[0];
         assert!(!options.saved, "Electron's assistant turn is not saved");
         // Not the sidebar's Settings account: the one that read the threads.
-        assert_eq!(options.context.account, LIST);
-        assert_eq!(options.context.model, "claude-opus-4.6");
-        assert_eq!(
+        same!(options.context.account, LIST);
+        same!(options.context.model, "claude-opus-4.6");
+        same!(
             *reads.borrow(),
             [LIST],
             "the model is checked for that account"
         );
         // J2: the default preamble and the payload; never the page shown.
-        assert_eq!(
+        same!(
             options.prompt,
             format!("{DEFAULT_PREAMBLE}\nUser: {PROMPT}\n\n{CONTEXT}")
         );
@@ -225,29 +237,29 @@ fn an_injected_turn_sends_only_its_frozen_payload_as_its_account(
     // J3: queued until the session accepts it.
     cx.update(|cx| {
         let view = view.read(cx);
-        assert_eq!(view.user_turns(), 0);
+        same!(view.user_turns(), 0);
         assert!(view.queued_state().unwrap().1, "submitting");
     });
     report(cx, &view, accepted());
     cx.update(|cx| {
         let view = view.read(cx);
         assert!(view.queued_state().is_none());
-        assert_eq!(view.user_turns(), 1);
+        same!(view.user_turns(), 1);
         let message = &view.messages[0];
-        assert_eq!(message.text, PROMPT, "the context is not shown");
-        assert_eq!(
+        same!(message.text, PROMPT, "the context is not shown");
+        same!(
             message.note.as_deref(),
             Some(
                 "Model: claude-opus-4.6 · as list-account · with 1 unresolved review thread (src/lib.rs) as context"
             )
         );
         // The model applies to this turn only, as Electron's per-message model.
-        assert_eq!(view.model.read(cx).value(), "gpt-4.1");
-        assert_eq!(view.prompt.read(cx).value(), "");
+        same!(view.model.read(cx).value(), "gpt-4.1");
+        same!(view.prompt.read(cx).value(), "");
     });
     // Accepted again later does not add another entry.
     report(cx, &view, accepted());
-    cx.update(|cx| assert_eq!(view.read(cx).user_turns(), 1));
+    cx.update(|cx| same!(view.read(cx).user_turns(), 1));
 }
 
 /// J3: a run that ends before the session accepts the prompt hands it back
@@ -271,14 +283,14 @@ fn a_failed_start_returns_the_payload_and_retries_never_accumulate(
         report(cx, &view, refused());
         cx.update(|cx| {
             let view = view.read(cx);
-            assert_eq!(
+            same!(
                 view.queued_state(),
                 Some((queued.clone(), false)),
                 "{attempt}"
             );
-            assert_eq!(view.user_turns(), 0);
+            same!(view.user_turns(), 0);
             assert!(view.run.is_none());
-            assert_eq!(
+            same!(
                 view.error.as_deref(),
                 Some(Failure::AuthenticationRequired.to_string().as_str())
             );
@@ -295,7 +307,7 @@ fn a_failed_start_returns_the_payload_and_retries_never_accumulate(
         view.update(cx, |view, cx| view.send_queued(window, cx))
     })
     .unwrap();
-    cx.update(|cx| assert_eq!(view.read(cx).queued_state(), Some((queued.clone(), false))));
+    cx.update(|cx| same!(view.read(cx).queued_state(), Some((queued.clone(), false))));
     turns.fail.set(false);
     cx.update_window(handle, |_, window, cx| {
         view.update(cx, |view, cx| view.send_queued(window, cx))
@@ -303,16 +315,16 @@ fn a_failed_start_returns_the_payload_and_retries_never_accumulate(
     .unwrap();
     report(cx, &view, accepted());
     let seen = turns.seen.borrow();
-    assert_eq!(seen.len(), 5);
+    same!(seen.len(), 5);
     for options in seen.iter() {
-        assert_eq!(
+        same!(
             options.prompt.matches(CONTEXT).count(),
             1,
             "no earlier copies"
         );
-        assert_eq!(options.context.account, LIST);
+        same!(options.context.account, LIST);
     }
-    cx.update(|cx| assert_eq!(view.read(cx).user_turns(), 1));
+    cx.update(|cx| same!(view.read(cx).user_turns(), 1));
 }
 
 #[gpui_kit::test]
@@ -349,25 +361,25 @@ fn a_conversation_under_another_account_never_sends_the_payload(cx: &mut gpui_ki
     .unwrap();
     assert!(
         turns.seen.borrow().is_empty(),
-        "never sent as sidebar-account"
+        "J1 never sent as another account"
     );
     cx.update(|cx| {
         let view = view.read(cx);
-        assert_eq!(view.account.read(cx).value(), SIDEBAR);
-        assert_eq!(
+        same!(view.account.read(cx).value(), SIDEBAR);
+        same!(
             view.error.as_deref(),
             Some(
                 "This prompt carries data read as list-account, but this conversation runs as sidebar-account, so it was not sent. Clear the conversation and send the request again to run it as list-account."
             )
         );
-        assert_eq!(view.queued_state().unwrap().0.account, LIST);
+        same!(view.queued_state().unwrap().0.account, LIST);
     });
     // An account that is not configured cannot run the turn either.
     cx.update(|cx| view.update(cx, |view, cx| view.new_conversation(cx)));
     inject(cx, handle, &view, injected(None, Some("unknown-account")));
     assert!(turns.seen.borrow().is_empty());
     cx.update(|cx| {
-        assert_eq!(
+        same!(
             view.read(cx).error.as_deref(),
             Some(
                 "unknown-account is not a configured GitHub account, so this prompt was not sent."
@@ -404,9 +416,9 @@ fn the_sidebar_checks_the_model_against_the_catalogue_another_chat_loaded(
     );
     assert!(reads.borrow().is_empty(), "the shared catalogue is used");
     // The frozen fallback, not whatever the Model field shows.
-    assert_eq!(turns.seen.borrow()[0].context.model, "fallback-model");
+    same!(turns.seen.borrow()[0].context.model, "fallback-model");
     cx.update(|cx| {
-        assert_eq!(
+        same!(
             sidebar.read(cx).notice.as_deref(),
             Some(
                 "claude-opus-4.6 is not offered to list-account, so this prompt uses fallback-model."
@@ -421,7 +433,7 @@ fn the_sidebar_checks_the_model_against_the_catalogue_another_chat_loaded(
         &section,
         injected(Some("gpt-4.1"), Some(LIST)),
     );
-    assert_eq!(section_turns.seen.borrow()[0].context.model, "gpt-4.1");
+    same!(section_turns.seen.borrow()[0].context.model, "gpt-4.1");
 }
 
 #[gpui_kit::test]
@@ -439,10 +451,10 @@ fn a_catalogue_that_cannot_be_read_gives_way_to_the_frozen_fallback(
         &view,
         injected(Some("claude-opus-4.6"), Some(LIST)),
     );
-    assert_eq!(*reads.borrow(), [LIST]);
-    assert_eq!(turns.seen.borrow()[0].context.model, "fallback-model");
+    same!(*reads.borrow(), [LIST]);
+    same!(turns.seen.borrow()[0].context.model, "fallback-model");
     cx.update(|cx| {
-        assert_eq!(
+        same!(
             view.read(cx).notice.as_deref(),
             Some(
                 "The models offered to list-account could not be checked, so this prompt uses fallback-model."
@@ -469,11 +481,11 @@ fn a_draft_and_a_queued_payload_are_never_replaced(cx: &mut gpui_kit::TestAppCon
         &view,
         injected(Some("claude-opus-4.6"), Some(LIST)),
     );
-    assert_eq!(turns.seen.borrow().len(), 1);
+    same!(turns.seen.borrow().len(), 1);
     let queued = cx.update(|cx| {
         let view = view.read(cx);
-        assert_eq!(prompt.read(cx).value(), "Half-written");
-        assert_eq!(
+        same!(prompt.read(cx).value(), "Half-written");
+        same!(
             view.error.as_deref(),
             Some(Failure::InvalidContext.to_string().as_str())
         );
@@ -483,12 +495,12 @@ fn a_draft_and_a_queued_payload_are_never_replaced(cx: &mut gpui_kit::TestAppCon
     let mut second = injected(None, Some(LIST));
     second.prompt = "A second prompt".into();
     inject(cx, handle, &view, second);
-    assert_eq!(turns.seen.borrow().len(), 1);
+    same!(turns.seen.borrow().len(), 1);
     cx.update(|cx| {
         let view = view.read(cx);
-        assert_eq!(prompt.read(cx).value(), "Half-written");
-        assert_eq!(view.queued_state(), Some(queued.clone()));
-        assert_eq!(
+        same!(prompt.read(cx).value(), "Half-written");
+        same!(view.queued_state(), Some(queued.clone()));
+        same!(
             view.notice.as_deref(),
             Some("Another prompt is already queued. Send or discard it before sending a new one.")
         );
@@ -515,11 +527,11 @@ fn a_started_injection_leaves_the_draft_and_a_busy_assistant_queues_the_next(
         injected(Some("claude-opus-4.6"), Some(LIST)),
     );
     report(cx, &view, accepted());
-    assert_eq!(turns.seen.borrow().len(), 1);
-    cx.update(|cx| assert_eq!(prompt.read(cx).value(), "Half-written"));
+    same!(turns.seen.borrow().len(), 1);
+    cx.update(|cx| same!(prompt.read(cx).value(), "Half-written"));
     // Still responding: Electron drops the prompt; native queues it.
     inject(cx, handle, &view, injected(None, Some(LIST)));
-    assert_eq!(
+    same!(
         turns.seen.borrow().len(),
         1,
         "no second turn while one runs"
@@ -547,7 +559,7 @@ fn clear_drops_the_queued_payload_so_no_later_send_carries_it(cx: &mut gpui_kit:
     cx.update(|cx| {
         let view = view.read(cx);
         assert!(view.queued_state().is_none());
-        assert_eq!(
+        same!(
             view.prompt.read(cx).value(),
             "",
             "nothing was left in the box"
@@ -586,16 +598,16 @@ fn clear_drops_the_queued_payload_so_no_later_send_carries_it(cx: &mut gpui_kit:
         })
     })
     .unwrap();
-    assert_eq!(
+    same!(
         turns.seen.borrow().len(),
         1,
         "only the refused first attempt"
     );
     let sent = sent.borrow();
-    assert_eq!(sent.len(), 1);
+    same!(sent.len(), 1);
     assert!(!sent[0].prompt.contains("THREADCONTEXT"));
     assert!(sent[0].prompt.ends_with("User: Next question"));
-    assert_eq!(sent[0].context.model, "gpt-4.1");
+    same!(sent[0].context.model, "gpt-4.1");
 }
 
 /// J3: the session acknowledged the prompt, then the stream closed before
@@ -633,9 +645,9 @@ fn an_acknowledgement_merged_into_the_closing_report_still_counts_once(
     cx.update(|cx| {
         let view = view.read(cx);
         assert!(view.queued_state().is_none(), "never offered again");
-        assert_eq!(view.user_turns(), 1);
+        same!(view.user_turns(), 1);
     });
-    assert_eq!(turns.seen.borrow().len(), 1);
+    same!(turns.seen.borrow().len(), 1);
 }
 
 /// J3: a lost send acknowledgement leaves delivery unknown: the payload is
@@ -665,10 +677,10 @@ fn a_send_whose_outcome_is_unknown_is_never_sent_again(cx: &mut gpui_kit::TestAp
         view.update(cx, |view, cx| view.send_queued(window, cx))
     })
     .unwrap();
-    assert_eq!(turns.seen.borrow().len(), 1, "never sent again");
+    same!(turns.seen.borrow().len(), 1, "never sent again");
     cx.update(|cx| {
         let view = view.read(cx);
-        assert_eq!(view.user_turns(), 0);
+        same!(view.user_turns(), 0);
         assert!(view.queued_state().is_some());
         assert!(
             view.error
@@ -722,7 +734,7 @@ fn a_typed_turn_carries_the_page_only_when_it_was_loaded_as_the_conversations_ac
     {
         let seen = turns.seen.borrow();
         let request = &seen[0];
-        assert_eq!(request.context.account, LIST);
+        same!(request.context.account, LIST);
         assert!(!request.prompt.contains(PAGE), "nothing of B's page");
         assert!(
             !request.prompt.contains("other/private"),
@@ -730,7 +742,7 @@ fn a_typed_turn_carries_the_page_only_when_it_was_loaded_as_the_conversations_ac
         );
     }
     cx.update(|cx| {
-        assert_eq!(
+        same!(
             view.read(cx).notice.as_deref(),
             Some(
                 "This page was loaded as sidebar-account, so it was not shared with this conversation, which runs as list-account."

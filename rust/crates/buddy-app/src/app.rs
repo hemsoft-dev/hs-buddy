@@ -1871,12 +1871,19 @@ mod tests {
             let assistant = shell.read(cx).assistant.read(cx);
             let (payload, submitting) = assistant.queued_state().unwrap();
             assert!(!submitting);
-            assert_eq!(
-                payload.prompt,
-                "Address the unresolved review comments on PR #7"
+            // Compared without printing: payloads hold prompts and identities.
+            assert!(
+                payload.prompt == "Address the unresolved review comments on PR #7",
+                "the payload's prompt"
             );
-            assert_eq!(payload.requested.as_deref(), Some("claude-opus-4.6"));
-            assert_eq!(payload.subject.as_deref(), Some("team/private #7"));
+            assert!(
+                payload.requested.as_deref() == Some("claude-opus-4.6"),
+                "the payload's model"
+            );
+            assert!(
+                payload.subject.as_deref() == Some("team/private #7"),
+                "the payload's pull request"
+            );
         });
         assert!(element_bounds(&mut visual, "assistant-panel").size.width > gpui_kit::px(0.0));
     }
@@ -1898,9 +1905,10 @@ mod tests {
         let (window, shell) = test_shell(cx, config, Default::default(), Some(Section::GitHub));
         let mut visual = gpui_kit::VisualTestContext::from_window(window, cx);
         visual.update(|window, cx| window.draw(cx).clear(cx));
-        // The configuration folder is gone: nothing can be saved.
+        // A file holds the lock's place: no save can take the lock, while
+        // the configuration itself still reads back unchanged.
         let path = buddy_core::config::config_path().unwrap();
-        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(buddy_core::config_lock::lock_dir(&path), "held").unwrap();
         let prompt = crate::copilot_view::chat::AssistantPrompt {
             prompt: "Address the unresolved review comments on PR #7".into(),
             model: None,
@@ -1930,8 +1938,7 @@ mod tests {
                     .notice_text()
                     .unwrap()
                     .starts_with("The assistant is open for this session only"),
-                "{:?}",
-                assistant.notice_text()
+                "the save-failure notice"
             );
         });
         // Visible before anything could start.
