@@ -12,7 +12,7 @@ struct Word: Encodable {
     let line: String
 }
 
-enum OcrFailure: Error { case invalidImage, invalidBounds }
+enum OcrFailure: Error { case invalidImage }
 
 var stage = "image-input"
 var pixelSize = "unknown"
@@ -42,26 +42,38 @@ do {
         let text = candidate.string
         for token in text.split(whereSeparator: { $0.isWhitespace }) {
             stage = "token-box-lookup"
+            // One token without a box cannot locate a control; the frame's
+            // other words still can.
             guard let bounds = try candidate.boundingBox(for: token.startIndex..<token.endIndex) else {
-                throw OcrFailure.invalidBounds
+                continue
             }
             let box = bounds.boundingBox
             stage = "token-box-validation"
+            // Vision can report a box a hair outside the unit square for a
+            // glyph at the image edge. On the hosted Intel Mac that failed
+            // whole Copilot frames (runs 46108218952 and 46207711024), and
+            // every content label then fell back to Tesseract. Clamp a small
+            // overshoot; drop a token whose box is not finite or lies clearly
+            // outside the image. Keep the other measured words: the caller
+            // still requires the complete label at a unique location.
+            let slack: CGFloat = 0.01
             guard box.minX.isFinite, box.minY.isFinite,
                   box.width.isFinite, box.height.isFinite,
                   box.width >= 0, box.height >= 0,
-                  box.minX >= 0, box.minY >= 0, box.maxX <= 1, box.maxY <= 1
-            else { throw OcrFailure.invalidBounds }
-            // Vision on macOS 15 can return a token with zero visible area.
-            // It cannot locate a control. Keep the other measured words; the
-            // caller still requires the complete label at a unique location.
-            if box.width == 0 || box.height == 0 { continue }
+                  box.minX >= -slack, box.minY >= -slack,
+                  box.maxX <= 1 + slack, box.maxY <= 1 + slack
+            else { continue }
+            let minX = max(0, box.minX), minY = max(0, box.minY)
+            let maxX = min(1, box.maxX), maxY = min(1, box.maxY)
+            // Vision on macOS 15 can also return a token with zero visible
+            // area. It cannot locate a control either.
+            if maxX <= minX || maxY <= minY { continue }
             words.append(Word(
                 text: String(token),
-                left: box.minX * Double(image.width),
-                top: (1 - box.maxY) * Double(image.height),
-                width: box.width * Double(image.width),
-                height: box.height * Double(image.height),
+                left: minX * Double(image.width),
+                top: (1 - maxY) * Double(image.height),
+                width: (maxX - minX) * Double(image.width),
+                height: (maxY - minY) * Double(image.height),
                 line: String(line)
             ))
         }
