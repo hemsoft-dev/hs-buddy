@@ -855,6 +855,43 @@ fn a_link_at_the_cache_name_is_never_replaced_or_removed(cx: &mut TestAppContext
     );
 }
 
+/// A cache directory written as `missing/../profile`, where `missing` does
+/// not exist yet, is the settings folder once a save creates `missing`. It
+/// must compare as that folder, or the save's rename would replace the
+/// settings file (review round 9).
+#[test]
+fn a_parent_step_after_a_missing_folder_still_finds_the_settings_folder() {
+    let directory = tempfile::tempdir().unwrap();
+    let profile = directory.path().join("profile");
+    std::fs::create_dir_all(&profile).unwrap();
+    let config = profile.join(cache::FILE_NAME);
+    std::fs::write(&config, "{}").unwrap();
+    for dir in [
+        directory.path().join("missing").join("..").join("profile"),
+        directory
+            .path()
+            .join("a")
+            .join("b")
+            .join("..")
+            .join("..")
+            .join("profile"),
+        directory
+            .path()
+            .join("missing")
+            .join(".")
+            .join("..")
+            .join("profile"),
+    ] {
+        assert_eq!(cache::path_in(&dir, Some(&config)), None, "{dir:?}");
+    }
+    // A parent step that lands outside the settings folder still caches.
+    let elsewhere = directory.path().join("missing").join("..").join("cache");
+    assert_eq!(
+        cache::path_in(&elsewhere, Some(&config)),
+        Some(elsewhere.join(cache::FILE_NAME))
+    );
+}
+
 /// Settings outside the cache directory still cache, a cache directory that
 /// does not exist yet included; settings inside one that does not exist yet
 /// still turn caching off.

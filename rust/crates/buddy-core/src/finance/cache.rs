@@ -144,23 +144,31 @@ pub fn path_in(dir: &Path, config: Option<&Path>) -> Option<PathBuf> {
     (!inside).then(|| dir.join(FILE_NAME))
 }
 
-/// `path` with its longest existing ancestor resolved (links followed) and
-/// the rest appended, so a folder that does not exist yet still compares.
+/// `path` with its longest existing prefix resolved (links followed) and
+/// the rest applied the way creating it will apply it: a name is appended,
+/// `..` removes the last name and `.` is skipped. So a folder that does not
+/// exist yet still compares, a `..` after it included (`missing/../profile`
+/// is `profile` once `missing` is created).
 fn resolved(path: &Path) -> PathBuf {
-    let mut rest = Vec::new();
-    let mut current = path;
-    loop {
-        if let Ok(real) = current.canonicalize() {
-            return rest.iter().rev().fold(real, |path, name| path.join(name));
-        }
-        match (current.parent(), current.file_name()) {
-            (Some(parent), Some(name)) => {
-                rest.push(name.to_os_string());
-                current = parent;
+    use std::path::Component;
+    let parts: Vec<Component<'_>> = path.components().collect();
+    for split in (1..=parts.len()).rev() {
+        let Ok(mut out) = parts[..split].iter().collect::<PathBuf>().canonicalize() else {
+            continue;
+        };
+        for part in &parts[split..] {
+            match part {
+                Component::Normal(name) => out.push(name),
+                Component::ParentDir => {
+                    out.pop();
+                }
+                Component::CurDir => {}
+                Component::RootDir | Component::Prefix(_) => return path.to_path_buf(),
             }
-            _ => return path.to_path_buf(),
         }
+        return out;
     }
+    path.to_path_buf()
 }
 
 /// Whether a save or clear may act at `path`: nothing there, or a regular
