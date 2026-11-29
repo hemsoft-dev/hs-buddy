@@ -97,7 +97,7 @@ class LabelGuards(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, patch.object(ocr, "recognize_macos", return_value=words) as native, patch.object(ocr, "recognize", side_effect=AssertionError("cross-engine comparison")):
             image = Path(directory) / "capture.png"
             self.assertEqual(ocr.locate_image(image, "History", native_macos=True), ocr.find_label(words, "History"))
-            native.assert_called_once_with(image)
+            native.assert_called_once_with(image, "History", ())
         with patch.object(ocr, "recognize_macos", return_value=[]), self.assertRaises(RuntimeError):
             ocr.locate_image(Path("missing.png"), "History", native_macos=True)
 
@@ -232,7 +232,7 @@ class LabelGuards(unittest.TestCase):
                     patch.object(ocr.subprocess, "run"):
                 self.assertEqual(ocr.locate_image(image, "Run and save"),
                     dict(left=197, top=760, width=86, height=13))
-            recognize_native.assert_called_once_with(image)
+            recognize_native.assert_called_once_with(image, "Run and save", ())
             self.assertEqual(image.read_bytes(), b"untouched original capture")
 
     def test_macos_native_fallback_cannot_select_between_competing_controls(self):
@@ -246,6 +246,57 @@ class LabelGuards(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "unambiguously"):
                     ocr.locate_image(Path(folder) / "owned.png", "Refresh")
             recognize_native.assert_called_once()
+
+    def test_a_token_vision_could_not_box_is_reported_not_hidden(self):
+        # The helper keeps the frame and marks a token with no usable box as
+        # dropped (Intel macOS, runs 46108218952 and 46207711024). Dropping it
+        # silently could hide a second "Refresh" and let the driver click the
+        # other one as if it were unique.
+        kept = word("Refresh", 140, 188, "one")
+        dropped = dict(text="Refresh", left=0, top=0, width=0, height=0, line="two", dropped=True)
+        with self.assertRaisesRegex(RuntimeError, "token the requested label uses"):
+            ocr.measured_words([dict(kept, dropped=False), dropped], "Refresh")
+        # Any alternative of the label counts, compared as normalised words.
+        with self.assertRaisesRegex(RuntimeError, "token the requested label uses"):
+            ocr.measured_words([dict(kept, dropped=False), dict(dropped, text="refresh!")], "Reload|Refresh now")
+        # An unrelated dropped token leaves the other measured words usable,
+        # without the marker.
+        words = ocr.measured_words([dict(kept, dropped=False), dict(dropped, text="Sessions")], "Refresh")
+        self.assertEqual(words, [kept])
+        self.assertEqual(ocr.find_label(words, "Refresh"), ocr.find_label([kept], "Refresh"))
+        # Without a label (whole-screen reads), any dropped token fails the
+        # frame, as the helper's own failure did before.
+        with self.assertRaisesRegex(RuntimeError, "every recognized token"):
+            ocr.measured_words([dropped], None)
+        self.assertEqual(ocr.measured_words([dict(kept, dropped=False)], None), [kept])
+
+    def test_a_dropped_scope_anchor_refuses_the_lookup(self):
+        kept = dict(word("Sessions", 140, 288, "content"), dropped=False)
+        def lost(text):
+            return dict(text=text, left=0, top=0, width=0, height=0, line="lost", dropped=True)
+        scope = ocr.lookup_scope(content=True)
+        # A lost menu or footer word could move the content bounds.
+        for text in ("File", "Help", "3PRs", "Jobs"):
+            with self.subTest(text=text), self.assertRaisesRegex(RuntimeError, "token the requested label uses"):
+                ocr.measured_words([kept, lost(text)], "Sessions", scope)
+        # A lost between anchor could bound a different row.
+        with self.assertRaisesRegex(RuntimeError, "token the requested label uses"):
+            ocr.measured_words([kept, lost("RECENTROW")], "Sessions", ocr.lookup_scope(between=["RECENTROW", "Refresh"]))
+        with self.assertRaisesRegex(RuntimeError, "token the requested label uses"):
+            ocr.measured_words([kept, lost("Settings")], "Sessions", ocr.lookup_scope(field=True))
+        # The same words are unrelated to an unscoped lookup.
+        self.assertEqual(len(ocr.measured_words([kept, lost("File"), lost("Settings")], "Sessions", ocr.lookup_scope())), 1)
+
+    def test_the_native_lookup_falls_back_when_a_dropped_token_could_be_the_label(self):
+        with tempfile.TemporaryDirectory() as folder:
+            helper, image = Path(folder) / "buddy-ocr-words", Path(folder) / "owned.png"
+            helper.write_bytes(b"synthetic prepared helper")
+            out = json.dumps([dict(word("Refresh", 140, 188, "one"), dropped=False),
+                dict(text="Refresh", left=0, top=0, width=0, height=0, line="two", dropped=True)])
+            with patch.dict(os.environ, {"BUDDY_SETTINGS_OCR_HELPER": str(helper)}), \
+                    patch.object(ocr.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, out, "")):
+                with self.assertRaisesRegex(RuntimeError, "token the requested label uses"):
+                    ocr.locate_image(image, "Refresh", native_macos=True)
 
     def test_windows_native_ocr_recovers_a_legible_button_missed_by_tesseract(self):
         missed = [word("response", 359, 724, "cancel")]

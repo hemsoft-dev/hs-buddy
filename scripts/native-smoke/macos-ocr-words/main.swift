@@ -10,6 +10,10 @@ struct Word: Encodable {
     let width: Double
     let height: Double
     let line: String
+    // A recognized token Vision gave no usable box. It is reported, never
+    // hidden, so a caller can refuse a label it might belong to: dropping it
+    // silently could hide a second, competing control.
+    let dropped: Bool
 }
 
 enum OcrFailure: Error { case invalidImage }
@@ -43,8 +47,9 @@ do {
         for token in text.split(whereSeparator: { $0.isWhitespace }) {
             stage = "token-box-lookup"
             // One token without a box cannot locate a control; the frame's
-            // other words still can.
+            // other words still can. It is reported as dropped (see Word).
             guard let bounds = try candidate.boundingBox(for: token.startIndex..<token.endIndex) else {
+                words.append(Word(text: String(token), left: 0, top: 0, width: 0, height: 0, line: String(line), dropped: true))
                 continue
             }
             let box = bounds.boundingBox
@@ -54,19 +59,26 @@ do {
             // whole Copilot frames (runs 46108218952 and 46207711024), and
             // every content label then fell back to Tesseract. Clamp a small
             // overshoot; drop a token whose box is not finite or lies clearly
-            // outside the image. Keep the other measured words: the caller
-            // still requires the complete label at a unique location.
+            // outside the image, and report it as dropped. Keep the other
+            // measured words: the caller still requires the complete label at
+            // a unique location, and refuses a label a dropped token may be
+            // part of.
             let slack: CGFloat = 0.01
             guard box.minX.isFinite, box.minY.isFinite,
                   box.width.isFinite, box.height.isFinite,
                   box.width >= 0, box.height >= 0,
                   box.minX >= -slack, box.minY >= -slack,
                   box.maxX <= 1 + slack, box.maxY <= 1 + slack
-            else { continue }
+            else {
+                words.append(Word(text: String(token), left: 0, top: 0, width: 0, height: 0, line: String(line), dropped: true))
+                continue
+            }
             let minX = max(0, box.minX), minY = max(0, box.minY)
             let maxX = min(1, box.maxX), maxY = min(1, box.maxY)
             // Vision on macOS 15 can also return a token with zero visible
-            // area. It cannot locate a control either.
+            // area. It cannot locate a control either, and a token that
+            // covers no pixels is not a visible competing control, so it is
+            // skipped as before rather than reported.
             if maxX <= minX || maxY <= minY { continue }
             words.append(Word(
                 text: String(token),
@@ -74,7 +86,8 @@ do {
                 top: (1 - maxY) * Double(image.height),
                 width: (maxX - minX) * Double(image.width),
                 height: (maxY - minY) * Double(image.height),
-                line: String(line)
+                line: String(line),
+                dropped: false
             ))
         }
     }
