@@ -128,47 +128,54 @@ pub fn path() -> Option<PathBuf> {
 }
 
 /// [`FILE_NAME`] in `dir`, or `None` when the settings file `config` lies
-/// inside `dir`, so nothing is cached. The folders are compared resolved: the
-/// settings file's folder (never its final name, which may be a link) against
-/// the cache directory, and the settings file itself where it exists.
+/// inside `dir`, so nothing is cached, or `dir` cannot be created.
+///
+/// `dir` is created first and then compared canonical, so the check sees the
+/// folder every later save and clear reaches, whatever links or `..` steps
+/// its path holds. The settings file's folder (never its final name, which
+/// may be a link) is compared [`resolved`], and the settings file itself
+/// canonical where it exists.
 pub fn path_in(dir: &Path, config: Option<&Path>) -> Option<PathBuf> {
+    std::fs::create_dir_all(dir).ok()?;
+    let dir_real = dir.canonicalize().ok()?;
     let inside = config.is_some_and(|config| {
-        let dir_resolved = resolved(dir);
-        let folder = config.parent().map(resolved);
         config.starts_with(dir)
-            || folder.is_some_and(|folder| folder.starts_with(&dir_resolved))
+            || config
+                .parent()
+                .is_some_and(|folder| resolved(folder).starts_with(&dir_real))
             || config
                 .canonicalize()
-                .is_ok_and(|file| file.starts_with(&dir_resolved))
+                .is_ok_and(|file| file.starts_with(&dir_real))
     });
     (!inside).then(|| dir.join(FILE_NAME))
 }
 
-/// `path` with its longest existing prefix resolved (links followed) and
-/// the rest applied the way creating it will apply it: a name is appended,
-/// `..` removes the last name and `.` is skipped. So a folder that does not
-/// exist yet still compares, a `..` after it included (`missing/../profile`
-/// is `profile` once `missing` is created).
+/// `path` resolved the way the filesystem will resolve it once its missing
+/// folders are created: one component at a time, following a link wherever
+/// the path so far exists. A `..` steps out of the folder reached so far (the
+/// link's target, not the link), and out of a missing folder by name; `.` is
+/// skipped.
 fn resolved(path: &Path) -> PathBuf {
     use std::path::Component;
-    let parts: Vec<Component<'_>> = path.components().collect();
-    for split in (1..=parts.len()).rev() {
-        let Ok(mut out) = parts[..split].iter().collect::<PathBuf>().canonicalize() else {
-            continue;
-        };
-        for part in &parts[split..] {
-            match part {
-                Component::Normal(name) => out.push(name),
-                Component::ParentDir => {
-                    out.pop();
-                }
-                Component::CurDir => {}
-                Component::RootDir | Component::Prefix(_) => return path.to_path_buf(),
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::Prefix(_) | Component::RootDir => {
+                out.push(part.as_os_str());
+                continue;
             }
+            Component::CurDir => continue,
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(name) => out.push(name),
         }
-        return out;
+        if let Ok(real) = out.canonicalize() {
+            out = real;
+        }
     }
-    path.to_path_buf()
+    out
 }
 
 /// Whether a save or clear may act at `path`: nothing there, or a regular

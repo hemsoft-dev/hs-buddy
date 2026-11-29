@@ -884,6 +884,28 @@ fn a_parent_step_after_a_missing_folder_still_finds_the_settings_folder() {
     ] {
         assert_eq!(cache::path_in(&dir, Some(&config)), None, "{dir:?}");
     }
+    #[cfg(unix)]
+    {
+        // A link after the parent step leads to the settings folder too
+        // (review round 10), and a settings path through such a link is
+        // still found inside a cache directory.
+        let alias = directory.path().join("alias");
+        std::os::unix::fs::symlink(&profile, &alias).unwrap();
+        let through = directory.path().join("gone").join("..").join("alias");
+        assert_eq!(cache::path_in(&through, Some(&config)), None);
+        let cache_dir = directory.path().join("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let to_cache = directory.path().join("to-cache");
+        std::os::unix::fs::symlink(&cache_dir, &to_cache).unwrap();
+        let settings = directory
+            .path()
+            .join("unmade")
+            .join("..")
+            .join("to-cache")
+            .join("later")
+            .join("config.json");
+        assert_eq!(cache::path_in(&cache_dir, Some(&settings)), None);
+    }
     // A parent step that lands outside the settings folder still caches.
     let elsewhere = directory.path().join("missing").join("..").join("cache");
     assert_eq!(
