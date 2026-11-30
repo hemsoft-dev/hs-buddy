@@ -267,6 +267,24 @@ fn history_request(
     Ok((function, args))
 }
 
+/// `copilotNative:listReviewsForPr`: one page of a PR's review runs, newest
+/// first, whatever owner and repository casing they were saved with.
+fn reviews_request(
+    pull: &crate::github::PullRef,
+    cursor: Option<&str>,
+    num_items: u8,
+) -> Result<Value, Error> {
+    if !(1..=25).contains(&num_items) || cursor.is_some_and(|cursor| cursor.len() > 16 * 1024) {
+        return Err(Error::Rejected);
+    }
+    Ok(json!({
+        "paginationOpts":{"numItems":num_items,"cursor":cursor},
+        "owner":pull.repository.owner(),
+        "repo":pull.repository.name(),
+        "prNumber":pull.number,
+    }))
+}
+
 impl CopilotBackend {
     pub(crate) fn deployment(&self) -> &str {
         self.client.deployment()
@@ -364,6 +382,24 @@ impl CopilotBackend {
         let value = self.client.call(function, args, false).await?;
         let bytes = serde_json::to_vec(&value).map_err(|_| Error::InvalidResponse)?;
         crate::copilot_results::summaries::parse_results(&bytes).map_err(|_| Error::InvalidResponse)
+    }
+
+    /// One page of a PR's review runs, as Convex returned it. A page whose
+    /// split status says it is incomplete is returned as such: the caller
+    /// retries it smaller or moves past it (see the AI Reviews reader).
+    pub async fn reviews(
+        &self,
+        pull: &crate::github::PullRef,
+        cursor: Option<&str>,
+        num_items: u8,
+    ) -> Result<Page<crate::copilot_results::summaries::ReviewSummary>, Error> {
+        let args = reviews_request(pull, cursor, num_items)?;
+        let value = self
+            .client
+            .call("copilotNative:listReviewsForPr", args, false)
+            .await?;
+        let bytes = serde_json::to_vec(&value).map_err(|_| Error::InvalidResponse)?;
+        crate::copilot_results::summaries::parse_reviews(&bytes).map_err(|_| Error::InvalidResponse)
     }
 
     pub async fn detail(

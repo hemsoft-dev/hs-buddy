@@ -334,6 +334,10 @@ LIST_ROW_UNDER_MENU = "#8 Paginated"
 # bookmarked native-demo, so the repository entry offers to remove it.
 # Tesseract read "AI" as "al" in every layout of that capture. The fixture's
 # #8 lists one review thread, so Address Unresolved Comments is offered.
+# Sans-serif "AI" has no visible difference between I and l, and sparse
+# Tesseract reads the tab as "Al Reviews" on Ubuntu (run 46401332644), as it
+# reads the list menu's "Request AI Review" (LIST_MENU).
+AI_REVIEWS_TAB = "AI Reviews|Al Reviews"
 LIST_MENU = ("Request AI Review|Request al Review", "Request Copilot Review", "Address Unresolved",
     "Approve", "Copy Link", "Unbookmark native-demo")
 ADDRESS_ENTRY = "Address Unresolved Comments"
@@ -464,6 +468,90 @@ def qualify_issue_row_menu(driver, config, api, theme="dark"):
             raise RuntimeError("The issue row menu wrote to GitHub through a GraphQL mutation")
         if theme == "dark":
             require_issue_read(api.requests[start:])
+    finally:
+        config.write_text(saved, encoding="utf-8")
+
+
+# PRReviewsPanel.tsx and PRThreadsPanel.tsx: #8's saved AI review run,
+# seeded in the scene's Convex deployment. Its reviewed head is not the
+# fixture's head, so the Conversation banner says Refresh needed. Letters
+# only, so OCR reads the 12 characters Electron shows.
+AI_REVIEW_HEAD = "deadbeefcafe" + "0" * 28
+AI_REVIEW_SHORT = AI_REVIEW_HEAD[:12]
+AI_REVIEW_ANSWER = "Synthetic saved AI review of the paginated fixture."
+
+
+def seed_ai_review(backend):
+    """One completed pr-review result for #8 and its prReviewRuns row, as a
+    native review saves them, with #8's thread counts (one unresolved of two)."""
+    url = "https://github.com/" + github_backend.REPO + "/pull/8"
+    metadata = dict(owner="fixture-org", repo="native-demo", prNumber=8, prUrl=url,
+        prTitle="Paginated fixture follow-up", ghAccount="fixture-one", reviewedHeadSha=AI_REVIEW_HEAD)
+    result = mutate(backend, "copilotResults:create", dict(prompt="Synthetic review prompt",
+        category="pr-review", metadata=metadata))
+    mutate(backend, "copilotResults:complete", dict(id=result, result=AI_REVIEW_ANSWER, model="fixture-model"))
+    mutate(backend, "prReviewRuns:create", dict(owner="fixture-org", repo="native-demo", prNumber=8,
+        prUrl=url, prTitle="Paginated fixture follow-up", resultId=result, prompt="Synthetic review prompt",
+        model="fixture-model", ghAccount="fixture-one", reviewedHeadSha=AI_REVIEW_HEAD,
+        reviewedThreadStats=dict(total=2, unresolved=1, outdated=0)))
+    mutate(backend, "prReviewRuns:completeByResult", dict(resultId=result, model="fixture-model"))
+    return result
+
+
+def ai_reviews_actions(theme):
+    """Open #8 from Needs Review, its AI Reviews tab, and in the dark pass
+    its Conversation tab's Last AI review banner."""
+    actions = [("sidebar", "Needs Review"), ("wait_content", LIST_ROW), ("content", LIST_ROW),
+        # The run's row sits below the summary, at the fold of a 1200x820
+        # window (Ubuntu, run 46411525304): scroll the pane to it.
+        ("tab", AI_REVIEWS_TAB), ("wait_content", "Latest completed"),
+        ("wait_scroll_text", "Open review result", "Latest completed"), ("capture", f"pr-ai-reviews-{theme}")]
+    if theme == "dark":
+        # The banner is read after the page: wait for its verdict, not the
+        # "Loading the last AI review…" line before it.
+        # Windows keeps the pane's scroll position across tabs (run
+        # 46421160483 returned at the last comment): scroll to the PR's
+        # description first, then reveal the banner below its actions in
+        # small steps. A 1200-unit wait_scroll_text step overshot it to the
+        # last comment (run 46436646786).
+        actions += [("tab", "Conversation"), ("wait_scroll_up", "Synthetic PR description"),
+            # Reveal down to the banner's buttons, below its verdict: on macOS
+            # the verdict alone left Open review below the fold (46451370330).
+            ("reveal_text", "Open review", "Nudge author…"), ("wait_text", "Refresh needed"),
+            ("capture", "pr-ai-review-banner-dark")]
+    return actions
+
+
+def require_ai_review_reads(requests):
+    """The banner compares #8's thread counts as the shown account, and the
+    pass writes nothing to GitHub."""
+    reads = [request for request in requests if "NativeAiReviewThreads" in request.get("query", "")]
+    target = dict(owner="fixture-org", repo="native-demo", number=8)
+    if not reads or any(request["account"] != "fixture-one"
+            or {key: (request.get("variables") or {}).get(key) for key in target} != target for request in reads):
+        raise RuntimeError("The Last AI review banner did not read #8's review threads as the shown account")
+    if any(request["method"] != "GET" and request["path"] != "/graphql" for request in requests):
+        raise RuntimeError("The AI Reviews pass wrote to GitHub")
+    if any(request["path"] == "/graphql" and graphql_operation(request) != "query" for request in requests):
+        raise RuntimeError("The AI Reviews pass wrote to GitHub through a GraphQL mutation")
+
+
+def qualify_ai_reviews(driver, config, backend, api, theme="dark"):
+    """#8's AI Reviews tab lists its seeded run; in the dark pass the run is
+    seeded first and the Conversation banner says Refresh needed."""
+    saved = config.read_text(encoding="utf-8-sig")
+    start = len(api.requests)
+    try:
+        if theme == "dark":
+            seed_ai_review(backend)
+        reset_section(config)
+        directory = driver.drive(f"pr-ai-reviews-{theme}", ai_reviews_actions(theme), record=False)
+        check(directory / f"pr-ai-reviews-{theme}.png", AI_REVIEWS_TAB, "Latest completed", AI_REVIEW_SHORT,
+            "Open review result")
+        if theme == "dark":
+            check(directory / "pr-ai-review-banner-dark.png", "Last AI review|Last Al review", AI_REVIEW_SHORT, "Refresh needed",
+                "Open review")
+            require_ai_review_reads(api.requests[start:])
     finally:
         config.write_text(saved, encoding="utf-8")
 
@@ -619,6 +707,7 @@ def qualify(executable, output, session, version, backend, api):
     qualify_list_actions(driver, config, api)
     qualify_address_comments(driver, config, api)
     qualify_issue_row_menu(driver, config, api)
+    qualify_ai_reviews(driver, config, backend, api)
 
     # StatusBar.tsx: the assistant indicator and brand in the centre, and the
     # background sync item for the configured accounts' PR lists.
@@ -660,6 +749,7 @@ def qualify(executable, output, session, version, backend, api):
         raise RuntimeError("Tab and Enter did not activate the native Cards view control")
     qualify_list_actions(driver, config, api, theme="light")
     qualify_issue_row_menu(driver, config, api, theme="light")
+    qualify_ai_reviews(driver, config, backend, api, theme="light")
 
     api.scenario = "auth"
     reset_section(config)
@@ -677,6 +767,7 @@ def qualify(executable, output, session, version, backend, api):
             "PR list row menu (dark and light)", "confirmed approval from a PR list row",
             "Address Unresolved Comments sent to the assistant",
             "issue list row menu (dark and light)", "Start Ralph Loop from an issue row opens the pre-filled form",
+            "PR AI Reviews tab lists a saved run (dark and light)", "Last AI review banner says Refresh needed",
             "repository/commit/issue navigation", "profile/calendar/teams", "organization rate-limit gauge", "personal-namespace current workbench", "status bar assistant, brand and PR sync items",
             "sidebar width from ui.paneSizes", "divider drag saved to ui.paneSizes", "ui.zoomLevel 125 root zoom", "Convex bookmark and favorite",
             "GitHub view and repository-list activity", "bookmarked-only repository filter",
