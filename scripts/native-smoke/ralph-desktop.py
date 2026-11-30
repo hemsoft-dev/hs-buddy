@@ -243,6 +243,9 @@ def qualify(executable, output, session, version):
             ("content", "Merge the PR when it is clean"), ("content", "pr-review-general"), ("sleep", 1),
             ("capture", "form-options-light"),
             ("wait_scroll_text", "Merge the PR when it is clean", "Prompt"), ("capture", "form-merge-light"),
+            # Launch sits at the top of the form: scroll back to its
+            # description line ("Launch" alone also names the workspace tab).
+            ("wait_scroll_up", "Full loop"),
             ("content", "Launch"), ("wait_text", "GitHub Copilot CLI (copilot) was not found."),
             ("capture", "missing-tool-light"),
         ])
