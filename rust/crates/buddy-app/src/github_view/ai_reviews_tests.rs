@@ -56,6 +56,9 @@ struct Fixture {
     fail: bool,
     /// The read never finishes, as a stalled review service.
     stall: bool,
+    /// Runs of this PR the summary parser could not read: counted as skipped
+    /// on the first page.
+    unreadable: usize,
 }
 impl Fixture {
     /// Runs saved for `team/private` #7 in native's lowercase.
@@ -78,6 +81,7 @@ impl Fixture {
             reads: Mutex::new(Vec::new()),
             fail: false,
             stall: false,
+            unreadable: 0,
         })
     }
     fn reads(&self) -> Vec<(Option<String>, u8)> {
@@ -139,7 +143,7 @@ impl Source for Fixture {
                     })
                     .map(|run| summary(run.3.clone()))
                     .collect(),
-                skipped: 0,
+                skipped: if start == 0 { self.unreadable } else { 0 },
                 is_done: end == numbered.len(),
                 continue_cursor: next,
                 split_cursor: None,
@@ -152,7 +156,8 @@ impl Source for Fixture {
 /// GitHub for one PR at [`HEAD`], with `threads` as (resolved, outdated)
 /// and one comment.
 struct GitHub {
-    threads: Vec<(bool, bool)>,
+    /// The PR's review threads as (resolved, outdated); a test can change them.
+    threads: Mutex<Vec<(bool, bool)>>,
     queries: Mutex<Vec<String>>,
     /// The PR's head, which a test can move as a push would.
     head: Mutex<String>,
@@ -190,6 +195,8 @@ impl Transport for GitHub {
             } else if query.contains("NativeAiReviewThreads") {
                 let nodes: Vec<Value> = self
                     .threads
+                    .lock()
+                    .unwrap()
                     .iter()
                     .map(
                         |(resolved, outdated)| json!({"isResolved":resolved,"isOutdated":outdated}),
@@ -226,7 +233,7 @@ impl Transport for GitHub {
 
 fn github(threads: Vec<(bool, bool)>) -> Arc<GitHub> {
     Arc::new(GitHub {
-        threads,
+        threads: Mutex::new(threads),
         queries: Mutex::new(Vec::new()),
         head: Mutex::new(HEAD.into()),
     })
@@ -437,20 +444,23 @@ fn an_account_switch_or_pr_change_drops_stale_results(cx: &mut gpui_kit::TestApp
     );
     let seen = events(cx, &view);
     let stale = || {
-        ReviewRead::Found(Box::new(Reviewed {
-            runs: Runs::newest(
-                vec![summary(run(
-                    9,
-                    9_000.0,
-                    "completed",
-                    Some(OLDER),
-                    Value::Null,
-                ))],
-                0,
-                LIMIT,
-            ),
-            banner: None,
-        }))
+        ReviewRead::Found(
+            Box::new(Reviewed {
+                runs: Runs::newest(
+                    vec![summary(run(
+                        9,
+                        9_000.0,
+                        "completed",
+                        Some(OLDER),
+                        Value::Null,
+                    ))],
+                    0,
+                    LIMIT,
+                ),
+                banner: None,
+            }),
+            None,
+        )
     };
     cx.update(|cx| {
         view.update(cx, |view, cx| {
@@ -615,6 +625,7 @@ fn an_unreadable_review_list_is_shown_and_never_fails_the_pr_page(
             reads: Mutex::new(Vec::new()),
             fail: true,
             stall: false,
+            unreadable: 0,
         });
         let (_, view) = opened(cx, github(Vec::new()), source, route);
         cx.update(|cx| {
@@ -769,6 +780,7 @@ fn a_stalled_review_service_never_holds_back_the_conversation(cx: &mut gpui_kit:
         reads: Mutex::new(Vec::new()),
         fail: false,
         stall: true,
+        unreadable: 0,
     });
     let (_, view) = opened(
         cx,
@@ -841,10 +853,13 @@ fn a_banner_read_begun_before_any_change_is_never_shown(cx: &mut gpui_kit::TestA
     );
     let banner = || {
         let runs = vec![summary(run(0, 1.0, "completed", Some(OLDER), Value::Null))];
-        ReviewRead::Found(Box::new(Reviewed {
-            banner: Banner::new(&runs, HEAD, None),
-            runs: Runs::newest(runs, 0, LIMIT),
-        }))
+        ReviewRead::Found(
+            Box::new(Reviewed {
+                banner: Banner::new(&runs, HEAD, None),
+                runs: Runs::newest(runs, 0, LIMIT),
+            }),
+            None,
+        )
     };
     cx.update(|cx| {
         view.update(cx, |view, cx| {
@@ -1126,4 +1141,155 @@ fn the_tab_never_says_no_history_when_its_read_stops_early(cx: &mut gpui_kit::Te
     });
     cx.run_until_parked();
     assert_eq!(shown_banner(cx, &view).expect("R1").latest.id, "run-1");
+}
+
+/// B2: a read that finds a run of this PR but stops at its request bound
+/// still saves where it stopped; Refresh continues from there and shows the
+/// merge, so an older completed run past the stop becomes the base.
+#[gpui_kit::test]
+fn refresh_advances_a_partly_found_history(cx: &mut gpui_kit::TestAppContext) {
+    // The newest run of this PR failed at the PR's head; more than one
+    // read's worth of other repositories' runs follow; then the completed
+    // run at the same head.
+    let others = usize::from(LIMIT) * MAX_REQUESTS + 50;
+    let mut saved = vec![(
+        "team",
+        "private",
+        7,
+        run(2, 10_000_000.0, "failed", Some(HEAD), Value::Null),
+        false,
+    )];
+    for index in 0..others {
+        saved.push((
+            "elsewhere",
+            "repo",
+            7,
+            run(
+                10_000 + index,
+                1_000_000.0 - index as f64,
+                "completed",
+                Some(HEAD),
+                Value::Null,
+            ),
+            false,
+        ));
+    }
+    saved.push((
+        "team",
+        "private",
+        7,
+        run(1, 1.0, "completed", Some(HEAD), Value::Null),
+        false,
+    ));
+    let (handle, view) = opened(
+        cx,
+        github(Vec::new()),
+        Fixture::saved(saved),
+        Route::Pull(pull(7), PullTab::Conversation),
+    );
+    let banner = shown_banner(cx, &view).unwrap();
+    assert!(
+        banner.reviewed.is_none() && banner.refresh,
+        "only the failed run so far"
+    );
+    cx.update(|cx| {
+        let runs = &ready(view.read(cx)).unwrap().runs;
+        assert!(runs.truncated, "the stop is said");
+    });
+    cx.update(|cx| view.update(cx, |view, cx| view.load(true, false, cx)));
+    cx.run_until_parked();
+    let banner = shown_banner(cx, &view).unwrap();
+    assert_eq!(
+        banner.latest.id, "run-2",
+        "the merge keeps the newest run first"
+    );
+    assert_eq!(
+        banner.reviewed.as_ref().map(|run| run.id.as_str()),
+        Some("run-1")
+    );
+    assert!(
+        !banner.refresh,
+        "B2: the completed run at the head is now the base"
+    );
+    cx.update(|cx| {
+        let runs = &ready(view.read(cx)).unwrap().runs;
+        assert_eq!(runs.rows.len(), 2);
+        assert!(!runs.truncated, "the history was read to its end");
+    });
+    let seen = events(cx, &view);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("github-last-ai-review-rereview", cx);
+    })
+    .unwrap();
+    assert!(
+        seen.borrow()[0].ends_with(HEAD),
+        "R7: the merged completed run is the base"
+    );
+}
+
+/// The banner's thread states are read fresh, like its head: threads
+/// resolved since, with the head unchanged, are seen on return at once.
+#[gpui_kit::test]
+fn the_banner_never_uses_cached_thread_counts(cx: &mut gpui_kit::TestAppContext) {
+    let transport = github(vec![(false, false)]);
+    let stats = json!({"total":1,"unresolved":1,"outdated":0});
+    let (_, view) = opened(
+        cx,
+        transport.clone(),
+        Fixture::new(vec![run(1, 1.0, "completed", Some(HEAD), stats)]),
+        Route::Pull(pull(7), PullTab::Conversation),
+    );
+    assert!(
+        !shown_banner(cx, &view).unwrap().refresh,
+        "up to date at first"
+    );
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.skip_preference_sync = true;
+            view.set_active(false, cx);
+        })
+    });
+    // The thread is resolved on GitHub; the head does not move. The return
+    // is within the response cache's lifetime.
+    *transport.threads.lock().unwrap() = vec![(true, false)];
+    cx.update(|cx| view.update(cx, |view, cx| view.set_active(true, cx)));
+    cx.run_until_parked();
+    assert!(
+        shown_banner(cx, &view).unwrap().refresh,
+        "the changed count is seen"
+    );
+}
+
+/// A history whose every run is unreadable is not "no history": the tab
+/// counts them and never says none were recorded or offers a first review.
+#[gpui_kit::test]
+fn unreadable_runs_are_never_shown_as_no_history(cx: &mut gpui_kit::TestAppContext) {
+    let source = Arc::new(Fixture {
+        runs: Mutex::new(Vec::new()),
+        reads: Mutex::new(Vec::new()),
+        fail: false,
+        stall: false,
+        unreadable: 1,
+    });
+    let (handle, view) = opened(
+        cx,
+        github(Vec::new()),
+        source,
+        Route::Pull(pull(7), PullTab::AiReviews),
+    );
+    cx.update(|cx| {
+        let runs = &ready(view.read(cx)).unwrap().runs;
+        assert!(runs.rows.is_empty());
+        assert_eq!(runs.skipped, 1);
+        assert!(!runs.recorded_none());
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("github-ai-reviews-first").is_none(),
+            "no Start first review"
+        );
+    })
+    .unwrap();
 }

@@ -137,6 +137,12 @@ impl Runs {
     fn latest(&self) -> Option<&ReviewSummary> {
         self.rows.first()
     }
+    /// Whether the PR has no saved run at all: none read, none unreadable
+    /// (they are counted instead), and nothing left unread. Only then does
+    /// the tab say so and offer Start first review.
+    pub(crate) fn recorded_none(&self) -> bool {
+        self.rows.is_empty() && self.skipped == 0 && !self.truncated
+    }
 }
 
 /// Invariant R7: the run a re-review is scoped from, and the one that can
@@ -180,14 +186,21 @@ pub(crate) struct Reviewed {
     pub banner: Option<Banner>,
 }
 
-/// What one read of a PR's reviews found.
+/// What one read of a PR's reviews found, and the point the next read
+/// continues from (B2): kept per account and PR, replaced by each read.
 pub(crate) enum ReviewRead {
-    Found(Box<Reviewed>),
-    /// `resume` is where the next read continues (B2).
-    Unconfirmed {
-        resume: String,
-    },
+    Found(Box<Reviewed>, Option<Resume>),
+    Unconfirmed(Resume),
     Failed(String),
+}
+
+/// B2: where a read that stopped at its request bound left off, and the
+/// runs it found past the newest pages. `cursor` is `None` once a later read
+/// reached the end of the PR number's runs. No Debug: rows carry PR titles.
+#[derive(Clone)]
+pub(crate) struct Resume {
+    pub cursor: Option<String>,
+    pub rows: Vec<ReviewSummary>,
 }
 
 /// The Conversation tab's banner: the newest run, the newest completed run
@@ -444,24 +457,62 @@ pub(super) async fn read_reviews(
     client: &GitHubClient,
     pull: &PullRef,
     banner: bool,
-    force: bool,
-    resume: Option<String>,
+    saved: Option<Resume>,
 ) -> ReviewRead {
     let first = match read_runs(source, pull, LIMIT).await {
         Ok(runs) => runs,
         Err(error) => return ReviewRead::Failed(error),
     };
-    let runs = match (first.rows.is_empty() && first.truncated, resume) {
-        (true, Some(resume)) => match read_runs_from(source, pull, LIMIT, Some(resume)).await {
-            Ok(runs) => runs,
-            Err(error) => return ReviewRead::Failed(error),
-        },
-        _ => first,
+    // B2: a read stopped at the request bound, whatever it found, continues
+    // from the saved point, and shows the merge of what every read found.
+    let (mut runs, resume) = match (first.resume.clone(), saved) {
+        // The newest pages reached the end: they hold the whole history.
+        (None, _) => (first, None),
+        // The first stop: it is the point the next read continues from.
+        (Some(stop), None) => {
+            let resume = Resume {
+                cursor: Some(stop),
+                rows: Vec::new(),
+            };
+            (first, Some(resume))
+        }
+        (Some(_), Some(saved)) => {
+            let (cursor, more, skipped) = match saved.cursor {
+                Some(cursor) => match read_runs_from(source, pull, LIMIT, Some(cursor)).await {
+                    Ok(more) => (more.resume, more.rows, more.skipped),
+                    Err(error) => return ReviewRead::Failed(error),
+                },
+                None => (None, Vec::new(), 0),
+            };
+            let mut beyond = saved.rows;
+            for row in more {
+                if !beyond.iter().any(|seen| seen.id == row.id) {
+                    beyond.push(row);
+                }
+            }
+            let mut rows = first.rows;
+            for row in &beyond {
+                if !rows.iter().any(|seen| seen.id == row.id) {
+                    rows.push(row.clone());
+                }
+            }
+            let mut merged = Runs::newest(rows, first.skipped + skipped, LIMIT);
+            merged.truncated = cursor.is_some();
+            merged.resume = cursor.clone();
+            (
+                merged,
+                Some(Resume {
+                    cursor,
+                    rows: beyond,
+                }),
+            )
+        }
     };
+    runs.truncated = runs.resume.is_some();
     if runs.rows.is_empty()
-        && let Some(resume) = runs.resume.clone()
+        && let Some(resume) = resume.clone().filter(|resume| resume.cursor.is_some())
     {
-        return ReviewRead::Unconfirmed { resume };
+        return ReviewRead::Unconfirmed(resume);
     }
     let banner = if banner && !runs.rows.is_empty() {
         let head = match client.pull(pull, true).await {
@@ -472,9 +523,11 @@ pub(super) async fn read_reviews(
                 ));
             }
         };
+        // Like the head, the thread states are read fresh: a cached response
+        // could hide threads opened or resolved since.
         let threads = if reviewed(&runs.rows).is_some_and(|run| run.reviewed_thread_stats.is_some())
         {
-            thread_counts(client, pull, force).await.ok()
+            thread_counts(client, pull, true).await.ok()
         } else {
             None
         };
@@ -482,7 +535,7 @@ pub(super) async fn read_reviews(
     } else {
         None
     };
-    ReviewRead::Found(Box::new(Reviewed { runs, banner }))
+    ReviewRead::Found(Box::new(Reviewed { runs, banner }), resume)
 }
 
 impl GitHubView {
@@ -543,7 +596,7 @@ impl GitHubView {
     /// activation, so retained data shown again gets its state back, read
     /// again (H1); a state loading or read under the current generation is
     /// kept, and Load more keeps it.
-    pub(super) fn ensure_reviews(&mut self, force: bool, cx: &mut Context<Self>) {
+    pub(super) fn ensure_reviews(&mut self, cx: &mut Context<Self>) {
         if self.active
             && !self.loading
             && self.review_state.is_none()
@@ -553,12 +606,12 @@ impl GitHubView {
             )
             && self.data.as_ref().is_some_and(|data| data.pull.is_some())
         {
-            self.begin_reviews(force, cx);
+            self.begin_reviews(cx);
         }
     }
 
     /// Read the shown PR's reviews on their own (see [`Self::ensure_reviews`]).
-    fn begin_reviews(&mut self, force: bool, cx: &mut Context<Self>) {
+    fn begin_reviews(&mut self, cx: &mut Context<Self>) {
         let (Route::Pull(pull, tab), Some(account)) = (self.route.clone(), self.account.clone())
         else {
             return;
@@ -580,13 +633,10 @@ impl GitHubView {
         let (abort, registration) = futures::future::AbortHandle::new_pair();
         self.review_read_abort = Some(abort);
         self.review_state = Some(Slot::Loading);
-        let rx =
-            crate::runtime::Runtime::global(cx).spawn(futures::future::Abortable::new(
-                async move {
-                    read_reviews(source.as_ref(), &client, &pull, banner, force, resume).await
-                },
-                registration,
-            ));
+        let rx = crate::runtime::Runtime::global(cx).spawn(futures::future::Abortable::new(
+            async move { read_reviews(source.as_ref(), &client, &pull, banner, resume).await },
+            registration,
+        ));
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(read)) = rx.await {
                 this.update(cx, |this, cx| {
@@ -607,14 +657,17 @@ impl GitHubView {
             return;
         }
         self.review_read_abort = None;
-        // The resume point is kept after a read that found runs past it, so
-        // the other surface's next read (R1) finds them too; only a newer
-        // truncated read replaces it. It is used only when the newest pages
-        // hold no run of this PR.
+        // B2: each read's resume point (with the runs it found past the
+        // newest pages) replaces the last, so Refresh, Retry and the other
+        // surface's next read (R1) continue from it. A read whose newest
+        // pages held the whole history clears it; a failed read keeps it.
         self.review_state = Some(match read {
-            ReviewRead::Found(reviewed) => Slot::Ready(reviewed),
+            ReviewRead::Found(reviewed, resume) => {
+                self.review_resume = resume.map(|resume| (key.to_string(), resume));
+                Slot::Ready(reviewed)
+            }
             ReviewRead::Failed(error) => Slot::Failed(error),
-            ReviewRead::Unconfirmed { resume } => {
+            ReviewRead::Unconfirmed(resume) => {
                 self.review_resume = Some((key.to_string(), resume));
                 Slot::Unconfirmed
             }
@@ -627,7 +680,7 @@ impl GitHubView {
             return;
         }
         self.invalidate_reviews();
-        self.ensure_reviews(true, cx);
+        self.ensure_reviews(cx);
     }
 
     fn retry_button(&self, id: &'static str, cx: &mut Context<Self>) -> Button {
@@ -753,7 +806,7 @@ impl GitHubView {
                     ))
                     .child(format!("Run time {}", local_time(latest.created_at))),
             );
-        } else {
+        } else if runs.recorded_none() {
             section = section
                 .child("No AI reviews recorded for this PR yet.")
                 .child(self.re_review_button(

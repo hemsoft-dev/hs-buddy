@@ -796,6 +796,19 @@ impl ChatView {
             cx.notify();
             return;
         }
+        // Invariant D1: a review capture never discards or repurposes text
+        // the user typed. Any capture from GitHub (Review with Buddy
+        // assistant…, Request AI Review, Re-review) is refused while the
+        // prompt holds a draft; the prompt cannot be edited while a capture
+        // runs, and the capture's instructions never replace a draft.
+        if !self.prompt.read(cx).value().trim().is_empty() {
+            self.error = Some(
+                "Send or clear your draft before preparing a PR review. Your draft is retained."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
         if !cx.has_global::<Runtime>() {
             return;
         }
@@ -880,9 +893,17 @@ impl Render for ChatView {
                 self.account.update(cx, |state, cx| {
                     state.set_value(review.snapshot.account.clone(), window, cx)
                 });
+                // D1: the instructions fill only an empty prompt.
                 if let Some(instructions) = self.review_instructions.take() {
-                    self.prompt
-                        .update(cx, |state, cx| state.set_value(instructions, window, cx));
+                    if self.prompt.read(cx).value().trim().is_empty() {
+                        self.prompt
+                            .update(cx, |state, cx| state.set_value(instructions, window, cx));
+                    } else {
+                        self.notice = Some(
+                            "Your draft was kept; the re-review instructions were not filled in."
+                                .into(),
+                        );
+                    }
                 }
             }
             self.apply_review = false;
@@ -1521,6 +1542,61 @@ mod review_stats_tests {
         send(cx, true, false);
         assert_eq!(counted.get(), 1);
         cx.update(|cx| view.update(cx, |view, _| assert!(view.run.is_some())));
+    }
+
+    #[gpui_kit::test]
+    fn a_review_capture_never_discards_a_draft(cx: &mut gpui_kit::TestAppContext) {
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            let config = buddy_core::config::AppConfig::default();
+            crate::theme::install(&config, cx);
+            cx.set_global(Settings::new(config));
+            cx.set_global(Runtime::for_test(cx.background_executor().clone()));
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| ChatView::new(window, cx))
+            })
+            .unwrap()
+        });
+        let pull = buddy_core::github::PullRef::new(
+            buddy_core::github::RepositoryRef::parse("owner/repo").unwrap(),
+            7,
+        )
+        .unwrap();
+        let client = buddy_core::github::GitHubClients::configured()
+            .for_account(buddy_core::github::AccountScope::new("synthetic", "owner").unwrap());
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.prompt.update(cx, |prompt, cx| {
+                    prompt.set_value("My unsent draft", window, cx)
+                });
+                // D1: Re-review and the plain capture are both refused.
+                for re_review in [
+                    Some(review_since::ReReview {
+                        reviewed_head: Some("a".repeat(40)),
+                    }),
+                    None,
+                ] {
+                    view.error = None;
+                    view.prepare_review_with(client.clone(), pull.clone(), re_review, cx);
+                    assert!(!view.review_loading, "D1: no capture started");
+                    assert!(
+                        view.error
+                            .as_deref()
+                            .unwrap()
+                            .contains("Send or clear your draft")
+                    );
+                    assert_eq!(view.prompt.read(cx).value().as_ref(), "My unsent draft");
+                }
+                // D1: instructions arriving for a prompt that holds text keep it.
+                view.review = Some(captured());
+                view.apply_review = true;
+                view.review_instructions = Some("Scoped re-review".into());
+                drop(view.render(window, cx));
+                assert_eq!(view.prompt.read(cx).value().as_ref(), "My unsent draft");
+                assert!(view.notice.as_deref().unwrap().contains("draft was kept"));
+            })
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]

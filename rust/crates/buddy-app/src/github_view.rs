@@ -235,7 +235,7 @@ pub struct GitHubView {
     review_read_abort: Option<AbortHandle>,
     /// B2: where the last truncated banner read stopped, for its account and
     /// PR, so Retry and Refresh continue past it. Kept across invalidation.
-    review_resume: Option<(String, String)>,
+    review_resume: Option<(String, ai_reviews::Resume)>,
     /// Tests: entering the view does not read the Convex preferences, which
     /// need the app's I/O runtime.
     #[cfg(test)]
@@ -377,7 +377,7 @@ impl GitHubView {
                 self.sync_preferences(cx);
             }
             // B1: retained Conversation data shown again reads its banner.
-            self.ensure_reviews(false, cx);
+            self.ensure_reviews(cx);
             self.resume_workbench(cx);
         } else {
             self.invalidate_addressing();
@@ -708,7 +708,7 @@ impl GitHubView {
                         this.load_workbench(repositories, force, cx);
                     }
                     // B1: the banner is read after the page is shown, on its own.
-                    this.ensure_reviews(force, cx);
+                    this.ensure_reviews(cx);
                     cx.notify();
                 })
                 .ok();
