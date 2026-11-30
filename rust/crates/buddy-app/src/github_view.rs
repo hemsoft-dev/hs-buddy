@@ -188,6 +188,10 @@ pub struct GitHubView {
     handoff: Option<list_actions::Handoff>,
     /// J4: the current Address Unresolved Comments click's generation.
     address_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Start Ralph Loop…'s read of an issue from a list row, and how many
+    /// such reads have started (each read's id).
+    issue_read: Option<issue_actions::IssueRead>,
+    issue_reads: u64,
     write_busy: bool,
     must_reload: bool,
     view_mode: ViewMode,
@@ -304,6 +308,8 @@ impl GitHubView {
             addressing: None,
             handoff: None,
             address_generation: Default::default(),
+            issue_read: None,
+            issue_reads: 0,
             write_busy: false,
             must_reload: false,
             view_mode: ViewMode::Card,

@@ -379,6 +379,7 @@ class GitHubScene(unittest.TestCase):
                     patch.object(github, "qualify_review_sound"), \
                     patch.object(github, "qualify_list_actions") as list_actions, \
                     patch.object(github, "qualify_address_comments") as address_comments, \
+                    patch.object(github, "qualify_issue_row_menu") as issue_menu, \
                     patch.object(github.settings, "Driver", return_value=driver), \
                     patch.object(github.sidebar_layout, "qualify", side_effect=Reached) as step:
                 with self.assertRaises(Reached):
@@ -388,6 +389,8 @@ class GitHubScene(unittest.TestCase):
             list_actions.assert_called_once_with(driver, output / "config.json", api)
             # Address Unresolved Comments follows the dark list pass.
             address_comments.assert_called_once_with(driver, output / "config.json", api)
+            # The issue row menu's dark pass follows it.
+            issue_menu.assert_called_once_with(driver, output / "config.json", api)
             args = step.call_args.args
             self.assertEqual(args, (driver, output / "config.json", check, github.settings.run))
             # The status-bar step's assistant is closed again before the split is measured.

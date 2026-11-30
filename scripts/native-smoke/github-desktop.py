@@ -412,9 +412,12 @@ ISSUE_ROW = "#11 Fixture keyboard follow-up"
 ISSUE_ROW_UNDER_MENU = "#11 Fixture"
 ISSUE_MENU = ("View Details", "Start Ralph Loop", "Copy Link", "Open on GitHub")
 RALPH_ENTRY = "Start Ralph Loop…"
-# The Ralph form the entry opens: Electron's list handoff prompt names the
-# issue, and its branch is fix/issue-11.
-RALPH_FORM = ("Ralph Loop", "Launch", "Fix GitHub Issue #11", "fix/issue-11")
+# The Ralph form the entry opens after reading #11 as the list's account: as
+# the issue page's handoff, the prompt quotes the issue's body, so the user
+# reviews it before Launch, and the branch is fix/issue-11. The fixture
+# serves #11's body (github_backend.issue).
+ISSUE_BODY = "Synthetic issue body"
+RALPH_FORM = ("Ralph Loop", "Launch", "Fix GitHub Issue #11", "fix/issue-11", ISSUE_BODY)
 
 
 def issue_menu_actions(theme):
@@ -423,11 +426,19 @@ def issue_menu_actions(theme):
         ("capture", f"issue-row-menu-{theme}")]
 
 
+def require_issue_read(requests):
+    """Start Ralph Loop read #11 itself, as the listed account."""
+    if not any(request["method"] == "GET" and request["account"] == "fixture-one"
+            and request["path"] == "/repos/fixture-org/native-demo/issues/11" for request in requests):
+        raise RuntimeError("Start Ralph Loop did not read #11 as the listed account")
+
+
 def qualify_issue_row_menu(driver, config, api, theme="dark"):
     """Right-click an issue list row for Electron's menu; in the dark pass,
     choose Start Ralph Loop and check the Ralph form it opens, pre-filled for
-    #11. Nothing is launched and nothing is written to GitHub. The
-    configuration, which the opened Ralph section changes, is restored."""
+    #11 with its body, read as the list's account. Nothing is launched and
+    nothing is written to GitHub. The configuration, which the opened Ralph
+    section changes, is restored."""
     saved = config.read_text(encoding="utf-8-sig")
     start = len(api.requests)
     try:
@@ -447,6 +458,8 @@ def qualify_issue_row_menu(driver, config, api, theme="dark"):
         if any(request["path"] == "/graphql" and graphql_operation(request) != "query"
                 for request in api.requests[start:]):
             raise RuntimeError("The issue row menu wrote to GitHub through a GraphQL mutation")
+        if theme == "dark":
+            require_issue_read(api.requests[start:])
     finally:
         config.write_text(saved, encoding="utf-8")
 

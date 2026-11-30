@@ -412,8 +412,11 @@ class InstalledEvidence(unittest.TestCase):
             restored = config.read_text() == original
         return seen, check, raised, restored
 
+    ISSUE_READ = dict(method='GET', path='/repos/fixture-org/native-demo/issues/11', account='fixture-one', body=None)
+
     def test_the_issue_menu_is_right_clicked_on_the_row_and_checked_in_each_theme(self):
-        reads = [dict(method='GET', path='/repos/fixture-org/native-demo/issues', account='fixture-one', body=None)]
+        reads = [dict(method='GET', path='/repos/fixture-org/native-demo/issues', account='fixture-one', body=None),
+            self.ISSUE_READ]
         for theme in ('dark', 'light'):
             with self.subTest(theme=theme):
                 seen, check, raised, restored = self.run_issue_menu(theme, reads)
@@ -436,10 +439,24 @@ class InstalledEvidence(unittest.TestCase):
                         ('sleep', 1), ('capture', 'issue-row-ralph-dark')])
                     form = check.call_args_list[1]
                     self.assertEqual(form.args[0].name, 'issue-row-ralph-dark.png')
-                    self.assertEqual(form.args[1:], ('Ralph Loop', 'Launch', 'Fix GitHub Issue #11', 'fix/issue-11'))
+                    self.assertEqual(form.args[1:], ('Ralph Loop', 'Launch', 'Fix GitHub Issue #11', 'fix/issue-11',
+                        'Synthetic issue body'))
                 else:
                     self.assertEqual(actions[7:], [('key', 'Escape'), ('sleep', 1)])
                     self.assertEqual(check.call_count, 1)
+
+    def test_start_ralph_loop_must_read_issue_11_as_the_listed_account(self):
+        # A read from before the step, another account's or another issue's does not count.
+        for requests in ([], [dict(self.ISSUE_READ, account='fixture-two')],
+                [dict(self.ISSUE_READ, path='/repos/fixture-org/native-demo/issues/12')]):
+            with self.subTest(requests=requests):
+                _, _, raised, restored = self.run_issue_menu('dark', requests)
+                self.assertIsInstance(raised, RuntimeError)
+                self.assertIn('did not read #11', str(raised))
+                self.assertTrue(restored)
+        # The light pass only opens the menu.
+        _, _, raised, _ = self.run_issue_menu('light', [])
+        self.assertIsNone(raised)
 
     def test_the_issue_menu_step_fails_on_a_github_write_and_restores_the_configuration(self):
         write = dict(method='POST', path='/repos/fixture-org/native-demo/issues/11/comments', account='fixture-one',
@@ -455,7 +472,7 @@ class InstalledEvidence(unittest.TestCase):
         self.assertIsInstance(raised, RuntimeError)
         self.assertIn('GraphQL mutation', str(raised))
         self.assertTrue(restored)
-        _, _, raised, _ = self.run_issue_menu('dark', [dict(mutation, query='query NativeIssues')])
+        _, _, raised, _ = self.run_issue_menu('dark', [dict(mutation, query='query NativeIssues'), self.ISSUE_READ])
         self.assertIsNone(raised)
         failure = RuntimeError('menu did not open')
         _, check, raised, restored = self.run_issue_menu('dark', failure=failure)

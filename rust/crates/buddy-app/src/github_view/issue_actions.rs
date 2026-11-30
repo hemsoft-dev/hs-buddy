@@ -7,6 +7,14 @@
 //! since) and still holds the issue. Otherwise nothing is sent and the
 //! status says to open the menu again. A menu opened while the list is
 //! loading has no read to act on, so its entries are disabled.
+//!
+//! Start Ralph Loop… first reads the issue as the list's account and opens
+//! the form with its title and body, exactly as the issue page's Start Ralph
+//! loop… does, so the text a loop will act on is in the prompt the user
+//! reviews before Launch. Electron's row tells the agent to fetch the issue
+//! itself instead. The read is held to the same invariant: when it finishes
+//! after a refresh, a route change or an account switch, or after another
+//! row's read replaced it, it is dropped and nothing opens.
 use super::data::ListedIssue;
 use super::*;
 use buddy_core::github::{RepositoryRef, RequestTicket};
@@ -42,13 +50,13 @@ pub(super) struct IssueTarget {
 pub(super) const ISSUE_MENU_STALE: &str =
     "This issue list changed since its menu opened. Open the menu again.";
 
-/// Electron's list handoff prompt body: the list has no issue body, so the
-/// loop is told to read the issue (RepoIssueList.tsx, dispatchRalphLaunch).
-fn list_prompt_body(repository: &RepositoryRef, number: u64) -> String {
-    format!(
-        "Read the full issue details from GitHub ({}#{number}) and implement the fix.",
-        repository.full_name()
-    )
+/// The menu entry while its issue is read for the Ralph form.
+pub(super) const READING_ISSUE: &str = "Reading issue…";
+
+/// Start Ralph Loop…'s read of an issue, until it finishes or is replaced.
+pub(super) struct IssueRead {
+    id: u64,
+    target: IssueTarget,
 }
 
 impl GitHubView {
@@ -92,11 +100,21 @@ impl GitHubView {
             .cloned()
     }
 
+    /// Whether Start Ralph Loop… is reading `issue` for the shown list.
+    pub(super) fn reading_issue(&self, issue: &ListedIssue) -> bool {
+        self.issue_read.as_ref().is_some_and(|read| {
+            read.target.repository == issue.repository
+                && read.target.number == issue.number
+                && self.selection.accepts(&read.target.list)
+        })
+    }
+
     /// Electron's entries for the issue; all disabled when the menu has no
     /// current list read to act on.
     pub(super) fn issue_menu_entries(&self, issue: Option<&ListedIssue>) -> Vec<IssueMenuEntry> {
         let live = issue.is_some();
-        let open = issue.is_some_and(|issue| issue.open);
+        let reading = issue.is_some_and(|issue| self.reading_issue(issue));
+        let open = issue.is_some_and(|issue| issue.open) && !reading;
         vec![
             IssueMenuEntry {
                 label: "View Details",
@@ -106,7 +124,9 @@ impl GitHubView {
             IssueMenuEntry {
                 // Native opens the Ralph form without starting a loop, so the
                 // entry ends in an ellipsis; Electron's closed label is kept.
-                label: if open || !live {
+                label: if reading {
+                    READING_ISSUE
+                } else if open || !live {
                     "Start Ralph Loop…"
                 } else {
                     "Issue Closed"
@@ -166,16 +186,7 @@ impl GitHubView {
             IssueAction::ViewDetails => {
                 self.open_with(Route::Issue(repository.clone(), *number), cx, record);
             }
-            IssueAction::StartRalph => {
-                let handoff = crate::ralph_view::Handoff::issue(
-                    *number,
-                    &issue.title,
-                    &list_prompt_body(repository, *number),
-                    self.local_repository(repository.owner(), repository.name(), cx),
-                    self.ralph_account(),
-                );
-                cx.emit(GitHubEvent::StartRalph(handoff));
-            }
+            IssueAction::StartRalph => self.read_issue_for_ralph(target.clone(), cx),
             IssueAction::CopyLink => {
                 cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(url));
                 self.status = Some(format!(
@@ -186,6 +197,85 @@ impl GitHubView {
             }
             IssueAction::OpenOnGitHub => cx.open_url(&url),
         }
+    }
+
+    /// Read the issue as the list's account for the Ralph form; see the
+    /// module's invariant.
+    fn read_issue_for_ralph(&mut self, target: IssueTarget, cx: &mut Context<Self>) {
+        self.issue_reads += 1;
+        let id = self.issue_reads;
+        let client = self.clients.for_account(target.list.account.clone());
+        let (repository, number) = (target.repository.clone(), target.number);
+        self.status = Some(format!(
+            "Reading {} #{number} for the Ralph form…",
+            repository.full_name()
+        ));
+        self.issue_read = Some(IssueRead { id, target });
+        let rx =
+            Runtime::global(cx).spawn(async move { client.issue(&repository, number, true).await });
+        cx.spawn(async move |this, cx| {
+            let result = match rx.await {
+                Ok(Ok(detail)) => Ok(detail),
+                Ok(Err(error)) => Err(error.to_string()),
+                Err(_) => Err("the read stopped".into()),
+            };
+            this.update(cx, |this, cx| this.finish_issue_read(id, result, cx))
+                .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Open the Ralph form with the issue read `id` returned, as the issue
+    /// page does, if that read is still the current one for the shown list.
+    pub(super) fn finish_issue_read(
+        &mut self,
+        id: u64,
+        result: Result<github::IssueDetail, String>,
+        cx: &mut Context<Self>,
+    ) {
+        // A later click replaced this read: it is dropped.
+        let Some(read) = self.issue_read.take_if(|read| read.id == id) else {
+            return;
+        };
+        let IssueTarget {
+            repository, number, ..
+        } = &read.target;
+        let name = format!("{} #{number}", repository.full_name());
+        if self.current_issue(&read.target).is_none() {
+            // Refreshed, left or shown for another account meanwhile. Say so
+            // only on the list the read came from.
+            if self
+                .selection
+                .ticket()
+                .is_some_and(|shown| shown.resource == read.target.list.resource)
+            {
+                self.status = Some(ISSUE_MENU_STALE.into());
+            }
+            cx.notify();
+            return;
+        }
+        match result {
+            Ok(detail) => {
+                // The issue page's handoff: the title and body the user
+                // reviews in the form before Launch.
+                let handoff = crate::ralph_view::Handoff::issue(
+                    *number,
+                    &detail.issue.title,
+                    &detail.body,
+                    self.local_repository(repository.owner(), repository.name(), cx),
+                    self.ralph_account(),
+                );
+                self.status = None;
+                cx.emit(GitHubEvent::StartRalph(handoff));
+            }
+            Err(why) => {
+                self.status = Some(format!(
+                    "Could not read {name} for the Ralph form: {why}. Nothing was opened."
+                ));
+            }
+        }
+        cx.notify();
     }
 
     /// An issue row with Electron's right-click menu. The menu reads the

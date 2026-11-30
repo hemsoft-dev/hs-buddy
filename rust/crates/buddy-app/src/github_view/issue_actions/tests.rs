@@ -32,29 +32,62 @@ fn shown(view: &mut GitHubView, rows: Vec<data::Row>) {
     });
 }
 
-/// No request may reach GitHub from the menu.
-struct Offline;
-impl github::Transport for Offline {
+/// Issue 12's body, which the form must show before Launch.
+const BODY: &str = "Saving a draft crashes.\n\nSteps: open a draft, press save.";
+
+/// GitHub for issue 12: its read, or a failure. Records who asked for what.
+#[derive(Default)]
+struct IssueApi {
+    calls: std::sync::Mutex<Vec<(String, String)>>,
+    fail: bool,
+}
+
+impl github::Transport for IssueApi {
     fn request<'a>(
         &'a self,
-        _: &'a AccountScope,
-        _: github::ApiRequest,
+        account: &'a AccountScope,
+        request: github::ApiRequest,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<github::ApiResponse, GitHubError>> + Send + 'a>,
     > {
-        Box::pin(async { panic!("the issue menu sent a GitHub request") })
+        Box::pin(async move {
+            assert!(!request.is_write, "the issue menu wrote to GitHub");
+            self.calls
+                .lock()
+                .unwrap()
+                .push((account.username().to_owned(), request.path.clone()));
+            let (status, body) = if self.fail {
+                (404, serde_json::json!({"message": "Not Found"}))
+            } else {
+                (
+                    200,
+                    serde_json::json!({
+                        "number": 12, "title": "Crash on save", "state": "open", "body": BODY,
+                        "user": {"login": "fixture-author"},
+                        "created_at": "2026-10-15T12:00:00Z", "updated_at": "2026-10-15T12:00:00Z",
+                        "labels": [], "assignees": [], "comments": 0
+                    }),
+                )
+            };
+            Ok(github::ApiResponse {
+                status,
+                headers: BTreeMap::new(),
+                body,
+            })
+        })
     }
 }
 
 /// The open issues list of team/private for account First, whose
 /// organization has a repository root.
 fn issue_view(cx: &mut gpui_kit::TestAppContext, state: &str) -> Entity<GitHubView> {
-    issue_window(cx, state).1
+    issue_window(cx, state, Arc::new(IssueApi::default())).1
 }
 
 fn issue_window(
     cx: &mut gpui_kit::TestAppContext,
     state: &str,
+    api: Arc<IssueApi>,
 ) -> (gpui_kit::AnyWindowHandle, Entity<GitHubView>) {
     let state = state.to_string();
     cx.update(|cx| {
@@ -66,7 +99,7 @@ fn issue_window(
         gpui_kit::open_window(Default::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut view = GitHubView::new(window, cx);
-                view.clients = GitHubClients::with_transport(Arc::new(Offline));
+                view.clients = GitHubClients::with_transport(api);
                 view.change_account(Some(account("First")), cx);
                 view.navigate(Route::Repository(repo(), RepoTab::Issues), cx);
                 shown(&mut view, vec![data::issue_row(&repo(), summary(&state))]);
@@ -75,6 +108,10 @@ fn issue_window(
         })
         .unwrap()
     })
+}
+
+fn calls(api: &IssueApi) -> Vec<(String, String)> {
+    api.calls.lock().unwrap().clone()
 }
 
 fn listed(view: &GitHubView) -> ListedIssue {
@@ -111,12 +148,13 @@ fn subscribe(
     handed
 }
 
-/// The handoff Electron's list row sends for issue 12 (RepoIssueList.tsx).
+/// The issue page's handoff for issue 12: the title and body read from
+/// GitHub, which the user reviews in the form before Launch.
 fn expected() -> Handoff {
     Handoff::issue(
         12,
         "Crash on save",
-        "Read the full issue details from GitHub (team/private#12) and implement the fix.",
+        BODY,
         Some(PathBuf::from("/code/team").join("private")),
         Some("First".into()),
     )
@@ -171,23 +209,186 @@ fn the_issue_row_menu_has_electrons_entries_in_order(cx: &mut gpui_kit::TestAppC
 }
 
 #[gpui_kit::test]
-fn start_ralph_loop_hands_the_rows_repository_and_issue_to_ralph(
-    cx: &mut gpui_kit::TestAppContext,
-) {
-    let view = issue_view(cx, "open");
+fn start_ralph_loop_reads_the_issue_and_hands_its_body_to_ralph(cx: &mut gpui_kit::TestAppContext) {
+    let api = Arc::new(IssueApi::default());
+    let (_, view) = issue_window(cx, "open", api.clone());
+    let handed = subscribe(cx, &view);
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.run_issue_action(&opened(view), IssueAction::StartRalph, cx);
+            // Pending: the entry says so and nothing has opened yet.
+            let issue = listed(view);
+            assert_eq!(
+                labels(&view.issue_menu_entries(Some(&issue)))[1],
+                (READING_ISSUE, false)
+            );
+            assert!(
+                view.status
+                    .as_deref()
+                    .is_some_and(|status| status.starts_with("Reading"))
+            );
+        })
+    });
+    assert!(
+        handed.borrow().is_empty(),
+        "opened before the read finished"
+    );
+    cx.run_until_parked();
+    let handed = handed.borrow();
+    assert_eq!(*handed, vec![expected()], "the issue page's Ralph handoff");
+    assert_eq!(handed[0].branch, "fix/issue-12");
+    assert_eq!(
+        handed[0].prompt,
+        format!(
+            "Fix GitHub Issue #12: Crash on save\n\n{BODY}\n\nImplement the fix, run tests, commit, and push."
+        )
+    );
+    // Read once, as the list's account.
+    assert_eq!(
+        calls(&api),
+        vec![(
+            "First".to_owned(),
+            "/repos/team/private/issues/12".to_owned()
+        )]
+    );
+    cx.update(|cx| {
+        view.update(cx, |view, _| {
+            let issue = listed(view);
+            assert_eq!(
+                labels(&view.issue_menu_entries(Some(&issue)))[1],
+                ("Start Ralph Loop…", true)
+            );
+            assert_eq!(view.status, None);
+        })
+    });
+}
+
+#[gpui_kit::test]
+fn a_failed_issue_read_opens_no_form(cx: &mut gpui_kit::TestAppContext) {
+    let api = Arc::new(IssueApi {
+        fail: true,
+        ..IssueApi::default()
+    });
+    let (_, view) = issue_window(cx, "open", api.clone());
     let handed = subscribe(cx, &view);
     cx.update(|cx| {
         view.update(cx, |view, cx| {
             view.run_issue_action(&opened(view), IssueAction::StartRalph, cx);
         })
     });
-    let handed = handed.borrow();
-    assert_eq!(*handed, vec![expected()], "the list row's Ralph handoff");
-    assert_eq!(handed[0].branch, "fix/issue-12");
-    assert_eq!(
-        handed[0].prompt,
-        "Fix GitHub Issue #12: Crash on save\n\nRead the full issue details from GitHub (team/private#12) and implement the fix.\n\nImplement the fix, run tests, commit, and push."
+    cx.run_until_parked();
+    assert!(handed.borrow().is_empty(), "a failed read opened the form");
+    assert_eq!(calls(&api).len(), 1);
+    cx.update(|cx| {
+        view.update(cx, |view, _| {
+            let status = view.status.clone().unwrap_or_default();
+            assert!(
+                status.starts_with("Could not read team/private #12"),
+                "failure status"
+            );
+            assert!(status.ends_with("Nothing was opened."), "failure status");
+            let issue = listed(view);
+            assert_eq!(
+                labels(&view.issue_menu_entries(Some(&issue)))[1],
+                ("Start Ralph Loop…", true),
+                "the entry can be chosen again"
+            );
+        })
+    });
+}
+
+/// A read that finishes after its list was refreshed, left or shown for
+/// another account, or after another click replaced it, opens nothing.
+#[gpui_kit::test]
+fn a_stale_issue_read_is_dropped(cx: &mut gpui_kit::TestAppContext) {
+    let api = Arc::new(IssueApi::default());
+    let (_, view) = issue_window(cx, "open", api.clone());
+    let handed = subscribe(cx, &view);
+    let start = |cx: &mut gpui_kit::TestAppContext| {
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.run_issue_action(&opened(view), IssueAction::StartRalph, cx)
+            })
+        })
+    };
+    let restore = |cx: &mut gpui_kit::TestAppContext| {
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.change_account(Some(account("First")), cx);
+                view.navigate(Route::Repository(repo(), RepoTab::Issues), cx);
+                shown(view, vec![data::issue_row(&repo(), summary("open"))]);
+            })
+        })
+    };
+
+    // Refreshed, even to the same issue, while the read ran.
+    start(cx);
+    cx.update(|cx| {
+        view.update(cx, |view, _| {
+            let request = LoadContext {
+                ticket: view.selection.begin().unwrap(),
+                force: true,
+                more: false,
+                write_key: view.current_write_key(),
+                can_unlock: true,
+            };
+            let rows = vec![data::issue_row(&repo(), summary("open"))];
+            view.receive_load(
+                request,
+                Ok(PageData {
+                    rows,
+                    ..Default::default()
+                }),
+            );
+        })
+    });
+    cx.run_until_parked();
+    assert!(
+        handed.borrow().is_empty(),
+        "refresh: a stale read opened the form"
     );
+    cx.update(|cx| {
+        view.update(cx, |view, _| {
+            assert_eq!(view.status.as_deref(), Some(ISSUE_MENU_STALE));
+            assert!(view.issue_read.is_none());
+        })
+    });
+
+    // Another account.
+    start(cx);
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.change_account(Some(account("Second")), cx);
+            view.navigate(Route::Repository(repo(), RepoTab::Issues), cx);
+            shown(view, vec![data::issue_row(&repo(), summary("open"))]);
+        })
+    });
+    cx.run_until_parked();
+    assert!(
+        handed.borrow().is_empty(),
+        "account: a stale read opened the form"
+    );
+
+    // Another route.
+    restore(cx);
+    start(cx);
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.navigate(Route::Repository(repo(), RepoTab::ClosedIssues), cx);
+        })
+    });
+    cx.run_until_parked();
+    assert!(
+        handed.borrow().is_empty(),
+        "route: a stale read opened the form"
+    );
+
+    // A second click replaces the first: one form opens.
+    restore(cx);
+    start(cx);
+    start(cx);
+    cx.run_until_parked();
+    assert_eq!(handed.borrow().len(), 1, "a replaced read opened a form");
 }
 
 #[gpui_kit::test]
@@ -290,6 +491,7 @@ fn a_stale_issue_menu_sends_nothing(cx: &mut gpui_kit::TestAppContext) {
             assert_eq!(view.status.as_deref(), Some(ISSUE_MENU_STALE));
         })
     });
+    cx.run_until_parked();
     assert!(handed.borrow().is_empty(), "a stale menu sent a handoff");
 }
 
@@ -297,7 +499,7 @@ fn a_stale_issue_menu_sends_nothing(cx: &mut gpui_kit::TestAppContext) {
 fn right_clicking_an_issue_row_opens_electrons_menu_and_starts_ralph(
     cx: &mut gpui_kit::TestAppContext,
 ) {
-    let (window, view) = issue_window(cx, "open");
+    let (window, view) = issue_window(cx, "open", Arc::new(IssueApi::default()));
     let handed = subscribe(cx, &view);
     let mut visual = VisualTestContext::from_window(window, cx);
     visual.update(|window, cx| window.draw(cx).clear(cx));
