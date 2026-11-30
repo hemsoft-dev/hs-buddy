@@ -108,16 +108,6 @@ pub struct Launch {
     /// `assets/ralph-loop/<repo>.mp3`, write it there with `edge-tts`, or exit. Off unless chosen.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub announce: bool,
-    /// `owner/repo` a GitHub handoff named: the checkout's origin must be that
-    /// repository, never a same-named fork or another clone. `None` (a launch
-    /// typed into the form) accepts any GitHub origin.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub github_repository: Option<String>,
-    /// GitHub's id for `github_repository`, resolved at the binding's first
-    /// launch and recorded with it, so a retry never binds to another
-    /// repository that took the slug over (see `binding`, R6).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub github_repository_id: Option<u64>,
 }
 
 impl Default for Launch {
@@ -142,8 +132,6 @@ impl Default for Launch {
             skip_review: false,
             no_pr: false,
             announce: false,
-            github_repository: None,
-            github_repository_id: None,
         }
     }
 }
@@ -464,81 +452,6 @@ pub fn verify_github_origin(
             "The origin remote is not a GitHub repository. Ralph loops only work on GitHub repositories."
                 .into()
         })
-}
-
-/// [`super::binding`] for a launch from a GitHub handoff: no configuration
-/// Git reads for `repository` may make a push depend on the branch or the
-/// worktree (R5), and every URL a fetch or push from it could use must be
-/// `expected` as GitHub identifies it (R1 to R3), resolved as the run's
-/// account (`token`, or gh's active account without one), or the id an
-/// earlier launch recorded (R6). SSH hosts resolve through `resolve`
-/// (`ssh -G`). Returns the bound id, to record with the launch.
-pub fn require_handoff_repository(
-    repository: &Path,
-    tools: &Tools,
-    expected: &str,
-    recorded: Option<u64>,
-    token: Option<&str>,
-    resolve: impl Fn(&str) -> Option<String>,
-) -> Result<u64, String> {
-    let git = |arguments: &[&str]| git_output(repository, tools, arguments, &[]);
-    let home = super::binding::home();
-    super::binding::require_unconditional(
-        &super::binding::config_files(repository, git),
-        home.as_deref(),
-    )?;
-    let urls = super::binding::publish_urls(git)?;
-    super::binding::require_bound(
-        expected,
-        recorded,
-        &urls,
-        |url| super::binding::github_slug(url, &resolve),
-        |slug| repository_id(tools, token, slug),
-    )
-}
-
-/// GitHub's id for `slug`, asked as `token`'s account (gh's active account
-/// without one). GitHub follows rename and transfer redirects, so an old name
-/// gives the repository's current id. Fails with gh's reason.
-fn repository_id(tools: &Tools, token: Option<&str>, slug: &str) -> Result<u64, String> {
-    let mut command = std::process::Command::new(&tools.gh);
-    command
-        .args([
-            "api",
-            "--hostname",
-            "github.com",
-            &format!("repos/{slug}"),
-            "--jq",
-            ".id",
-        ])
-        .env("PATH", &tools.path)
-        .env("GH_PROMPT_DISABLED", "1")
-        .env("GH_NO_UPDATE_NOTIFIER", "1")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    if let Some(token) = token {
-        command.env("GH_TOKEN", token).env_remove("GITHUB_TOKEN");
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
-    }
-    let output = command
-        .output()
-        .map_err(|_| "gh could not run".to_owned())?;
-    if !output.status.success() {
-        let reason = String::from_utf8_lossy(&output.stderr);
-        let reason = reason.lines().map(str::trim).find(|line| !line.is_empty());
-        return Err(reason
-            .map(|line| line.chars().take(200).collect())
-            .unwrap_or_else(|| "GitHub did not answer".into()));
-    }
-    String::from_utf8_lossy(&output.stdout)
-        .trim()
-        .parse()
-        .map_err(|_| "GitHub returned no repository id".into())
 }
 
 /// Git's trimmed output in `repository`, or `None` when it fails.

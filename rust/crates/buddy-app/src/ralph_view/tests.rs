@@ -638,13 +638,10 @@ fn a_handoff_without_a_local_clone_never_offers_the_last_runs_checkout(
                 Handoff::issue(11, "Synthetic issue", "", None, None),
                 Handoff::pull_request(7, None, None),
             ] {
-                view.open_handoff(handoff.in_repository("owner/repo".into()), window, cx);
+                view.open_handoff(handoff, window, cx);
                 assert_eq!(view.page, Page::Launch);
                 let launch = view.form.as_ref().unwrap().launch(cx).unwrap();
                 assert!(launch.repository.as_os_str().is_empty());
-                // The launch keeps the repository the handoff named, so
-                // start refuses a checkout whose origin is another one.
-                assert_eq!(launch.github_repository.as_deref(), Some("owner/repo"));
             }
         })
     });

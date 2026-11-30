@@ -676,12 +676,6 @@ impl RalphView {
             ));
         }
         body = body.child(options).child(self.render_advanced(form, cx));
-        if let Some(expected) = &form.github_repository {
-            body = body.child(muted(
-                format!("Choose a clone of {expected}: the loop refuses a checkout whose origin is another repository."),
-                cx,
-            ));
-        }
         if let Some(account) = &form.account {
             body = body.child(muted(
                 format!("Runs on GitHub as {account}, the account the GitHub view showed."),
