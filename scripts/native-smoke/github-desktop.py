@@ -448,8 +448,9 @@ def require_ai_review_reads(requests):
     """The banner compares #8's thread counts as the shown account, and the
     pass writes nothing to GitHub."""
     reads = [request for request in requests if "NativeAiReviewThreads" in request.get("query", "")]
+    target = dict(owner="fixture-org", repo="native-demo", number=8)
     if not reads or any(request["account"] != "fixture-one"
-            or (request.get("variables") or {}).get("number") != 8 for request in reads):
+            or {key: (request.get("variables") or {}).get(key) for key in target} != target for request in reads):
         raise RuntimeError("The Last AI review banner did not read #8's review threads as the shown account")
     if any(request["method"] != "GET" and request["path"] != "/graphql" for request in requests):
         raise RuntimeError("The AI Reviews pass wrote to GitHub")

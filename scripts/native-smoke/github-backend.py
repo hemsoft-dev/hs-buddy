@@ -192,9 +192,12 @@ class GitHubBackend:
                 # The head the list shows, so the read can tell it has not moved.
                 return ok(dict(data=dict(repository=dict(pullRequest=dict(headRefOid=SHA, reviewThreads=connection(nodes))))))
             if "NativeAiReviewThreads(" in query:
-                # The Last AI review banner's thread counts: #8 has one
-                # resolved and one unresolved thread, as Address Unresolved
-                # Comments reads them; other PRs one unresolved thread.
+                # The Last AI review banner's thread counts, for the fixture
+                # repository only: #8 has one resolved and one unresolved
+                # thread, as Address Unresolved Comments reads them; other PRs
+                # one unresolved thread. Another repository has no such PR.
+                if (variables.get("owner"), variables.get("repo")) != tuple(REPO.split("/")):
+                    return ok(dict(data=dict(repository=None)))
                 states = [(True, False), (False, False)] if variables.get("number") == 8 else [(False, False)]
                 nodes = [dict(isResolved=resolved, isOutdated=outdated) for resolved, outdated in states]
                 return ok(dict(data=dict(repository=dict(pullRequest=dict(reviewThreads=connection(nodes))))))

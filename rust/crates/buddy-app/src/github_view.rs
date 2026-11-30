@@ -226,15 +226,16 @@ pub struct GitHubView {
     quota: quota::QuotaTracker,
     /// Where a PR's saved AI review runs are read.
     reviews: std::sync::Arc<dyn ai_reviews::Source>,
-    /// The Conversation tab's Last AI review banner, read after the page.
-    last_review: Option<ai_reviews::Slot>,
+    /// The shown PR's review state, shared by its AI Reviews tab and its
+    /// Conversation banner (R1), read after the page.
+    review_state: Option<ai_reviews::Slot>,
     /// Advanced whenever the shown account, route or page read changes; a
     /// banner read begun under another generation is not shown.
-    banner_generation: u64,
-    banner_abort: Option<AbortHandle>,
+    review_generation: u64,
+    review_read_abort: Option<AbortHandle>,
     /// B2: where the last truncated banner read stopped, for its account and
     /// PR, so Retry and Refresh continue past it. Kept across invalidation.
-    banner_resume: Option<(String, String)>,
+    review_resume: Option<(String, String)>,
     /// Tests: entering the view does not read the Convex preferences, which
     /// need the app's I/O runtime.
     #[cfg(test)]
@@ -355,10 +356,10 @@ impl GitHubView {
             overview: Default::default(),
             quota: Default::default(),
             reviews: ai_reviews::source(),
-            last_review: None,
-            banner_generation: 0,
-            banner_abort: None,
-            banner_resume: None,
+            review_state: None,
+            review_generation: 0,
+            review_read_abort: None,
+            review_resume: None,
             #[cfg(test)]
             skip_preference_sync: false,
         }
@@ -376,11 +377,11 @@ impl GitHubView {
                 self.sync_preferences(cx);
             }
             // B1: retained Conversation data shown again reads its banner.
-            self.ensure_banner(false, cx);
+            self.ensure_reviews(false, cx);
             self.resume_workbench(cx);
         } else {
             self.invalidate_addressing();
-            self.invalidate_banner();
+            self.invalidate_reviews();
             self.sync_generation = self.sync_generation.wrapping_add(1);
             self.cancel_read();
             self.selection.invalidate();
@@ -391,7 +392,7 @@ impl GitHubView {
     pub fn clear_cache(&mut self, cx: &mut Context<Self>) {
         self.clients.clear();
         self.data = None;
-        self.invalidate_banner();
+        self.invalidate_reviews();
         self.invalidate_addressing();
         self.pending = None;
         self.selection.invalidate();
@@ -493,7 +494,7 @@ impl GitHubView {
 
     fn change_account(&mut self, account: Option<AccountScope>, cx: &mut Context<Self>) {
         self.cancel_read();
-        self.invalidate_banner();
+        self.invalidate_reviews();
         self.account = account;
         self.history.clear();
         self.mode_badges.clear();
@@ -628,7 +629,7 @@ impl GitHubView {
         }
         self.history.push(self.route.clone());
         self.route = route;
-        self.invalidate_banner();
+        self.invalidate_reviews();
         self.clear_inputs = true;
         self.pending = None;
         self.status = None;
@@ -658,7 +659,7 @@ impl GitHubView {
             self.data.as_ref().and_then(|data| data.next.clone())
         } else {
             // A new page read replaces the banner; Load more keeps it.
-            self.invalidate_banner();
+            self.invalidate_reviews();
             None
         };
         if more && cursor.is_none() {
@@ -686,7 +687,7 @@ impl GitHubView {
         self.loading = true;
         self.error = None;
         let rx = Runtime::global(cx).spawn(Abortable::new(
-            data::load(client, route, cursor, force, days, self.reviews.clone()),
+            data::load(client, route, cursor, force, days),
             registration,
         ));
         cx.spawn(async move |this, cx| {
@@ -707,7 +708,7 @@ impl GitHubView {
                         this.load_workbench(repositories, force, cx);
                     }
                     // B1: the banner is read after the page is shown, on its own.
-                    this.ensure_banner(force, cx);
+                    this.ensure_reviews(force, cx);
                     cx.notify();
                 })
                 .ok();
@@ -1050,7 +1051,7 @@ impl GitHubView {
                         .on_click(cx.listener(|this, _, _, cx| {
                             if let Some(route) = this.history.pop() {
                                 this.cancel_read();
-                                this.invalidate_banner();
+                                this.invalidate_reviews();
                                 this.status = None;
                                 this.error = None;
                                 this.route = route;

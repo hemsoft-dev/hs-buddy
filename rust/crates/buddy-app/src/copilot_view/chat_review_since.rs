@@ -64,19 +64,26 @@ fn push(prompt: &mut String, value: &Value) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Invariant C1: a scoped re-review is offered only when every file in the
-/// range is covered: it has its patch, or changed no lines (a pure rename,
-/// copy or mode change). GitHub lists a binary file, a file too large to
-/// diff, or one whose patch it omitted without a patch; the model has no
-/// tools to read those lines, so such a file makes the range unusable and
-/// the re-review falls back to Electron's unscoped prompt.
+/// Invariant C1: a scoped re-review is offered only when the model can see
+/// every change in the range: each file has its patch, or is a pure rename
+/// or copy (status `renamed` or `copied`, a previous path, and no added,
+/// deleted or changed line). Any other file without a patch makes the range
+/// unusable and the re-review falls back to Electron's unscoped prompt: a
+/// binary file, a file too large to diff, one whose patch GitHub omitted,
+/// and a `changed` entry (a mode-only change, whose old and new mode the
+/// compare does not give). GitHub's compare reports no file modes, so a
+/// rename is taken as pure only when GitHub lists it without a patch and
+/// with no line changed.
 fn covered(file: &Value) -> bool {
-    let lines = file["additions"].as_u64().unwrap_or(1) + file["deletions"].as_u64().unwrap_or(1);
-    file["patch"].is_string()
-        || (matches!(
-            file["status"].as_str(),
-            Some("renamed" | "copied" | "changed")
-        ) && lines == 0)
+    if file["patch"].is_string() {
+        return true;
+    }
+    let unchanged = ["additions", "deletions", "changes"]
+        .iter()
+        .all(|field| file[*field].as_u64() == Some(0));
+    matches!(file["status"].as_str(), Some("renamed" | "copied"))
+        && file["previous_filename"].is_string()
+        && unchanged
 }
 
 /// GitHub's diff from `reviewed` to `head`, appended to a copy of `prompt`.

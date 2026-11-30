@@ -255,19 +255,47 @@ fn a_file_without_its_patch_makes_the_range_unusable() {
     }
 }
 
-/// C1: a file that changed no lines needs no patch: a pure rename or a mode
-/// change still allows the scoped re-review.
+/// C1: only a pure rename or copy needs no patch; a mode-only change
+/// (GitHub's `changed`, without a patch) makes the range unusable, since the
+/// reviewer cannot see what changed.
 #[test]
-fn a_file_that_changed_no_lines_needs_no_patch() {
+fn only_a_pure_rename_or_copy_needs_no_patch() {
     let renamed = json!({"filename":"src/new_name.rs","previous_filename":"src/old_name.rs",
-        "status":"renamed","additions":0,"deletions":0});
-    let mode = json!({"filename":"scripts/run.sh","status":"changed","additions":0,"deletions":0});
+        "status":"renamed","additions":0,"deletions":0,"changes":0});
+    let copied = json!({"filename":"src/copy.rs","previous_filename":"src/source.rs",
+        "status":"copied","additions":0,"deletions":0,"changes":0});
     let (result, _) = scoped(
         200,
-        json!({"status":"ahead","files":[renamed, mode, file("src/ok.rs", "@@ -1 +1 @@")]}),
+        json!({"status":"ahead","files":[renamed.clone(), copied, file("src/ok.rs", "@@ -1 +1 @@")]}),
         Some(REVIEWED),
     );
     assert!(result.notice.is_none());
     assert_eq!(result.instructions, prompt(&pull(), Some(REVIEWED)));
     assert_eq!(result.review.prompt.lines().count(), 1 + 1 + 3);
+    let mode = json!({"filename":"scripts/run.sh","status":"changed","additions":0,"deletions":0,"changes":0});
+    // A rename GitHub does not mark as unchanged, or without its old path.
+    let mut edited = renamed.clone();
+    edited["changes"] = json!(2);
+    let mut pathless = renamed;
+    pathless["previous_filename"] = Value::Null;
+    for (unusable, case) in [
+        (mode, "mode-only change"),
+        (edited, "edited rename"),
+        (pathless, "rename without its old path"),
+    ] {
+        let (result, _) = scoped(
+            200,
+            json!({"status":"ahead","files":[unusable, file("src/ok.rs", "@@ -1 +1 @@")]}),
+            Some(REVIEWED),
+        );
+        assert_eq!(result.instructions, prompt(&pull(), None), "{case}");
+        assert_eq!(result.review.prompt, CAPTURED, "{case}");
+        assert!(
+            result
+                .notice
+                .unwrap()
+                .contains("1 changed file has no patch"),
+            "{case}"
+        );
+    }
 }

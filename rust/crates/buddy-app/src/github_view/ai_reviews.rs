@@ -158,22 +158,32 @@ pub(crate) struct ThreadCounts {
     pub outdated: u32,
 }
 
-/// The Conversation banner's read: under way, done (`None` without a run),
-/// or stopped before it found one (see [`BannerRead::Unconfirmed`]).
+/// Invariant R1: the AI Reviews tab and the Conversation banner render one
+/// review state per account, PR and generation, read by one reader
+/// ([`read_reviews`]): the same runs, the same truncation and the same
+/// resume point, so they cannot disagree about a PR's history.
 #[derive(Clone)]
 pub(crate) enum Slot {
     Loading,
-    Ready(Option<Result<Box<Banner>, String>>),
+    Ready(Box<Reviewed>),
+    /// B2: the reader stopped at its request bound before finding a run of
+    /// this PR. Both surfaces say so and offer Retry; neither says there are
+    /// no runs.
     Unconfirmed,
+    Failed(String),
 }
 
-/// What a banner read found.
-pub(crate) enum BannerRead {
-    /// The PR has no saved run.
-    None,
-    Found(Box<Banner>),
-    /// B2: the reader reached its request bound before finding a run for
-    /// this PR; `resume` is where the next read continues.
+/// A PR's runs, and on its Conversation tab the banner they give.
+#[derive(Clone)]
+pub(crate) struct Reviewed {
+    pub runs: Runs,
+    pub banner: Option<Banner>,
+}
+
+/// What one read of a PR's reviews found.
+pub(crate) enum ReviewRead {
+    Found(Box<Reviewed>),
+    /// `resume` is where the next read continues (B2).
     Unconfirmed {
         resume: String,
     },
@@ -415,51 +425,64 @@ pub(crate) async fn thread_counts(
     }
 }
 
-/// The Conversation banner for `pull` at `head`: the PR's runs, then, if
-/// the newest completed run recorded thread counts, the PR's own.
+/// The one read behind the AI Reviews tab and the Conversation banner (R1):
+/// the PR's runs, then, for the banner, the PR's current head and, if the
+/// newest completed run recorded thread counts, the PR's own.
 ///
-/// Invariant B2: the banner reads with the tab's reader and page size
-/// ([`LIMIT`]), so other repositories' runs of the same PR number never cost
-/// it more requests than they cost the tab. If the reader stops truncated
-/// before finding a run of this PR, the banner says it could not confirm the
-/// last review and offers Retry, never nothing. A retry or a Refresh reads
-/// the newest pages again (a run saved since is found) and, if that stops
-/// before a run too, continues from `resume`, where the last read stopped,
-/// so each read goes further and none repeats the same miss.
-pub(super) async fn banner(
+/// Invariant B2: both surfaces read with the same reader and page size
+/// ([`LIMIT`]). If it stops truncated before finding a run of this PR, the
+/// state is [`Slot::Unconfirmed`] with Retry, never "no runs". A retry or a
+/// Refresh reads the newest pages again (a run saved since is found) and, if
+/// that stops before a run too, continues from `resume`, where the last read
+/// stopped, so each read goes further and none repeats the same miss.
+///
+/// Invariant H1: the head the banner compares with is never older than the
+/// banner read. It is read here, fresh, not taken from the page, which may
+/// have been retained while the view was left and commits were pushed.
+pub(super) async fn read_reviews(
     source: &dyn Source,
     client: &GitHubClient,
     pull: &PullRef,
-    head: &str,
+    banner: bool,
     force: bool,
     resume: Option<String>,
-) -> BannerRead {
+) -> ReviewRead {
     let first = match read_runs(source, pull, LIMIT).await {
         Ok(runs) => runs,
-        Err(error) => return BannerRead::Failed(error),
+        Err(error) => return ReviewRead::Failed(error),
     };
     let runs = match (first.rows.is_empty() && first.truncated, resume) {
         (true, Some(resume)) => match read_runs_from(source, pull, LIMIT, Some(resume)).await {
             Ok(runs) => runs,
-            Err(error) => return BannerRead::Failed(error),
+            Err(error) => return ReviewRead::Failed(error),
         },
         _ => first,
     };
-    if runs.rows.is_empty() {
-        return match runs.resume {
-            Some(resume) => BannerRead::Unconfirmed { resume },
-            None => BannerRead::None,
-        };
+    if runs.rows.is_empty()
+        && let Some(resume) = runs.resume.clone()
+    {
+        return ReviewRead::Unconfirmed { resume };
     }
-    let threads = if reviewed(&runs.rows).is_some_and(|run| run.reviewed_thread_stats.is_some()) {
-        thread_counts(client, pull, force).await.ok()
+    let banner = if banner && !runs.rows.is_empty() {
+        let head = match client.pull(pull, true).await {
+            Ok(summary) => summary.head_sha,
+            Err(error) => {
+                return ReviewRead::Failed(format!(
+                    "the pull request's current head could not be read ({error})"
+                ));
+            }
+        };
+        let threads = if reviewed(&runs.rows).is_some_and(|run| run.reviewed_thread_stats.is_some())
+        {
+            thread_counts(client, pull, force).await.ok()
+        } else {
+            None
+        };
+        Banner::new(&runs.rows, &head, threads)
     } else {
         None
     };
-    match Banner::new(&runs.rows, head, threads) {
-        Some(banner) => BannerRead::Found(Box::new(banner)),
-        None => BannerRead::None,
-    }
+    ReviewRead::Found(Box::new(Reviewed { runs, banner }))
 }
 
 impl GitHubView {
@@ -503,72 +526,71 @@ impl GitHubView {
         });
     }
 
-    /// Drop the Conversation banner and any read of it, so a read begun for
-    /// another account, route or page read is never shown.
-    pub(super) fn invalidate_banner(&mut self) {
-        self.banner_generation = self.banner_generation.wrapping_add(1);
-        if let Some(abort) = self.banner_abort.take() {
+    /// Drop the review state and any read of it, so a read begun for another
+    /// account, route or page read is never shown.
+    pub(super) fn invalidate_reviews(&mut self) {
+        self.review_generation = self.review_generation.wrapping_add(1);
+        if let Some(abort) = self.review_read_abort.take() {
             abort.abort();
         }
-        self.last_review = None;
+        self.review_state = None;
     }
 
-    /// Invariant B1: whenever a PR's Conversation tab is shown with loaded
-    /// data and there is no banner state for the current generation (every
-    /// account, route, page-read and view change clears it), a banner read
-    /// is scheduled. Called after every page read and on activation, so
-    /// retained data shown again gets its banner back; a banner loading or
-    /// read under the current generation is kept, and Load more keeps it.
-    pub(super) fn ensure_banner(&mut self, force: bool, cx: &mut Context<Self>) {
+    /// Invariant B1: whenever a PR's Conversation or AI Reviews tab is shown
+    /// with loaded data and there is no review state for the current
+    /// generation (every account, route, page-read and view change clears
+    /// it), a review read is scheduled. Called after every page read and on
+    /// activation, so retained data shown again gets its state back, read
+    /// again (H1); a state loading or read under the current generation is
+    /// kept, and Load more keeps it.
+    pub(super) fn ensure_reviews(&mut self, force: bool, cx: &mut Context<Self>) {
         if self.active
             && !self.loading
-            && self.last_review.is_none()
-            && matches!(self.route, Route::Pull(_, PullTab::Conversation))
+            && self.review_state.is_none()
+            && matches!(
+                self.route,
+                Route::Pull(_, PullTab::Conversation | PullTab::AiReviews)
+            )
             && self.data.as_ref().is_some_and(|data| data.pull.is_some())
         {
-            self.begin_banner(force, cx);
+            self.begin_reviews(force, cx);
         }
     }
 
-    /// Read the shown Conversation's banner on its own (see [`Self::ensure_banner`]).
-    fn begin_banner(&mut self, force: bool, cx: &mut Context<Self>) {
-        let (Route::Pull(pull, PullTab::Conversation), Some(account)) =
-            (self.route.clone(), self.account.clone())
-        else {
-            return;
-        };
-        let Some(head) = self
-            .data
-            .as_ref()
-            .and_then(|data| data.pull.as_ref())
-            .map(|summary| summary.head_sha.clone())
+    /// Read the shown PR's reviews on their own (see [`Self::ensure_reviews`]).
+    fn begin_reviews(&mut self, force: bool, cx: &mut Context<Self>) {
+        let (Route::Pull(pull, tab), Some(account)) = (self.route.clone(), self.account.clone())
         else {
             return;
         };
         if !cx.has_global::<crate::runtime::Runtime>() {
             return;
         }
-        self.invalidate_banner();
-        let generation = self.banner_generation;
+        self.invalidate_reviews();
+        let generation = self.review_generation;
         let key = format!("{}:{}", account.key(), pull.key());
         let resume = self
-            .banner_resume
+            .review_resume
             .as_ref()
             .filter(|(saved, _)| *saved == key)
             .map(|(_, resume)| resume.clone());
         let client = self.clients.for_account(account);
         let source = self.reviews.clone();
+        let banner = tab == PullTab::Conversation;
         let (abort, registration) = futures::future::AbortHandle::new_pair();
-        self.banner_abort = Some(abort);
-        self.last_review = Some(Slot::Loading);
-        let rx = crate::runtime::Runtime::global(cx).spawn(futures::future::Abortable::new(
-            async move { banner(source.as_ref(), &client, &pull, &head, force, resume).await },
-            registration,
-        ));
+        self.review_read_abort = Some(abort);
+        self.review_state = Some(Slot::Loading);
+        let rx =
+            crate::runtime::Runtime::global(cx).spawn(futures::future::Abortable::new(
+                async move {
+                    read_reviews(source.as_ref(), &client, &pull, banner, force, resume).await
+                },
+                registration,
+            ));
         cx.spawn(async move |this, cx| {
-            if let Ok(Ok(result)) = rx.await {
+            if let Ok(Ok(read)) = rx.await {
                 this.update(cx, |this, cx| {
-                    this.receive_banner(generation, &key, result);
+                    this.receive_reviews(generation, &key, read);
                     cx.notify();
                 })
                 .ok();
@@ -577,35 +599,42 @@ impl GitHubView {
         .detach();
     }
 
-    /// A banner read's result, shown only if nothing changed since it began.
+    /// A review read's result, shown only if nothing changed since it began.
     /// `key` names the account and PR it was read for, under which a
     /// truncated read's resume point is kept (B2).
-    pub(super) fn receive_banner(&mut self, generation: u64, key: &str, read: BannerRead) {
-        if generation != self.banner_generation {
+    pub(super) fn receive_reviews(&mut self, generation: u64, key: &str, read: ReviewRead) {
+        if generation != self.review_generation {
             return;
         }
-        self.banner_abort = None;
-        if !matches!(read, BannerRead::Unconfirmed { .. }) {
-            self.banner_resume = None;
-        }
-        self.last_review = Some(match read {
-            BannerRead::None => Slot::Ready(None),
-            BannerRead::Found(banner) => Slot::Ready(Some(Ok(banner))),
-            BannerRead::Failed(error) => Slot::Ready(Some(Err(error))),
-            BannerRead::Unconfirmed { resume } => {
-                self.banner_resume = Some((key.to_string(), resume));
+        self.review_read_abort = None;
+        // The resume point is kept after a read that found runs past it, so
+        // the other surface's next read (R1) finds them too; only a newer
+        // truncated read replaces it. It is used only when the newest pages
+        // hold no run of this PR.
+        self.review_state = Some(match read {
+            ReviewRead::Found(reviewed) => Slot::Ready(reviewed),
+            ReviewRead::Failed(error) => Slot::Failed(error),
+            ReviewRead::Unconfirmed { resume } => {
+                self.review_resume = Some((key.to_string(), resume));
                 Slot::Unconfirmed
             }
         });
     }
 
-    /// B2's Retry: read the banner again, continuing where the last stopped.
-    fn retry_banner(&mut self, cx: &mut Context<Self>) {
+    /// B2's Retry: read again, continuing where the last read stopped.
+    fn retry_reviews(&mut self, cx: &mut Context<Self>) {
         if self.loading {
             return;
         }
-        self.invalidate_banner();
-        self.ensure_banner(true, cx);
+        self.invalidate_reviews();
+        self.ensure_reviews(true, cx);
+    }
+
+    fn retry_button(&self, id: &'static str, cx: &mut Context<Self>) -> Button {
+        Button::new(id)
+            .label("Retry")
+            .disabled(self.loading)
+            .on_click(cx.listener(|this, _, _, cx| this.retry_reviews(cx)))
     }
 
     fn re_review_button(
@@ -625,70 +654,70 @@ impl GitHubView {
             }))
     }
 
-    /// The AI Reviews tab, or the Conversation tab's banner, if shown.
+    /// The AI Reviews tab, or the Conversation tab's banner, from the one
+    /// review state they share (R1).
     pub(super) fn ai_reviews(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let data = self.data.as_ref()?;
+        self.data.as_ref()?.pull.as_ref()?;
         let pull = self.current_pull()?.clone();
-        if let Some(runs) = &data.ai_reviews {
-            return Some(self.runs_section(&pull, runs, cx));
-        }
-        if !matches!(self.route, Route::Pull(_, PullTab::Conversation)) {
-            return None;
-        }
-        match self.last_review.as_ref()? {
-            Slot::Loading => Some(
-                div()
-                    .id("github-last-ai-review")
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Loading the last AI review…")
-                    .into_any_element(),
-            ),
-            Slot::Ready(None) => None,
-            Slot::Ready(Some(banner)) => Some(self.banner_section(&pull, banner, cx)),
-            Slot::Unconfirmed => Some(
-                h_flex()
-                    .id("github-last-ai-review")
-                    .flex_wrap()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        div()
-                            .text_color(cx.theme().muted_foreground)
-                            .whitespace_normal()
-                            .child("Could not confirm the last AI review: other pull requests' saved runs came first. Retry to read further."),
-                    )
-                    .child(
-                        Button::new("github-last-ai-review-retry")
-                            .label("Retry")
-                            .disabled(self.loading)
-                            .on_click(cx.listener(|this, _, _, cx| this.retry_banner(cx))),
-                    )
-                    .into_any_element(),
-            ),
+        let tab = match self.route {
+            Route::Pull(_, PullTab::AiReviews) => true,
+            Route::Pull(_, PullTab::Conversation) => false,
+            _ => return None,
+        };
+        let muted = cx.theme().muted_foreground;
+        let (id, retry): (&'static str, &'static str) = if tab {
+            ("github-ai-reviews", "github-ai-reviews-retry")
+        } else {
+            ("github-last-ai-review", "github-last-ai-review-retry")
+        };
+        let note = |text: String, retry: Option<Button>| {
+            h_flex()
+                .id(id)
+                .flex_wrap()
+                .gap_2()
+                .items_center()
+                .child(div().text_color(muted).whitespace_normal().child(text))
+                .children(retry)
+                .into_any_element()
+        };
+        match self.review_state.as_ref()? {
+            Slot::Loading => Some(note(
+                if tab {
+                    "Loading AI reviews…"
+                } else {
+                    "Loading the last AI review…"
+                }
+                .into(),
+                None,
+            )),
+            Slot::Unconfirmed => Some(note(
+                if tab {
+                    "Could not confirm this pull request's AI reviews: other pull requests' saved runs came first. Retry to read further."
+                } else {
+                    "Could not confirm the last AI review: other pull requests' saved runs came first. Retry to read further."
+                }
+                .into(),
+                Some(self.retry_button(retry, cx)),
+            )),
+            Slot::Failed(error) => Some(note(
+                if tab {
+                    format!("AI reviews could not be read: {error}.")
+                } else {
+                    format!("The last AI review could not be read: {error}.")
+                },
+                Some(self.retry_button(retry, cx)),
+            )),
+            Slot::Ready(reviewed) if tab => Some(self.runs_section(&pull, &reviewed.runs, cx)),
+            Slot::Ready(reviewed) => reviewed
+                .banner
+                .as_ref()
+                .map(|banner| self.banner_section(&pull, banner, cx)),
         }
     }
 
-    fn runs_section(
-        &self,
-        pull: &PullRef,
-        runs: &Result<Runs, String>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn runs_section(&self, pull: &PullRef, runs: &Runs, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
-        let runs = match runs {
-            Ok(runs) => runs,
-            Err(error) => {
-                return v_flex()
-                    .id("github-ai-reviews")
-                    .gap_2()
-                    .child(div().text_size(zpx(16.0)).child("AI Reviews"))
-                    .child(div().whitespace_normal().child(format!(
-                        "AI reviews could not be read: {error}. Refresh to retry."
-                    )))
-                    .into_any_element();
-            }
-        };
         let latest = runs.latest();
         let mut section = v_flex().id("github-ai-reviews").gap_2().child(
             h_flex()
@@ -786,22 +815,11 @@ impl GitHubView {
     fn banner_section(
         &self,
         pull: &PullRef,
-        banner: &Result<Box<Banner>, String>,
+        banner: &Banner,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
         let (muted, border) = (theme.muted_foreground, theme.border);
-        let banner = match banner {
-            Ok(banner) => banner,
-            Err(error) => {
-                return div()
-                    .id("github-last-ai-review")
-                    .text_color(muted)
-                    .whitespace_normal()
-                    .child(format!("The last AI review could not be read: {error}."))
-                    .into_any_element();
-            }
-        };
         let latest = &banner.latest;
         let result = latest.result_id.clone();
         let mut section = v_flex()

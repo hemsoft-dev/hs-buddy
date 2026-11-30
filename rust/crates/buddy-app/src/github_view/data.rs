@@ -125,9 +125,6 @@ pub struct PageData {
     /// The organization overview's repositories, which its workbench ranks
     /// recent activity against once the list is shown.
     pub repositories: Vec<RepositorySummary>,
-    /// A PR's AI Reviews tab: its newest saved review runs, or why they
-    /// could not be read.
-    pub ai_reviews: Option<Result<super::ai_reviews::Runs, String>>,
 }
 impl PageData {
     fn paged<T>(&mut self, page: Page<T>, map: impl Fn(T) -> Row) {
@@ -255,7 +252,6 @@ pub async fn load(
     cursor: Option<PageCursor>,
     force: bool,
     merged_days: u32,
-    reviews: std::sync::Arc<dyn super::ai_reviews::Source>,
 ) -> Result<PageData, GitHubError> {
     let mut data = PageData::default();
     let after = cursor.as_ref();
@@ -412,21 +408,14 @@ pub async fn load(
                 .ok();
             match tab {
                 // The Last AI review banner is read after the page is shown
-                // (`GitHubView::begin_banner`), so it never holds it back.
+                // (`GitHubView::ensure_reviews`), so it never holds it back.
                 PullTab::Conversation => data.paged(
                     client.pull_comments(&pull, after, force).await?,
                     comment_row,
                 ),
-                PullTab::AiReviews => {
-                    data.ai_reviews = Some(
-                        super::ai_reviews::read_runs(
-                            reviews.as_ref(),
-                            &pull,
-                            super::ai_reviews::LIMIT,
-                        )
-                        .await,
-                    );
-                }
+                // The AI Reviews tab's runs are read after the page, in the
+                // review state it shares with the banner (`ensure_reviews`).
+                PullTab::AiReviews => {}
                 PullTab::Reviews => {
                     data.paged(client.pull_reviews(&pull, after, force).await?, |review| {
                         let mut row = Row::text(

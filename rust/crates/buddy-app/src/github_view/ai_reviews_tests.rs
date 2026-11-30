@@ -31,6 +31,14 @@ fn summary(value: Value) -> ReviewSummary {
     serde_json::from_value(value).unwrap()
 }
 
+/// The runs of the shown review state, once read.
+fn ready(view: &GitHubView) -> Option<&Reviewed> {
+    match view.review_state.as_ref()? {
+        Slot::Ready(reviewed) => Some(reviewed),
+        _ => None,
+    }
+}
+
 /// Convex's `listReviewsForPr` over the runs it holds, each under the exact
 /// (owner, repo, number) it was saved with: a page reads the number's next
 /// `size` runs newest first (any repository), then keeps those whose owner
@@ -146,6 +154,8 @@ impl Source for Fixture {
 struct GitHub {
     threads: Vec<(bool, bool)>,
     queries: Mutex<Vec<String>>,
+    /// The PR's head, which a test can move as a push would.
+    head: Mutex<String>,
 }
 
 const COMMENT: &str = "Fixture conversation comment";
@@ -198,7 +208,7 @@ impl Transport for GitHub {
                     "number":number,"title":"Fixture review","state":"OPEN","body":"",
                     "createdAt":"2026-10-15T12:00:00Z","updatedAt":"2026-10-15T12:00:00Z",
                     "mergedAt":null,"headRefName":"feature","baseRefName":"main",
-                    "headRefOid":HEAD,"changedFiles":1,"isDraft":false,"reviewDecision":null,
+                    "headRefOid":*self.head.lock().unwrap(),"changedFiles":1,"isDraft":false,"reviewDecision":null,
                     "author":{"login":"fixture-author"},
                     "repository":{"nameWithOwner":"team/private"},
                     "latestOpinion":{"nodes":[]},"reviewThreads":{"totalCount":0},
@@ -218,6 +228,7 @@ fn github(threads: Vec<(bool, bool)>) -> Arc<GitHub> {
     Arc::new(GitHub {
         threads,
         queries: Mutex::new(Vec::new()),
+        head: Mutex::new(HEAD.into()),
     })
 }
 
@@ -312,15 +323,7 @@ fn the_tab_lists_at_most_25_runs_newest_first_with_status_time_and_sha(
     assert_eq!(source.reads(), vec![(None, LIMIT)]);
     cx.update(|cx| {
         let view = view.read(cx);
-        let runs = view
-            .data
-            .as_ref()
-            .unwrap()
-            .ai_reviews
-            .as_ref()
-            .unwrap()
-            .as_ref()
-            .unwrap();
+        let runs = &ready(view).expect("the runs were read").runs;
         let ids: Vec<_> = runs.rows.iter().map(|run| run.id.clone()).collect();
         let expected: Vec<_> = (5..30).rev().map(|index| format!("run-{index}")).collect();
         assert_eq!(ids, expected, "25 newest, newest first");
@@ -433,60 +436,42 @@ fn an_account_switch_or_pr_change_drops_stale_results(cx: &mut gpui_kit::TestApp
         Route::Pull(pull(7), PullTab::AiReviews),
     );
     let seen = events(cx, &view);
-    let stale_runs = || {
-        Some(Ok(Runs::newest(
-            vec![summary(run(
-                9,
-                9_000.0,
-                "completed",
-                Some(OLDER),
-                Value::Null,
-            ))],
-            0,
-            LIMIT,
-        )))
+    let stale = || {
+        ReviewRead::Found(Box::new(Reviewed {
+            runs: Runs::newest(
+                vec![summary(run(
+                    9,
+                    9_000.0,
+                    "completed",
+                    Some(OLDER),
+                    Value::Null,
+                ))],
+                0,
+                LIMIT,
+            ),
+            banner: None,
+        }))
     };
     cx.update(|cx| {
         view.update(cx, |view, cx| {
-            assert!(view.data.as_ref().unwrap().ai_reviews.is_some());
+            assert!(ready(view).is_some());
             // Another account: the shown runs go at once, and a read begun
             // for the first account is not accepted.
-            let stale = view.selection.begin().unwrap();
+            let generation = view.review_generation;
             view.change_account(Some(account("Second")), cx);
-            assert!(view.data.is_none());
-            view.receive_load(
-                super::super::LoadContext {
-                    ticket: stale,
-                    force: false,
-                    more: false,
-                    write_key: None,
-                    can_unlock: true,
-                },
-                Ok(super::super::PageData {
-                    ai_reviews: stale_runs(),
-                    ..Default::default()
-                }),
+            assert!(view.review_state.is_none());
+            view.receive_reviews(generation, "key", stale());
+            assert!(
+                view.review_state.is_none(),
+                "another account's read is dropped"
             );
-            assert!(view.data.is_none(), "another account's read is dropped");
             // Another PR: the same.
+            view.change_account(Some(account("First")), cx);
             view.navigate(Route::Pull(pull(7), PullTab::AiReviews), cx);
-            let stale = view.selection.begin().unwrap();
+            let generation = view.review_generation;
             view.navigate(Route::Pull(pull(8), PullTab::AiReviews), cx);
-            assert!(view.data.is_none());
-            view.receive_load(
-                super::super::LoadContext {
-                    ticket: stale,
-                    force: false,
-                    more: false,
-                    write_key: None,
-                    can_unlock: true,
-                },
-                Ok(super::super::PageData {
-                    ai_reviews: stale_runs(),
-                    ..Default::default()
-                }),
-            );
-            assert!(view.data.is_none(), "another PR's read is dropped");
+            view.receive_reviews(generation, "key", stale());
+            assert!(view.review_state.is_none(), "another PR's read is dropped");
             // A hand-off from a page that is no longer shown does nothing.
             view.re_review(&pull(7), Some(OLDER), cx);
         })
@@ -527,7 +512,7 @@ fn the_banner_says_up_to_date_when_the_head_and_thread_counts_match(
     );
     cx.update(|cx| {
         let view = view.read(cx);
-        let Some(Slot::Ready(Some(Ok(banner)))) = &view.last_review else {
+        let Some(banner) = ready(view).and_then(|reviewed| reviewed.banner.as_ref()) else {
             panic!("the banner was not read");
         };
         assert_eq!(banner.latest.id, "run-1");
@@ -574,8 +559,7 @@ fn the_banner_says_refresh_needed_when_the_head_or_thread_counts_differ(
             Route::Pull(pull(7), PullTab::Conversation),
         );
         cx.update(|cx| {
-            let banner = view.read(cx).last_review.clone();
-            let Some(Slot::Ready(Some(Ok(banner)))) = banner else {
+            let Some(banner) = ready(view.read(cx)).and_then(|r| r.banner.clone()) else {
                 panic!("the banner was not read");
             };
             assert!(banner.refresh, "refresh needed");
@@ -638,10 +622,7 @@ fn an_unreadable_review_list_is_shown_and_never_fails_the_pr_page(
             assert!(view.error.is_none());
             let data = view.data.as_ref().unwrap();
             assert!(data.pull.is_some());
-            assert!(
-                matches!(&data.ai_reviews, Some(Err(_)))
-                    || matches!(&view.last_review, Some(Slot::Ready(Some(Err(_)))))
-            );
+            assert!(matches!(&view.review_state, Some(Slot::Failed(_))));
         });
     }
 }
@@ -687,9 +668,7 @@ fn runs_saved_under_any_owner_casing_are_found(cx: &mut gpui_kit::TestAppContext
     );
     cx.update(|cx| {
         let view = view.read(cx);
-        let Some(Ok(runs)) = &view.data.as_ref().unwrap().ai_reviews else {
-            panic!("the runs were not read");
-        };
+        let runs = &ready(view).expect("the runs were read").runs;
         let ids: Vec<_> = runs.rows.iter().map(|run| run.id.as_str()).collect();
         assert_eq!(ids, ["run-3", "run-2", "run-1"]);
         assert!(!runs.truncated);
@@ -808,7 +787,7 @@ fn a_stalled_review_service_never_holds_back_the_conversation(cx: &mut gpui_kit:
                 .any(|row| row.body.as_deref() == Some(COMMENT))
         );
         assert!(
-            matches!(view.last_review, Some(Slot::Loading)),
+            matches!(view.review_state, Some(Slot::Loading)),
             "the banner is still being read"
         );
     });
@@ -829,17 +808,17 @@ fn returning_to_a_retained_conversation_reads_its_banner_again(cx: &mut gpui_kit
         cx.update(|cx| {
             view.update(cx, |view, cx| {
                 assert!(
-                    matches!(view.last_review, Some(Slot::Ready(Some(Ok(_))))),
+                    ready(view).is_some_and(|reviewed| reviewed.banner.is_some()),
                     "round {round}: B1 the banner is shown"
                 );
                 view.skip_preference_sync = true;
                 // Open review, or another section: the view is left.
                 view.set_active(false, cx);
-                assert!(view.last_review.is_none());
+                assert!(view.review_state.is_none());
                 assert!(view.data.is_some(), "the page is retained");
                 view.set_active(true, cx);
                 assert!(
-                    view.last_review.is_some(),
+                    view.review_state.is_some(),
                     "round {round}: B1 a banner read is scheduled on return"
                 );
             })
@@ -861,14 +840,11 @@ fn a_banner_read_begun_before_any_change_is_never_shown(cx: &mut gpui_kit::TestA
         Route::Pull(pull(7), PullTab::Conversation),
     );
     let banner = || {
-        BannerRead::Found(Box::new(
-            Banner::new(
-                &[summary(run(0, 1.0, "completed", Some(OLDER), Value::Null))],
-                HEAD,
-                None,
-            )
-            .unwrap(),
-        ))
+        let runs = vec![summary(run(0, 1.0, "completed", Some(OLDER), Value::Null))];
+        ReviewRead::Found(Box::new(Reviewed {
+            banner: Banner::new(&runs, HEAD, None),
+            runs: Runs::newest(runs, 0, LIMIT),
+        }))
     };
     cx.update(|cx| {
         view.update(cx, |view, cx| {
@@ -885,18 +861,15 @@ fn a_banner_read_begun_before_any_change_is_never_shown(cx: &mut gpui_kit::TestA
                 view.set_active(true, cx);
                 view.change_account(Some(account("First")), cx);
                 view.navigate(Route::Pull(pull(7), PullTab::Conversation), cx);
-                let generation = view.banner_generation;
+                let generation = view.review_generation;
                 change(view, cx);
-                view.receive_banner(generation, "key", banner());
-                assert!(
-                    !matches!(view.last_review, Some(Slot::Ready(Some(_)))),
-                    "a stale banner was shown"
-                );
+                view.receive_reviews(generation, "key", banner());
+                assert!(ready(view).is_none(), "a stale banner was shown");
             }
             // Unchanged, the same read is shown.
-            let generation = view.banner_generation;
-            view.receive_banner(generation, "key", banner());
-            assert!(matches!(view.last_review, Some(Slot::Ready(Some(Ok(_))))));
+            let generation = view.review_generation;
+            view.receive_reviews(generation, "key", banner());
+            assert!(ready(view).is_some_and(|r| r.banner.is_some()));
         })
     });
 }
@@ -954,14 +927,8 @@ fn behind_others(others: usize, runs: &[(usize, &str, &str)]) -> Arc<Fixture> {
     Fixture::saved(saved)
 }
 
-fn shown_banner(
-    cx: &mut gpui_kit::TestAppContext,
-    view: &Entity<GitHubView>,
-) -> Option<Box<Banner>> {
-    cx.update(|cx| match view.read(cx).last_review.clone() {
-        Some(Slot::Ready(Some(Ok(banner)))) => Some(banner),
-        _ => None,
-    })
+fn shown_banner(cx: &mut gpui_kit::TestAppContext, view: &Entity<GitHubView>) -> Option<Banner> {
+    cx.update(|cx| ready(view.read(cx)).and_then(|reviewed| reviewed.banner.clone()))
 }
 
 /// B2: 70 newer runs of PR 7 in another repository never hide this PR's
@@ -997,7 +964,7 @@ fn a_truncated_banner_read_offers_retry_and_continues_past_its_stop(
         source,
         Route::Pull(pull(7), PullTab::Conversation),
     );
-    assert!(cx.update(|cx| matches!(view.read(cx).last_review, Some(Slot::Unconfirmed))));
+    assert!(cx.update(|cx| matches!(view.read(cx).review_state, Some(Slot::Unconfirmed))));
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window.click("github-last-ai-review-retry", cx);
@@ -1005,7 +972,7 @@ fn a_truncated_banner_read_offers_retry_and_continues_past_its_stop(
     .unwrap();
     cx.run_until_parked();
     // The newest pages and one more read's worth: still short, still says so.
-    assert!(cx.update(|cx| matches!(view.read(cx).last_review, Some(Slot::Unconfirmed))));
+    assert!(cx.update(|cx| matches!(view.read(cx).review_state, Some(Slot::Unconfirmed))));
     // A Refresh continues further still and finds the run.
     cx.update(|cx| view.update(cx, |view, cx| view.load(true, false, cx)));
     cx.run_until_parked();
@@ -1072,4 +1039,91 @@ fn an_unfinished_or_failed_run_never_counts_as_reviewed(cx: &mut gpui_kit::TestA
     })
     .unwrap();
     assert!(seen.borrow()[0].ends_with(OLDER), "R7: the tab's base");
+}
+
+/// H1: the head the banner compares with is read with the banner, so a
+/// Conversation retained while the PR moved never says Up to date.
+#[gpui_kit::test]
+fn a_banner_shown_again_compares_with_the_current_head(cx: &mut gpui_kit::TestAppContext) {
+    // A completed run for the PR's head, without thread counts.
+    let transport = github(Vec::new());
+    let (_, view) = opened(
+        cx,
+        transport.clone(),
+        behind_others(0, &[(1, "completed", HEAD)]),
+        Route::Pull(pull(7), PullTab::Conversation),
+    );
+    assert!(
+        !shown_banner(cx, &view).unwrap().refresh,
+        "up to date at first"
+    );
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.skip_preference_sync = true;
+            view.set_active(false, cx);
+        })
+    });
+    // Commits are pushed while the view is left.
+    *transport.head.lock().unwrap() = OLDER.into();
+    cx.update(|cx| view.update(cx, |view, cx| view.set_active(true, cx)));
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert_eq!(
+            view.data.as_ref().unwrap().pull.as_ref().unwrap().head_sha,
+            HEAD,
+            "the page was retained"
+        );
+    });
+    assert!(
+        shown_banner(cx, &view).unwrap().refresh,
+        "H1: the moved head needs a refresh"
+    );
+}
+
+/// B2 and R1 on the AI Reviews tab: a read stopped at its request bound
+/// says it could not confirm the history with Retry, never "no runs" or
+/// Start first review; Retry and Refresh continue past the stop; once found,
+/// the Conversation banner, reading the same state, finds the run too.
+#[gpui_kit::test]
+fn the_tab_never_says_no_history_when_its_read_stops_early(cx: &mut gpui_kit::TestAppContext) {
+    let others = usize::from(LIMIT) * MAX_REQUESTS * 2 + 10;
+    let (handle, view) = opened(
+        cx,
+        github(Vec::new()),
+        behind_others(others, &[(1, "completed", HEAD)]),
+        Route::Pull(pull(7), PullTab::AiReviews),
+    );
+    let unconfirmed = |cx: &mut gpui_kit::TestAppContext| {
+        cx.update(|cx| matches!(view.read(cx).review_state, Some(Slot::Unconfirmed)))
+    };
+    assert!(unconfirmed(cx), "B2: the stop is said");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("github-ai-reviews-first").is_none(),
+            "no Start first review"
+        );
+        assert!(window.try_find("github-ai-reviews-rereview").is_none());
+        window.click("github-ai-reviews-retry", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(unconfirmed(cx), "Retry went further but not far enough");
+    cx.update(|cx| view.update(cx, |view, cx| view.load(true, false, cx)));
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let runs = &ready(view.read(cx))
+            .expect("B2: Refresh found the run")
+            .runs;
+        assert_eq!(runs.rows[0].id, "run-1");
+    });
+    // R1: the banner reads the same state and agrees.
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.navigate(Route::Pull(pull(7), PullTab::Conversation), cx)
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(shown_banner(cx, &view).expect("R1").latest.id, "run-1");
 }

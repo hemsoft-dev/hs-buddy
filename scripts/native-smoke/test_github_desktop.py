@@ -1329,6 +1329,11 @@ class AIReviews(unittest.TestCase):
             ([], 'did not read'),
             ([dict(self.THREAD_READ, account='fixture-two')], 'did not read'),
             ([dict(self.THREAD_READ, variables=dict(number=7))], 'did not read'),
+            # PR 8 of another repository, or of another owner, is not #8.
+            ([dict(self.THREAD_READ, variables=dict(owner='fixture-org', repo='limited', number=8, after=None))],
+                'did not read'),
+            ([dict(self.THREAD_READ, variables=dict(owner='other-org', repo='native-demo', number=8, after=None))],
+                'did not read'),
             ([self.THREAD_READ, write], 'wrote'),
             ([self.THREAD_READ, dict(self.THREAD_READ, query='mutation NativeResolve')], 'did not read|GraphQL mutation'),
         )
@@ -1359,6 +1364,10 @@ class AIReviews(unittest.TestCase):
             self.assertFalse(connection['pageInfo']['hasNextPage'])
             counts[number] = [(node['isResolved'], node['isOutdated']) for node in connection['nodes']]
         self.assertEqual(counts, {7: [(False, False)], 8: [(True, False), (False, False)]})
+        # Another repository's PR 8 has no thread states.
+        status, value, _ = api.respond('fixture-one', 'POST', '/graphql',
+            dict(query=query, variables=dict(owner='fixture-org', repo='workbench-demo', number=8, after=None)))
+        self.assertEqual((status, value['data']['repository']), (200, None))
 
 
 if __name__ == "__main__":
