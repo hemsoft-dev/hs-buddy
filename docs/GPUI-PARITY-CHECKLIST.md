@@ -16,21 +16,21 @@ The remaining work is tracked per area in #988 to #995.
 
 ## Result
 
-Of 622 capabilities found in the Electron app, 382 are ported,
-187 are partly ported, 26 are missing natively, 0 are a
+Of 622 capabilities found in the Electron app, 386 are ported,
+187 are partly ported, 22 are missing natively, 0 are a
 placeholder natively and 27 do not apply to a native app.
 
 | Area | Capabilities | Missing | Placeholder | Partly ported | Ported | Not applicable |
 | --- | --- | --- | --- | --- | --- | --- |
 | [Shell, dashboard and settings](parity/shell.md) | 99 | 3 | 0 | 16 | 73 | 7 |
-| [GitHub repositories and pull requests](parity/github.md) | 82 | 10 | 0 | 42 | 29 | 1 |
+| [GitHub repositories and pull requests](parity/github.md) | 82 | 8 | 0 | 42 | 31 | 1 |
 | [Terminal workspaces, prompt tools and folder explorer](parity/terminal.md) | 47 | 0 | 0 | 9 | 36 | 2 |
-| [Copilot chat, assistant, results, usage and sessions](parity/copilot.md) | 74 | 6 | 0 | 27 | 38 | 3 |
+| [Copilot chat, assistant, results, usage and sessions](parity/copilot.md) | 74 | 4 | 0 | 27 | 40 | 3 |
 | [Todoist and Tempo](parity/planning.md) | 71 | 1 | 0 | 19 | 49 | 2 |
 | [Automation, Ralph and Crew](parity/automation.md) | 89 | 3 | 0 | 24 | 59 | 3 |
 | [Bookmarks, embedded browser, insights and remaining routes](parity/browser.md) | 59 | 1 | 0 | 22 | 34 | 2 |
 | [Configuration, data migration, integrations and telemetry](parity/data.md) | 101 | 2 | 0 | 28 | 64 | 7 |
-| **All areas** | **622** | **26** | **0** | **187** | **382** | **27** |
+| **All areas** | **622** | **22** | **0** | **187** | **386** | **27** |
 
 The second acceptance criterion of #823 says no implemented workflow may be
 silently dropped. The Missing and Partly ported rows are the work that remains

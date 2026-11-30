@@ -78,6 +78,9 @@ pub(crate) struct ChatView {
     review: Option<buddy_core::copilot_review::CapturedReview>,
     review_loading: bool,
     apply_review: bool,
+    /// Review instructions a hand-off asked for (Electron's Re-review),
+    /// applied to the prompt with the captured review.
+    review_instructions: Option<String>,
     /// A discarded review's prompt is cleared on the next render: it holds
     /// the captured PR's URL, which must not go out as another account.
     clear_review_prompt: bool,
@@ -101,6 +104,8 @@ pub(crate) struct ChatView {
 mod inject;
 #[path = "chat_review_prompt.rs"]
 mod review_prompt;
+#[path = "chat_review_since.rs"]
+pub(crate) mod review_since;
 pub(crate) use inject::{AssistantPrompt, InjectOutcome, Origin};
 #[cfg(test)]
 pub(crate) use inject::{Loader, Starter, Submission};
@@ -190,6 +195,7 @@ impl ChatView {
             review: None,
             review_loading: false,
             apply_review: false,
+            review_instructions: None,
             clear_review_prompt: false,
             category: Category::General,
             recent: Recent::default(),
@@ -719,6 +725,7 @@ impl ChatView {
         self.clear_review_prompt |= self.review.is_some();
         self.review = None;
         self.apply_review = false;
+        self.review_instructions = None;
         self.injected = None;
         self.messages.clear();
         self.error = None;
@@ -778,10 +785,14 @@ impl ChatView {
 }
 
 impl ChatView {
-    pub(super) fn prepare_review(
+    /// The PR's review capture. A re-review also reads the changes since
+    /// its reviewed head and fills the review instructions with Electron's
+    /// prompt once the capture succeeds; a refused or failed capture drops it.
+    pub(super) fn prepare_review_with(
         &mut self,
         client: buddy_core::github::GitHubClient,
         pull: buddy_core::github::PullRef,
+        re_review: Option<review_since::ReReview>,
         cx: &mut Context<Self>,
     ) {
         if self.models_loading
@@ -794,21 +805,46 @@ impl ChatView {
             cx.notify();
             return;
         }
+        // Invariant D1: a review capture never discards or repurposes text
+        // the user typed. Any capture from GitHub (Review with Buddy
+        // assistant…, Request AI Review, Re-review) is refused while the
+        // prompt holds a draft; the prompt cannot be edited while a capture
+        // runs, and the capture's instructions never replace a draft.
+        if !self.prompt.read(cx).value().trim().is_empty() {
+            self.error = Some(
+                "Send or clear your draft before preparing a PR review. Your draft is retained."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
         if !cx.has_global::<Runtime>() {
             return;
         }
         self.review_loading = true;
         self.error = None;
-        let rx = Runtime::global(cx)
-            .spawn(async move { buddy_core::copilot_review::capture(&client, &pull).await });
+        let rx = Runtime::global(cx).spawn(async move {
+            let review = buddy_core::copilot_review::capture(&client, &pull).await?;
+            Ok::<_, &'static str>(match re_review {
+                Some(re_review) => {
+                    let scoped = review_since::scope(&client, &pull, review, &re_review).await;
+                    (scoped.review, Some(scoped.instructions), scoped.notice)
+                }
+                None => (review, None, None),
+            })
+        });
         cx.spawn(async move |this, cx| {
             let result = rx.await;
             this.update(cx, |this, cx| {
                 this.review_loading = false;
                 match result {
-                    Ok(Ok(review)) => {
+                    Ok(Ok((review, instructions, notice))) => {
                         this.review = Some(review);
                         this.apply_review = true;
+                        this.review_instructions = instructions;
+                        if notice.is_some() {
+                            this.notice = notice;
+                        }
                     }
                     Ok(Err(error)) => this.error = Some(error.into()),
                     Err(_) => {
@@ -870,8 +906,19 @@ impl Render for ChatView {
                 self.account.update(cx, |state, cx| {
                     state.set_value(review.snapshot.account.clone(), window, cx)
                 });
-                // Electron's review panel opens on the default prompt.
-                self.reset_review_prompt(window, cx);
+                // D1: a capture never discards a draft typed while it loaded.
+                // An empty prompt opens on Electron's Re-review instructions,
+                // or else on the default review prompt as Electron's panel does.
+                let instructions = self.review_instructions.take();
+                if !self.prompt.read(cx).value().trim().is_empty() {
+                    self.notice =
+                        Some("Your draft was kept; the review prompt was not filled in.".into());
+                } else if let Some(instructions) = instructions {
+                    self.prompt
+                        .update(cx, |state, cx| state.set_value(instructions, window, cx));
+                } else {
+                    self.reset_review_prompt(window, cx);
+                }
             }
             self.apply_review = false;
         }
@@ -1510,6 +1557,97 @@ mod review_stats_tests {
         send(cx, true, false);
         assert_eq!(counted.get(), 1);
         cx.update(|cx| view.update(cx, |view, _| assert!(view.run.is_some())));
+    }
+
+    #[gpui_kit::test]
+    fn a_review_capture_never_discards_a_draft(cx: &mut gpui_kit::TestAppContext) {
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            let config = buddy_core::config::AppConfig::default();
+            crate::theme::install(&config, cx);
+            cx.set_global(Settings::new(config));
+            cx.set_global(Runtime::for_test(cx.background_executor().clone()));
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| ChatView::new(window, cx))
+            })
+            .unwrap()
+        });
+        let pull = buddy_core::github::PullRef::new(
+            buddy_core::github::RepositoryRef::parse("owner/repo").unwrap(),
+            7,
+        )
+        .unwrap();
+        let client = buddy_core::github::GitHubClients::configured()
+            .for_account(buddy_core::github::AccountScope::new("synthetic", "owner").unwrap());
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.prompt.update(cx, |prompt, cx| {
+                    prompt.set_value("My unsent draft", window, cx)
+                });
+                // D1: Re-review and the plain capture are both refused.
+                for re_review in [
+                    Some(review_since::ReReview {
+                        reviewed_head: Some("a".repeat(40)),
+                    }),
+                    None,
+                ] {
+                    view.error = None;
+                    view.prepare_review_with(client.clone(), pull.clone(), re_review, cx);
+                    assert!(!view.review_loading, "D1: no capture started");
+                    assert!(
+                        view.error
+                            .as_deref()
+                            .unwrap()
+                            .contains("Send or clear your draft")
+                    );
+                    assert_eq!(view.prompt.read(cx).value().as_ref(), "My unsent draft");
+                }
+                // D1: instructions arriving for a prompt that holds text keep it.
+                view.review = Some(captured());
+                view.apply_review = true;
+                view.review_instructions = Some("Scoped re-review".into());
+                drop(view.render(window, cx));
+                assert_eq!(view.prompt.read(cx).value().as_ref(), "My unsent draft");
+                assert!(view.notice.as_deref().unwrap().contains("draft was kept"));
+            })
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_re_review_fills_the_captured_reviews_instructions_once(cx: &mut gpui_kit::TestAppContext) {
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            let config = buddy_core::config::AppConfig::default();
+            crate::theme::install(&config, cx);
+            cx.set_global(Settings::new(config));
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| ChatView::new(window, cx))
+            })
+            .unwrap()
+        });
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                // What a successful capture leaves for the next frame.
+                view.review = Some(captured());
+                view.apply_review = true;
+                view.review_instructions = Some("Scoped re-review".into());
+                drop(view.render(window, cx));
+                assert_eq!(view.prompt.read(cx).value().as_ref(), "Scoped re-review");
+                assert_eq!(view.account.read(cx).value().as_ref(), "synthetic-account");
+                assert!(view.review_instructions.is_none());
+                // A typed edit is kept: the instructions apply once.
+                view.prompt
+                    .update(cx, |prompt, cx| prompt.set_value("Edited", window, cx));
+                drop(view.render(window, cx));
+                assert_eq!(view.prompt.read(cx).value().as_ref(), "Edited");
+                // A new conversation drops instructions never applied.
+                view.review_instructions = Some("Unapplied".into());
+                view.new_conversation(cx);
+                assert!(view.review_instructions.is_none());
+            })
+        })
+        .unwrap();
     }
 }
 

@@ -45,6 +45,25 @@ fn history_filters_keep_query_arguments_bounded_and_typed() {
     );
 }
 
+#[test]
+fn review_runs_are_read_for_exactly_one_pull_request_and_bounded() {
+    let pull = crate::github::PullRef::new(
+        crate::github::RepositoryRef::parse("fixture-org/native-demo").unwrap(),
+        7,
+    )
+    .unwrap();
+    assert_eq!(
+        reviews_request(&pull, Some("opaque"), 25).unwrap(),
+        json!({"paginationOpts":{"numItems":25,"cursor":"opaque"},"owner":"fixture-org","repo":"native-demo","prNumber":7})
+    );
+    for (cursor, size) in [(None, 0), (None, 26), (Some("x".repeat(16 * 1024 + 1)), 1)] {
+        assert_eq!(
+            reviews_request(&pull, cursor.as_deref(), size),
+            Err(Error::Rejected)
+        );
+    }
+}
+
 fn execution(review: Option<ReviewContext>, saved: bool) -> Execution {
     Execution::new(
         Context {

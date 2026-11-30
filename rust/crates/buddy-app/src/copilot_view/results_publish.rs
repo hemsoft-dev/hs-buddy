@@ -31,7 +31,26 @@ impl ResultsView {
         };
         Publication::from_result(result, accounts)
     }
-    fn prepare_publication(&mut self, cx: &mut Context<Self>) {
+    /// A PR page's "Publish to PR…": prepare the confirmation only if the
+    /// selected result's destination is the PR its review run belongs to.
+    pub(super) fn prepare_publication_for(
+        &mut self,
+        expected: &buddy_core::github::PullRef,
+        cx: &mut Context<Self>,
+    ) {
+        if let Ok(candidate) = self.publication_candidate(cx)
+            && candidate.pull != *expected
+        {
+            self.publication.pending = None;
+            self.notice = Some(
+                "This saved result is for a different pull request than the review run you chose, so no publication was prepared.".into(),
+            );
+            cx.notify();
+            return;
+        }
+        self.prepare_publication(cx);
+    }
+    pub(super) fn prepare_publication(&mut self, cx: &mut Context<Self>) {
         self.publication.pending = None;
         self.delete_confirm = false;
         self.notice = None;

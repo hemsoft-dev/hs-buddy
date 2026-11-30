@@ -45,6 +45,8 @@ pub enum PullTab {
     Files,
     Threads,
     History,
+    /// Electron's AI Reviews section: this PR's saved review runs.
+    AiReviews,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UserTab {
@@ -405,10 +407,15 @@ pub async fn load(
                 .await
                 .ok();
             match tab {
+                // The Last AI review banner is read after the page is shown
+                // (`GitHubView::ensure_reviews`), so it never holds it back.
                 PullTab::Conversation => data.paged(
                     client.pull_comments(&pull, after, force).await?,
                     comment_row,
                 ),
+                // The AI Reviews tab's runs are read after the page, in the
+                // review state it shares with the banner (`ensure_reviews`).
+                PullTab::AiReviews => {}
                 PullTab::Reviews => {
                     data.paged(client.pull_reviews(&pull, after, force).await?, |review| {
                         let mut row = Row::text(

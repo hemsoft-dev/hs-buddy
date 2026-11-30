@@ -312,6 +312,9 @@ export default defineSchema({
     completedAt: v.optional(v.number()),
   })
     .index('by_pr', ['owner', 'repo', 'prNumber'])
+    // Native reads a PR's runs by number and matches owner and repo without
+    // regard to case: Electron saved the configured organization's spelling.
+    .index('by_number', ['prNumber'])
     .index('by_result', ['resultId'])
     .index('by_status', ['status'])
     .index('by_created', ['createdAt']),

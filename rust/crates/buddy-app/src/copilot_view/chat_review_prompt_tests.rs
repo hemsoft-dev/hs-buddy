@@ -139,7 +139,8 @@ fn a_captured_review_starts_from_the_built_in_prompt_and_reset_restores_it(
     cx: &mut gpui_kit::TestAppContext,
 ) {
     let (handle, view) = open(cx, buddy_core::config::AppConfig::default());
-    type_prompt(cx, handle, &view, "A draft from before the review");
+    // A draft is never replaced (D1, chat.rs); an empty prompt opens on the
+    // built-in review prompt.
     capture(cx, handle, &view);
     assert_eq!(prompt(cx, &view), built_in_prompt(URL));
     type_prompt(cx, handle, &view, "An edited prompt");

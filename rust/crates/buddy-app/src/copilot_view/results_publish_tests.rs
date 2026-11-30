@@ -226,3 +226,289 @@ fn settings_change_back_still_discards_the_old_confirmation(cx: &mut gpui_kit::T
     cx.run_until_parked();
     assert!(fixture.calls.lock().unwrap().is_empty());
 }
+
+fn review_pull(number: u64) -> buddy_core::github::PullRef {
+    buddy_core::github::PullRef::new(
+        buddy_core::github::RepositoryRef::parse("fixture-org/native-demo").unwrap(),
+        number,
+    )
+    .unwrap()
+}
+
+/// A completed saved review whose metadata names `fixture-org/native-demo`
+/// #`number`.
+fn saved_review(id: &str, number: u64) -> SavedResult {
+    serde_json::from_value(json!({
+        "_id": id, "prompt":"Synthetic prompt", "result":"Synthetic answer",
+        "category":"pr-review", "status":"completed", "model":"fixture-model", "createdAt":1,
+        "metadata":{"owner":"Fixture-Org", "repo":"native-demo", "prNumber":number,
+            "ghAccount":"fixture-user", "reviewedHeadSha":"a".repeat(40)}
+    }))
+    .unwrap()
+}
+
+/// A results view with one configured account whose detail reads are
+/// recorded, not sent: nothing is read or written, and each response is
+/// delivered by the test.
+fn with_results(
+    cx: &mut gpui_kit::TestAppContext,
+    check: impl FnOnce(&mut ResultsView, &mut Context<ResultsView>),
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        let mut config = buddy_core::config::AppConfig::default();
+        config.github.accounts = vec![
+            serde_json::from_value(json!({"username":"fixture-user", "org":"fixture-org"}))
+                .unwrap(),
+        ];
+        crate::theme::install(&config, cx);
+        cx.set_global(Settings::new(config));
+        gpui_kit::open_window(Default::default(), cx, |window, cx| {
+            cx.new(|cx| {
+                let mut view = ResultsView::new(window, cx);
+                view.initialized = true;
+                view.offline_reads = Some(Vec::new());
+                check(&mut view, cx);
+                view
+            })
+        })
+        .unwrap();
+    });
+}
+
+/// The newest detail read started: its ticket and result.
+fn last_read(view: &ResultsView) -> (uuid::Uuid, String) {
+    view.offline_reads
+        .as_ref()
+        .unwrap()
+        .last()
+        .cloned()
+        .unwrap()
+}
+
+/// Deliver the response of the read with `ticket`, for a result of PR 7.
+fn respond(view: &mut ResultsView, read: (uuid::Uuid, String), cx: &mut Context<ResultsView>) {
+    let (ticket, id) = read;
+    let saved = saved_review(&id, 7);
+    view.detail_read(ticket, id, Ok(Some(saved)), cx);
+}
+
+/// A PR page's "Publish to PR…" for an AI review run opens its saved result
+/// with the publication confirmation prepared, and only for that result.
+#[gpui_kit::test]
+fn a_pr_pages_publish_opens_the_result_with_its_confirmation_prepared(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    with_results(cx, |view, cx| {
+        view.inspect_with("result-1".into(), Some(review_pull(7)), cx);
+        respond(view, last_read(view), cx);
+        let pending = view.publication.pending.as_ref().unwrap();
+        assert_eq!(pending.result_id, "result-1");
+        assert_eq!(pending.pull, review_pull(7));
+        // A plain open never prepares publication.
+        view.inspect_with("result-1".into(), None, cx);
+        respond(view, last_read(view), cx);
+        assert!(view.publication.pending.is_none());
+        assert!(!view.write_loading);
+    });
+}
+
+/// The run was listed under one PR but its result names another: nothing is
+/// prepared, and the notice names neither the account nor either PR.
+#[gpui_kit::test]
+fn a_result_for_another_pr_than_its_run_prepares_no_publication(cx: &mut gpui_kit::TestAppContext) {
+    with_results(cx, |view, cx| {
+        for (listed, saved) in [(7, 9), (9, 7)] {
+            view.notice = None;
+            view.inspect_with("result-1".into(), Some(review_pull(listed)), cx);
+            let (ticket, id) = last_read(view);
+            view.detail_read(ticket, id, Ok(Some(saved_review("result-1", saved))), cx);
+            assert!(view.publication.pending.is_none());
+            let notice = view.notice.clone().unwrap();
+            assert!(notice.contains("different pull request"));
+            for private in ["fixture-user", "fixture-org", "native-demo", "#7", "#9"] {
+                assert!(!notice.contains(private));
+            }
+        }
+    });
+}
+
+/// Result A is still loading when "Publish to PR…" is clicked for B: A's
+/// response leaves B's intent alone, and B's own response prepares B.
+#[gpui_kit::test]
+fn an_earlier_results_response_never_consumes_another_results_publish_intent(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    with_results(cx, |view, cx| {
+        view.inspect_with("result-a".into(), None, cx);
+        let a = last_read(view);
+        view.inspect_with("result-b".into(), Some(review_pull(7)), cx);
+        assert_eq!(view.pending_open(), Some("result-b"), "B waits for A");
+        respond(view, a, cx);
+        assert!(view.publication.pending.is_none(), "A is not published");
+        let b = last_read(view);
+        assert_eq!(b.1, "result-b", "B's read started after A's response");
+        respond(view, b, cx);
+        assert_eq!(
+            view.publication.pending.as_ref().unwrap().result_id,
+            "result-b"
+        );
+    });
+}
+
+/// Round 2: A opened from the PR page is still loading when "Publish to PR…"
+/// is clicked for A: the earlier read's response does not consume the
+/// intent; the open it queued does, with the confirmation prepared.
+#[gpui_kit::test]
+fn an_earlier_read_of_the_same_result_never_consumes_its_publish_intent(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    with_results(cx, |view, cx| {
+        view.inspect_with("result-a".into(), None, cx);
+        let first = last_read(view);
+        view.inspect_with("result-a".into(), Some(review_pull(7)), cx);
+        respond(view, first.clone(), cx);
+        assert!(view.publication.pending.is_none(), "not the intent's read");
+        let second = last_read(view);
+        assert_ne!(second.0, first.0, "the queued open is its own request");
+        respond(view, second, cx);
+        assert_eq!(
+            view.publication.pending.as_ref().unwrap().result_id,
+            "result-a"
+        );
+    });
+}
+
+/// xorshift64*: deterministic per seed.
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+/// P1 through seeded interleavings of a PR page's hand-offs (Open review
+/// result and Publish to PR… for A or B, each opening the Saved results
+/// pane), direct opens in the Saved results list, leaving for GitHub, and
+/// responses to any read started (stale ones included). After every step a
+/// confirmation exists only for the last publish click's result, and only
+/// once its own response arrived; once every read is answered, the last
+/// publish click's result is open with its confirmation prepared, unless a
+/// later hand-off or a later direct open replaced it. Failure messages name
+/// only the seed, step, event and invariant.
+#[gpui_kit::test]
+fn publish_intents_keep_p1_through_seeded_sequences(cx: &mut gpui_kit::TestAppContext) {
+    for seed in 1..=48u64 {
+        with_results(cx, |view, cx| {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            // The model: the publish click still owed its confirmation, and
+            // the result whose confirmation may be shown.
+            let (mut owed, mut prepared): (Option<&str>, Option<&str>) = (None, None);
+            let mut answered = Vec::new();
+            for step in 0..40 {
+                let result = if rng.below(2) == 0 {
+                    "result-a"
+                } else {
+                    "result-b"
+                };
+                let event = match rng.below(6) {
+                    0 | 1 => {
+                        // Publish to PR…: Copilot shows the pane, which drops
+                        // a shown confirmation, then hands the result over.
+                        view.activate(cx);
+                        view.inspect_with(result.into(), Some(review_pull(7)), cx);
+                        (owed, prepared) = (Some(result), None);
+                        "publish"
+                    }
+                    2 => {
+                        view.activate(cx);
+                        view.inspect_with(result.into(), None, cx);
+                        (owed, prepared) = (None, None);
+                        "hand-off open"
+                    }
+                    3 => {
+                        // A direct open drops a shown confirmation. If it
+                        // starts and is of the other result, it supersedes
+                        // the read that owed the confirmation: the user chose
+                        // another result. A queued hand-off still follows it.
+                        let started = view.offline_reads.as_ref().unwrap().len();
+                        view.open(result.into(), cx);
+                        if view.offline_reads.as_ref().unwrap().len() > started
+                            && owed.is_some_and(|owed| owed != result)
+                        {
+                            owed = None;
+                        }
+                        prepared = None;
+                        "list open"
+                    }
+                    4 => "leave for GitHub",
+                    _ => {
+                        let reads = view.offline_reads.clone().unwrap();
+                        let pending: Vec<_> = reads
+                            .into_iter()
+                            .filter(|read| !answered.contains(&read.0))
+                            .collect();
+                        if pending.is_empty() {
+                            "no read to answer"
+                        } else {
+                            let read = pending[rng.below(pending.len() as u64) as usize].clone();
+                            answered.push(read.0);
+                            let before = view.publication.pending.is_some();
+                            respond(view, read, cx);
+                            if !before && view.publication.pending.is_some() {
+                                prepared = owed.take();
+                            }
+                            "response"
+                        }
+                    }
+                };
+                let shown = view
+                    .publication
+                    .pending
+                    .as_ref()
+                    .map(|p| p.result_id.as_str());
+                assert!(
+                    shown.is_none() || shown == prepared,
+                    "seed {seed} step {step} {event}: P1 a confirmation for a result not owed one"
+                );
+                assert!(
+                    shown.is_none() || view.selected_id.as_deref() == shown,
+                    "seed {seed} step {step} {event}: P1 a confirmation for a result not shown"
+                );
+            }
+            // Answer the newest read until nothing is pending.
+            for drain in 0..8 {
+                if !view.detail_loading && view.pending_open().is_none() {
+                    break;
+                }
+                let read = last_read(view);
+                answered.push(read.0);
+                let before = view.publication.pending.is_some();
+                respond(view, read, cx);
+                if !before && view.publication.pending.is_some() {
+                    prepared = owed.take();
+                }
+                assert!(drain < 7, "seed {seed}: P1 reads never settled");
+            }
+            assert!(
+                owed.is_none(),
+                "seed {seed}: P1 the last publish click never got its confirmation"
+            );
+            let shown = view
+                .publication
+                .pending
+                .as_ref()
+                .map(|p| p.result_id.as_str());
+            assert!(
+                shown == prepared,
+                "seed {seed}: P1 the settled confirmation is not the owed one"
+            );
+        });
+    }
+}

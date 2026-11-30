@@ -2,6 +2,7 @@
 mod address_comments;
 #[cfg(test)]
 mod address_fixture;
+mod ai_reviews;
 mod controls;
 mod data;
 mod list_actions;
@@ -112,6 +113,21 @@ pub enum GitHubEvent {
     SendAssistantPrompt(crate::copilot_view::chat::AssistantPrompt),
     /// Open the Ralph form for a pull request or issue, as Electron's handoffs do.
     StartRalph(crate::ralph_view::Handoff),
+    /// Electron's Re-review: prepare the PR's review with Electron's prompt
+    /// scoped to the commits after the last reviewed head.
+    PrepareAssistantReReview {
+        client: github::GitHubClient,
+        pull: github::PullRef,
+        /// The newest run's reviewed head, if it recorded one.
+        reviewed_head: Option<String>,
+    },
+    /// Electron's `copilot:open-result`: show a saved review result. With
+    /// `publish`, the PR its run was listed under, the publication
+    /// confirmation is prepared once it loads, if the result is for that PR.
+    OpenSavedResult {
+        id: String,
+        publish: Option<github::PullRef>,
+    },
 }
 impl gpui_kit::EventEmitter<GitHubEvent> for GitHubView {}
 impl GitHubView {
@@ -208,6 +224,22 @@ pub struct GitHubView {
     overview: workbench::OverviewExtras,
     /// Per GitHub login, for the life of the view: see [`quota`].
     quota: quota::QuotaTracker,
+    /// Where a PR's saved AI review runs are read.
+    reviews: std::sync::Arc<dyn ai_reviews::Source>,
+    /// The shown PR's review state, shared by its AI Reviews tab and its
+    /// Conversation banner (R1), read after the page.
+    review_state: Option<ai_reviews::Slot>,
+    /// Advanced whenever the shown account, route or page read changes; a
+    /// banner read begun under another generation is not shown.
+    review_generation: u64,
+    review_read_abort: Option<AbortHandle>,
+    /// B2: where the last truncated banner read stopped, for its account and
+    /// PR, so Retry and Refresh continue past it. Kept across invalidation.
+    review_resume: Option<(String, ai_reviews::Resume)>,
+    /// Tests: entering the view does not read the Convex preferences, which
+    /// need the app's I/O runtime.
+    #[cfg(test)]
+    skip_preference_sync: bool,
 }
 
 struct LoadContext {
@@ -323,6 +355,13 @@ impl GitHubView {
             review_sound: Default::default(),
             overview: Default::default(),
             quota: Default::default(),
+            reviews: ai_reviews::source(),
+            review_state: None,
+            review_generation: 0,
+            review_read_abort: None,
+            review_resume: None,
+            #[cfg(test)]
+            skip_preference_sync: false,
         }
     }
 
@@ -337,9 +376,12 @@ impl GitHubView {
             if entering {
                 self.sync_preferences(cx);
             }
+            // B1: retained Conversation data shown again reads its banner.
+            self.ensure_reviews(cx);
             self.resume_workbench(cx);
         } else {
             self.invalidate_addressing();
+            self.invalidate_reviews();
             self.sync_generation = self.sync_generation.wrapping_add(1);
             self.cancel_read();
             self.selection.invalidate();
@@ -350,6 +392,7 @@ impl GitHubView {
     pub fn clear_cache(&mut self, cx: &mut Context<Self>) {
         self.clients.clear();
         self.data = None;
+        self.invalidate_reviews();
         self.invalidate_addressing();
         self.pending = None;
         self.selection.invalidate();
@@ -370,6 +413,10 @@ impl GitHubView {
     }
 
     fn sync_preferences(&mut self, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        if self.skip_preference_sync {
+            return;
+        }
         self.sync_generation = self.sync_generation.wrapping_add(1);
         let generation = self.sync_generation;
         let baseline = Settings::global(cx).config.clone();
@@ -447,6 +494,7 @@ impl GitHubView {
 
     fn change_account(&mut self, account: Option<AccountScope>, cx: &mut Context<Self>) {
         self.cancel_read();
+        self.invalidate_reviews();
         self.account = account;
         self.history.clear();
         self.mode_badges.clear();
@@ -581,6 +629,7 @@ impl GitHubView {
         }
         self.history.push(self.route.clone());
         self.route = route;
+        self.invalidate_reviews();
         self.clear_inputs = true;
         self.pending = None;
         self.status = None;
@@ -609,6 +658,8 @@ impl GitHubView {
         let cursor: Option<PageCursor> = if more {
             self.data.as_ref().and_then(|data| data.next.clone())
         } else {
+            // A new page read replaces the banner; Load more keeps it.
+            self.invalidate_reviews();
             None
         };
         if more && cursor.is_none() {
@@ -656,6 +707,8 @@ impl GitHubView {
                     if let Some(repositories) = shown {
                         this.load_workbench(repositories, force, cx);
                     }
+                    // B1: the banner is read after the page is shown, on its own.
+                    this.ensure_reviews(cx);
                     cx.notify();
                 })
                 .ok();
@@ -998,6 +1051,7 @@ impl GitHubView {
                         .on_click(cx.listener(|this, _, _, cx| {
                             if let Some(route) = this.history.pop() {
                                 this.cancel_read();
+                                this.invalidate_reviews();
                                 this.status = None;
                                 this.error = None;
                                 this.route = route;
@@ -1184,6 +1238,9 @@ impl Render for GitHubView {
                 body = body.child(div().whitespace_normal().child(description.clone()));
             }
             body = body.child(self.actions(cx));
+            if let Some(reviews) = self.ai_reviews(cx) {
+                body = body.child(reviews);
+            }
             if let Some(workbench) = self.workbench(cx) {
                 body = body.child(workbench);
             }
@@ -1203,7 +1260,7 @@ impl Render for GitHubView {
             for &index in &visible {
                 body = body.child(self.row(index, &data.rows[index], cx));
             }
-            if !self.loading && visible.is_empty() {
+            if !self.loading && visible.is_empty() && self.lists_rows() {
                 body = body.child(match repository_filter {
                     _ if !query.is_empty() => "No loaded items match this filter.",
                     RepositoryFilter::Bookmarked(None) => {
@@ -1228,6 +1285,12 @@ impl Render for GitHubView {
 }
 
 impl GitHubView {
+    /// Whether the shown page is a list of rows, and so has an empty state.
+    /// The AI Reviews tab shows its runs and its own empty state instead.
+    fn lists_rows(&self) -> bool {
+        !matches!(self.route, Route::Pull(_, PullTab::AiReviews))
+    }
+
     fn account_available(account: &Option<AccountScope>, cx: &App) -> bool {
         let mut configured = Settings::global(cx)
             .config

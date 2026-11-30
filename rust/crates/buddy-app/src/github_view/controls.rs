@@ -13,6 +13,7 @@ impl GitHubView {
                 (PullTab::Files, "Files"),
                 (PullTab::Threads, "Review threads"),
                 (PullTab::History, "History"),
+                (PullTab::AiReviews, "AI Reviews"),
             ]
             .into_iter()
             .map(|(tab, label)| (Route::Pull(pull.clone(), tab), label))
