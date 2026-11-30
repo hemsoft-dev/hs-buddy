@@ -232,8 +232,10 @@ pub struct GitHubView {
     /// banner read begun under another generation is not shown.
     banner_generation: u64,
     banner_abort: Option<AbortHandle>,
-    /// Set by an accepted Conversation read: start its banner read (forced?).
-    banner_due: Option<bool>,
+    /// Tests: entering the view does not read the Convex preferences, which
+    /// need the app's I/O runtime.
+    #[cfg(test)]
+    skip_preference_sync: bool,
 }
 
 struct LoadContext {
@@ -353,7 +355,8 @@ impl GitHubView {
             last_review: None,
             banner_generation: 0,
             banner_abort: None,
-            banner_due: None,
+            #[cfg(test)]
+            skip_preference_sync: false,
         }
     }
 
@@ -368,6 +371,8 @@ impl GitHubView {
             if entering {
                 self.sync_preferences(cx);
             }
+            // B1: retained Conversation data shown again reads its banner.
+            self.ensure_banner(false, cx);
             self.resume_workbench(cx);
         } else {
             self.invalidate_addressing();
@@ -403,6 +408,10 @@ impl GitHubView {
     }
 
     fn sync_preferences(&mut self, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        if self.skip_preference_sync {
+            return;
+        }
         self.sync_generation = self.sync_generation.wrapping_add(1);
         let generation = self.sync_generation;
         let baseline = Settings::global(cx).config.clone();
@@ -693,10 +702,8 @@ impl GitHubView {
                     if let Some(repositories) = shown {
                         this.load_workbench(repositories, force, cx);
                     }
-                    // The banner is read after the page is shown, on its own.
-                    if let Some(force) = this.banner_due.take() {
-                        this.begin_banner(force, cx);
-                    }
+                    // B1: the banner is read after the page is shown, on its own.
+                    this.ensure_banner(force, cx);
                     cx.notify();
                 })
                 .ok();
@@ -725,9 +732,6 @@ impl GitHubView {
                 self.invalidate_addressing();
                 if self.route == Route::Organization && !request.more {
                     shown = Some(std::mem::take(&mut data.repositories));
-                }
-                if !request.more && matches!(self.route, Route::Pull(_, PullTab::Conversation)) {
-                    self.banner_due = Some(request.force);
                 }
                 if request.more
                     && let Some(previous) = &mut self.data

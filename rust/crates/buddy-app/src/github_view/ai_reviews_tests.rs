@@ -2,6 +2,7 @@ use super::super::tests::{account, setup};
 use super::super::{BTreeMap, GitHubClients, PullTab, Route};
 use super::*;
 use crate::runtime::Runtime;
+use buddy_core::copilot_results::summaries::SplitStatus;
 use buddy_core::github::{AccountScope, ApiResponse, RepositoryRef, Transport};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity};
@@ -30,12 +31,20 @@ fn summary(value: Value) -> ReviewSummary {
     serde_json::from_value(value).unwrap()
 }
 
-/// The runs Convex holds, each under the exact (owner, repo, number) it was
-/// saved with, as its case-sensitive `by_pr` index compares them, and every
-/// read made.
+/// Convex's `listReviewsForPr` over the runs it holds, each under the exact
+/// (owner, repo, number) it was saved with: a page reads the number's next
+/// `size` runs newest first (any repository), then keeps those whose owner
+/// and repository match without regard to case. A page that reads a heavy
+/// run beside others is split required, as Convex's per-page read bound
+/// does for runs that keep large prompts; a heavy run alone cannot be read
+/// at all. Every read made is recorded.
+/// A saved run: owner, repo, number, the run, and whether it is too large
+/// to read beside others.
+type Saved = (String, String, u64, Value, bool);
+
 struct Fixture {
-    runs: Mutex<Vec<(String, String, u64, Value)>>,
-    reads: Mutex<Vec<(String, String, u64, u8)>>,
+    runs: Mutex<Vec<Saved>>,
+    reads: Mutex<Vec<(Option<String>, u8)>>,
     fail: bool,
     /// The read never finishes, as a stalled review service.
     stall: bool,
@@ -45,15 +54,17 @@ impl Fixture {
     fn new(runs: Vec<Value>) -> Arc<Self> {
         Self::saved(
             runs.into_iter()
-                .map(|run| ("team", "private", 7, run))
+                .map(|run| ("team", "private", 7, run, false))
                 .collect(),
         )
     }
-    fn saved(runs: Vec<(&str, &str, u64, Value)>) -> Arc<Self> {
+    fn saved(runs: Vec<(&str, &str, u64, Value, bool)>) -> Arc<Self> {
         Arc::new(Self {
             runs: Mutex::new(
                 runs.into_iter()
-                    .map(|(owner, repo, number, run)| (owner.into(), repo.into(), number, run))
+                    .map(|(owner, repo, number, run, heavy)| {
+                        (owner.into(), repo.into(), number, run, heavy)
+                    })
                     .collect(),
             ),
             reads: Mutex::new(Vec::new()),
@@ -61,44 +72,77 @@ impl Fixture {
             stall: false,
         })
     }
-    fn reads(&self) -> Vec<(String, String, u64, u8)> {
+    fn reads(&self) -> Vec<(Option<String>, u8)> {
         self.reads.lock().unwrap().clone()
     }
 }
 impl Source for Fixture {
-    fn runs<'a>(
+    fn page<'a>(
         &'a self,
-        owner: &'a str,
-        repo: &'a str,
-        number: u64,
-        limit: u8,
-    ) -> Reading<'a, Result<Runs, String>> {
+        pull: &'a PullRef,
+        cursor: Option<&'a str>,
+        size: u8,
+    ) -> Reading<'a, Result<RunPage, String>> {
         Box::pin(async move {
             self.reads
                 .lock()
                 .unwrap()
-                .push((owner.into(), repo.into(), number, limit));
+                .push((cursor.map(str::to_string), size));
             if self.stall {
                 futures::future::pending::<()>().await;
             }
             if self.fail {
                 return Err("Convex is unavailable".into());
             }
-            let rows = self
+            let mut numbered: Vec<_> = self
                 .runs
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|(o, r, n, _)| o == owner && r == repo && *n == number)
-                .map(|(_, _, _, run)| summary(run.clone()))
+                .filter(|run| run.2 == pull.number)
+                .cloned()
                 .collect();
-            Ok(Runs::newest(rows, 0, limit))
+            numbered.sort_by(|a, b| {
+                b.3["createdAt"]
+                    .as_f64()
+                    .unwrap()
+                    .total_cmp(&a.3["createdAt"].as_f64().unwrap())
+            });
+            let start: usize = cursor.map_or(0, |cursor| cursor.parse().unwrap());
+            let end = (start + usize::from(size)).min(numbered.len());
+            let window = &numbered[start..end];
+            let next = end.to_string();
+            if window.iter().any(|run| run.4) {
+                return Ok(RunPage {
+                    rows: Vec::new(),
+                    skipped: 0,
+                    is_done: false,
+                    continue_cursor: next,
+                    split_cursor: Some(format!("{}", start + window.len() / 2)),
+                    split_status: Some(SplitStatus::SplitRequired),
+                });
+            }
+            Ok(RunPage {
+                rows: window
+                    .iter()
+                    .filter(|run| {
+                        run.0.eq_ignore_ascii_case(pull.repository.owner())
+                            && run.1.eq_ignore_ascii_case(pull.repository.name())
+                    })
+                    .map(|run| summary(run.3.clone()))
+                    .collect(),
+                skipped: 0,
+                is_done: end == numbered.len(),
+                continue_cursor: next,
+                split_cursor: None,
+                split_status: None,
+            })
         })
     }
 }
 
-/// GitHub for one PR at [`HEAD`] in `Team/Private` (GitHub's spelling),
-/// with `threads` as (resolved, outdated) and one comment.
+/// GitHub for one PR at [`HEAD`], with `threads` as (resolved, outdated)
+/// and one comment.
 struct GitHub {
     threads: Vec<(bool, bool)>,
     queries: Mutex<Vec<String>>,
@@ -143,8 +187,6 @@ impl Transport for GitHub {
                     .collect();
                 json!({"data":{"repository":{"pullRequest":{"reviewThreads":{
                     "nodes":nodes,"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}})
-            } else if query.contains("NativeAiReviewRepository") {
-                json!({"data":{"repository":{"name":"Private","owner":{"login":"Team"}}}})
             } else if query.contains("NativePullComments") {
                 json!({"data":{"repository":{"pullRequest":{"comments":{
                     "nodes":[{"id":"IC_fixture","body":COMMENT,"createdAt":"2026-10-15T12:00:00Z",
@@ -266,18 +308,8 @@ fn the_tab_lists_at_most_25_runs_newest_first_with_status_time_and_sha(
         source.clone(),
         Route::Pull(pull(7), PullTab::AiReviews),
     );
-    // Every spelling a run can be saved under: the configured organization's
-    // ("team"), GitHub's ("Team/Private") and the lowercase, each once.
-    let spelled = |owner: &str, repo: &str| (owner.to_string(), repo.to_string(), 7, LIMIT);
-    assert_eq!(
-        source.reads(),
-        vec![
-            spelled("team", "Private"),
-            spelled("team", "private"),
-            spelled("Team", "Private"),
-            spelled("Team", "private"),
-        ]
-    );
+    // One page of 25 is the 25 newest.
+    assert_eq!(source.reads(), vec![(None, LIMIT)]);
     cx.update(|cx| {
         let view = view.read(cx);
         let runs = view
@@ -480,7 +512,11 @@ fn the_banner_says_up_to_date_when_the_head_and_thread_counts_match(
         source.clone(),
         Route::Pull(pull(7), PullTab::Conversation),
     );
-    assert!(source.reads().iter().all(|read| read.2 == 7 && read.3 == 1));
+    assert_eq!(
+        source.reads(),
+        vec![(None, 1)],
+        "the banner needs the newest run"
+    );
     assert!(
         transport
             .queries
@@ -602,47 +638,43 @@ fn an_unreadable_review_list_is_shown_and_never_fails_the_pr_page(
     }
 }
 
+/// S1: every run whose owner and repository equal the PR's without regard to
+/// case is found, within the 25 newest, however its owner was spelled when
+/// saved; another repository's or PR's runs never are.
 #[gpui_kit::test]
-fn runs_saved_under_any_spelling_are_found_once(cx: &mut gpui_kit::TestAppContext) {
-    // Electron saved the configured organization's and GitHub's spelling;
-    // native's lowercase is also read. One run saved under two spellings is
-    // listed once, and another PR's run is never listed.
-    let source = Fixture::saved(vec![
+fn runs_saved_under_any_owner_casing_are_found(cx: &mut gpui_kit::TestAppContext) {
+    let saved = |owner, repo, number, index, created| {
         (
-            "Team",
-            "Private",
+            owner,
+            repo,
+            number,
+            run(index, created, "completed", Some(HEAD), Value::Null),
+            false,
+        )
+    };
+    let mut runs = vec![
+        saved("TEAM", "Private", 7, 1, 1_000.0),
+        saved("Team", "PRIVATE", 7, 2, 2_000.0),
+        saved("team", "private", 7, 3, 3_000.0),
+        saved("team", "public", 7, 4, 4_000.0),
+        saved("other", "private", 7, 5, 5_000.0),
+        saved("Team", "Private", 8, 6, 6_000.0),
+    ];
+    // Thirty newer runs of other repositories' PR 7 come first: the reader
+    // follows the pages past them.
+    for index in 0..30 {
+        runs.push(saved(
+            "elsewhere",
+            "repo",
             7,
-            run(2, 3_000.0, "completed", Some(HEAD), Value::Null),
-        ),
-        (
-            "team",
-            "Private",
-            7,
-            run(1, 2_000.0, "failed", Some(OLDER), Value::Null),
-        ),
-        (
-            "team",
-            "private",
-            7,
-            run(1, 2_000.0, "failed", Some(OLDER), Value::Null),
-        ),
-        (
-            "TEAM",
-            "PRIVATE",
-            7,
-            run(5, 9_000.0, "completed", None, Value::Null),
-        ),
-        (
-            "Team",
-            "Private",
-            8,
-            run(6, 9_000.0, "completed", None, Value::Null),
-        ),
-    ]);
+            100 + index,
+            10_000.0 + index as f64,
+        ));
+    }
     let (_, view) = opened(
         cx,
         github(Vec::new()),
-        source,
+        Fixture::saved(runs),
         Route::Pull(pull(7), PullTab::AiReviews),
     );
     cx.update(|cx| {
@@ -651,44 +683,96 @@ fn runs_saved_under_any_spelling_are_found_once(cx: &mut gpui_kit::TestAppContex
             panic!("the runs were not read");
         };
         let ids: Vec<_> = runs.rows.iter().map(|run| run.id.as_str()).collect();
-        // `TEAM/PRIVATE` is no spelling GitHub, the configuration or native
-        // uses, so Electron could not have saved it either.
-        assert_eq!(ids, ["run-2", "run-1"]);
+        assert_eq!(ids, ["run-3", "run-2", "run-1"]);
+        assert!(!runs.truncated);
     });
 }
 
+/// L1: pages split required by large runs are read again smaller, a run too
+/// large to read alone is skipped and counted, and the 25 newest readable
+/// runs are still shown newest first.
 #[test]
-fn spellings_put_the_configured_and_github_spelling_before_the_lowercase() {
-    let transport = github(Vec::new());
-    let clients = GitHubClients::with_transport(transport);
-    let spelled = |owner: &str, repo: &str| (owner.to_string(), repo.to_string());
-    for (organization, expected) in [
+fn a_split_required_page_is_read_smaller_and_an_unreadable_run_is_skipped() {
+    let saved = |index: usize, heavy| {
+        let created = 100_000.0 - index as f64;
         (
-            "TeaM",
-            vec![
-                spelled("TeaM", "Private"),
-                spelled("TeaM", "private"),
-                spelled("Team", "Private"),
-                spelled("Team", "private"),
-                spelled("team", "Private"),
-                spelled("team", "private"),
-            ],
-        ),
-        // Another organization's spelling never names this PR's owner.
-        (
-            "other",
-            vec![
-                spelled("Team", "Private"),
-                spelled("Team", "private"),
-                spelled("team", "Private"),
-                spelled("team", "private"),
-            ],
-        ),
-    ] {
-        let client = clients.for_account(AccountScope::new("First", organization).unwrap());
-        let found = futures::executor::block_on(spellings(&client, &pull(7), false));
-        assert_eq!(found, expected);
+            "team",
+            "private",
+            7,
+            run(index, created, "completed", Some(HEAD), Value::Null),
+            heavy,
+        )
+    };
+    // Thirty runs, newest first; the 3rd and the 20th are too large to read.
+    let source = Fixture::saved(
+        (0..30)
+            .map(|index| saved(index, index == 2 || index == 19))
+            .collect(),
+    );
+    let runs = futures::executor::block_on(read_runs(source.as_ref(), &pull(7), LIMIT)).unwrap();
+    let ids: Vec<_> = runs.rows.iter().map(|run| run.id.clone()).collect();
+    let expected: Vec<_> = (0..30)
+        .filter(|index| *index != 2 && *index != 19)
+        .take(25)
+        .map(|index| format!("run-{index}"))
+        .collect();
+    assert_eq!(ids, expected);
+    assert_eq!(runs.skipped, 2, "each unreadable run is counted");
+    assert!(!runs.truncated);
+    // The first request asked for 25 and was split required, so it was asked
+    // for again smaller.
+    let reads = source.reads();
+    assert_eq!(reads[0], (None, LIMIT));
+    assert!(reads[1].1 < LIMIT && reads[1].0.is_none());
+    assert!(reads.len() <= MAX_REQUESTS);
+}
+
+/// L1: a reader facing only unreadable runs still completes, shows nothing
+/// and counts them; one that always gets split pages stops at its bound.
+#[test]
+fn the_reader_always_completes() {
+    let heavy: Vec<_> = (0..3)
+        .map(|index| {
+            (
+                "team",
+                "private",
+                7,
+                run(index, 10.0 - index as f64, "completed", None, Value::Null),
+                true,
+            )
+        })
+        .collect();
+    let source = Fixture::saved(heavy);
+    let runs = futures::executor::block_on(read_runs(source.as_ref(), &pull(7), LIMIT)).unwrap();
+    assert!(runs.rows.is_empty());
+    assert_eq!(runs.skipped, 3);
+    /// Convex answering split required without ever moving on.
+    struct Stuck;
+    impl Source for Stuck {
+        fn page<'a>(
+            &'a self,
+            _: &'a PullRef,
+            cursor: Option<&'a str>,
+            _: u8,
+        ) -> Reading<'a, Result<RunPage, String>> {
+            let next = cursor.map_or_else(
+                || "0".to_string(),
+                |cursor| (cursor.parse::<u64>().unwrap() + 1).to_string(),
+            );
+            Box::pin(async move {
+                Ok(RunPage {
+                    rows: Vec::new(),
+                    skipped: 0,
+                    is_done: false,
+                    continue_cursor: next,
+                    split_cursor: Some("split".into()),
+                    split_status: Some(SplitStatus::SplitRequired),
+                })
+            })
+        }
     }
+    let runs = futures::executor::block_on(read_runs(&Stuck, &pull(7), LIMIT)).unwrap();
+    assert!(runs.truncated, "stopped at its request bound");
 }
 
 #[gpui_kit::test]
@@ -721,6 +805,40 @@ fn a_stalled_review_service_never_holds_back_the_conversation(cx: &mut gpui_kit:
         );
     });
     assert!(!source.reads().is_empty(), "the banner read started");
+}
+
+/// B1: a Conversation shown again with retained data gets its banner back.
+#[gpui_kit::test]
+fn returning_to_a_retained_conversation_reads_its_banner_again(cx: &mut gpui_kit::TestAppContext) {
+    let source = Fixture::new(vec![run(0, 1.0, "completed", Some(OLDER), Value::Null)]);
+    let (_, view) = opened(
+        cx,
+        github(Vec::new()),
+        source.clone(),
+        Route::Pull(pull(7), PullTab::Conversation),
+    );
+    for round in 0..2 {
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                assert!(
+                    matches!(view.last_review, Some(Slot::Ready(Some(Ok(_))))),
+                    "round {round}: B1 the banner is shown"
+                );
+                view.skip_preference_sync = true;
+                // Open review, or another section: the view is left.
+                view.set_active(false, cx);
+                assert!(view.last_review.is_none());
+                assert!(view.data.is_some(), "the page is retained");
+                view.set_active(true, cx);
+                assert!(
+                    view.last_review.is_some(),
+                    "round {round}: B1 a banner read is scheduled on return"
+                );
+            })
+        });
+        cx.run_until_parked();
+    }
+    assert_eq!(source.reads().len(), 3, "the first read and one per return");
 }
 
 /// One change to what the view shows.

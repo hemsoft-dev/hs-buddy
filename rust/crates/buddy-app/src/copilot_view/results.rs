@@ -47,10 +47,13 @@ pub(super) struct ResultsView {
     filter: HistoryFilter,
     shown_filter: HistoryFilter,
     pending_open: Option<String>,
-    /// The result whose publication confirmation is prepared once it loads,
-    /// and the PR its review run belongs to: a PR page's "Publish to PR…".
-    /// Only that result's own detail response consumes it.
-    publish_on_open: Option<(String, buddy_core::github::PullRef)>,
+    /// A PR page's "Publish to PR…" still owed its confirmation; see
+    /// [`PublishIntent`] for the invariant it keeps.
+    publish_on_open: Option<PublishIntent>,
+    /// Tests: detail reads are recorded here instead of sent, and each
+    /// response is delivered with `detail_read`.
+    #[cfg(test)]
+    offline_reads: Option<Vec<(uuid::Uuid, String)>>,
     rows: Vec<ResultSummary>,
     next: Option<String>,
     done: bool,
@@ -72,6 +75,24 @@ pub(super) struct ResultsView {
     publication: publish::State,
     rerun: rerun::State,
 }
+/// A PR page's "Publish to PR…": the result to open, the PR its review run
+/// was listed under, and the open request that owes the confirmation.
+///
+/// Invariant P1: the intent belongs to one open request, not to a result id.
+/// It is recorded unbound with the click; the next open of its result binds
+/// it to that open's detail ticket (a newer open of the same result rebinds
+/// it, since a superseded read's response is never delivered). Only the
+/// response carrying that ticket consumes it: an earlier in-flight read of
+/// the same result, or a read of any other result, never does, so the open
+/// it queued is never left without its confirmation. A newer hand-off from
+/// a PR page replaces it, and an open of another result that starts (the
+/// user chose that result) supersedes the read that owed it and drops it.
+struct PublishIntent {
+    id: String,
+    pull: buddy_core::github::PullRef,
+    request: Option<uuid::Uuid>,
+}
+
 fn status_label(status: Status) -> &'static str {
     match status {
         Status::Pending => "Pending",
@@ -99,6 +120,8 @@ impl ResultsView {
             shown_filter: HistoryFilter::All,
             pending_open: None,
             publish_on_open: None,
+            #[cfg(test)]
+            offline_reads: None,
             rows: Vec::new(),
             next: None,
             done: true,
@@ -158,16 +181,28 @@ impl ResultsView {
         publish: Option<buddy_core::github::PullRef>,
         cx: &mut Context<Self>,
     ) {
-        self.publish_on_open = publish.map(|pull| (id.clone(), pull));
+        self.publish_on_open = publish.map(|pull| PublishIntent {
+            id: id.clone(),
+            pull,
+            request: None,
+        });
         self.pending_open = Some(id);
         if !self.initialized {
             self.load(true, cx);
         }
         self.flush_open(cx);
     }
+    /// Whether detail reads can be started: a Runtime, or a test's record.
+    fn can_read(&self, cx: &Context<Self>) -> bool {
+        #[cfg(test)]
+        if self.offline_reads.is_some() {
+            return true;
+        }
+        cx.has_global::<Runtime>()
+    }
     fn flush_open(&mut self, cx: &mut Context<Self>) {
         if !self.busy()
-            && cx.has_global::<Runtime>()
+            && self.can_read(cx)
             && let Some(id) = self.pending_open.take()
         {
             self.open(id, cx);
@@ -294,19 +329,17 @@ impl ResultsView {
     }
     fn open(&mut self, id: String, cx: &mut Context<Self>) {
         self.publication.pending = None;
-        if self
-            .publish_on_open
-            .as_ref()
-            .is_some_and(|(wanted, _)| *wanted != id)
-        {
-            self.publish_on_open = None;
-        }
-        if self.busy() || !cx.has_global::<Runtime>() {
+        if self.busy() || !self.can_read(cx) {
             return;
         }
-        let Some(backend) = self.backend.clone() else {
+        #[cfg(test)]
+        let offline = self.offline_reads.is_some();
+        #[cfg(not(test))]
+        let offline = false;
+        let backend = self.backend.clone();
+        if backend.is_none() && !offline {
             return;
-        };
+        }
         if self.selected_id.as_deref() != Some(&id) {
             self.selected = None;
         }
@@ -320,6 +353,22 @@ impl ResultsView {
         self.notice = None;
         self.detail_ticket = uuid::Uuid::new_v4();
         let ticket = self.detail_ticket;
+        // P1: this open owes its result's publish intent; an open of another
+        // result supersedes the read that owed one, so that intent is dropped.
+        match &mut self.publish_on_open {
+            Some(intent) if intent.id == id => intent.request = Some(ticket),
+            Some(_) => self.publish_on_open = None,
+            None => {}
+        }
+        #[cfg(test)]
+        if let Some(reads) = &mut self.offline_reads {
+            reads.push((ticket, id));
+            cx.notify();
+            return;
+        }
+        let Some(backend) = backend else {
+            return;
+        };
         self.run(
             cx,
             Loading::Detail(ticket),
@@ -339,9 +388,11 @@ impl ResultsView {
             return;
         }
         self.detail_loading = false;
-        // Only this result's own response consumes its publish intent.
+        // P1: only the response of the open the intent is bound to consumes it.
         let publish = match &self.publish_on_open {
-            Some((wanted, _)) if *wanted == id => self.publish_on_open.take().map(|(_, pull)| pull),
+            Some(intent) if intent.request == Some(ticket) && intent.id == id => {
+                self.publish_on_open.take().map(|intent| intent.pull)
+            }
             _ => None,
         };
         match result {

@@ -191,10 +191,6 @@ class GitHubBackend:
                     [dict(id="PRRT_fixture", isResolved=False, isOutdated=False, path="src/navigation.rs", line=1)])
                 # The head the list shows, so the read can tell it has not moved.
                 return ok(dict(data=dict(repository=dict(pullRequest=dict(headRefOid=SHA, reviewThreads=connection(nodes))))))
-            if "NativeAiReviewRepository(" in query:
-                # GitHub's own spelling of the repository, which AI review
-                # runs may be saved under.
-                return ok(dict(data=dict(repository=dict(name=variables.get("repo"), owner=dict(login=variables.get("owner"))))))
             if "NativeAiReviewThreads(" in query:
                 # The Last AI review banner's thread counts: #8 has one
                 # resolved and one unresolved thread, as Address Unresolved

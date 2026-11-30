@@ -152,6 +152,22 @@ export const listResultsByCategory = query({
   },
 })
 
+function reviewSummary(row: Doc<'prReviewRuns'>) {
+  return {
+    _id: row._id,
+    resultId: row.resultId,
+    titlePreview: preview(row.prTitle),
+    status: row.status,
+    modelLabel: row.model === undefined ? undefined : preview(row.model),
+    accountLabel: row.ghAccount === undefined ? undefined : preview(row.ghAccount),
+    reviewedHeadSha: capturedHead(row.reviewedHeadSha),
+    reviewedThreadStats: row.reviewedThreadStats,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+    completedAt: row.completedAt,
+  }
+}
+
 export const listReviews = query({
   args: {
     paginationOpts: paginationOptsValidator,
@@ -167,21 +183,35 @@ export const listReviews = query({
       )
       .order('desc')
       .paginate(pageOptions(args.paginationOpts))
+    return { ...result, page: result.page.map(reviewSummary) }
+  },
+})
+
+// One PR's runs, newest first, whatever owner and repo casing they were saved
+// with: Electron saved the configured organization's spelling verbatim. Each
+// page reads the PR number's runs (any repository) within the page bounds and
+// keeps those whose owner and repo match case-insensitively, so a page can
+// hold fewer rows than asked for while more remain; callers follow the cursor.
+export const listReviewsForPr = query({
+  args: {
+    paginationOpts: paginationOptsValidator,
+    owner: v.string(),
+    repo: v.string(),
+    prNumber: v.number(),
+  },
+  handler: async (ctx, args) => {
+    const owner = args.owner.toLowerCase()
+    const repo = args.repo.toLowerCase()
+    const result = await ctx.db
+      .query('prReviewRuns')
+      .withIndex('by_number', q => q.eq('prNumber', args.prNumber))
+      .order('desc')
+      .paginate(pageOptions(args.paginationOpts))
     return {
       ...result,
-      page: result.page.map(row => ({
-        _id: row._id,
-        resultId: row.resultId,
-        titlePreview: preview(row.prTitle),
-        status: row.status,
-        modelLabel: row.model === undefined ? undefined : preview(row.model),
-        accountLabel: row.ghAccount === undefined ? undefined : preview(row.ghAccount),
-        reviewedHeadSha: capturedHead(row.reviewedHeadSha),
-        reviewedThreadStats: row.reviewedThreadStats,
-        createdAt: row.createdAt,
-        updatedAt: row.updatedAt,
-        completedAt: row.completedAt,
-      })),
+      page: result.page
+        .filter(row => row.owner.toLowerCase() === owner && row.repo.toLowerCase() === repo)
+        .map(reviewSummary),
     }
   },
 })

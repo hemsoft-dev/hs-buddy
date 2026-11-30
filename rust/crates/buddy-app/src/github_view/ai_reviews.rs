@@ -2,11 +2,9 @@
 //! review" banner of its PR conversation (PRThreadsPanel.tsx and
 //! usePRThreadsPanel.ts).
 //!
-//! The runs are Convex's `prReviewRuns` rows for one PR, read through the
-//! bounded `copilotNative:listReviews` query. Its `by_pr` index compares the
-//! owner and repository exactly, and Electron saved the configured
-//! organization's and GitHub's spelling, so every spelling that can occur is
-//! read and the runs merged (see [`spellings`]).
+//! The runs are Convex's `prReviewRuns` rows for one PR, read page by page
+//! through `copilotNative:listReviewsForPr` (see [`read_runs`] for the
+//! invariants the reader keeps).
 //!
 //! The AI Reviews tab's runs are read with the PR page. The Conversation
 //! banner is read after the page is shown, in its own task under a
@@ -40,17 +38,20 @@ const MAX_THREADS: usize = 1000;
 
 type Reading<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// One page of a PR's review runs, as Convex's paginated query returns it.
+pub(crate) type RunPage = buddy_core::copilot_results::summaries::Page<ReviewSummary>;
+
 /// Where a PR's review runs are read. Convex in the app; tests supply theirs.
 pub(crate) trait Source: Send + Sync {
-    /// The newest `limit` runs saved under exactly this owner and repository
-    /// spelling for PR `number`. The error is shown as it is.
-    fn runs<'a>(
+    /// One page of at most `size` runs of `pull`, newest first, from
+    /// `cursor` (`None` for the newest). The source matches the PR's owner
+    /// and repository without regard to case. The error is shown as it is.
+    fn page<'a>(
         &'a self,
-        owner: &'a str,
-        repo: &'a str,
-        number: u64,
-        limit: u8,
-    ) -> Reading<'a, Result<Runs, String>>;
+        pull: &'a PullRef,
+        cursor: Option<&'a str>,
+        size: u8,
+    ) -> Reading<'a, Result<RunPage, String>>;
 }
 
 /// The deployment the app's saved results live in.
@@ -58,23 +59,21 @@ pub(crate) trait Source: Send + Sync {
 struct Convex;
 #[cfg(not(test))]
 impl Source for Convex {
-    fn runs<'a>(
+    fn page<'a>(
         &'a self,
-        owner: &'a str,
-        repo: &'a str,
-        number: u64,
-        limit: u8,
-    ) -> Reading<'a, Result<Runs, String>> {
+        pull: &'a PullRef,
+        cursor: Option<&'a str>,
+        size: u8,
+    ) -> Reading<'a, Result<RunPage, String>> {
         Box::pin(async move {
             let backend = buddy_core::copilot_backend::CopilotBackend::new(
                 &buddy_core::convex_data::convex_url(),
             )
             .map_err(|error| error.to_string())?;
-            let page = backend
-                .reviews(owner, repo, number, limit)
+            backend
+                .reviews(pull, cursor, size)
                 .await
-                .map_err(|error| error.to_string())?;
-            Ok(Runs::newest(page.rows, page.skipped, limit))
+                .map_err(|error| error.to_string())
         })
     }
 }
@@ -84,14 +83,22 @@ impl Source for Convex {
 pub(crate) struct NoRuns;
 #[cfg(test)]
 impl Source for NoRuns {
-    fn runs<'a>(
+    fn page<'a>(
         &'a self,
-        _: &'a str,
-        _: &'a str,
-        _: u64,
+        _: &'a PullRef,
+        _: Option<&'a str>,
         _: u8,
-    ) -> Reading<'a, Result<Runs, String>> {
-        Box::pin(async { Ok(Runs::default()) })
+    ) -> Reading<'a, Result<RunPage, String>> {
+        Box::pin(async {
+            Ok(RunPage {
+                rows: Vec::new(),
+                skipped: 0,
+                is_done: true,
+                continue_cursor: String::new(),
+                split_cursor: None,
+                split_status: None,
+            })
+        })
     }
 }
 
@@ -107,15 +114,22 @@ pub(super) fn source() -> Arc<dyn Source> {
 #[derive(Clone, Default)]
 pub(crate) struct Runs {
     pub rows: Vec<ReviewSummary>,
-    /// Rows the query returned that did not validate.
+    /// Runs that could not be shown: rows that did not validate, and rows
+    /// too large to read within Convex's per-page read bound.
     pub skipped: usize,
+    /// The reader stopped at its request bound with more runs to read.
+    pub truncated: bool,
 }
 impl Runs {
     /// The newest `limit` rows, newest first, whatever order they came in.
     pub(crate) fn newest(mut rows: Vec<ReviewSummary>, skipped: usize, limit: u8) -> Self {
         rows.sort_by(|a, b| b.created_at.total_cmp(&a.created_at));
         rows.truncate(limit.into());
-        Self { rows, skipped }
+        Self {
+            rows,
+            skipped,
+            truncated: false,
+        }
     }
     fn latest(&self) -> Option<&ReviewSummary> {
         self.rows.first()
@@ -226,84 +240,66 @@ fn local_time(milliseconds: f64) -> String {
     run_time(milliseconds, &jiff::tz::TimeZone::system())
 }
 
-const REPOSITORY: &str = "query NativeAiReviewRepository($owner:String!,$repo:String!) {repository(owner:$owner,name:$repo) {name owner {login}}}";
+/// Requests one read of a PR's runs may make before it shows what it found.
+const MAX_REQUESTS: usize = 64;
 
-/// Every owner and repository spelling a run for `pull` can be saved under,
-/// in this order and without repeats: the configured organization's
-/// spelling when it names the PR's owner (Electron's `pr.org`), GitHub's own
-/// spelling (Electron's `pr.repository` and URL), and native's lowercase
-/// (`RepositoryRef`). GitHub's spelling is left out if it cannot be read.
-pub(crate) async fn spellings(
-    client: &GitHubClient,
-    pull: &PullRef,
-    force: bool,
-) -> Vec<(String, String)> {
-    let (owner, repo) = (pull.repository.owner(), pull.repository.name());
-    let canonical = client
-        .request(
-            ApiRequest::graphql(REPOSITORY, json!({"owner": owner, "repo": repo}), false),
-            force,
-        )
-        .await
-        .ok()
-        .and_then(|response| {
-            let repository = response.value.body.pointer("/data/repository")?.clone();
-            let login = repository["owner"]["login"].as_str()?.to_string();
-            let name = repository["name"].as_str()?.to_string();
-            (login.eq_ignore_ascii_case(owner) && name.eq_ignore_ascii_case(repo))
-                .then_some((login, name))
-        });
-    let configured = client.account.organization();
-    let mut owners = Vec::new();
-    let mut repos = Vec::new();
-    if configured.eq_ignore_ascii_case(owner) {
-        owners.push(configured.to_string());
-    }
-    if let Some((login, name)) = canonical {
-        owners.push(login);
-        repos.push(name);
-    }
-    owners.push(owner.to_string());
-    repos.push(repo.to_string());
-    let mut spellings: Vec<(String, String)> = Vec::new();
-    for owner in &owners {
-        for repo in &repos {
-            let spelling = (owner.clone(), repo.clone());
-            if !spellings.contains(&spelling) {
-                spellings.push(spelling);
-            }
-        }
-    }
-    spellings
-}
-
-/// The newest `limit` runs of PR `number` under every spelling: each read
-/// in turn, merged by run id, newest first. Any failed read is the error,
-/// since the runs it would have returned could be the newest.
+/// The newest `limit` runs of `pull`, newest first, read page by page.
+///
+/// Invariant S1: every run whose owner and repository equal the PR's without
+/// regard to case is found, within the `limit` newest. The source reads by PR
+/// number and matches owner and repository case-insensitively, so no owner
+/// spelling (Electron saved the configured organization's verbatim) is left
+/// out; pages are followed until `limit` runs are found or the runs end.
+///
+/// Invariant L1: the read always completes. A page Convex marks as split
+/// required (its rows exceed the per-page read bound: runs keep their whole
+/// prompt) is asked for again at half the size, down to one run; a single
+/// run that still cannot be read is skipped and counted in
+/// [`Runs::skipped`], and the read moves past it. It never fails the read.
+/// After [`MAX_REQUESTS`] requests the runs found are shown as truncated.
+/// Only a failed request is an error.
 pub(crate) async fn read_runs(
     source: &dyn Source,
-    spellings: &[(String, String)],
-    number: u64,
+    pull: &PullRef,
     limit: u8,
 ) -> Result<Runs, String> {
-    let reads = futures::future::join_all(
-        spellings
-            .iter()
-            .map(|(owner, repo)| source.runs(owner, repo, number, limit)),
-    )
-    .await;
     let mut rows: Vec<ReviewSummary> = Vec::new();
-    let mut skipped = 0;
-    for read in reads {
-        let runs = read?;
-        skipped += runs.skipped;
-        for run in runs.rows {
-            if !rows.iter().any(|seen| seen.id == run.id) {
-                rows.push(run);
+    let (mut cursor, mut size, mut skipped) = (None::<String>, limit, 0usize);
+    let done = |rows: Vec<ReviewSummary>, skipped, truncated| {
+        let mut runs = Runs::newest(rows, skipped, limit);
+        runs.truncated = truncated;
+        Ok(runs)
+    };
+    for _ in 0..MAX_REQUESTS {
+        let page = source.page(pull, cursor.as_deref(), size).await?;
+        let moved = !page.continue_cursor.is_empty()
+            && cursor.as_deref() != Some(page.continue_cursor.as_str());
+        if !page.can_append() {
+            if size > 1 {
+                size = (size / 2).max(1);
+                continue;
+            }
+            // One run is too large to read: count it and move past it.
+            skipped += 1;
+            if page.is_done || !moved {
+                return done(rows, skipped, false);
+            }
+            cursor = Some(page.continue_cursor);
+            continue;
+        }
+        skipped += page.skipped;
+        for row in page.rows {
+            if !rows.iter().any(|seen| seen.id == row.id) {
+                rows.push(row);
             }
         }
+        if rows.len() >= usize::from(limit) || page.is_done || !moved {
+            return done(rows, skipped, false);
+        }
+        cursor = Some(page.continue_cursor);
+        size = size.saturating_mul(2).clamp(1, limit);
     }
-    Ok(Runs::newest(rows, skipped, limit))
+    done(rows, skipped, true)
 }
 
 const THREAD_STATES: &str = "query NativeAiReviewThreads($owner:String!,$repo:String!,$number:Int!,$after:String) {repository(owner:$owner,name:$repo) {pullRequest(number:$number) {reviewThreads(first:100,after:$after) {pageInfo {hasNextPage endCursor} nodes {isResolved isOutdated}}}}}";
@@ -373,8 +369,7 @@ pub(super) async fn banner(
     head: &str,
     force: bool,
 ) -> Option<Result<Banner, String>> {
-    let spellings = spellings(client, pull, force).await;
-    let latest = match read_runs(source, &spellings, pull.number, 1).await {
+    let latest = match read_runs(source, pull, 1).await {
         Ok(runs) => runs.rows.into_iter().next()?,
         Err(error) => return Some(Err(error)),
     };
@@ -435,11 +430,27 @@ impl GitHubView {
             abort.abort();
         }
         self.last_review = None;
-        self.banner_due = None;
     }
 
-    /// After a Conversation page is shown: read its banner on its own.
-    pub(super) fn begin_banner(&mut self, force: bool, cx: &mut Context<Self>) {
+    /// Invariant B1: whenever a PR's Conversation tab is shown with loaded
+    /// data and there is no banner state for the current generation (every
+    /// account, route, page-read and view change clears it), a banner read
+    /// is scheduled. Called after every page read and on activation, so
+    /// retained data shown again gets its banner back; a banner loading or
+    /// read under the current generation is kept, and Load more keeps it.
+    pub(super) fn ensure_banner(&mut self, force: bool, cx: &mut Context<Self>) {
+        if self.active
+            && !self.loading
+            && self.last_review.is_none()
+            && matches!(self.route, Route::Pull(_, PullTab::Conversation))
+            && self.data.as_ref().is_some_and(|data| data.pull.is_some())
+        {
+            self.begin_banner(force, cx);
+        }
+    }
+
+    /// Read the shown Conversation's banner on its own (see [`Self::ensure_banner`]).
+    fn begin_banner(&mut self, force: bool, cx: &mut Context<Self>) {
         let (Route::Pull(pull, PullTab::Conversation), Some(account)) =
             (self.route.clone(), self.account.clone())
         else {
@@ -628,6 +639,13 @@ impl GitHubView {
                     .gap_2()
                     .child(run_line(run, &zone))
                     .child(actions),
+            );
+        }
+        if runs.truncated {
+            section = section.child(
+                div()
+                    .text_color(muted)
+                    .child("Older saved review runs may be missing. Refresh to read them again."),
             );
         }
         if runs.skipped > 0 {

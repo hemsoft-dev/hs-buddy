@@ -418,12 +418,10 @@ pub async fn load(
                     comment_row,
                 ),
                 PullTab::AiReviews => {
-                    let spellings = super::ai_reviews::spellings(&client, &pull, force).await;
                     data.ai_reviews = Some(
                         super::ai_reviews::read_runs(
                             reviews.as_ref(),
-                            &spellings,
-                            pull.number,
+                            &pull,
                             super::ai_reviews::LIMIT,
                         )
                         .await,

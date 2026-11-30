@@ -1360,14 +1360,6 @@ class AIReviews(unittest.TestCase):
             counts[number] = [(node['isResolved'], node['isOutdated']) for node in connection['nodes']]
         self.assertEqual(counts, {7: [(False, False)], 8: [(True, False), (False, False)]})
 
-    def test_the_fixture_answers_the_repository_spelling_read(self):
-        api = desktop.github_backend.GitHubBackend(accounts=('fixture-one',))
-        status, value, _ = api.respond('fixture-one', 'POST', '/graphql',
-            dict(query='query NativeAiReviewRepository($owner:String!) {x}',
-                variables=dict(owner='fixture-org', repo='native-demo')))
-        self.assertEqual(status, 200)
-        self.assertEqual(value['data']['repository'], dict(name='native-demo', owner=dict(login='fixture-org')))
-
 
 if __name__ == "__main__":
     unittest.main()
