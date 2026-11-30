@@ -375,10 +375,11 @@ impl RalphView {
             cx.notify();
             return;
         }
+        // A handoff names one GitHub repository. Without its local clone the
+        // field stays empty: the last run's checkout may be another
+        // repository, and a loop launched there would work on the wrong code.
         let launch = Launch {
-            repository: handoff
-                .repository
-                .unwrap_or_else(|| PathBuf::from(self.last_repository())),
+            repository: handoff.repository.unwrap_or_default(),
             script: handoff.script.clone(),
             pr_number: handoff.pr_number,
             branch: handoff.branch,

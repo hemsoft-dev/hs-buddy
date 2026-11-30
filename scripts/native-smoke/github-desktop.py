@@ -444,6 +444,9 @@ def qualify_issue_row_menu(driver, config, api, theme="dark"):
             check(directory / "issue-row-ralph-dark.png", *RALPH_FORM)
         if any(request["method"] != "GET" and request["path"] != "/graphql" for request in api.requests[start:]):
             raise RuntimeError("The issue row menu wrote to GitHub")
+        if any(request["path"] == "/graphql" and graphql_operation(request) != "query"
+                for request in api.requests[start:]):
+            raise RuntimeError("The issue row menu wrote to GitHub through a GraphQL mutation")
     finally:
         config.write_text(saved, encoding="utf-8")
 

@@ -614,6 +614,39 @@ fn a_handoff_opens_a_filled_form_without_starting_anything(cx: &mut gpui_kit::Te
     );
 }
 
+/// Without the issue's local clone the form's repository stays empty, never
+/// the last run's checkout of another repository (review of #1037).
+#[gpui_kit::test]
+fn a_handoff_without_a_local_clone_never_offers_the_last_runs_checkout(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let root = tempfile::tempdir().unwrap();
+    write_run(
+        root.path(),
+        "earlier",
+        1,
+        Some(status(HostState::Completed, None)),
+        "log\n",
+    );
+    let (window, view) = open(cx, 1200., 820.);
+    let mut visual = VisualTestContext::from_window(window, cx);
+    attach(&view, root.path(), &mut visual);
+    visual.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            assert!(!view.last_repository().is_empty());
+            for handoff in [
+                Handoff::issue(11, "Synthetic issue", "", None, None),
+                Handoff::pull_request(7, None, None),
+            ] {
+                view.open_handoff(handoff, window, cx);
+                assert_eq!(view.page, Page::Launch);
+                let launch = view.form.as_ref().unwrap().launch(cx).unwrap();
+                assert!(launch.repository.as_os_str().is_empty());
+            }
+        })
+    });
+}
+
 #[gpui_kit::test]
 fn a_late_log_for_another_run_never_replaces_the_open_runs_log(cx: &mut gpui_kit::TestAppContext) {
     let root = tempfile::tempdir().unwrap();

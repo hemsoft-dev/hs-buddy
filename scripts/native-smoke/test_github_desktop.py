@@ -448,6 +448,15 @@ class InstalledEvidence(unittest.TestCase):
         self.assertIsInstance(raised, RuntimeError)
         self.assertIn('wrote', str(raised))
         self.assertTrue(restored)
+        # A GraphQL mutation is a write too; a GraphQL query is not.
+        mutation = dict(method='POST', path='/graphql', account='fixture-one', query='mutation NativeResolve',
+            body=None, variables={})
+        _, _, raised, restored = self.run_issue_menu('dark', [mutation])
+        self.assertIsInstance(raised, RuntimeError)
+        self.assertIn('GraphQL mutation', str(raised))
+        self.assertTrue(restored)
+        _, _, raised, _ = self.run_issue_menu('dark', [dict(mutation, query='query NativeIssues')])
+        self.assertIsNone(raised)
         failure = RuntimeError('menu did not open')
         _, check, raised, restored = self.run_issue_menu('dark', failure=failure)
         self.assertIs(raised, failure)
