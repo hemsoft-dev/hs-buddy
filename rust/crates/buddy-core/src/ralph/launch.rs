@@ -113,6 +113,11 @@ pub struct Launch {
     /// typed into the form) accepts any GitHub origin.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github_repository: Option<String>,
+    /// GitHub's id for `github_repository`, resolved at the binding's first
+    /// launch and recorded with it, so a retry never binds to another
+    /// repository that took the slug over (see `binding`, R6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_repository_id: Option<u64>,
 }
 
 impl Default for Launch {
@@ -138,6 +143,7 @@ impl Default for Launch {
             no_pr: false,
             announce: false,
             github_repository: None,
+            github_repository_id: None,
         }
     }
 }
@@ -460,23 +466,33 @@ pub fn verify_github_origin(
         })
 }
 
-/// R1 to R3 of [`super::binding`] for a launch from a GitHub handoff: every
-/// URL a fetch or push from `repository` could use must be `expected` as
-/// GitHub identifies it, resolved as the run's account (`token`, or gh's
-/// active account without one).
+/// [`super::binding`] for a launch from a GitHub handoff: no configuration
+/// Git reads for `repository` may make a push depend on the branch or the
+/// worktree (R5), and every URL a fetch or push from it could use must be
+/// `expected` as GitHub identifies it (R1 to R3), resolved as the run's
+/// account (`token`, or gh's active account without one), or the id an
+/// earlier launch recorded (R6). SSH hosts resolve through `resolve`
+/// (`ssh -G`). Returns the bound id, to record with the launch.
 pub fn require_handoff_repository(
     repository: &Path,
     tools: &Tools,
     expected: &str,
+    recorded: Option<u64>,
     token: Option<&str>,
     resolve: impl Fn(&str) -> Option<String>,
-) -> Result<(), String> {
-    let urls =
-        super::binding::publish_urls(|arguments| git_output(repository, tools, arguments, &[]))?;
+) -> Result<u64, String> {
+    let git = |arguments: &[&str]| git_output(repository, tools, arguments, &[]);
+    let home = super::binding::home();
+    super::binding::require_unconditional(
+        &super::binding::config_files(repository, git),
+        home.as_deref(),
+    )?;
+    let urls = super::binding::publish_urls(git)?;
     super::binding::require_bound(
         expected,
+        recorded,
         &urls,
-        |url| crate::crew::project::github_remote(url, &resolve).map(|remote| remote.slug),
+        |url| super::binding::github_slug(url, &resolve),
         |slug| repository_id(tools, token, slug),
     )
 }

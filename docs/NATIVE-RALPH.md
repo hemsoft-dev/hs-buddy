@@ -152,20 +152,37 @@ recorded; the scripts stop on it too, rather than reading a same-named GitHub
 repository from its path.
 
 A launch from a pull request or issue in the GitHub view is bound to that
-pull request's or issue's repository, and Retry keeps the binding. Before it
-starts, Buddy reads every remote Git could push to from the checkout:
-`origin` (its fetch URL and its push URL, which honours
-`remote.origin.pushurl` and `pushInsteadOf`), `remote.pushDefault`, and each
-branch's `pushRemote` and `remote`. Every URL of each of those remotes must
-be the bound repository, as GitHub identifies it for the run's account. Each
-name is resolved through the GitHub API, which follows renames and
-transfers, so a clone that still uses a repository's old name passes. A fork,
-a separate push URL or a push default that points elsewhere, a remote that is
-not on GitHub, or a name GitHub cannot resolve (offline, no access, not
-found) refuses the launch, and the message names the remote and the
-repository but never the URL. A checkout with per-worktree Git configuration
-enabled is refused too, because a loop's worktree could override its
-remotes. A launch typed into the form is not bound. Only one loop can be
+pull request's or issue's repository. Before it starts, Buddy checks:
+
+- **Which remotes.** `origin`, and every remote that `remote.pushDefault`,
+  a branch's `pushRemote` or a branch's `remote` names, which are the remotes
+  Git can pick for a push that names none. A branch tracking `.` stays in
+  the checkout and is not checked.
+- **Which URLs.** Every fetch URL (`git remote get-url --all`) and every push
+  URL (`git remote get-url --push --all`, which honours `pushurl` and
+  `pushInsteadOf`) of each of those remotes. Each URL must name a GitHub
+  repository. For an SSH URL, `github.com` included, that means its host as
+  `ssh -G` resolves it.
+- **Which repository.** Every URL must be the bound repository by GitHub's
+  repository id, resolved through the GitHub API as the run's account. The
+  API follows renames and transfers, so a clone that still uses a
+  repository's old name passes. The id resolved at the first launch is
+  recorded with the run, and Retry compares with it rather than resolving
+  the name again, so another repository that later takes the name over is
+  refused. A run recorded before ids were kept resolves it once, and its
+  retry records it.
+- **Which configuration.** No Git configuration file read for the checkout
+  (system, global, local, worktree, or any file they include, followed
+  through every include whatever its condition) may contain a
+  branch-conditional include (`includeIf "onbranch:…"`), or reach remote,
+  url, branch or push settings through a `gitdir` include. Both can change
+  the push destination on the loop's own branch or in its worktree. Per-worktree
+  configuration (`extensions.worktreeConfig`) is refused for the same reason.
+
+A remote that is not on GitHub, a name GitHub cannot resolve (offline, no
+access, not found), or any other failed check refuses the launch. The
+message names the configuration key, the file or the repository, never a URL
+or a configuration value. A launch typed into the form is not bound. Only one loop can be
 active per repository, counting every subfolder and linked worktree of it as
 the same repository; a second launch there names the active run instead.
 

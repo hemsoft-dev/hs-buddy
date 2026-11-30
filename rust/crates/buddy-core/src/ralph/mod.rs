@@ -31,7 +31,7 @@ pub fn start(
     let catalog = scripts.catalog()?;
     let (script, declared) = launch.validate(&catalog, &scripts)?;
     // Recorded with Default spelled out, so Retry repeats the same choices.
-    let launch = launch.resolved(&catalog);
+    let mut launch = launch.resolved(&catalog);
     let tools = launch::discover_installed()?;
     let repository_key = launch::verify_repository(&launch.repository, &tools)?;
     launch::verify_github_origin(
@@ -48,13 +48,15 @@ pub fn start(
         _ => None,
     };
     if let Some(expected) = launch.github_repository.as_deref() {
-        launch::require_handoff_repository(
+        // Recorded with the run, so its retries keep this repository (R6).
+        launch.github_repository_id = Some(launch::require_handoff_repository(
             &launch.repository,
             &tools,
             expected,
+            launch.github_repository_id,
             token.as_deref(),
             crate::crew::project::resolve_ssh_host,
-        )?;
+        )?);
     }
     let base = if cycled {
         Some(launch::verify_cycle_base(
