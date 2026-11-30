@@ -59,7 +59,11 @@ impl ChatView {
                 self.error = None;
                 self.notice = Some("Saved as the default PR review prompt.".into());
             }
-            Err(error) => self.error = Some(error.to_string()),
+            Err(error) => {
+                // An earlier success must not stand beside this failure.
+                self.notice = None;
+                self.error = Some(error.to_string());
+            }
         }
         cx.notify();
     }

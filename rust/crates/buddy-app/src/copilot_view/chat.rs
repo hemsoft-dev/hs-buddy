@@ -78,6 +78,9 @@ pub(crate) struct ChatView {
     review: Option<buddy_core::copilot_review::CapturedReview>,
     review_loading: bool,
     apply_review: bool,
+    /// A discarded review's prompt is cleared on the next render: it holds
+    /// the captured PR's URL, which must not go out as another account.
+    clear_review_prompt: bool,
     /// Electron's prompt-box category, stored on a saved result.
     category: Category,
     recent: Recent,
@@ -187,6 +190,7 @@ impl ChatView {
             review: None,
             review_loading: false,
             apply_review: false,
+            clear_review_prompt: false,
             category: Category::General,
             recent: Recent::default(),
             badge: Badge::default(),
@@ -710,6 +714,9 @@ impl ChatView {
             return;
         }
         self.run = None;
+        // The prompt box was filled from the capture with its PR's URL; a new
+        // conversation may run as another account, so it starts empty.
+        self.clear_review_prompt |= self.review.is_some();
         self.review = None;
         self.apply_review = false;
         self.injected = None;
@@ -854,6 +861,10 @@ impl ChatView {
 
 impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.clear_review_prompt) {
+            self.prompt
+                .update(cx, |state, cx| state.set_value(String::new(), window, cx));
+        }
         if self.apply_review {
             if let Some(review) = &self.review {
                 self.account.update(cx, |state, cx| {

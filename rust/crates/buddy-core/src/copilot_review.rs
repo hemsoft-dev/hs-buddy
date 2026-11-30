@@ -60,11 +60,29 @@ pub fn template_from_prompt(prompt: &str, url: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    Some(if url.is_empty() {
-        trimmed.to_string()
-    } else {
-        trimmed.replace(url, PR_URL_TOKEN)
-    })
+    if url.is_empty() {
+        return Some(trimmed.to_string());
+    }
+    // Only the complete URL becomes the token: PR 7's URL is a prefix of PR
+    // 70's, which must stay a fixed link.
+    let mut template = String::with_capacity(trimmed.len());
+    let mut rest = trimmed;
+    while let Some(at) = rest.find(url) {
+        let after = &rest[at + url.len()..];
+        template.push_str(&rest[..at]);
+        if after
+            .chars()
+            .next()
+            .is_some_and(|next| next.is_ascii_alphanumeric())
+        {
+            template.push_str(url);
+        } else {
+            template.push_str(PR_URL_TOKEN);
+        }
+        rest = after;
+    }
+    template.push_str(rest);
+    Some(template)
 }
 fn append(prompt: &mut String, value: &serde_json::Value) -> Result<(), &'static str> {
     let line = serde_json::to_string(value).map_err(|_| READ_ERROR)?;

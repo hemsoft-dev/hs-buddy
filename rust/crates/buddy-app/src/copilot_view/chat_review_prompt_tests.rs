@@ -120,6 +120,18 @@ fn the_url_token_is_filled_everywhere_and_a_template_without_it_is_kept() {
     );
     assert_eq!(template_from_prompt(" \n ", URL), None);
     assert_eq!(PR_URL_TOKEN, "{{prUrl}}");
+    // Only the complete URL is the token: a link to PR 70 or 7a stays fixed,
+    // and a path after it keeps the token in front.
+    assert_eq!(
+        template_from_prompt(
+            &format!("Compare {URL}0, {URL}a and {URL}/files with {URL}."),
+            URL
+        )
+        .as_deref(),
+        Some(
+            "Compare https://github.com/owner/repo/pull/70, https://github.com/owner/repo/pull/7a and {{prUrl}}/files with {{prUrl}}."
+        )
+    );
 }
 
 #[gpui_kit::test]
@@ -137,6 +149,23 @@ fn a_captured_review_starts_from_the_built_in_prompt_and_reset_restores_it(
     .unwrap();
     cx.run_until_parked();
     assert_eq!(prompt(cx, &view), built_in_prompt(URL));
+}
+
+/// A new conversation discards the capture and may run as another account,
+/// so the prompt filled with the captured PR's URL is cleared with it.
+#[gpui_kit::test]
+fn a_new_conversation_clears_a_discarded_review_prompt(cx: &mut gpui_kit::TestAppContext) {
+    let (handle, view) = open(cx, buddy_core::config::AppConfig::default());
+    capture(cx, handle, &view);
+    assert!(prompt(cx, &view).contains(URL));
+    cx.update(|cx| view.update(cx, |view, cx| view.new_conversation(cx)));
+    frame(cx, handle);
+    assert_eq!(prompt(cx, &view), "");
+    // Without a capture, a new conversation keeps the user's draft.
+    type_prompt(cx, handle, &view, "A draft");
+    cx.update(|cx| view.update(cx, |view, cx| view.new_conversation(cx)));
+    frame(cx, handle);
+    assert_eq!(prompt(cx, &view), "A draft");
 }
 
 #[gpui_kit::test]
@@ -205,7 +234,9 @@ fn use_as_default_saves_the_template_and_reset_then_restores_it(cx: &mut gpui_ki
     std::fs::write(&path, "{").unwrap();
     cx.update(|cx| view.update(cx, |view, cx| view.save_review_prompt_at(Some(&path), cx)));
     cx.update(|cx| {
+        // The earlier success is not shown beside the failure.
         assert!(view.read(cx).error.is_some());
+        assert!(view.read(cx).notice.is_none());
         assert_eq!(
             Settings::global(cx)
                 .config
