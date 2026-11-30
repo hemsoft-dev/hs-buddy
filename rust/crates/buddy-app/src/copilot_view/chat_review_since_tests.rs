@@ -223,3 +223,51 @@ fn the_prompts_are_electrons_word_for_word() {
         )
     );
 }
+
+/// C1: a file GitHub lists without a patch makes the range unusable, so the
+/// re-review is Electron's unscoped one and the notice counts those files.
+#[test]
+fn a_file_without_its_patch_makes_the_range_unusable() {
+    let text = json!({"filename":"src/big.rs","status":"modified","additions":3,"deletions":1});
+    let binary =
+        json!({"filename":"assets/logo.png","status":"modified","additions":0,"deletions":0});
+    let added = json!({"filename":"assets/new.bin","status":"added","additions":0,"deletions":0});
+    for (files, reason) in [
+        (
+            vec![file("src/ok.rs", "@@ -1 +1 @@"), text.clone()],
+            "1 changed file has no patch",
+        ),
+        (vec![binary.clone()], "1 changed file has no patch"),
+        (vec![text, binary, added], "3 changed files have no patch"),
+    ] {
+        let (result, _) = scoped(200, json!({"status":"ahead","files":files}), Some(REVIEWED));
+        assert_eq!(result.instructions, prompt(&pull(), None), "{reason}");
+        assert_eq!(
+            result.review.prompt, CAPTURED,
+            "{reason}: the capture is unchanged"
+        );
+        let notice = result.notice.unwrap();
+        assert!(notice.contains(reason), "{reason}");
+        assert!(
+            !notice.contains(".rs") && !notice.contains(".png"),
+            "no file names"
+        );
+    }
+}
+
+/// C1: a file that changed no lines needs no patch: a pure rename or a mode
+/// change still allows the scoped re-review.
+#[test]
+fn a_file_that_changed_no_lines_needs_no_patch() {
+    let renamed = json!({"filename":"src/new_name.rs","previous_filename":"src/old_name.rs",
+        "status":"renamed","additions":0,"deletions":0});
+    let mode = json!({"filename":"scripts/run.sh","status":"changed","additions":0,"deletions":0});
+    let (result, _) = scoped(
+        200,
+        json!({"status":"ahead","files":[renamed, mode, file("src/ok.rs", "@@ -1 +1 @@")]}),
+        Some(REVIEWED),
+    );
+    assert!(result.notice.is_none());
+    assert_eq!(result.instructions, prompt(&pull(), Some(REVIEWED)));
+    assert_eq!(result.review.prompt.lines().count(), 1 + 1 + 3);
+}

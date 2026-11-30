@@ -514,8 +514,8 @@ fn the_banner_says_up_to_date_when_the_head_and_thread_counts_match(
     );
     assert_eq!(
         source.reads(),
-        vec![(None, 1)],
-        "the banner needs the newest run"
+        vec![(None, LIMIT)],
+        "B2: the banner reads with the tab's page size"
     );
     assert!(
         transport
@@ -599,11 +599,19 @@ fn staleness_follows_electrons_head_and_thread_count_rules() {
     assert!(needs_refresh(&reviewed, HEAD, now(2, 0)));
     // Unread threads: only the head decides, and the banner says so.
     assert!(!needs_refresh(&reviewed, HEAD, None));
-    assert!(Banner::new(reviewed.clone(), HEAD, None).threads_unchecked);
+    assert!(
+        Banner::new(std::slice::from_ref(&reviewed), HEAD, None)
+            .unwrap()
+            .threads_unchecked
+    );
     // Without recorded counts the threads are never compared.
     let headless = summary(run(0, 1.0, "completed", Some(HEAD), Value::Null));
     assert!(!needs_refresh(&headless, HEAD, now(9, 9)));
-    assert!(!Banner::new(headless, HEAD, None).threads_unchecked);
+    assert!(
+        !Banner::new(&[headless], HEAD, None)
+            .unwrap()
+            .threads_unchecked
+    );
     // Without a reviewed head only the counts decide.
     let unknown = summary(run(0, 1.0, "completed", None, stats));
     assert!(!needs_refresh(&unknown, OLDER, now(2, 1)));
@@ -853,11 +861,14 @@ fn a_banner_read_begun_before_any_change_is_never_shown(cx: &mut gpui_kit::TestA
         Route::Pull(pull(7), PullTab::Conversation),
     );
     let banner = || {
-        Some(Ok(Banner::new(
-            summary(run(0, 1.0, "completed", Some(OLDER), Value::Null)),
-            HEAD,
-            None,
-        )))
+        BannerRead::Found(Box::new(
+            Banner::new(
+                &[summary(run(0, 1.0, "completed", Some(OLDER), Value::Null))],
+                HEAD,
+                None,
+            )
+            .unwrap(),
+        ))
     };
     cx.update(|cx| {
         view.update(cx, |view, cx| {
@@ -876,7 +887,7 @@ fn a_banner_read_begun_before_any_change_is_never_shown(cx: &mut gpui_kit::TestA
                 view.navigate(Route::Pull(pull(7), PullTab::Conversation), cx);
                 let generation = view.banner_generation;
                 change(view, cx);
-                view.receive_banner(generation, banner());
+                view.receive_banner(generation, "key", banner());
                 assert!(
                     !matches!(view.last_review, Some(Slot::Ready(Some(_)))),
                     "a stale banner was shown"
@@ -884,7 +895,7 @@ fn a_banner_read_begun_before_any_change_is_never_shown(cx: &mut gpui_kit::TestA
             }
             // Unchanged, the same read is shown.
             let generation = view.banner_generation;
-            view.receive_banner(generation, banner());
+            view.receive_banner(generation, "key", banner());
             assert!(matches!(view.last_review, Some(Slot::Ready(Some(Ok(_))))));
         })
     });
@@ -906,4 +917,159 @@ fn the_ai_reviews_tab_has_no_shared_empty_state(cx: &mut gpui_kit::TestAppContex
             assert!(view.lists_rows());
         })
     });
+}
+
+/// The newest saved runs of `team/private` #7 after `others` newer runs of PR
+/// 7 in another repository: `runs` as (index, status, reviewed head), newest
+/// first.
+fn behind_others(others: usize, runs: &[(usize, &str, &str)]) -> Arc<Fixture> {
+    let mut saved: Vec<(&str, &str, u64, Value, bool)> = (0..others)
+        .map(|index| {
+            let created = 1_000_000.0 - index as f64;
+            (
+                "elsewhere",
+                "repo",
+                7,
+                run(
+                    10_000 + index,
+                    created,
+                    "completed",
+                    Some(HEAD),
+                    Value::Null,
+                ),
+                false,
+            )
+        })
+        .collect();
+    for (position, (index, status, head)) in runs.iter().enumerate() {
+        let created = 1_000.0 - position as f64;
+        saved.push((
+            "team",
+            "private",
+            7,
+            run(*index, created, status, Some(head), Value::Null),
+            false,
+        ));
+    }
+    Fixture::saved(saved)
+}
+
+fn shown_banner(
+    cx: &mut gpui_kit::TestAppContext,
+    view: &Entity<GitHubView>,
+) -> Option<Box<Banner>> {
+    cx.update(|cx| match view.read(cx).last_review.clone() {
+        Some(Slot::Ready(Some(Ok(banner)))) => Some(banner),
+        _ => None,
+    })
+}
+
+/// B2: 70 newer runs of PR 7 in another repository never hide this PR's
+/// banner: it reads with the tab's page size.
+#[gpui_kit::test]
+fn other_repositories_runs_never_hide_the_banner(cx: &mut gpui_kit::TestAppContext) {
+    let source = behind_others(70, &[(1, "completed", OLDER)]);
+    let (_, view) = opened(
+        cx,
+        github(Vec::new()),
+        source.clone(),
+        Route::Pull(pull(7), PullTab::Conversation),
+    );
+    let banner = shown_banner(cx, &view).expect("B2: the banner is shown");
+    assert_eq!(banner.latest.id, "run-1");
+    assert!(banner.refresh);
+    assert!(source.reads().iter().all(|read| read.1 == LIMIT));
+}
+
+/// B2: a read that stops at its request bound before finding this PR's run
+/// says it could not confirm the review and offers Retry; Retry, and a
+/// Refresh, continue past where it stopped instead of repeating the miss.
+#[gpui_kit::test]
+fn a_truncated_banner_read_offers_retry_and_continues_past_its_stop(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    // More other-repository runs than one read's request bound covers twice.
+    let others = usize::from(LIMIT) * MAX_REQUESTS * 2 + 10;
+    let source = behind_others(others, &[(1, "completed", HEAD)]);
+    let (handle, view) = opened(
+        cx,
+        github(Vec::new()),
+        source,
+        Route::Pull(pull(7), PullTab::Conversation),
+    );
+    assert!(cx.update(|cx| matches!(view.read(cx).last_review, Some(Slot::Unconfirmed))));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("github-last-ai-review-retry", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    // The newest pages and one more read's worth: still short, still says so.
+    assert!(cx.update(|cx| matches!(view.read(cx).last_review, Some(Slot::Unconfirmed))));
+    // A Refresh continues further still and finds the run.
+    cx.update(|cx| view.update(cx, |view, cx| view.load(true, false, cx)));
+    cx.run_until_parked();
+    let banner = shown_banner(cx, &view).expect("B2: the run is found");
+    assert_eq!(banner.latest.id, "run-1");
+    assert!(!banner.refresh);
+}
+
+/// R7: a failed newest run on an unchanged head neither makes the PR "Up to
+/// date" nor scopes the re-review; the newest completed run does.
+#[gpui_kit::test]
+fn an_unfinished_or_failed_run_never_counts_as_reviewed(cx: &mut gpui_kit::TestAppContext) {
+    // The newest run failed at the PR's head; the one before completed at an
+    // older head.
+    let (handle, view) = opened(
+        cx,
+        github(Vec::new()),
+        behind_others(0, &[(2, "failed", HEAD), (1, "completed", OLDER)]),
+        Route::Pull(pull(7), PullTab::Conversation),
+    );
+    let banner = shown_banner(cx, &view).unwrap();
+    assert_eq!(banner.latest.id, "run-2", "the newest run is shown");
+    assert_eq!(banner.reviewed.as_ref().unwrap().id, "run-1");
+    assert!(banner.refresh, "R7: a failed attempt is not a review");
+    let seen = events(cx, &view);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("github-last-ai-review-rereview", cx);
+    })
+    .unwrap();
+    assert!(
+        seen.borrow()[0].ends_with(OLDER),
+        "R7: scoped from the completed run"
+    );
+    // Only unfinished or failed runs: Refresh needed, and an unscoped re-review.
+    for status in ["failed", "pending", "running"] {
+        let (handle, view) = opened(
+            cx,
+            github(Vec::new()),
+            behind_others(0, &[(3, status, HEAD)]),
+            Route::Pull(pull(7), PullTab::Conversation),
+        );
+        let banner = shown_banner(cx, &view).unwrap();
+        assert!(banner.reviewed.is_none() && banner.refresh, "R7: {status}");
+        let seen = events(cx, &view);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("github-last-ai-review-rereview", cx);
+        })
+        .unwrap();
+        assert!(seen.borrow()[0].ends_with("none"), "R7: {status} unscoped");
+    }
+    // The tab's Re-review follows the same rule.
+    let (handle, view) = opened(
+        cx,
+        github(Vec::new()),
+        behind_others(0, &[(2, "failed", HEAD), (1, "completed", OLDER)]),
+        Route::Pull(pull(7), PullTab::AiReviews),
+    );
+    let seen = events(cx, &view);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("github-ai-reviews-rereview", cx);
+    })
+    .unwrap();
+    assert!(seen.borrow()[0].ends_with(OLDER), "R7: the tab's base");
 }

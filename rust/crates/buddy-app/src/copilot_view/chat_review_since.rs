@@ -64,6 +64,21 @@ fn push(prompt: &mut String, value: &Value) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Invariant C1: a scoped re-review is offered only when every file in the
+/// range is covered: it has its patch, or changed no lines (a pure rename,
+/// copy or mode change). GitHub lists a binary file, a file too large to
+/// diff, or one whose patch it omitted without a patch; the model has no
+/// tools to read those lines, so such a file makes the range unusable and
+/// the re-review falls back to Electron's unscoped prompt.
+fn covered(file: &Value) -> bool {
+    let lines = file["additions"].as_u64().unwrap_or(1) + file["deletions"].as_u64().unwrap_or(1);
+    file["patch"].is_string()
+        || (matches!(
+            file["status"].as_str(),
+            Some("renamed" | "copied" | "changed")
+        ) && lines == 0)
+}
+
 /// GitHub's diff from `reviewed` to `head`, appended to a copy of `prompt`.
 async fn changes_since(
     client: &GitHubClient,
@@ -71,7 +86,7 @@ async fn changes_since(
     reviewed: &str,
     head: &str,
     prompt: &str,
-) -> Result<String, &'static str> {
+) -> Result<String, String> {
     let path = format!(
         "{}/compare/{reviewed}...{head}?per_page=100",
         pull.repository.api_path()
@@ -79,21 +94,30 @@ async fn changes_since(
     let body = match client.request(ApiRequest::get(path), true).await {
         Ok(response) => response.value.body,
         Err(GitHubError::NotFound | GitHubError::Rejected) => {
-            return Err("the last reviewed commit is no longer available on GitHub");
+            return Err("the last reviewed commit is no longer available on GitHub".into());
         }
-        Err(_) => return Err("GitHub's diff since the last review could not be read"),
+        Err(_) => return Err("GitHub's diff since the last review could not be read".into()),
     };
     let status = body["status"].as_str().unwrap_or("");
     if !matches!(status, "ahead" | "identical") {
         return Err(
-            "the last reviewed commit is no longer in this pull request's history, as after a force-push",
+            "the last reviewed commit is no longer in this pull request's history, as after a force-push"
+                .into(),
         );
     }
     let files = body["files"]
         .as_array()
         .ok_or("GitHub's diff since the last review could not be read")?;
     if files.len() >= COMPARE_FILES {
-        return Err("too many files changed since the last review to capture them");
+        return Err("too many files changed since the last review to capture them".into());
+    }
+    let missing = files.iter().filter(|file| !covered(file)).count();
+    if missing > 0 {
+        return Err(if missing == 1 {
+            "1 changed file has no patch in GitHub's diff since the last review".into()
+        } else {
+            format!("{missing} changed files have no patch in GitHub's diff since the last review")
+        });
     }
     let mut scoped = prompt.to_string();
     push(
@@ -146,7 +170,7 @@ pub(crate) async fn scope(
     let scoped = if full_sha(reviewed) && full_sha(&head) {
         changes_since(client, pull, reviewed, &head, &review.prompt).await
     } else {
-        Err("the last reviewed commit is not a full commit SHA")
+        Err("the last reviewed commit is not a full commit SHA".into())
     };
     match scoped {
         Ok(prompt_with_changes) => {

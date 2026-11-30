@@ -232,6 +232,9 @@ pub struct GitHubView {
     /// banner read begun under another generation is not shown.
     banner_generation: u64,
     banner_abort: Option<AbortHandle>,
+    /// B2: where the last truncated banner read stopped, for its account and
+    /// PR, so Retry and Refresh continue past it. Kept across invalidation.
+    banner_resume: Option<(String, String)>,
     /// Tests: entering the view does not read the Convex preferences, which
     /// need the app's I/O runtime.
     #[cfg(test)]
@@ -355,6 +358,7 @@ impl GitHubView {
             last_review: None,
             banner_generation: 0,
             banner_abort: None,
+            banner_resume: None,
             #[cfg(test)]
             skip_preference_sync: false,
         }

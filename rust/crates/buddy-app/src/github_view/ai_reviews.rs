@@ -119,6 +119,8 @@ pub(crate) struct Runs {
     pub skipped: usize,
     /// The reader stopped at its request bound with more runs to read.
     pub truncated: bool,
+    /// Where a truncated read stopped, to continue from.
+    pub resume: Option<String>,
 }
 impl Runs {
     /// The newest `limit` rows, newest first, whatever order they came in.
@@ -129,11 +131,23 @@ impl Runs {
             rows,
             skipped,
             truncated: false,
+            resume: None,
         }
     }
     fn latest(&self) -> Option<&ReviewSummary> {
         self.rows.first()
     }
+}
+
+/// Invariant R7: the run a re-review is scoped from, and the one that can
+/// make a PR "Up to date", is the newest *completed* run. Convex stores a
+/// run's reviewed head when it is created (`pending`) and keeps it through
+/// `running` and `failed`, so an unfinished or failed attempt says nothing
+/// about what was reviewed. Without a completed run among `runs` (newest
+/// first) the re-review is unscoped and the banner says Refresh needed.
+/// Electron uses the newest run whatever its status.
+pub(crate) fn reviewed(runs: &[ReviewSummary]) -> Option<&ReviewSummary> {
+    runs.iter().find(|run| run.status == Status::Completed)
 }
 
 /// The PR's review threads now: Electron's `activeThreads.length` and
@@ -144,29 +158,59 @@ pub(crate) struct ThreadCounts {
     pub outdated: u32,
 }
 
-/// The Conversation banner's read: under way, or done (`None` without a run).
+/// The Conversation banner's read: under way, done (`None` without a run),
+/// or stopped before it found one (see [`BannerRead::Unconfirmed`]).
 #[derive(Clone)]
 pub(crate) enum Slot {
     Loading,
     Ready(Option<Result<Box<Banner>, String>>),
+    Unconfirmed,
 }
 
-/// The Conversation tab's banner: the newest run and whether it is stale.
+/// What a banner read found.
+pub(crate) enum BannerRead {
+    /// The PR has no saved run.
+    None,
+    Found(Box<Banner>),
+    /// B2: the reader reached its request bound before finding a run for
+    /// this PR; `resume` is where the next read continues.
+    Unconfirmed {
+        resume: String,
+    },
+    Failed(String),
+}
+
+/// The Conversation tab's banner: the newest run, the newest completed run
+/// (R7) and whether the review is stale.
 #[derive(Clone)]
 pub(crate) struct Banner {
     pub latest: ReviewSummary,
+    pub reviewed: Option<ReviewSummary>,
     pub refresh: bool,
-    /// The run recorded thread counts, but the PR's could not be read, so
-    /// only the head was compared.
+    /// The completed run recorded thread counts, but the PR's could not be
+    /// read, so only the head was compared.
     pub threads_unchecked: bool,
 }
 impl Banner {
-    pub(crate) fn new(latest: ReviewSummary, head: &str, threads: Option<ThreadCounts>) -> Self {
-        Self {
-            refresh: needs_refresh(&latest, head, threads),
-            threads_unchecked: latest.reviewed_thread_stats.is_some() && threads.is_none(),
+    /// The banner for `runs` (newest first), or `None` without a run.
+    pub(crate) fn new(
+        runs: &[ReviewSummary],
+        head: &str,
+        threads: Option<ThreadCounts>,
+    ) -> Option<Self> {
+        let latest = runs.first()?.clone();
+        let reviewed = reviewed(runs).cloned();
+        Some(Self {
+            refresh: reviewed
+                .as_ref()
+                .is_none_or(|run| needs_refresh(run, head, threads)),
+            threads_unchecked: reviewed
+                .as_ref()
+                .is_some_and(|run| run.reviewed_thread_stats.is_some())
+                && threads.is_none(),
             latest,
-        }
+            reviewed,
+        })
     }
 }
 
@@ -263,11 +307,22 @@ pub(crate) async fn read_runs(
     pull: &PullRef,
     limit: u8,
 ) -> Result<Runs, String> {
+    read_runs_from(source, pull, limit, None).await
+}
+
+/// [`read_runs`] from `start`, where an earlier truncated read stopped.
+pub(crate) async fn read_runs_from(
+    source: &dyn Source,
+    pull: &PullRef,
+    limit: u8,
+    start: Option<String>,
+) -> Result<Runs, String> {
     let mut rows: Vec<ReviewSummary> = Vec::new();
-    let (mut cursor, mut size, mut skipped) = (None::<String>, limit, 0usize);
-    let done = |rows: Vec<ReviewSummary>, skipped, truncated| {
+    let (mut cursor, mut size, mut skipped) = (start, limit, 0usize);
+    let done = |rows: Vec<ReviewSummary>, skipped, resume: Option<String>| {
         let mut runs = Runs::newest(rows, skipped, limit);
-        runs.truncated = truncated;
+        runs.truncated = resume.is_some();
+        runs.resume = resume;
         Ok(runs)
     };
     for _ in 0..MAX_REQUESTS {
@@ -282,7 +337,7 @@ pub(crate) async fn read_runs(
             // One run is too large to read: count it and move past it.
             skipped += 1;
             if page.is_done || !moved {
-                return done(rows, skipped, false);
+                return done(rows, skipped, None);
             }
             cursor = Some(page.continue_cursor);
             continue;
@@ -294,12 +349,12 @@ pub(crate) async fn read_runs(
             }
         }
         if rows.len() >= usize::from(limit) || page.is_done || !moved {
-            return done(rows, skipped, false);
+            return done(rows, skipped, None);
         }
         cursor = Some(page.continue_cursor);
         size = size.saturating_mul(2).clamp(1, limit);
     }
-    done(rows, skipped, true)
+    done(rows, skipped, Some(cursor.unwrap_or_default()))
 }
 
 const THREAD_STATES: &str = "query NativeAiReviewThreads($owner:String!,$repo:String!,$number:Int!,$after:String) {repository(owner:$owner,name:$repo) {pullRequest(number:$number) {reviewThreads(first:100,after:$after) {pageInfo {hasNextPage endCursor} nodes {isResolved isOutdated}}}}}";
@@ -360,25 +415,51 @@ pub(crate) async fn thread_counts(
     }
 }
 
-/// The Conversation banner for `pull` at `head`: the newest run, then, if
-/// it recorded thread counts, the PR's own. `None` without a run.
+/// The Conversation banner for `pull` at `head`: the PR's runs, then, if
+/// the newest completed run recorded thread counts, the PR's own.
+///
+/// Invariant B2: the banner reads with the tab's reader and page size
+/// ([`LIMIT`]), so other repositories' runs of the same PR number never cost
+/// it more requests than they cost the tab. If the reader stops truncated
+/// before finding a run of this PR, the banner says it could not confirm the
+/// last review and offers Retry, never nothing. A retry or a Refresh reads
+/// the newest pages again (a run saved since is found) and, if that stops
+/// before a run too, continues from `resume`, where the last read stopped,
+/// so each read goes further and none repeats the same miss.
 pub(super) async fn banner(
     source: &dyn Source,
     client: &GitHubClient,
     pull: &PullRef,
     head: &str,
     force: bool,
-) -> Option<Result<Banner, String>> {
-    let latest = match read_runs(source, pull, 1).await {
-        Ok(runs) => runs.rows.into_iter().next()?,
-        Err(error) => return Some(Err(error)),
+    resume: Option<String>,
+) -> BannerRead {
+    let first = match read_runs(source, pull, LIMIT).await {
+        Ok(runs) => runs,
+        Err(error) => return BannerRead::Failed(error),
     };
-    let threads = if latest.reviewed_thread_stats.is_some() {
+    let runs = match (first.rows.is_empty() && first.truncated, resume) {
+        (true, Some(resume)) => match read_runs_from(source, pull, LIMIT, Some(resume)).await {
+            Ok(runs) => runs,
+            Err(error) => return BannerRead::Failed(error),
+        },
+        _ => first,
+    };
+    if runs.rows.is_empty() {
+        return match runs.resume {
+            Some(resume) => BannerRead::Unconfirmed { resume },
+            None => BannerRead::None,
+        };
+    }
+    let threads = if reviewed(&runs.rows).is_some_and(|run| run.reviewed_thread_stats.is_some()) {
         thread_counts(client, pull, force).await.ok()
     } else {
         None
     };
-    Some(Ok(Banner::new(latest, head, threads)))
+    match Banner::new(&runs.rows, head, threads) {
+        Some(banner) => BannerRead::Found(Box::new(banner)),
+        None => BannerRead::None,
+    }
 }
 
 impl GitHubView {
@@ -469,19 +550,25 @@ impl GitHubView {
         }
         self.invalidate_banner();
         let generation = self.banner_generation;
+        let key = format!("{}:{}", account.key(), pull.key());
+        let resume = self
+            .banner_resume
+            .as_ref()
+            .filter(|(saved, _)| *saved == key)
+            .map(|(_, resume)| resume.clone());
         let client = self.clients.for_account(account);
         let source = self.reviews.clone();
         let (abort, registration) = futures::future::AbortHandle::new_pair();
         self.banner_abort = Some(abort);
         self.last_review = Some(Slot::Loading);
         let rx = crate::runtime::Runtime::global(cx).spawn(futures::future::Abortable::new(
-            async move { banner(source.as_ref(), &client, &pull, &head, force).await },
+            async move { banner(source.as_ref(), &client, &pull, &head, force, resume).await },
             registration,
         ));
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(result)) = rx.await {
                 this.update(cx, |this, cx| {
-                    this.receive_banner(generation, result);
+                    this.receive_banner(generation, &key, result);
                     cx.notify();
                 })
                 .ok();
@@ -491,16 +578,34 @@ impl GitHubView {
     }
 
     /// A banner read's result, shown only if nothing changed since it began.
-    pub(super) fn receive_banner(
-        &mut self,
-        generation: u64,
-        result: Option<Result<Banner, String>>,
-    ) {
+    /// `key` names the account and PR it was read for, under which a
+    /// truncated read's resume point is kept (B2).
+    pub(super) fn receive_banner(&mut self, generation: u64, key: &str, read: BannerRead) {
         if generation != self.banner_generation {
             return;
         }
         self.banner_abort = None;
-        self.last_review = Some(Slot::Ready(result.map(|read| read.map(Box::new))));
+        if !matches!(read, BannerRead::Unconfirmed { .. }) {
+            self.banner_resume = None;
+        }
+        self.last_review = Some(match read {
+            BannerRead::None => Slot::Ready(None),
+            BannerRead::Found(banner) => Slot::Ready(Some(Ok(banner))),
+            BannerRead::Failed(error) => Slot::Ready(Some(Err(error))),
+            BannerRead::Unconfirmed { resume } => {
+                self.banner_resume = Some((key.to_string(), resume));
+                Slot::Unconfirmed
+            }
+        });
+    }
+
+    /// B2's Retry: read the banner again, continuing where the last stopped.
+    fn retry_banner(&mut self, cx: &mut Context<Self>) {
+        if self.loading {
+            return;
+        }
+        self.invalidate_banner();
+        self.ensure_banner(true, cx);
     }
 
     fn re_review_button(
@@ -540,6 +645,26 @@ impl GitHubView {
             ),
             Slot::Ready(None) => None,
             Slot::Ready(Some(banner)) => Some(self.banner_section(&pull, banner, cx)),
+            Slot::Unconfirmed => Some(
+                h_flex()
+                    .id("github-last-ai-review")
+                    .flex_wrap()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_color(cx.theme().muted_foreground)
+                            .whitespace_normal()
+                            .child("Could not confirm the last AI review: other pull requests' saved runs came first. Retry to read further."),
+                    )
+                    .child(
+                        Button::new("github-last-ai-review-retry")
+                            .label("Retry")
+                            .disabled(self.loading)
+                            .on_click(cx.listener(|this, _, _, cx| this.retry_banner(cx))),
+                    )
+                    .into_any_element(),
+            ),
         }
     }
 
@@ -575,7 +700,8 @@ impl GitHubView {
                     "github-ai-reviews-rereview",
                     "Re-review",
                     pull,
-                    latest.and_then(|run| run.reviewed_head_sha.clone()),
+                    // R7: scoped from the newest completed run only.
+                    reviewed(&runs.rows).and_then(|run| run.reviewed_head_sha.clone()),
                     cx,
                 )),
         );
@@ -701,6 +827,11 @@ impl GitHubView {
                             .unwrap_or("unknown sha")
                             .to_string(),
                     )
+                    // R7: an unfinished or failed newest run says so.
+                    .children(
+                        (latest.status != Status::Completed)
+                            .then(|| status_word(latest.status).to_string()),
+                    )
                     .child(if banner.refresh {
                         "Refresh needed"
                     } else {
@@ -717,13 +848,19 @@ impl GitHubView {
                                 this.open_saved(&result, false, cx)
                             })),
                     )
-                    .child(self.re_review_button(
-                        "github-last-ai-review-rereview",
-                        "Re-review",
-                        pull,
-                        latest.reviewed_head_sha.clone(),
-                        cx,
-                    )),
+                    .child(
+                        self.re_review_button(
+                            "github-last-ai-review-rereview",
+                            "Re-review",
+                            pull,
+                            // R7: scoped from the newest completed run only.
+                            banner
+                                .reviewed
+                                .as_ref()
+                                .and_then(|run| run.reviewed_head_sha.clone()),
+                            cx,
+                        ),
+                    ),
             );
         if banner.threads_unchecked {
             section = section.child(div().text_color(muted).child(
