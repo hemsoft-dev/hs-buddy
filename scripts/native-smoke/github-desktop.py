@@ -334,6 +334,10 @@ LIST_ROW_UNDER_MENU = "#8 Paginated"
 # bookmarked native-demo, so the repository entry offers to remove it.
 # Tesseract read "AI" as "al" in every layout of that capture. The fixture's
 # #8 lists one review thread, so Address Unresolved Comments is offered.
+# Sans-serif "AI" has no visible difference between I and l, and sparse
+# Tesseract reads the tab as "Al Reviews" on Ubuntu (run 46401332644), as it
+# reads the list menu's "Request AI Review" (LIST_MENU).
+AI_REVIEWS_TAB = "AI Reviews|Al Reviews"
 LIST_MENU = ("Request AI Review|Request al Review", "Request Copilot Review", "Address Unresolved",
     "Approve", "Copy Link", "Unbookmark native-demo")
 ADDRESS_ENTRY = "Address Unresolved Comments"
@@ -435,7 +439,7 @@ def ai_reviews_actions(theme):
     """Open #8 from Needs Review, its AI Reviews tab, and in the dark pass
     its Conversation tab's Last AI review banner."""
     actions = [("sidebar", "Needs Review"), ("wait_content", LIST_ROW), ("content", LIST_ROW),
-        ("tab", "AI Reviews"), ("wait_content", "Open review result"), ("capture", f"pr-ai-reviews-{theme}")]
+        ("tab", AI_REVIEWS_TAB), ("wait_content", "Open review result"), ("capture", f"pr-ai-reviews-{theme}")]
     if theme == "dark":
         # The banner is read after the page: wait for its verdict, not the
         # "Loading the last AI review…" line before it.
@@ -468,10 +472,10 @@ def qualify_ai_reviews(driver, config, backend, api, theme="dark"):
             seed_ai_review(backend)
         reset_section(config)
         directory = driver.drive(f"pr-ai-reviews-{theme}", ai_reviews_actions(theme), record=False)
-        check(directory / f"pr-ai-reviews-{theme}.png", "AI Reviews", "Latest completed", AI_REVIEW_SHORT,
+        check(directory / f"pr-ai-reviews-{theme}.png", AI_REVIEWS_TAB, "Latest completed", AI_REVIEW_SHORT,
             "Open review result")
         if theme == "dark":
-            check(directory / "pr-ai-review-banner-dark.png", "Last AI review", AI_REVIEW_SHORT, "Refresh needed",
+            check(directory / "pr-ai-review-banner-dark.png", "Last AI review|Last Al review", AI_REVIEW_SHORT, "Refresh needed",
                 "Open review")
             require_ai_review_reads(api.requests[start:])
     finally:
