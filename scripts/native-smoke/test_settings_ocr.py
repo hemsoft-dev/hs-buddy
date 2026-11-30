@@ -61,6 +61,32 @@ class SessionInputRow(unittest.TestCase):
 
 
 class LabelGuards(unittest.TestCase):
+    def test_a_status_bar_clock_time_is_not_a_label_without_a_colon(self):
+        # macOS run 46241117845 at 11:07: sparse OCR read the clock as
+        # "11:0", which normalizes like the zoom label "110%".
+        words = json.loads(Path(__file__).with_name("fixtures").joinpath("browser-macos-clock-zoom.json").read_text())
+        clock = next(word for word in words if word["text"] == "11:0")
+        self.assertEqual(ocr.normalize(clock["text"]), ocr.normalize("110%"))
+        zoom = ocr.locate_label(words, "110%")
+        self.assertEqual((zoom["left"], zoom["top"]), (1107, 81))
+        # Each clock reading from 10:00 to 10:09 would match "100%" as well.
+        self.assertEqual(ocr.find_label([dict(clock, text="10:0"), dict(clock, text="100%", top=81)], "100%")["top"], 81)
+        with self.assertRaisesRegex(RuntimeError, "observed 0"):
+            ocr.find_label([clock], "110%")
+        # The clock word keeps its place: words on either side of it are not
+        # joined into a label (review round 2), and a group holding it is
+        # not exact for a shorter label.
+        visit, one = dict(clock, text="Visit", left=100), dict(clock, text="1", left=140)
+        with self.assertRaisesRegex(RuntimeError, "observed 0"):
+            ocr.find_label([visit, dict(clock, text="1:0", left=120), one], "Visit 1")
+        self.assertEqual(ocr.find_label([visit, one], "Visit 1")["left"], 100)
+        logged = dict(clock, text="Logged", left=100, line="tempo")
+        prose = dict(logged, text="Logged", left=400, line="other")
+        with self.assertRaisesRegex(RuntimeError, "unambiguously"):
+            ocr.find_label([logged, dict(logged, text="1:51:01", left=150), prose, dict(prose, text="today", left=450)], "Logged")
+        # A label that has a colon still matches a token that has one.
+        self.assertEqual(ocr.find_label([dict(clock, text="11:07")], "11:07")["left"], clock["left"])
+
     def test_real_intel_copilot_target_uses_measured_chrome_and_native_geometry(self):
         fixture = json.loads(Path(__file__).with_name('fixtures').joinpath('copilot-intel-content-scope.json').read_text())
         native, chrome = fixture['visionWords'], fixture['chromeWords']

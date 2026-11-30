@@ -70,8 +70,13 @@ jobs:
     # 82-115m when green, and a slow apt mirror pushed Ubuntu past 120m (#931).
     # Unix qualification and each Mac scene have separate, shorter budgets.
     # By 2026-11-26 the ARM job took 168-169m when green (qualification
-    # 109-112m), so its limit is 230m.
-    timeout-minutes: ${{ matrix.os == 'macos-15-intel' && 275 || matrix.os == 'macos-15' && 230 || 160 }}
+    # 109-112m), so its limit is 230m. On 2026-11-29 green Intel jobs took
+    # 272-273m of the old 275m (46273141092, 46273100410): 95-111m before
+    # qualification, which itself took 161-166m. A slower runner was
+    # cancelled 164m into qualification (46274094553). Intel qualification
+    # now has 210m, and the job that step plus 135m before it and the
+    # evidence upload: 345m, under the hosted 360m maximum.
+    timeout-minutes: ${{ matrix.os == 'macos-15-intel' && 345 || matrix.os == 'macos-15' && 230 || 160 }}
     strategy:
       fail-fast: false
       matrix:
@@ -327,7 +332,9 @@ jobs:
         # ARM qualification took 109-112m in three green runs on 2026-11-26
         # (45765302050, 45817682123, 45858657336), and a PR adding Tempo and
         # Todoist steps ran out at 120m (45867660942): 150m gives it room again.
-        timeout-minutes: ${{ matrix.os == 'macos-15-intel' && 180 || matrix.os == 'macos-15' && 150 || 90 }}
+        # Intel qualification took 161-166m of its old 180m on 2026-11-29
+        # (46273141092, 46273100410): 210m.
+        timeout-minutes: ${{ matrix.os == 'macos-15-intel' && 210 || matrix.os == 'macos-15' && 150 || 90 }}
         working-directory: .
         shell: bash
         env:
