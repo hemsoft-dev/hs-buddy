@@ -378,6 +378,11 @@ def recent_results(driver):
         absent=RECENT_REVIEW_ABSENT)
 
 
+# A captured review opens on Electron's built-in review prompt, with the
+# controls that reset it or save it as copilot.prReviewPromptTemplate.
+REVIEW_PROMPT_MARKERS = ('Please do a thorough PR review', 'Reset to default', 'Use as default')
+
+
 def review_pull_request(driver):
     review = driver.drive('review-dark', [
         ('content', '#7 Second private navigation review'), ('content', 'Review with Buddy assistant'),
@@ -394,7 +399,7 @@ def review_pull_request(driver):
         ('capture', 'publish-acknowledged-dark'), ('wait_scroll_up', 'Refresh this result', 'Review comment published'), ('content', 'Refresh this result'),
         ('wait_scroll_text', 'Review comment published', RESULT_PANE), ('capture', 'publish-retained-dark'),
     ], record=True)
-    github.check(review / 'review-context-dark.png', 'synthetic-account', 'Run and save')
+    github.check(review / 'review-context-dark.png', 'synthetic-account', 'Run and save', *REVIEW_PROMPT_MARKERS)
     github.check_column(review / 'review-result-dark.png', 'Captured review',
         'Captured review', 'Freshness has not been checked')
     # Electron's result header action for a pr-review result. The scene does not
@@ -409,6 +414,7 @@ def review_publication_unconfirmed(driver):
         ('content', '#7 Second private navigation review'), ('content', 'Review with Buddy assistant'),
         ('wait_text', 'Reviewing fixture-org/native-demo'), ('content', 'Load available models'),
         ('wait_models', 'Synthetic offline model'), ('content', 'Synthetic offline model'),
+        ('capture', 'review-prompt-light'),
         ('content', 'Run and save'), ('wait_scroll_text', 'Saved to results'),
         ('reveal_text', 'Inspect saved result', 'Saved to results'), ('content', 'Inspect saved result'),
         ('wait_text', 'Captured review'), ('resize', 900, 650),
@@ -428,6 +434,7 @@ def review_publication_unconfirmed(driver):
         # wait for one word of that line. The check below joins lines.
         ('wait_scroll_text', UNCONFIRMED_LAST_LINE_WORD, RESULT_PANE), ('capture', 'publish-unconfirmed-retained-light'),
     ], record=True)
+    github.check(review / 'review-prompt-light.png', 'synthetic-account', *REVIEW_PROMPT_MARKERS)
     github.check(review / 'publish-unconfirmed-retained-light.png', 'Publication unconfirmed', UNCONFIRMED_ENDING)
 
 

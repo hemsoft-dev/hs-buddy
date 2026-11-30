@@ -78,6 +78,9 @@ pub(crate) struct ChatView {
     review: Option<buddy_core::copilot_review::CapturedReview>,
     review_loading: bool,
     apply_review: bool,
+    /// A discarded review's prompt is cleared on the next render: it holds
+    /// the captured PR's URL, which must not go out as another account.
+    clear_review_prompt: bool,
     /// Electron's prompt-box category, stored on a saved result.
     category: Category,
     recent: Recent,
@@ -96,6 +99,8 @@ pub(crate) struct ChatView {
 
 #[path = "chat_inject.rs"]
 mod inject;
+#[path = "chat_review_prompt.rs"]
+mod review_prompt;
 pub(crate) use inject::{AssistantPrompt, InjectOutcome, Origin};
 #[cfg(test)]
 pub(crate) use inject::{Loader, Starter, Submission};
@@ -185,6 +190,7 @@ impl ChatView {
             review: None,
             review_loading: false,
             apply_review: false,
+            clear_review_prompt: false,
             category: Category::General,
             recent: Recent::default(),
             badge: Badge::default(),
@@ -708,6 +714,9 @@ impl ChatView {
             return;
         }
         self.run = None;
+        // The prompt box was filled from the capture with its PR's URL; a new
+        // conversation may run as another account, so it starts empty.
+        self.clear_review_prompt |= self.review.is_some();
         self.review = None;
         self.apply_review = false;
         self.injected = None;
@@ -852,11 +861,17 @@ impl ChatView {
 
 impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.clear_review_prompt) {
+            self.prompt
+                .update(cx, |state, cx| state.set_value(String::new(), window, cx));
+        }
         if self.apply_review {
             if let Some(review) = &self.review {
                 self.account.update(cx, |state, cx| {
                     state.set_value(review.snapshot.account.clone(), window, cx)
                 });
+                // Electron's review panel opens on the default prompt.
+                self.reset_review_prompt(window, cx);
             }
             self.apply_review = false;
         }
@@ -1147,7 +1162,7 @@ impl Render for ChatView {
             )
             .children(self.queued_block(busy, cx))
             .child(div().text_color(muted).child(if self.review.is_some() {
-                "Optional review instructions"
+                "Review prompt"
             } else {
                 "Message"
             }))
@@ -1160,6 +1175,7 @@ impl Render for ChatView {
                     }))
                     .child(Textarea::new(&self.prompt).disabled(busy || self.review_loading)),
             )
+            .children(self.review_prompt_actions(busy, cx))
             .child(div().text_color(muted).child(if self.review.is_some() {
                 "Enter runs and saves this review · Shift+Enter adds a newline"
             } else {
@@ -1702,3 +1718,6 @@ mod premium_badge_tests;
 #[cfg(test)]
 #[path = "chat_prompt_tests.rs"]
 mod prompt_tests;
+#[cfg(test)]
+#[path = "chat_review_prompt_tests.rs"]
+mod review_prompt_tests;

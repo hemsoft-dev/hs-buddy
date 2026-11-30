@@ -70,6 +70,10 @@ pub enum LocalEdit {
     /// Electron's `automation.scheduleForecastDays`, clamped to 1 to 30 days
     /// as `setScheduleForecastDays` does.
     ScheduleForecastDays(u32),
+    /// Electron's `copilot.prReviewPromptTemplate`, stored as given, as
+    /// `setCopilotPRReviewPromptTemplate` does. See
+    /// [`crate::copilot_review::template_from_prompt`].
+    PrReviewPromptTemplate(String),
     Provider {
         account_key: String,
         provider: UsageProvider,
@@ -152,6 +156,9 @@ impl LocalEdit {
             Self::ShowBookmarkedOnly(enabled) => config.ui.show_bookmarked_only = *enabled,
             Self::ScheduleForecastDays(days) => {
                 config.automation.schedule_forecast_days = f64::from((*days).clamp(1, 30));
+            }
+            Self::PrReviewPromptTemplate(template) => {
+                config.copilot.pr_review_prompt_template = template.clone();
             }
             Self::NotificationSound(path) => {
                 let path = path.trim();
