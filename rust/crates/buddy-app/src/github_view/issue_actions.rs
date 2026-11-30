@@ -173,7 +173,8 @@ impl GitHubView {
                     &list_prompt_body(repository, *number),
                     self.local_repository(repository.owner(), repository.name(), cx),
                     self.ralph_account(),
-                );
+                )
+                .in_repository(repository.full_name());
                 cx.emit(GitHubEvent::StartRalph(handoff));
             }
             IssueAction::CopyLink => {

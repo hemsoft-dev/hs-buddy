@@ -131,7 +131,8 @@ impl GitHubView {
                 target.number,
                 self.local_repository(target.repository.owner(), target.repository.name(), cx),
                 self.ralph_account(),
-            );
+            )
+            .in_repository(target.repository.full_name());
             actions = actions.child(
                 Button::new("github-start-ralph-pr")
                     .label("Start Ralph PR review…")
@@ -380,7 +381,8 @@ impl GitHubView {
                         &body,
                         self.local_repository(repo.owner(), repo.name(), cx),
                         self.ralph_account(),
-                    );
+                    )
+                    .in_repository(repo.full_name());
                     row = row.child(
                         Button::new("github-start-ralph-issue")
                             .label("Start Ralph loop…")

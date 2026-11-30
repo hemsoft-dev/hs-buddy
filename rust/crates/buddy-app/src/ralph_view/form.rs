@@ -158,6 +158,8 @@ pub(super) struct Form {
     pub merge: bool,
     /// The GitHub account a handoff came from; the loop works as it.
     pub account: Option<String>,
+    /// The `owner/repo` a handoff named; the checkout's origin must be it.
+    pub github_repository: Option<String>,
     /// The Advanced options Electron's launch accepts but its form never shows.
     pub skip_review: bool,
     pub no_pr: bool,
@@ -329,6 +331,7 @@ impl Form {
             dry_run: base.dry_run,
             merge: base.merge,
             account: base.account.clone(),
+            github_repository: base.github_repository.clone(),
             skip_review: base.skip_review,
             no_pr: base.no_pr,
             announce: base.announce,
@@ -423,6 +426,7 @@ impl Form {
             dry_run: issues && self.dry_run,
             merge: self.script.can_merge() && self.merge,
             account: self.account.clone(),
+            github_repository: self.github_repository.clone(),
             work_until: self.value("work_until", cx).trim().to_owned(),
             skip_review: self.offers_skip_review() && self.skip_review,
             no_pr: self.offers_no_pr() && self.no_pr,

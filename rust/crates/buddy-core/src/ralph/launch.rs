@@ -108,6 +108,11 @@ pub struct Launch {
     /// `assets/ralph-loop/<repo>.mp3`, write it there with `edge-tts`, or exit. Off unless chosen.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub announce: bool,
+    /// `owner/repo` a GitHub handoff named: the checkout's origin must be that
+    /// repository, never a same-named fork or another clone. `None` (a launch
+    /// typed into the form) accepts any GitHub origin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_repository: Option<String>,
 }
 
 impl Default for Launch {
@@ -132,6 +137,7 @@ impl Default for Launch {
             skip_review: false,
             no_pr: false,
             announce: false,
+            github_repository: None,
         }
     }
 }
@@ -452,6 +458,17 @@ pub fn verify_github_origin(
             "The origin remote is not a GitHub repository. Ralph loops only work on GitHub repositories."
                 .into()
         })
+}
+
+/// Refuses an origin other than the repository a GitHub handoff named. GitHub
+/// slugs compare without case, as GitHub resolves them.
+pub fn require_origin(origin: &str, expected: Option<&str>) -> Result<(), String> {
+    match expected {
+        Some(expected) if !origin.eq_ignore_ascii_case(expected) => Err(format!(
+            "This checkout's origin is {origin}, not {expected}. Choose the clone of {expected}: a loop here would push its branch and pull request to {origin}."
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// Git's trimmed output in `repository`, or `None` when it fails.
@@ -1856,5 +1873,18 @@ mod tests {
         }
         let error = discover(Some(std::env::join_paths([directory.path()]).unwrap()), &[]);
         assert!(error.unwrap_err().starts_with("PowerShell 7"));
+    }
+
+    /// A handoff's repository binds the checkout: a same-named fork or any
+    /// other origin is refused; a launch without one accepts any GitHub origin.
+    #[test]
+    fn a_handoff_repository_refuses_another_origin() {
+        assert_eq!(require_origin("owner/repo", Some("owner/repo")), Ok(()));
+        assert_eq!(require_origin("Owner/Repo", Some("owner/repo")), Ok(()));
+        assert_eq!(require_origin("fork-owner/repo", None), Ok(()));
+        for origin in ["fork-owner/repo", "owner/repo-fork", "owner/other"] {
+            let refused = require_origin(origin, Some("owner/repo")).unwrap_err();
+            assert!(refused.contains("not owner/repo"));
+        }
     }
 }

@@ -33,6 +33,8 @@ pub struct Handoff {
     pub prompt: String,
     /// The account the GitHub view was showing; the loop's GitHub work runs as it.
     pub account: Option<String>,
+    /// The `owner/repo` the pull request or issue belongs to.
+    pub github_repository: Option<String>,
 }
 
 impl Handoff {
@@ -44,6 +46,7 @@ impl Handoff {
             branch: String::new(),
             prompt: String::new(),
             account,
+            github_repository: None,
         }
     }
 
@@ -69,7 +72,14 @@ impl Handoff {
                 "Fix GitHub Issue #{number}: {title}\n\n{body}\n\nImplement the fix, run tests, commit, and push."
             ),
             account,
+            github_repository: None,
         }
+    }
+
+    /// The handoff's pull request or issue lives in `slug` (`owner/repo`).
+    pub fn in_repository(mut self, slug: String) -> Self {
+        self.github_repository = Some(slug);
+        self
     }
 }
 
@@ -385,6 +395,7 @@ impl RalphView {
             branch: handoff.branch,
             prompt: handoff.prompt,
             account: handoff.account,
+            github_repository: handoff.github_repository,
             ..Launch::default()
         };
         self.new_form(handoff.script, Some(&launch), window, cx);
