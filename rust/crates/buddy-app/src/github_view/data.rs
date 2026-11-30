@@ -45,6 +45,8 @@ pub enum PullTab {
     Files,
     Threads,
     History,
+    /// Electron's AI Reviews section: this PR's saved review runs.
+    AiReviews,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UserTab {
@@ -123,6 +125,12 @@ pub struct PageData {
     /// The organization overview's repositories, which its workbench ranks
     /// recent activity against once the list is shown.
     pub repositories: Vec<RepositorySummary>,
+    /// A PR's AI Reviews tab: its newest saved review runs, or why they
+    /// could not be read.
+    pub ai_reviews: Option<Result<super::ai_reviews::Runs, String>>,
+    /// A PR's Conversation tab: Electron's "Last AI review" banner, when the
+    /// PR has a saved review run.
+    pub last_review: Option<Result<super::ai_reviews::Banner, String>>,
 }
 impl PageData {
     fn paged<T>(&mut self, page: Page<T>, map: impl Fn(T) -> Row) {
@@ -250,6 +258,7 @@ pub async fn load(
     cursor: Option<PageCursor>,
     force: bool,
     merged_days: u32,
+    reviews: std::sync::Arc<dyn super::ai_reviews::Source>,
 ) -> Result<PageData, GitHubError> {
     let mut data = PageData::default();
     let after = cursor.as_ref();
@@ -405,10 +414,37 @@ pub async fn load(
                 .await
                 .ok();
             match tab {
-                PullTab::Conversation => data.paged(
-                    client.pull_comments(&pull, after, force).await?,
-                    comment_row,
-                ),
+                PullTab::Conversation => {
+                    data.paged(
+                        client.pull_comments(&pull, after, force).await?,
+                        comment_row,
+                    );
+                    // Load more only extends the comments; the banner stays.
+                    if after.is_none() {
+                        data.last_review = super::ai_reviews::banner(
+                            reviews.as_ref(),
+                            &client,
+                            &pull,
+                            &summary.head_sha,
+                            force,
+                        )
+                        .await;
+                    }
+                }
+                PullTab::AiReviews => {
+                    data.ai_reviews = Some(
+                        reviews
+                            .runs(&pull, super::ai_reviews::LIMIT)
+                            .await
+                            .map(|runs| {
+                                super::ai_reviews::Runs::newest(
+                                    runs.rows,
+                                    runs.skipped,
+                                    super::ai_reviews::LIMIT,
+                                )
+                            }),
+                    );
+                }
                 PullTab::Reviews => {
                     data.paged(client.pull_reviews(&pull, after, force).await?, |review| {
                         let mut row = Row::text(

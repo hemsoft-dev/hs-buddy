@@ -88,9 +88,28 @@ impl CopilotView {
         pull: buddy_core::github::PullRef,
         cx: &mut Context<Self>,
     ) {
+        self.prepare_review_with(client, pull, None, cx);
+    }
+    /// The PR's review preparation; `instructions` pre-fill its optional
+    /// review instructions once the PR is captured (Electron's Re-review).
+    pub fn prepare_review_with(
+        &mut self,
+        client: buddy_core::github::GitHubClient,
+        pull: buddy_core::github::PullRef,
+        instructions: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         self.select(Pane::Chat, cx);
-        self.chat
-            .update(cx, |chat, cx| chat.prepare_review(client, pull, cx));
+        self.chat.update(cx, |chat, cx| {
+            chat.prepare_review_with(client, pull, instructions, cx)
+        });
+    }
+    /// A PR page's AI review run: its saved result, and with `publish` its
+    /// publication confirmation, prepared once the result has loaded.
+    pub fn open_saved_result(&mut self, id: String, publish: bool, cx: &mut Context<Self>) {
+        self.select(Pane::Results, cx);
+        self.results
+            .update(cx, |results, cx| results.inspect_with(id, publish, cx));
     }
     pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
         self.chat.update(cx, |chat, cx| {

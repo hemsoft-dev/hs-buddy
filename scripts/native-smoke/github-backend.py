@@ -191,6 +191,13 @@ class GitHubBackend:
                     [dict(id="PRRT_fixture", isResolved=False, isOutdated=False, path="src/navigation.rs", line=1)])
                 # The head the list shows, so the read can tell it has not moved.
                 return ok(dict(data=dict(repository=dict(pullRequest=dict(headRefOid=SHA, reviewThreads=connection(nodes))))))
+            if "NativeAiReviewThreads(" in query:
+                # The Last AI review banner's thread counts: #8 has one
+                # resolved and one unresolved thread, as Address Unresolved
+                # Comments reads them; other PRs one unresolved thread.
+                states = [(True, False), (False, False)] if variables.get("number") == 8 else [(False, False)]
+                nodes = [dict(isResolved=resolved, isOutdated=outdated) for resolved, outdated in states]
+                return ok(dict(data=dict(repository=dict(pullRequest=dict(reviewThreads=connection(nodes))))))
             if "NativeAddressThreadComments(" in query:
                 thread = variables.get("id")
                 number = 8 if thread in (ADDRESS_THREAD, ADDRESS_RESOLVED) else 7

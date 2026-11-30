@@ -405,6 +405,76 @@ def qualify_address_comments(driver, config, api):
         config.write_text(saved, encoding="utf-8")
 
 
+# PRReviewsPanel.tsx and PRThreadsPanel.tsx: #8's saved AI review run,
+# seeded in the scene's Convex deployment. Its reviewed head is not the
+# fixture's head, so the Conversation banner says Refresh needed. Letters
+# only, so OCR reads the 12 characters Electron shows.
+AI_REVIEW_HEAD = "deadbeefcafe" + "0" * 28
+AI_REVIEW_SHORT = AI_REVIEW_HEAD[:12]
+AI_REVIEW_ANSWER = "Synthetic saved AI review of the paginated fixture."
+
+
+def seed_ai_review(backend):
+    """One completed pr-review result for #8 and its prReviewRuns row, as a
+    native review saves them, with #8's thread counts (one unresolved of two)."""
+    url = "https://github.com/" + github_backend.REPO + "/pull/8"
+    metadata = dict(owner="fixture-org", repo="native-demo", prNumber=8, prUrl=url,
+        prTitle="Paginated fixture follow-up", ghAccount="fixture-one", reviewedHeadSha=AI_REVIEW_HEAD)
+    result = mutate(backend, "copilotResults:create", dict(prompt="Synthetic review prompt",
+        category="pr-review", metadata=metadata))
+    mutate(backend, "copilotResults:complete", dict(id=result, result=AI_REVIEW_ANSWER, model="fixture-model"))
+    mutate(backend, "prReviewRuns:create", dict(owner="fixture-org", repo="native-demo", prNumber=8,
+        prUrl=url, prTitle="Paginated fixture follow-up", resultId=result, prompt="Synthetic review prompt",
+        model="fixture-model", ghAccount="fixture-one", reviewedHeadSha=AI_REVIEW_HEAD,
+        reviewedThreadStats=dict(total=2, unresolved=1, outdated=0)))
+    mutate(backend, "prReviewRuns:completeByResult", dict(resultId=result, model="fixture-model"))
+    return result
+
+
+def ai_reviews_actions(theme):
+    """Open #8 from Needs Review, its AI Reviews tab, and in the dark pass
+    its Conversation tab's Last AI review banner."""
+    actions = [("sidebar", "Needs Review"), ("wait_content", LIST_ROW), ("content", LIST_ROW),
+        ("tab", "AI Reviews"), ("wait_content", "Open review result"), ("capture", f"pr-ai-reviews-{theme}")]
+    if theme == "dark":
+        actions += [("tab", "Conversation"), ("wait_content", "Last AI review"),
+            ("capture", "pr-ai-review-banner-dark")]
+    return actions
+
+
+def require_ai_review_reads(requests):
+    """The banner compares #8's thread counts as the shown account, and the
+    pass writes nothing to GitHub."""
+    reads = [request for request in requests if "NativeAiReviewThreads" in request.get("query", "")]
+    if not reads or any(request["account"] != "fixture-one"
+            or (request.get("variables") or {}).get("number") != 8 for request in reads):
+        raise RuntimeError("The Last AI review banner did not read #8's review threads as the shown account")
+    if any(request["method"] != "GET" and request["path"] != "/graphql" for request in requests):
+        raise RuntimeError("The AI Reviews pass wrote to GitHub")
+    if any(request["path"] == "/graphql" and graphql_operation(request) != "query" for request in requests):
+        raise RuntimeError("The AI Reviews pass wrote to GitHub through a GraphQL mutation")
+
+
+def qualify_ai_reviews(driver, config, backend, api, theme="dark"):
+    """#8's AI Reviews tab lists its seeded run; in the dark pass the run is
+    seeded first and the Conversation banner says Refresh needed."""
+    saved = config.read_text(encoding="utf-8-sig")
+    start = len(api.requests)
+    try:
+        if theme == "dark":
+            seed_ai_review(backend)
+        reset_section(config)
+        directory = driver.drive(f"pr-ai-reviews-{theme}", ai_reviews_actions(theme), record=False)
+        check(directory / f"pr-ai-reviews-{theme}.png", "AI Reviews", "Latest completed", AI_REVIEW_SHORT,
+            "Open review result")
+        if theme == "dark":
+            check(directory / "pr-ai-review-banner-dark.png", "Last AI review", AI_REVIEW_SHORT, "Refresh needed",
+                "Open review")
+            require_ai_review_reads(api.requests[start:])
+    finally:
+        config.write_text(saved, encoding="utf-8")
+
+
 def require_list_approval(requests):
     """Exactly one approval of #8 at the fixture's head, as fixture-one."""
     approvals = [request for request in requests
@@ -555,6 +625,7 @@ def qualify(executable, output, session, version, backend, api):
     qualify_workbench(driver, config, backend)
     qualify_list_actions(driver, config, api)
     qualify_address_comments(driver, config, api)
+    qualify_ai_reviews(driver, config, backend, api)
 
     # StatusBar.tsx: the assistant indicator and brand in the centre, and the
     # background sync item for the configured accounts' PR lists.
@@ -595,6 +666,7 @@ def qualify(executable, output, session, version, backend, api):
     if json.loads(config.read_text(encoding="utf-8-sig"))["native"]["github"]["viewModes"]["pr-list-my-prs"] != "card":
         raise RuntimeError("Tab and Enter did not activate the native Cards view control")
     qualify_list_actions(driver, config, api, theme="light")
+    qualify_ai_reviews(driver, config, backend, api, theme="light")
 
     api.scenario = "auth"
     reset_section(config)
@@ -611,6 +683,7 @@ def qualify(executable, output, session, version, backend, api):
         checks=["four PR modes", "PR-list activity and restart persistence", "filter and card/list persistence", "all PR detail tabs", "confirmed scoped fixture comment", "monitored synthetic review completion with sound enabled; no speaker-output claim",
             "PR list row menu (dark and light)", "confirmed approval from a PR list row",
             "Address Unresolved Comments sent to the assistant",
+            "PR AI Reviews tab lists a saved run (dark and light)", "Last AI review banner says Refresh needed",
             "repository/commit/issue navigation", "profile/calendar/teams", "organization rate-limit gauge", "personal-namespace current workbench", "status bar assistant, brand and PR sync items",
             "sidebar width from ui.paneSizes", "divider drag saved to ui.paneSizes", "ui.zoomLevel 125 root zoom", "Convex bookmark and favorite",
             "GitHub view and repository-list activity", "bookmarked-only repository filter",

@@ -1251,5 +1251,115 @@ class QueuedBlockColumn(unittest.TestCase):
             self.check(inside)
 
 
+
+class AIReviews(unittest.TestCase):
+    """PRReviewsPanel.tsx and PRThreadsPanel.tsx in the installed scene."""
+    THREAD_READ = dict(method='POST', path='/graphql', account='fixture-one', query='query NativeAiReviewThreads',
+        body=None, variables=dict(owner='fixture-org', repo='native-demo', number=8, after=None))
+
+    def run_ai_reviews(self, theme, requests=(), failure=None):
+        with TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            config = output / 'config.json'
+            original = json.dumps(dict(native=dict(activeSection='dashboard'), ui={}))
+            config.write_text(original)
+            # A read from before the pass never counts for it.
+            api = Mock(requests=[dict(self.THREAD_READ)])
+            seen = dict(mutations=[])
+            def drive(name, actions, record):
+                seen.update(name=name, actions=actions, record=record,
+                    section=json.loads(config.read_text())['native']['activeSection'])
+                if failure:
+                    raise failure
+                api.requests.extend(requests)
+                return output / name
+            def mutate(_, path, arguments):
+                seen['mutations'].append((path, arguments))
+                return 'result-id' if path == 'copilotResults:create' else None
+            with patch.object(desktop, 'check') as check, patch.object(desktop, 'mutate', side_effect=mutate):
+                raised = None
+                try:
+                    desktop.qualify_ai_reviews(Mock(drive=drive), config, Mock(), api, theme=theme)
+                except Exception as error:
+                    raised = error
+            restored = config.read_text() == original
+        return seen, check, raised, restored
+
+    def test_the_tab_is_opened_on_8_and_checked_in_each_theme_with_the_banner_in_dark(self):
+        for theme in ('dark', 'light'):
+            with self.subTest(theme=theme):
+                seen, check, raised, restored = self.run_ai_reviews(theme, [self.THREAD_READ])
+                self.assertIsNone(raised)
+                self.assertTrue(restored)
+                self.assertEqual(seen['section'], 'github')
+                self.assertFalse(seen['record'])
+                tab = [('sidebar', 'Needs Review'), ('wait_content', desktop.LIST_ROW), ('content', desktop.LIST_ROW),
+                    ('tab', 'AI Reviews'), ('wait_content', 'Open review result'), ('capture', f'pr-ai-reviews-{theme}')]
+                listed = check.call_args_list[0]
+                self.assertEqual(listed.args[0].name, f'pr-ai-reviews-{theme}.png')
+                self.assertEqual(listed.args[1:], ('AI Reviews', 'Latest completed', 'deadbeefcafe', 'Open review result'))
+                if theme == 'dark':
+                    self.assertEqual(seen['actions'], tab + [('tab', 'Conversation'),
+                        ('wait_content', 'Last AI review'), ('capture', 'pr-ai-review-banner-dark')])
+                    banner = check.call_args_list[1]
+                    self.assertEqual(banner.args[0].name, 'pr-ai-review-banner-dark.png')
+                    self.assertEqual(banner.args[1:], ('Last AI review', 'deadbeefcafe', 'Refresh needed', 'Open review'))
+                else:
+                    self.assertEqual(seen['actions'], tab)
+                    self.assertEqual(check.call_count, 1)
+
+    def test_the_dark_pass_seeds_one_completed_run_whose_head_is_not_the_fixtures(self):
+        seen, _, raised, _ = self.run_ai_reviews('dark', [self.THREAD_READ])
+        self.assertIsNone(raised)
+        paths = [path for path, _ in seen['mutations']]
+        self.assertEqual(paths, ['copilotResults:create', 'copilotResults:complete', 'prReviewRuns:create',
+            'prReviewRuns:completeByResult'])
+        run = seen['mutations'][2][1]
+        self.assertEqual((run['owner'], run['repo'], run['prNumber'], run['resultId']),
+            ('fixture-org', 'native-demo', 8, 'result-id'))
+        self.assertNotEqual(run['reviewedHeadSha'], desktop.github_backend.SHA)
+        self.assertEqual(run['reviewedHeadSha'][:12], desktop.AI_REVIEW_SHORT)
+        self.assertEqual(run['reviewedThreadStats'], dict(total=2, unresolved=1, outdated=0))
+        self.assertEqual(self.run_ai_reviews('light')[0]['mutations'], [], 'the light pass reuses the run')
+
+    def test_the_banner_must_read_8s_threads_as_the_shown_account_and_write_nothing(self):
+        write = dict(method='POST', path='/repos/fixture-org/native-demo/issues/8/comments', account='fixture-one',
+            query='', body=dict(body='x'), variables=None)
+        cases = (
+            ([], 'did not read'),
+            ([dict(self.THREAD_READ, account='fixture-two')], 'did not read'),
+            ([dict(self.THREAD_READ, variables=dict(number=7))], 'did not read'),
+            ([self.THREAD_READ, write], 'wrote'),
+            ([self.THREAD_READ, dict(self.THREAD_READ, query='mutation NativeResolve')], 'did not read|GraphQL mutation'),
+        )
+        for requests, message in cases:
+            with self.subTest(requests=requests):
+                _, _, raised, restored = self.run_ai_reviews('dark', requests)
+                self.assertIsInstance(raised, RuntimeError)
+                self.assertTrue(any(part in str(raised) for part in message.split('|')))
+                self.assertTrue(restored)
+
+    def test_a_failed_drive_still_restores_the_configuration(self):
+        failure = RuntimeError('tab did not open')
+        _, check, raised, restored = self.run_ai_reviews('dark', failure=failure)
+        self.assertIs(raised, failure)
+        self.assertTrue(restored)
+        check.assert_not_called()
+
+    def test_the_fixture_answers_the_banners_thread_read_per_pull_request(self):
+        backend = desktop.github_backend
+        api = backend.GitHubBackend(accounts=('fixture-one',))
+        query = 'query NativeAiReviewThreads($owner:String!) {x}'
+        counts = {}
+        for number in (7, 8):
+            status, value, _ = api.respond('fixture-one', 'POST', '/graphql',
+                dict(query=query, variables=dict(owner='fixture-org', repo='native-demo', number=number, after=None)))
+            self.assertEqual(status, 200)
+            connection = value['data']['repository']['pullRequest']['reviewThreads']
+            self.assertFalse(connection['pageInfo']['hasNextPage'])
+            counts[number] = [(node['isResolved'], node['isOutdated']) for node in connection['nodes']]
+        self.assertEqual(counts, {7: [(False, False)], 8: [(True, False), (False, False)]})
+
+
 if __name__ == "__main__":
     unittest.main()

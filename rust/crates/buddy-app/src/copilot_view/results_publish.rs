@@ -31,7 +31,7 @@ impl ResultsView {
         };
         Publication::from_result(result, accounts)
     }
-    fn prepare_publication(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn prepare_publication(&mut self, cx: &mut Context<Self>) {
         self.publication.pending = None;
         self.delete_confirm = false;
         self.notice = None;

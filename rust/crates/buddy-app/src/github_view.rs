@@ -2,6 +2,7 @@
 mod address_comments;
 #[cfg(test)]
 mod address_fixture;
+mod ai_reviews;
 mod controls;
 mod data;
 mod list_actions;
@@ -112,6 +113,19 @@ pub enum GitHubEvent {
     SendAssistantPrompt(crate::copilot_view::chat::AssistantPrompt),
     /// Open the Ralph form for a pull request or issue, as Electron's handoffs do.
     StartRalph(crate::ralph_view::Handoff),
+    /// Electron's Re-review: prepare the PR's review with Electron's prompt
+    /// scoped to the commits after the last reviewed head.
+    PrepareAssistantReReview {
+        client: github::GitHubClient,
+        pull: github::PullRef,
+        instructions: String,
+    },
+    /// Electron's `copilot:open-result`: show a saved review result. With
+    /// `publish`, its publication confirmation is prepared once it loads.
+    OpenSavedResult {
+        id: String,
+        publish: bool,
+    },
 }
 impl gpui_kit::EventEmitter<GitHubEvent> for GitHubView {}
 impl GitHubView {
@@ -208,6 +222,8 @@ pub struct GitHubView {
     overview: workbench::OverviewExtras,
     /// Per GitHub login, for the life of the view: see [`quota`].
     quota: quota::QuotaTracker,
+    /// Where a PR's saved AI review runs are read.
+    reviews: std::sync::Arc<dyn ai_reviews::Source>,
 }
 
 struct LoadContext {
@@ -323,6 +339,7 @@ impl GitHubView {
             review_sound: Default::default(),
             overview: Default::default(),
             quota: Default::default(),
+            reviews: ai_reviews::source(),
         }
     }
 
@@ -636,7 +653,7 @@ impl GitHubView {
         self.loading = true;
         self.error = None;
         let rx = Runtime::global(cx).spawn(Abortable::new(
-            data::load(client, route, cursor, force, days),
+            data::load(client, route, cursor, force, days, self.reviews.clone()),
             registration,
         ));
         cx.spawn(async move |this, cx| {
@@ -1184,6 +1201,9 @@ impl Render for GitHubView {
                 body = body.child(div().whitespace_normal().child(description.clone()));
             }
             body = body.child(self.actions(cx));
+            if let Some(reviews) = self.ai_reviews(cx) {
+                body = body.child(reviews);
+            }
             if let Some(workbench) = self.workbench(cx) {
                 body = body.child(workbench);
             }

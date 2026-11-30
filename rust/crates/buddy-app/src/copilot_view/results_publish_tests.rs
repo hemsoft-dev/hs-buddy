@@ -226,3 +226,54 @@ fn settings_change_back_still_discards_the_old_confirmation(cx: &mut gpui_kit::T
     cx.run_until_parked();
     assert!(fixture.calls.lock().unwrap().is_empty());
 }
+
+/// A PR page's "Publish to PR…" for an AI review run opens its saved result
+/// with the publication confirmation prepared, and only for that result.
+#[gpui_kit::test]
+fn a_pr_pages_publish_opens_the_result_with_its_confirmation_prepared(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let saved = |id: &str| -> SavedResult {
+        serde_json::from_value(json!({
+            "_id": id, "prompt":"Synthetic prompt", "result":"Synthetic answer",
+            "category":"pr-review", "status":"completed", "model":"fixture-model", "createdAt":1,
+            "metadata":{"owner":"fixture-org", "repo":"native-demo", "prNumber":7,
+                "ghAccount":"fixture-user", "reviewedHeadSha":"a".repeat(40)}
+        }))
+        .unwrap()
+    };
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        let mut config = buddy_core::config::AppConfig::default();
+        config.github.accounts = vec![
+            serde_json::from_value(json!({"username":"fixture-user", "org":"fixture-org"}))
+                .unwrap(),
+        ];
+        crate::theme::install(&config, cx);
+        cx.set_global(Settings::new(config));
+        // No Runtime: nothing is read or written; the detail read is delivered here.
+        gpui_kit::open_window(Default::default(), cx, |window, cx| {
+            cx.new(|cx| {
+                let mut view = ResultsView::new(window, cx);
+                view.initialized = true;
+                view.inspect_with("result-1".into(), true, cx);
+                let ticket = view.detail_ticket;
+                view.detail_read(ticket, "result-1".into(), Ok(Some(saved("result-1"))), cx);
+                let pending = view.publication.pending.as_ref().unwrap();
+                assert_eq!(pending.result_id, "result-1");
+                assert_eq!(pending.pull.number, 7);
+                // Opening a result, or another one, never prepares publication.
+                view.publication.pending = None;
+                view.inspect_with("result-1".into(), false, cx);
+                view.detail_read(ticket, "result-1".into(), Ok(Some(saved("result-1"))), cx);
+                assert!(view.publication.pending.is_none());
+                view.inspect_with("result-1".into(), true, cx);
+                view.detail_read(ticket, "result-2".into(), Ok(Some(saved("result-2"))), cx);
+                assert!(view.publication.pending.is_none());
+                assert!(!view.write_loading);
+                view
+            })
+        })
+        .unwrap();
+    });
+}

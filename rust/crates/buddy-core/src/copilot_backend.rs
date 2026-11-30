@@ -267,6 +267,20 @@ fn history_request(
     Ok((function, args))
 }
 
+/// `copilotNative:listReviews`: the first page of one PR's review runs,
+/// newest first, as Electron's `prReviewRuns:listByPr` reads them.
+fn reviews_request(pull: &crate::github::PullRef, num_items: u8) -> Result<Value, Error> {
+    if !(1..=25).contains(&num_items) {
+        return Err(Error::Rejected);
+    }
+    Ok(json!({
+        "paginationOpts":{"numItems":num_items,"cursor":null},
+        "owner":pull.repository.owner(),
+        "repo":pull.repository.name(),
+        "prNumber":pull.number,
+    }))
+}
+
 impl CopilotBackend {
     pub(crate) fn deployment(&self) -> &str {
         self.client.deployment()
@@ -364,6 +378,27 @@ impl CopilotBackend {
         let value = self.client.call(function, args, false).await?;
         let bytes = serde_json::to_vec(&value).map_err(|_| Error::InvalidResponse)?;
         crate::copilot_results::summaries::parse_results(&bytes).map_err(|_| Error::InvalidResponse)
+    }
+
+    /// One PR's newest review runs, at most `num_items`. A page Convex
+    /// says must be split is not a complete newest range, so it is refused.
+    pub async fn reviews(
+        &self,
+        pull: &crate::github::PullRef,
+        num_items: u8,
+    ) -> Result<Page<crate::copilot_results::summaries::ReviewSummary>, Error> {
+        let args = reviews_request(pull, num_items)?;
+        let value = self
+            .client
+            .call("copilotNative:listReviews", args, false)
+            .await?;
+        let bytes = serde_json::to_vec(&value).map_err(|_| Error::InvalidResponse)?;
+        let page = crate::copilot_results::summaries::parse_reviews(&bytes)
+            .map_err(|_| Error::InvalidResponse)?;
+        if !page.can_append() {
+            return Err(Error::InvalidResponse);
+        }
+        Ok(page)
     }
 
     pub async fn detail(

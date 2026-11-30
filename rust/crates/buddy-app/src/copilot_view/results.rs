@@ -47,6 +47,9 @@ pub(super) struct ResultsView {
     filter: HistoryFilter,
     shown_filter: HistoryFilter,
     pending_open: Option<String>,
+    /// The result whose publication confirmation is prepared once it loads:
+    /// a PR page's "Publish to PR…" for one of its AI review runs.
+    publish_on_open: Option<String>,
     rows: Vec<ResultSummary>,
     next: Option<String>,
     done: bool,
@@ -94,6 +97,7 @@ impl ResultsView {
             filter: HistoryFilter::All,
             shown_filter: HistoryFilter::All,
             pending_open: None,
+            publish_on_open: None,
             rows: Vec::new(),
             next: None,
             done: true,
@@ -142,6 +146,12 @@ impl ResultsView {
         self.detail_error.as_deref()
     }
     pub(super) fn inspect(&mut self, id: String, cx: &mut Context<Self>) {
+        self.inspect_with(id, false, cx);
+    }
+    /// Open `id`; with `publish`, prepare its publication confirmation once
+    /// it has loaded, through the same checks as "Publish to PR…".
+    pub(super) fn inspect_with(&mut self, id: String, publish: bool, cx: &mut Context<Self>) {
+        self.publish_on_open = publish.then(|| id.clone());
         self.pending_open = Some(id);
         if !self.initialized {
             self.load(true, cx);
@@ -277,6 +287,9 @@ impl ResultsView {
     }
     fn open(&mut self, id: String, cx: &mut Context<Self>) {
         self.publication.pending = None;
+        if self.publish_on_open.as_deref() != Some(id.as_str()) {
+            self.publish_on_open = None;
+        }
         if self.busy() || !cx.has_global::<Runtime>() {
             return;
         }
@@ -315,8 +328,17 @@ impl ResultsView {
             return;
         }
         self.detail_loading = false;
+        let publish = self
+            .publish_on_open
+            .take()
+            .is_some_and(|wanted| wanted == id);
         match result {
-            Ok(Some(result)) => self.selected = Some(result),
+            Ok(Some(result)) => {
+                self.selected = Some(result);
+                if publish {
+                    self.prepare_publication(cx);
+                }
+            }
             Ok(None) => {
                 // Deleted elsewhere, or by a delete whose acknowledgment was
                 // lost: no list keeps offering it.

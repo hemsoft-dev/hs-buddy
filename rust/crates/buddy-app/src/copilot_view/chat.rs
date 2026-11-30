@@ -78,6 +78,9 @@ pub(crate) struct ChatView {
     review: Option<buddy_core::copilot_review::CapturedReview>,
     review_loading: bool,
     apply_review: bool,
+    /// Review instructions a hand-off asked for (Electron's Re-review),
+    /// applied to the prompt with the captured review.
+    review_instructions: Option<String>,
     /// Electron's prompt-box category, stored on a saved result.
     category: Category,
     recent: Recent,
@@ -185,6 +188,7 @@ impl ChatView {
             review: None,
             review_loading: false,
             apply_review: false,
+            review_instructions: None,
             category: Category::General,
             recent: Recent::default(),
             badge: Badge::default(),
@@ -710,6 +714,7 @@ impl ChatView {
         self.run = None;
         self.review = None;
         self.apply_review = false;
+        self.review_instructions = None;
         self.injected = None;
         self.messages.clear();
         self.error = None;
@@ -769,10 +774,13 @@ impl ChatView {
 }
 
 impl ChatView {
-    pub(super) fn prepare_review(
+    /// The PR's review capture. `instructions` replace the prompt once the
+    /// capture succeeds; a refused or failed capture drops them.
+    pub(super) fn prepare_review_with(
         &mut self,
         client: buddy_core::github::GitHubClient,
         pull: buddy_core::github::PullRef,
+        instructions: Option<String>,
         cx: &mut Context<Self>,
     ) {
         if self.models_loading
@@ -800,6 +808,7 @@ impl ChatView {
                     Ok(Ok(review)) => {
                         this.review = Some(review);
                         this.apply_review = true;
+                        this.review_instructions = instructions;
                     }
                     Ok(Err(error)) => this.error = Some(error.into()),
                     Err(_) => {
@@ -857,6 +866,10 @@ impl Render for ChatView {
                 self.account.update(cx, |state, cx| {
                     state.set_value(review.snapshot.account.clone(), window, cx)
                 });
+                if let Some(instructions) = self.review_instructions.take() {
+                    self.prompt
+                        .update(cx, |state, cx| state.set_value(instructions, window, cx));
+                }
             }
             self.apply_review = false;
         }
@@ -1494,6 +1507,42 @@ mod review_stats_tests {
         send(cx, true, false);
         assert_eq!(counted.get(), 1);
         cx.update(|cx| view.update(cx, |view, _| assert!(view.run.is_some())));
+    }
+
+    #[gpui_kit::test]
+    fn a_re_review_fills_the_captured_reviews_instructions_once(cx: &mut gpui_kit::TestAppContext) {
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            let config = buddy_core::config::AppConfig::default();
+            crate::theme::install(&config, cx);
+            cx.set_global(Settings::new(config));
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| ChatView::new(window, cx))
+            })
+            .unwrap()
+        });
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                // What a successful capture leaves for the next frame.
+                view.review = Some(captured());
+                view.apply_review = true;
+                view.review_instructions = Some("Scoped re-review".into());
+                drop(view.render(window, cx));
+                assert_eq!(view.prompt.read(cx).value().as_ref(), "Scoped re-review");
+                assert_eq!(view.account.read(cx).value().as_ref(), "synthetic-account");
+                assert!(view.review_instructions.is_none());
+                // A typed edit is kept: the instructions apply once.
+                view.prompt
+                    .update(cx, |prompt, cx| prompt.set_value("Edited", window, cx));
+                drop(view.render(window, cx));
+                assert_eq!(view.prompt.read(cx).value().as_ref(), "Edited");
+                // A new conversation drops instructions never applied.
+                view.review_instructions = Some("Unapplied".into());
+                view.new_conversation(cx);
+                assert!(view.review_instructions.is_none());
+            })
+        })
+        .unwrap();
     }
 }
 

@@ -837,6 +837,27 @@ impl BuddyApp {
                 crate::github_view::GitHubEvent::SendAssistantPrompt(prompt) => {
                     this.send_assistant_prompt(prompt.clone(), window, cx);
                 }
+                crate::github_view::GitHubEvent::PrepareAssistantReReview {
+                    client,
+                    pull,
+                    instructions,
+                } => {
+                    this.set_section(Some(Section::Copilot), cx);
+                    this.copilot_view.update(cx, |view, cx| {
+                        view.prepare_review_with(
+                            client.clone(),
+                            pull.clone(),
+                            Some(instructions.clone()),
+                            cx,
+                        )
+                    });
+                }
+                crate::github_view::GitHubEvent::OpenSavedResult { id, publish } => {
+                    this.set_section(Some(Section::Copilot), cx);
+                    this.copilot_view.update(cx, |view, cx| {
+                        view.open_saved_result(id.clone(), *publish, cx)
+                    });
+                }
                 crate::github_view::GitHubEvent::StartRalph(handoff) => {
                     this.set_section(Some(Section::Ralph), cx);
                     this.ralph_view.update(cx, |view, cx| {
