@@ -448,9 +448,11 @@ def ai_reviews_actions(theme):
         # "Loading the last AI review…" line before it.
         # Windows keeps the pane's scroll position across tabs (run
         # 46421160483 returned at the last comment): scroll to the PR's
-        # description first, then down to the banner below its actions.
+        # description first, then reveal the banner below its actions in
+        # small steps. A 1200-unit wait_scroll_text step overshot it to the
+        # last comment (run 46436646786).
         actions += [("tab", "Conversation"), ("wait_scroll_up", "Synthetic PR description"),
-            ("wait_scroll_text", "Refresh needed", "Nudge author…"),
+            ("reveal_text", "Refresh needed", "Nudge author…"),
             ("capture", "pr-ai-review-banner-dark")]
     return actions
 
