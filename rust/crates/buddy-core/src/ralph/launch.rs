@@ -460,15 +460,69 @@ pub fn verify_github_origin(
         })
 }
 
-/// Refuses an origin other than the repository a GitHub handoff named. GitHub
-/// slugs compare without case, as GitHub resolves them.
-pub fn require_origin(origin: &str, expected: Option<&str>) -> Result<(), String> {
-    match expected {
-        Some(expected) if !origin.eq_ignore_ascii_case(expected) => Err(format!(
-            "This checkout's origin is {origin}, not {expected}. Choose the clone of {expected}: a loop here would push its branch and pull request to {origin}."
-        )),
-        _ => Ok(()),
+/// R1 to R3 of [`super::binding`] for a launch from a GitHub handoff: every
+/// URL a fetch or push from `repository` could use must be `expected` as
+/// GitHub identifies it, resolved as the run's account (`token`, or gh's
+/// active account without one).
+pub fn require_handoff_repository(
+    repository: &Path,
+    tools: &Tools,
+    expected: &str,
+    token: Option<&str>,
+    resolve: impl Fn(&str) -> Option<String>,
+) -> Result<(), String> {
+    let urls =
+        super::binding::publish_urls(|arguments| git_output(repository, tools, arguments, &[]))?;
+    super::binding::require_bound(
+        expected,
+        &urls,
+        |url| crate::crew::project::github_remote(url, &resolve).map(|remote| remote.slug),
+        |slug| repository_id(tools, token, slug),
+    )
+}
+
+/// GitHub's id for `slug`, asked as `token`'s account (gh's active account
+/// without one). GitHub follows rename and transfer redirects, so an old name
+/// gives the repository's current id. Fails with gh's reason.
+fn repository_id(tools: &Tools, token: Option<&str>, slug: &str) -> Result<u64, String> {
+    let mut command = std::process::Command::new(&tools.gh);
+    command
+        .args([
+            "api",
+            "--hostname",
+            "github.com",
+            &format!("repos/{slug}"),
+            "--jq",
+            ".id",
+        ])
+        .env("PATH", &tools.path)
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GH_NO_UPDATE_NOTIFIER", "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    if let Some(token) = token {
+        command.env("GH_TOKEN", token).env_remove("GITHUB_TOKEN");
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    }
+    let output = command
+        .output()
+        .map_err(|_| "gh could not run".to_owned())?;
+    if !output.status.success() {
+        let reason = String::from_utf8_lossy(&output.stderr);
+        let reason = reason.lines().map(str::trim).find(|line| !line.is_empty());
+        return Err(reason
+            .map(|line| line.chars().take(200).collect())
+            .unwrap_or_else(|| "GitHub did not answer".into()));
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .map_err(|_| "GitHub returned no repository id".into())
 }
 
 /// Git's trimmed output in `repository`, or `None` when it fails.
@@ -1873,18 +1927,5 @@ mod tests {
         }
         let error = discover(Some(std::env::join_paths([directory.path()]).unwrap()), &[]);
         assert!(error.unwrap_err().starts_with("PowerShell 7"));
-    }
-
-    /// A handoff's repository binds the checkout: a same-named fork or any
-    /// other origin is refused; a launch without one accepts any GitHub origin.
-    #[test]
-    fn a_handoff_repository_refuses_another_origin() {
-        assert_eq!(require_origin("owner/repo", Some("owner/repo")), Ok(()));
-        assert_eq!(require_origin("Owner/Repo", Some("owner/repo")), Ok(()));
-        assert_eq!(require_origin("fork-owner/repo", None), Ok(()));
-        for origin in ["fork-owner/repo", "owner/repo-fork", "owner/other"] {
-            let refused = require_origin(origin, Some("owner/repo")).unwrap_err();
-            assert!(refused.contains("not owner/repo"));
-        }
     }
 }

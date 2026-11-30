@@ -149,7 +149,23 @@ asks Git to confirm the repository, as the scripts do, and that its `origin`
 is a GitHub repository: on github.com, or an SSH alias whose host is
 github.com. A local or other host's `origin` is refused before a run is
 recorded; the scripts stop on it too, rather than reading a same-named GitHub
-repository from its path. Only one loop can be
+repository from its path.
+
+A launch from a pull request or issue in the GitHub view is bound to that
+pull request's or issue's repository, and Retry keeps the binding. Before it
+starts, Buddy reads every remote Git could push to from the checkout:
+`origin` (its fetch URL and its push URL, which honours
+`remote.origin.pushurl` and `pushInsteadOf`), `remote.pushDefault`, and each
+branch's `pushRemote` and `remote`. Every URL of each of those remotes must
+be the bound repository, as GitHub identifies it for the run's account. Each
+name is resolved through the GitHub API, which follows renames and
+transfers, so a clone that still uses a repository's old name passes. A fork,
+a separate push URL or a push default that points elsewhere, a remote that is
+not on GitHub, or a name GitHub cannot resolve (offline, no access, not
+found) refuses the launch, and the message names the remote and the
+repository but never the URL. A checkout with per-worktree Git configuration
+enabled is refused too, because a loop's worktree could override its
+remotes. A launch typed into the form is not bound. Only one loop can be
 active per repository, counting every subfolder and linked worktree of it as
 the same repository; a second launch there names the active run instead.
 

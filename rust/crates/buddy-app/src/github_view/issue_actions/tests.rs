@@ -120,6 +120,8 @@ fn expected() -> Handoff {
         Some(PathBuf::from("/code/team").join("private")),
         Some("First".into()),
     )
+    // The loop is bound to the row's repository (see buddy_core::ralph::binding).
+    .in_repository("team/private".into())
 }
 
 #[gpui_kit::test]
@@ -184,6 +186,7 @@ fn start_ralph_loop_hands_the_rows_repository_and_issue_to_ralph(
     let handed = handed.borrow();
     assert_eq!(*handed, vec![expected()], "the list row's Ralph handoff");
     assert_eq!(handed[0].branch, "fix/issue-12");
+    assert_eq!(handed[0].github_repository.as_deref(), Some("team/private"));
     assert_eq!(
         handed[0].prompt,
         "Fix GitHub Issue #12: Crash on save\n\nRead the full issue details from GitHub (team/private#12) and implement the fix.\n\nImplement the fix, run tests, commit, and push."

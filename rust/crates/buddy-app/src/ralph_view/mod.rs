@@ -3,6 +3,8 @@
 //! Runs live in files owned by each loop's detached host (`buddy_core::ralph`). This view
 //! only reads them on a timer and writes launch and stop requests, so closing or
 //! reopening Buddy never starts, stops or duplicates a loop.
+#[cfg(test)]
+mod binding_tests;
 mod form;
 mod render;
 #[cfg(test)]
