@@ -96,6 +96,8 @@ pub(crate) struct ChatView {
 
 #[path = "chat_inject.rs"]
 mod inject;
+#[path = "chat_review_prompt.rs"]
+mod review_prompt;
 pub(crate) use inject::{AssistantPrompt, InjectOutcome, Origin};
 #[cfg(test)]
 pub(crate) use inject::{Loader, Starter, Submission};
@@ -857,6 +859,8 @@ impl Render for ChatView {
                 self.account.update(cx, |state, cx| {
                     state.set_value(review.snapshot.account.clone(), window, cx)
                 });
+                // Electron's review panel opens on the default prompt.
+                self.reset_review_prompt(window, cx);
             }
             self.apply_review = false;
         }
@@ -1147,7 +1151,7 @@ impl Render for ChatView {
             )
             .children(self.queued_block(busy, cx))
             .child(div().text_color(muted).child(if self.review.is_some() {
-                "Optional review instructions"
+                "Review prompt"
             } else {
                 "Message"
             }))
@@ -1160,6 +1164,7 @@ impl Render for ChatView {
                     }))
                     .child(Textarea::new(&self.prompt).disabled(busy || self.review_loading)),
             )
+            .children(self.review_prompt_actions(busy, cx))
             .child(div().text_color(muted).child(if self.review.is_some() {
                 "Enter runs and saves this review · Shift+Enter adds a newline"
             } else {
@@ -1702,3 +1707,6 @@ mod premium_badge_tests;
 #[cfg(test)]
 #[path = "chat_prompt_tests.rs"]
 mod prompt_tests;
+#[cfg(test)]
+#[path = "chat_review_prompt_tests.rs"]
+mod review_prompt_tests;
