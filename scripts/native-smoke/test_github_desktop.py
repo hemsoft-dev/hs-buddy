@@ -1294,13 +1294,14 @@ class AIReviews(unittest.TestCase):
                 self.assertEqual(seen['section'], 'github')
                 self.assertFalse(seen['record'])
                 tab = [('sidebar', 'Needs Review'), ('wait_content', desktop.LIST_ROW), ('content', desktop.LIST_ROW),
-                    ('tab', 'AI Reviews|Al Reviews'), ('wait_content', 'Open review result'), ('capture', f'pr-ai-reviews-{theme}')]
+                    ('tab', 'AI Reviews|Al Reviews'), ('wait_content', 'Latest completed'),
+                    ('wait_scroll_text', 'Open review result', 'Latest completed'), ('capture', f'pr-ai-reviews-{theme}')]
                 listed = check.call_args_list[0]
                 self.assertEqual(listed.args[0].name, f'pr-ai-reviews-{theme}.png')
                 self.assertEqual(listed.args[1:], ('AI Reviews|Al Reviews', 'Latest completed', 'deadbeefcafe', 'Open review result'))
                 if theme == 'dark':
                     self.assertEqual(seen['actions'], tab + [('tab', 'Conversation'),
-                        ('wait_content', 'Refresh needed'), ('capture', 'pr-ai-review-banner-dark')])
+                        ('wait_scroll_text', 'Refresh needed', 'Nudge author…'), ('capture', 'pr-ai-review-banner-dark')])
                     banner = check.call_args_list[1]
                     self.assertEqual(banner.args[0].name, 'pr-ai-review-banner-dark.png')
                     self.assertEqual(banner.args[1:], ('Last AI review|Last Al review', 'deadbeefcafe', 'Refresh needed', 'Open review'))

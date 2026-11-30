@@ -439,11 +439,14 @@ def ai_reviews_actions(theme):
     """Open #8 from Needs Review, its AI Reviews tab, and in the dark pass
     its Conversation tab's Last AI review banner."""
     actions = [("sidebar", "Needs Review"), ("wait_content", LIST_ROW), ("content", LIST_ROW),
-        ("tab", AI_REVIEWS_TAB), ("wait_content", "Open review result"), ("capture", f"pr-ai-reviews-{theme}")]
+        # The run's row sits below the summary, at the fold of a 1200x820
+        # window (Ubuntu, run 46411525304): scroll the pane to it.
+        ("tab", AI_REVIEWS_TAB), ("wait_content", "Latest completed"),
+        ("wait_scroll_text", "Open review result", "Latest completed"), ("capture", f"pr-ai-reviews-{theme}")]
     if theme == "dark":
         # The banner is read after the page: wait for its verdict, not the
         # "Loading the last AI review…" line before it.
-        actions += [("tab", "Conversation"), ("wait_content", "Refresh needed"),
+        actions += [("tab", "Conversation"), ("wait_scroll_text", "Refresh needed", "Nudge author…"),
             ("capture", "pr-ai-review-banner-dark")]
     return actions
 
