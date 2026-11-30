@@ -47,17 +47,22 @@ fn history_filters_keep_query_arguments_bounded_and_typed() {
 
 #[test]
 fn review_runs_are_read_for_exactly_one_pull_request_and_bounded() {
-    let pull = crate::github::PullRef::new(
-        crate::github::RepositoryRef::parse("fixture-org/native-demo").unwrap(),
-        7,
-    )
-    .unwrap();
+    // The spelling is sent as given: the index compares it exactly.
     assert_eq!(
-        reviews_request(&pull, 25).unwrap(),
-        json!({"paginationOpts":{"numItems":25,"cursor":null},"owner":"fixture-org","repo":"native-demo","prNumber":7})
+        reviews_request("Fixture-Org", "Native-Demo", 7, 25).unwrap(),
+        json!({"paginationOpts":{"numItems":25,"cursor":null},"owner":"Fixture-Org","repo":"Native-Demo","prNumber":7})
     );
-    for size in [0, 26] {
-        assert_eq!(reviews_request(&pull, size), Err(Error::Rejected));
+    for (owner, repo, number, size) in [
+        ("fixture-org", "native-demo", 7, 0),
+        ("fixture-org", "native-demo", 7, 26),
+        ("fixture-org", "native-demo", 0, 25),
+        ("../bad", "native-demo", 7, 25),
+        ("fixture-org", "..", 7, 25),
+    ] {
+        assert_eq!(
+            reviews_request(owner, repo, number, size),
+            Err(Error::Rejected)
+        );
     }
 }
 

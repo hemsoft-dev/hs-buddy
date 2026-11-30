@@ -118,13 +118,15 @@ pub enum GitHubEvent {
     PrepareAssistantReReview {
         client: github::GitHubClient,
         pull: github::PullRef,
-        instructions: String,
+        /// The newest run's reviewed head, if it recorded one.
+        reviewed_head: Option<String>,
     },
     /// Electron's `copilot:open-result`: show a saved review result. With
-    /// `publish`, its publication confirmation is prepared once it loads.
+    /// `publish`, the PR its run was listed under, the publication
+    /// confirmation is prepared once it loads, if the result is for that PR.
     OpenSavedResult {
         id: String,
-        publish: bool,
+        publish: Option<github::PullRef>,
     },
 }
 impl gpui_kit::EventEmitter<GitHubEvent> for GitHubView {}
@@ -224,6 +226,14 @@ pub struct GitHubView {
     quota: quota::QuotaTracker,
     /// Where a PR's saved AI review runs are read.
     reviews: std::sync::Arc<dyn ai_reviews::Source>,
+    /// The Conversation tab's Last AI review banner, read after the page.
+    last_review: Option<ai_reviews::Slot>,
+    /// Advanced whenever the shown account, route or page read changes; a
+    /// banner read begun under another generation is not shown.
+    banner_generation: u64,
+    banner_abort: Option<AbortHandle>,
+    /// Set by an accepted Conversation read: start its banner read (forced?).
+    banner_due: Option<bool>,
 }
 
 struct LoadContext {
@@ -340,6 +350,10 @@ impl GitHubView {
             overview: Default::default(),
             quota: Default::default(),
             reviews: ai_reviews::source(),
+            last_review: None,
+            banner_generation: 0,
+            banner_abort: None,
+            banner_due: None,
         }
     }
 
@@ -357,6 +371,7 @@ impl GitHubView {
             self.resume_workbench(cx);
         } else {
             self.invalidate_addressing();
+            self.invalidate_banner();
             self.sync_generation = self.sync_generation.wrapping_add(1);
             self.cancel_read();
             self.selection.invalidate();
@@ -367,6 +382,7 @@ impl GitHubView {
     pub fn clear_cache(&mut self, cx: &mut Context<Self>) {
         self.clients.clear();
         self.data = None;
+        self.invalidate_banner();
         self.invalidate_addressing();
         self.pending = None;
         self.selection.invalidate();
@@ -464,6 +480,7 @@ impl GitHubView {
 
     fn change_account(&mut self, account: Option<AccountScope>, cx: &mut Context<Self>) {
         self.cancel_read();
+        self.invalidate_banner();
         self.account = account;
         self.history.clear();
         self.mode_badges.clear();
@@ -598,6 +615,7 @@ impl GitHubView {
         }
         self.history.push(self.route.clone());
         self.route = route;
+        self.invalidate_banner();
         self.clear_inputs = true;
         self.pending = None;
         self.status = None;
@@ -626,6 +644,8 @@ impl GitHubView {
         let cursor: Option<PageCursor> = if more {
             self.data.as_ref().and_then(|data| data.next.clone())
         } else {
+            // A new page read replaces the banner; Load more keeps it.
+            self.invalidate_banner();
             None
         };
         if more && cursor.is_none() {
@@ -673,6 +693,10 @@ impl GitHubView {
                     if let Some(repositories) = shown {
                         this.load_workbench(repositories, force, cx);
                     }
+                    // The banner is read after the page is shown, on its own.
+                    if let Some(force) = this.banner_due.take() {
+                        this.begin_banner(force, cx);
+                    }
                     cx.notify();
                 })
                 .ok();
@@ -701,6 +725,9 @@ impl GitHubView {
                 self.invalidate_addressing();
                 if self.route == Route::Organization && !request.more {
                     shown = Some(std::mem::take(&mut data.repositories));
+                }
+                if !request.more && matches!(self.route, Route::Pull(_, PullTab::Conversation)) {
+                    self.banner_due = Some(request.force);
                 }
                 if request.more
                     && let Some(previous) = &mut self.data
@@ -1015,6 +1042,7 @@ impl GitHubView {
                         .on_click(cx.listener(|this, _, _, cx| {
                             if let Some(route) = this.history.pop() {
                                 this.cancel_read();
+                                this.invalidate_banner();
                                 this.status = None;
                                 this.error = None;
                                 this.route = route;
@@ -1223,7 +1251,7 @@ impl Render for GitHubView {
             for &index in &visible {
                 body = body.child(self.row(index, &data.rows[index], cx));
             }
-            if !self.loading && visible.is_empty() {
+            if !self.loading && visible.is_empty() && self.lists_rows() {
                 body = body.child(match repository_filter {
                     _ if !query.is_empty() => "No loaded items match this filter.",
                     RepositoryFilter::Bookmarked(None) => {
@@ -1248,6 +1276,12 @@ impl Render for GitHubView {
 }
 
 impl GitHubView {
+    /// Whether the shown page is a list of rows, and so has an empty state.
+    /// The AI Reviews tab shows its runs and its own empty state instead.
+    fn lists_rows(&self) -> bool {
+        !matches!(self.route, Route::Pull(_, PullTab::AiReviews))
+    }
+
     fn account_available(account: &Option<AccountScope>, cx: &App) -> bool {
         let mut configured = Settings::global(cx)
             .config

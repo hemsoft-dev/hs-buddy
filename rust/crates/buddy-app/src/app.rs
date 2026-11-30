@@ -840,14 +840,16 @@ impl BuddyApp {
                 crate::github_view::GitHubEvent::PrepareAssistantReReview {
                     client,
                     pull,
-                    instructions,
+                    reviewed_head,
                 } => {
                     this.set_section(Some(Section::Copilot), cx);
                     this.copilot_view.update(cx, |view, cx| {
                         view.prepare_review_with(
                             client.clone(),
                             pull.clone(),
-                            Some(instructions.clone()),
+                            Some(crate::copilot_view::chat::review_since::ReReview {
+                                reviewed_head: reviewed_head.clone(),
+                            }),
                             cx,
                         )
                     });
@@ -855,7 +857,7 @@ impl BuddyApp {
                 crate::github_view::GitHubEvent::OpenSavedResult { id, publish } => {
                     this.set_section(Some(Section::Copilot), cx);
                     this.copilot_view.update(cx, |view, cx| {
-                        view.open_saved_result(id.clone(), *publish, cx)
+                        view.open_saved_result(id.clone(), publish.clone(), cx)
                     });
                 }
                 crate::github_view::GitHubEvent::StartRalph(handoff) => {

@@ -3,10 +3,17 @@
 //! usePRThreadsPanel.ts).
 //!
 //! The runs are Convex's `prReviewRuns` rows for one PR, read through the
-//! bounded `copilotNative:listReviews` query as part of the PR page's read,
-//! so a read started for another account, PR or tab is dropped with it.
-//! Opening, publishing and re-reviewing hand the run to the Copilot view's
-//! saved result and review preparation; nothing here writes.
+//! bounded `copilotNative:listReviews` query. Its `by_pr` index compares the
+//! owner and repository exactly, and Electron saved the configured
+//! organization's and GitHub's spelling, so every spelling that can occur is
+//! read and the runs merged (see [`spellings`]).
+//!
+//! The AI Reviews tab's runs are read with the PR page. The Conversation
+//! banner is read after the page is shown, in its own task under a
+//! generation that every account, route or page read change advances, so a
+//! slow review service never holds back the comments and a stale banner is
+//! never shown. Opening, publishing and re-reviewing hand the run to the
+//! Copilot view's saved result and review preparation; nothing here writes.
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -22,7 +29,7 @@ use gpui_kit::{
 };
 use serde_json::json;
 
-use super::{GitHubEvent, GitHubView};
+use super::{GitHubEvent, GitHubView, PullTab, Route};
 use crate::zoom::zpx;
 
 /// PRReviewsPanel.tsx: `usePRReviewRunsByPR(owner, repo, pr.id, 25)`.
@@ -35,8 +42,15 @@ type Reading<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Where a PR's review runs are read. Convex in the app; tests supply theirs.
 pub(crate) trait Source: Send + Sync {
-    /// The PR's newest `limit` runs. The error is shown as it is.
-    fn runs<'a>(&'a self, pull: &'a PullRef, limit: u8) -> Reading<'a, Result<Runs, String>>;
+    /// The newest `limit` runs saved under exactly this owner and repository
+    /// spelling for PR `number`. The error is shown as it is.
+    fn runs<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        number: u64,
+        limit: u8,
+    ) -> Reading<'a, Result<Runs, String>>;
 }
 
 /// The deployment the app's saved results live in.
@@ -44,14 +58,20 @@ pub(crate) trait Source: Send + Sync {
 struct Convex;
 #[cfg(not(test))]
 impl Source for Convex {
-    fn runs<'a>(&'a self, pull: &'a PullRef, limit: u8) -> Reading<'a, Result<Runs, String>> {
+    fn runs<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        number: u64,
+        limit: u8,
+    ) -> Reading<'a, Result<Runs, String>> {
         Box::pin(async move {
             let backend = buddy_core::copilot_backend::CopilotBackend::new(
                 &buddy_core::convex_data::convex_url(),
             )
             .map_err(|error| error.to_string())?;
             let page = backend
-                .reviews(pull, limit)
+                .reviews(owner, repo, number, limit)
                 .await
                 .map_err(|error| error.to_string())?;
             Ok(Runs::newest(page.rows, page.skipped, limit))
@@ -64,7 +84,13 @@ impl Source for Convex {
 pub(crate) struct NoRuns;
 #[cfg(test)]
 impl Source for NoRuns {
-    fn runs<'a>(&'a self, _: &'a PullRef, _: u8) -> Reading<'a, Result<Runs, String>> {
+    fn runs<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        _: u64,
+        _: u8,
+    ) -> Reading<'a, Result<Runs, String>> {
         Box::pin(async { Ok(Runs::default()) })
     }
 }
@@ -102,6 +128,13 @@ impl Runs {
 pub(crate) struct ThreadCounts {
     pub unresolved: u32,
     pub outdated: u32,
+}
+
+/// The Conversation banner's read: under way, or done (`None` without a run).
+#[derive(Clone)]
+pub(crate) enum Slot {
+    Loading,
+    Ready(Option<Result<Box<Banner>, String>>),
 }
 
 /// The Conversation tab's banner: the newest run and whether it is stale.
@@ -143,20 +176,6 @@ pub(crate) fn needs_refresh(
         _ => false,
     };
     head_moved || threads_changed
-}
-
-/// prReviewEvents.ts `buildReReviewPrompt`, with the PR's address as
-/// Electron's `pr.url`.
-pub(crate) fn re_review_prompt(pull: &PullRef, reviewed_head: Option<&str>) -> String {
-    let url = pull.web_url();
-    match reviewed_head {
-        Some(head) => format!(
-            "Please re-review {url}. Focus only on changes introduced after commit {head}. Prioritize unresolved or outdated review conversations and verify whether prior findings are addressed."
-        ),
-        None => format!(
-            "Please do a targeted re-review on {url}. Focus on newly pushed commits and unresolved review conversations."
-        ),
-    }
 }
 
 /// The run's status as Electron's pill shows it: the stored word.
@@ -205,6 +224,86 @@ pub(crate) fn run_line(run: &ReviewSummary, zone: &jiff::tz::TimeZone) -> String
 
 fn local_time(milliseconds: f64) -> String {
     run_time(milliseconds, &jiff::tz::TimeZone::system())
+}
+
+const REPOSITORY: &str = "query NativeAiReviewRepository($owner:String!,$repo:String!) {repository(owner:$owner,name:$repo) {name owner {login}}}";
+
+/// Every owner and repository spelling a run for `pull` can be saved under,
+/// in this order and without repeats: the configured organization's
+/// spelling when it names the PR's owner (Electron's `pr.org`), GitHub's own
+/// spelling (Electron's `pr.repository` and URL), and native's lowercase
+/// (`RepositoryRef`). GitHub's spelling is left out if it cannot be read.
+pub(crate) async fn spellings(
+    client: &GitHubClient,
+    pull: &PullRef,
+    force: bool,
+) -> Vec<(String, String)> {
+    let (owner, repo) = (pull.repository.owner(), pull.repository.name());
+    let canonical = client
+        .request(
+            ApiRequest::graphql(REPOSITORY, json!({"owner": owner, "repo": repo}), false),
+            force,
+        )
+        .await
+        .ok()
+        .and_then(|response| {
+            let repository = response.value.body.pointer("/data/repository")?.clone();
+            let login = repository["owner"]["login"].as_str()?.to_string();
+            let name = repository["name"].as_str()?.to_string();
+            (login.eq_ignore_ascii_case(owner) && name.eq_ignore_ascii_case(repo))
+                .then_some((login, name))
+        });
+    let configured = client.account.organization();
+    let mut owners = Vec::new();
+    let mut repos = Vec::new();
+    if configured.eq_ignore_ascii_case(owner) {
+        owners.push(configured.to_string());
+    }
+    if let Some((login, name)) = canonical {
+        owners.push(login);
+        repos.push(name);
+    }
+    owners.push(owner.to_string());
+    repos.push(repo.to_string());
+    let mut spellings: Vec<(String, String)> = Vec::new();
+    for owner in &owners {
+        for repo in &repos {
+            let spelling = (owner.clone(), repo.clone());
+            if !spellings.contains(&spelling) {
+                spellings.push(spelling);
+            }
+        }
+    }
+    spellings
+}
+
+/// The newest `limit` runs of PR `number` under every spelling: each read
+/// in turn, merged by run id, newest first. Any failed read is the error,
+/// since the runs it would have returned could be the newest.
+pub(crate) async fn read_runs(
+    source: &dyn Source,
+    spellings: &[(String, String)],
+    number: u64,
+    limit: u8,
+) -> Result<Runs, String> {
+    let reads = futures::future::join_all(
+        spellings
+            .iter()
+            .map(|(owner, repo)| source.runs(owner, repo, number, limit)),
+    )
+    .await;
+    let mut rows: Vec<ReviewSummary> = Vec::new();
+    let mut skipped = 0;
+    for read in reads {
+        let runs = read?;
+        skipped += runs.skipped;
+        for run in runs.rows {
+            if !rows.iter().any(|seen| seen.id == run.id) {
+                rows.push(run);
+            }
+        }
+    }
+    Ok(Runs::newest(rows, skipped, limit))
 }
 
 const THREAD_STATES: &str = "query NativeAiReviewThreads($owner:String!,$repo:String!,$number:Int!,$after:String) {repository(owner:$owner,name:$repo) {pullRequest(number:$number) {reviewThreads(first:100,after:$after) {pageInfo {hasNextPage endCursor} nodes {isResolved isOutdated}}}}}";
@@ -274,7 +373,8 @@ pub(super) async fn banner(
     head: &str,
     force: bool,
 ) -> Option<Result<Banner, String>> {
-    let latest = match source.runs(pull, 1).await {
+    let spellings = spellings(client, pull, force).await;
+    let latest = match read_runs(source, &spellings, pull.number, 1).await {
         Ok(runs) => runs.rows.into_iter().next()?,
         Err(error) => return Some(Err(error)),
     };
@@ -310,17 +410,86 @@ impl GitHubView {
         cx.emit(GitHubEvent::PrepareAssistantReReview {
             client: self.clients.for_account(account),
             pull: pull.clone(),
-            instructions: re_review_prompt(pull, reviewed_head),
+            reviewed_head: reviewed_head.map(str::to_string),
         });
     }
 
     /// Electron's `copilot:open-result`, or its publish button: the saved
-    /// result in Copilot, with its publication confirmation prepared.
+    /// result in Copilot; for publishing, with the PR the run was listed
+    /// under, so the confirmation is prepared only for a result of that PR.
     fn open_saved(&mut self, id: &str, publish: bool, cx: &mut Context<Self>) {
+        let Some(pull) = self.current_pull().cloned() else {
+            return;
+        };
         cx.emit(GitHubEvent::OpenSavedResult {
             id: id.to_string(),
-            publish,
+            publish: publish.then_some(pull),
         });
+    }
+
+    /// Drop the Conversation banner and any read of it, so a read begun for
+    /// another account, route or page read is never shown.
+    pub(super) fn invalidate_banner(&mut self) {
+        self.banner_generation = self.banner_generation.wrapping_add(1);
+        if let Some(abort) = self.banner_abort.take() {
+            abort.abort();
+        }
+        self.last_review = None;
+        self.banner_due = None;
+    }
+
+    /// After a Conversation page is shown: read its banner on its own.
+    pub(super) fn begin_banner(&mut self, force: bool, cx: &mut Context<Self>) {
+        let (Route::Pull(pull, PullTab::Conversation), Some(account)) =
+            (self.route.clone(), self.account.clone())
+        else {
+            return;
+        };
+        let Some(head) = self
+            .data
+            .as_ref()
+            .and_then(|data| data.pull.as_ref())
+            .map(|summary| summary.head_sha.clone())
+        else {
+            return;
+        };
+        if !cx.has_global::<crate::runtime::Runtime>() {
+            return;
+        }
+        self.invalidate_banner();
+        let generation = self.banner_generation;
+        let client = self.clients.for_account(account);
+        let source = self.reviews.clone();
+        let (abort, registration) = futures::future::AbortHandle::new_pair();
+        self.banner_abort = Some(abort);
+        self.last_review = Some(Slot::Loading);
+        let rx = crate::runtime::Runtime::global(cx).spawn(futures::future::Abortable::new(
+            async move { banner(source.as_ref(), &client, &pull, &head, force).await },
+            registration,
+        ));
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(result)) = rx.await {
+                this.update(cx, |this, cx| {
+                    this.receive_banner(generation, result);
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    /// A banner read's result, shown only if nothing changed since it began.
+    pub(super) fn receive_banner(
+        &mut self,
+        generation: u64,
+        result: Option<Result<Banner, String>>,
+    ) {
+        if generation != self.banner_generation {
+            return;
+        }
+        self.banner_abort = None;
+        self.last_review = Some(Slot::Ready(result.map(|read| read.map(Box::new))));
     }
 
     fn re_review_button(
@@ -347,9 +516,20 @@ impl GitHubView {
         if let Some(runs) = &data.ai_reviews {
             return Some(self.runs_section(&pull, runs, cx));
         }
-        data.last_review
-            .as_ref()
-            .map(|banner| self.banner_section(&pull, banner, cx))
+        if !matches!(self.route, Route::Pull(_, PullTab::Conversation)) {
+            return None;
+        }
+        match self.last_review.as_ref()? {
+            Slot::Loading => Some(
+                div()
+                    .id("github-last-ai-review")
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Loading the last AI review…")
+                    .into_any_element(),
+            ),
+            Slot::Ready(None) => None,
+            Slot::Ready(Some(banner)) => Some(self.banner_section(&pull, banner, cx)),
+        }
     }
 
     fn runs_section(
@@ -462,7 +642,7 @@ impl GitHubView {
     fn banner_section(
         &self,
         pull: &PullRef,
-        banner: &Result<Banner, String>,
+        banner: &Result<Box<Banner>, String>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();

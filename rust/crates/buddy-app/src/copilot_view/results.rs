@@ -47,9 +47,10 @@ pub(super) struct ResultsView {
     filter: HistoryFilter,
     shown_filter: HistoryFilter,
     pending_open: Option<String>,
-    /// The result whose publication confirmation is prepared once it loads:
-    /// a PR page's "Publish to PR…" for one of its AI review runs.
-    publish_on_open: Option<String>,
+    /// The result whose publication confirmation is prepared once it loads,
+    /// and the PR its review run belongs to: a PR page's "Publish to PR…".
+    /// Only that result's own detail response consumes it.
+    publish_on_open: Option<(String, buddy_core::github::PullRef)>,
     rows: Vec<ResultSummary>,
     next: Option<String>,
     done: bool,
@@ -146,12 +147,18 @@ impl ResultsView {
         self.detail_error.as_deref()
     }
     pub(super) fn inspect(&mut self, id: String, cx: &mut Context<Self>) {
-        self.inspect_with(id, false, cx);
+        self.inspect_with(id, None, cx);
     }
-    /// Open `id`; with `publish`, prepare its publication confirmation once
-    /// it has loaded, through the same checks as "Publish to PR…".
-    pub(super) fn inspect_with(&mut self, id: String, publish: bool, cx: &mut Context<Self>) {
-        self.publish_on_open = publish.then(|| id.clone());
+    /// Open `id`; with `publish`, the PR of the review run it was chosen
+    /// from, prepare its publication confirmation once it has loaded, through
+    /// the same checks as "Publish to PR…", if the result is for that PR.
+    pub(super) fn inspect_with(
+        &mut self,
+        id: String,
+        publish: Option<buddy_core::github::PullRef>,
+        cx: &mut Context<Self>,
+    ) {
+        self.publish_on_open = publish.map(|pull| (id.clone(), pull));
         self.pending_open = Some(id);
         if !self.initialized {
             self.load(true, cx);
@@ -287,7 +294,11 @@ impl ResultsView {
     }
     fn open(&mut self, id: String, cx: &mut Context<Self>) {
         self.publication.pending = None;
-        if self.publish_on_open.as_deref() != Some(id.as_str()) {
+        if self
+            .publish_on_open
+            .as_ref()
+            .is_some_and(|(wanted, _)| *wanted != id)
+        {
             self.publish_on_open = None;
         }
         if self.busy() || !cx.has_global::<Runtime>() {
@@ -328,15 +339,16 @@ impl ResultsView {
             return;
         }
         self.detail_loading = false;
-        let publish = self
-            .publish_on_open
-            .take()
-            .is_some_and(|wanted| wanted == id);
+        // Only this result's own response consumes its publish intent.
+        let publish = match &self.publish_on_open {
+            Some((wanted, _)) if *wanted == id => self.publish_on_open.take().map(|(_, pull)| pull),
+            _ => None,
+        };
         match result {
             Ok(Some(result)) => {
                 self.selected = Some(result);
-                if publish {
-                    self.prepare_publication(cx);
+                if let Some(expected) = publish {
+                    self.prepare_publication_for(&expected, cx);
                 }
             }
             Ok(None) => {

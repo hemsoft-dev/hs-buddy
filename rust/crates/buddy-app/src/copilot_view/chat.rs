@@ -99,6 +99,8 @@ pub(crate) struct ChatView {
 
 #[path = "chat_inject.rs"]
 mod inject;
+#[path = "chat_review_since.rs"]
+pub(crate) mod review_since;
 pub(crate) use inject::{AssistantPrompt, InjectOutcome, Origin};
 #[cfg(test)]
 pub(crate) use inject::{Loader, Starter, Submission};
@@ -774,13 +776,14 @@ impl ChatView {
 }
 
 impl ChatView {
-    /// The PR's review capture. `instructions` replace the prompt once the
-    /// capture succeeds; a refused or failed capture drops them.
+    /// The PR's review capture. A re-review also reads the changes since
+    /// its reviewed head and fills the review instructions with Electron's
+    /// prompt once the capture succeeds; a refused or failed capture drops it.
     pub(super) fn prepare_review_with(
         &mut self,
         client: buddy_core::github::GitHubClient,
         pull: buddy_core::github::PullRef,
-        instructions: Option<String>,
+        re_review: Option<review_since::ReReview>,
         cx: &mut Context<Self>,
     ) {
         if self.models_loading
@@ -798,17 +801,28 @@ impl ChatView {
         }
         self.review_loading = true;
         self.error = None;
-        let rx = Runtime::global(cx)
-            .spawn(async move { buddy_core::copilot_review::capture(&client, &pull).await });
+        let rx = Runtime::global(cx).spawn(async move {
+            let review = buddy_core::copilot_review::capture(&client, &pull).await?;
+            Ok::<_, &'static str>(match re_review {
+                Some(re_review) => {
+                    let scoped = review_since::scope(&client, &pull, review, &re_review).await;
+                    (scoped.review, Some(scoped.instructions), scoped.notice)
+                }
+                None => (review, None, None),
+            })
+        });
         cx.spawn(async move |this, cx| {
             let result = rx.await;
             this.update(cx, |this, cx| {
                 this.review_loading = false;
                 match result {
-                    Ok(Ok(review)) => {
+                    Ok(Ok((review, instructions, notice))) => {
                         this.review = Some(review);
                         this.apply_review = true;
                         this.review_instructions = instructions;
+                        if notice.is_some() {
+                            this.notice = notice;
+                        }
                     }
                     Ok(Err(error)) => this.error = Some(error.into()),
                     Err(_) => {

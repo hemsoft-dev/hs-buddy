@@ -30,25 +30,57 @@ fn summary(value: Value) -> ReviewSummary {
     serde_json::from_value(value).unwrap()
 }
 
-/// The PR's runs, as Convex would return them, and every read made.
+/// The runs Convex holds, each under the exact (owner, repo, number) it was
+/// saved with, as its case-sensitive `by_pr` index compares them, and every
+/// read made.
 struct Fixture {
-    runs: Mutex<Vec<Value>>,
-    reads: Mutex<Vec<(String, u8)>>,
+    runs: Mutex<Vec<(String, String, u64, Value)>>,
+    reads: Mutex<Vec<(String, String, u64, u8)>>,
     fail: bool,
+    /// The read never finishes, as a stalled review service.
+    stall: bool,
 }
 impl Fixture {
+    /// Runs saved for `team/private` #7 in native's lowercase.
     fn new(runs: Vec<Value>) -> Arc<Self> {
+        Self::saved(
+            runs.into_iter()
+                .map(|run| ("team", "private", 7, run))
+                .collect(),
+        )
+    }
+    fn saved(runs: Vec<(&str, &str, u64, Value)>) -> Arc<Self> {
         Arc::new(Self {
-            runs: Mutex::new(runs),
+            runs: Mutex::new(
+                runs.into_iter()
+                    .map(|(owner, repo, number, run)| (owner.into(), repo.into(), number, run))
+                    .collect(),
+            ),
             reads: Mutex::new(Vec::new()),
             fail: false,
+            stall: false,
         })
+    }
+    fn reads(&self) -> Vec<(String, String, u64, u8)> {
+        self.reads.lock().unwrap().clone()
     }
 }
 impl Source for Fixture {
-    fn runs<'a>(&'a self, pull: &'a PullRef, limit: u8) -> Reading<'a, Result<Runs, String>> {
+    fn runs<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        number: u64,
+        limit: u8,
+    ) -> Reading<'a, Result<Runs, String>> {
         Box::pin(async move {
-            self.reads.lock().unwrap().push((pull.key(), limit));
+            self.reads
+                .lock()
+                .unwrap()
+                .push((owner.into(), repo.into(), number, limit));
+            if self.stall {
+                futures::future::pending::<()>().await;
+            }
             if self.fail {
                 return Err("Convex is unavailable".into());
             }
@@ -57,19 +89,22 @@ impl Source for Fixture {
                 .lock()
                 .unwrap()
                 .iter()
-                .cloned()
-                .map(summary)
+                .filter(|(o, r, n, _)| o == owner && r == repo && *n == number)
+                .map(|(_, _, _, run)| summary(run.clone()))
                 .collect();
             Ok(Runs::newest(rows, 0, limit))
         })
     }
 }
 
-/// GitHub for one PR at [`HEAD`], with `threads` as (resolved, outdated).
+/// GitHub for one PR at [`HEAD`] in `Team/Private` (GitHub's spelling),
+/// with `threads` as (resolved, outdated) and one comment.
 struct GitHub {
     threads: Vec<(bool, bool)>,
     queries: Mutex<Vec<String>>,
 }
+
+const COMMENT: &str = "Fixture conversation comment";
 impl Transport for GitHub {
     fn request<'a>(
         &'a self,
@@ -92,7 +127,6 @@ impl Transport for GitHub {
                 .as_ref()
                 .and_then(|body| body["variables"]["number"].as_u64())
                 .unwrap_or(7);
-            let empty = json!({"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}});
             let body = if request.path != "/graphql" {
                 return Ok(ApiResponse {
                     status: 404,
@@ -109,8 +143,14 @@ impl Transport for GitHub {
                     .collect();
                 json!({"data":{"repository":{"pullRequest":{"reviewThreads":{
                     "nodes":nodes,"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}})
+            } else if query.contains("NativeAiReviewRepository") {
+                json!({"data":{"repository":{"name":"Private","owner":{"login":"Team"}}}})
             } else if query.contains("NativePullComments") {
-                json!({"data":{"repository":{"pullRequest":{"comments":empty}}}})
+                json!({"data":{"repository":{"pullRequest":{"comments":{
+                    "nodes":[{"id":"IC_fixture","body":COMMENT,"createdAt":"2026-10-15T12:00:00Z",
+                        "updatedAt":"2026-10-15T12:00:00Z","url":"https://github.com/team/private/pull/7#issuecomment-1",
+                        "diffHunk":null,"author":{"login":"fixture-author"},"reactionGroups":[]}],
+                    "pageInfo":{"hasNextPage":false,"endCursor":null}}}}}})
             } else {
                 json!({"data":{"repository":{"pullRequest":{
                     "number":number,"title":"Fixture review","state":"OPEN","body":"",
@@ -180,13 +220,17 @@ fn events(
                 GitHubEvent::PrepareAssistantReReview {
                     client,
                     pull,
-                    instructions,
+                    reviewed_head,
                 } => format!(
-                    "rereview {} {} {instructions}",
+                    "rereview {} {} {}",
                     client.account.key(),
-                    pull.key()
+                    pull.key(),
+                    reviewed_head.as_deref().unwrap_or("none")
                 ),
-                GitHubEvent::OpenSavedResult { id, publish } => format!("open {id} {publish}"),
+                GitHubEvent::OpenSavedResult { id, publish } => format!(
+                    "open {id} {}",
+                    publish.as_ref().map_or("view".into(), PullRef::key)
+                ),
                 _ => "other".into(),
             })
         })
@@ -222,7 +266,18 @@ fn the_tab_lists_at_most_25_runs_newest_first_with_status_time_and_sha(
         source.clone(),
         Route::Pull(pull(7), PullTab::AiReviews),
     );
-    assert_eq!(*source.reads.lock().unwrap(), vec![(pull(7).key(), LIMIT)]);
+    // Every spelling a run can be saved under: the configured organization's
+    // ("team"), GitHub's ("Team/Private") and the lowercase, each once.
+    let spelled = |owner: &str, repo: &str| (owner.to_string(), repo.to_string(), 7, LIMIT);
+    assert_eq!(
+        source.reads(),
+        vec![
+            spelled("team", "Private"),
+            spelled("team", "private"),
+            spelled("Team", "Private"),
+            spelled("Team", "private"),
+        ]
+    );
     cx.update(|cx| {
         let view = view.read(cx);
         let runs = view
@@ -292,14 +347,15 @@ fn open_publish_and_re_review_hand_off_the_right_pr_and_sha(cx: &mut gpui_kit::T
         window.click("github-ai-reviews-rereview", cx);
     })
     .unwrap();
-    let url = pull(7).web_url();
+    // Publishing carries the PR the run was listed under, and Re-review
+    // the newest run's reviewed head.
     assert_eq!(
         *seen.borrow(),
         vec![
-            "open result-0 false".to_string(),
-            "open result-1 true".to_string(),
+            "open result-0 view".to_string(),
+            format!("open result-1 {}", pull(7).key()),
             format!(
-                "rereview {} {} Please re-review {url}. Focus only on changes introduced after commit {OLDER}. Prioritize unresolved or outdated review conversations and verify whether prior findings are addressed.",
+                "rereview {} {} {OLDER}",
                 account("First").key(),
                 pull(7).key()
             ),
@@ -324,13 +380,13 @@ fn a_pr_without_runs_offers_the_first_review_with_electrons_unscoped_prompt(
         window.click("github-ai-reviews-first", cx);
     })
     .unwrap();
+    // No reviewed head: Electron's unscoped re-review.
     assert_eq!(
         *seen.borrow(),
         vec![format!(
-            "rereview {} {} Please do a targeted re-review on {}. Focus on newly pushed commits and unresolved review conversations.",
+            "rereview {} {} none",
             account("First").key(),
-            pull(7).key(),
-            pull(7).web_url()
+            pull(7).key()
         )]
     );
 }
@@ -424,7 +480,7 @@ fn the_banner_says_up_to_date_when_the_head_and_thread_counts_match(
         source.clone(),
         Route::Pull(pull(7), PullTab::Conversation),
     );
-    assert_eq!(*source.reads.lock().unwrap(), vec![(pull(7).key(), 1)]);
+    assert!(source.reads().iter().all(|read| read.2 == 7 && read.3 == 1));
     assert!(
         transport
             .queries
@@ -435,15 +491,9 @@ fn the_banner_says_up_to_date_when_the_head_and_thread_counts_match(
     );
     cx.update(|cx| {
         let view = view.read(cx);
-        let banner = view
-            .data
-            .as_ref()
-            .unwrap()
-            .last_review
-            .as_ref()
-            .unwrap()
-            .as_ref()
-            .unwrap();
+        let Some(Slot::Ready(Some(Ok(banner)))) = &view.last_review else {
+            panic!("the banner was not read");
+        };
         assert_eq!(banner.latest.id, "run-1");
         assert!(!banner.refresh);
         assert!(!banner.threads_unchecked);
@@ -456,8 +506,8 @@ fn the_banner_says_up_to_date_when_the_head_and_thread_counts_match(
     })
     .unwrap();
     let seen = seen.borrow();
-    assert_eq!(seen[0], "open result-1 false");
-    assert!(seen[1].ends_with(&re_review_prompt(&pull(7), Some(HEAD))));
+    assert_eq!(seen[0], "open result-1 view");
+    assert!(seen[1].ends_with(HEAD));
 }
 
 #[gpui_kit::test]
@@ -488,8 +538,11 @@ fn the_banner_says_refresh_needed_when_the_head_or_thread_counts_differ(
             Route::Pull(pull(7), PullTab::Conversation),
         );
         cx.update(|cx| {
-            let banner = view.read(cx).data.as_ref().unwrap().last_review.clone();
-            assert!(banner.unwrap().unwrap().refresh, "refresh needed");
+            let banner = view.read(cx).last_review.clone();
+            let Some(Slot::Ready(Some(Ok(banner)))) = banner else {
+                panic!("the banner was not read");
+            };
+            assert!(banner.refresh, "refresh needed");
         });
     }
 }
@@ -533,6 +586,7 @@ fn an_unreadable_review_list_is_shown_and_never_fails_the_pr_page(
             runs: Mutex::new(Vec::new()),
             reads: Mutex::new(Vec::new()),
             fail: true,
+            stall: false,
         });
         let (_, view) = opened(cx, github(Vec::new()), source, route);
         cx.update(|cx| {
@@ -542,8 +596,196 @@ fn an_unreadable_review_list_is_shown_and_never_fails_the_pr_page(
             assert!(data.pull.is_some());
             assert!(
                 matches!(&data.ai_reviews, Some(Err(_)))
-                    || matches!(&data.last_review, Some(Err(_)))
+                    || matches!(&view.last_review, Some(Slot::Ready(Some(Err(_)))))
             );
         });
     }
+}
+
+#[gpui_kit::test]
+fn runs_saved_under_any_spelling_are_found_once(cx: &mut gpui_kit::TestAppContext) {
+    // Electron saved the configured organization's and GitHub's spelling;
+    // native's lowercase is also read. One run saved under two spellings is
+    // listed once, and another PR's run is never listed.
+    let source = Fixture::saved(vec![
+        (
+            "Team",
+            "Private",
+            7,
+            run(2, 3_000.0, "completed", Some(HEAD), Value::Null),
+        ),
+        (
+            "team",
+            "Private",
+            7,
+            run(1, 2_000.0, "failed", Some(OLDER), Value::Null),
+        ),
+        (
+            "team",
+            "private",
+            7,
+            run(1, 2_000.0, "failed", Some(OLDER), Value::Null),
+        ),
+        (
+            "TEAM",
+            "PRIVATE",
+            7,
+            run(5, 9_000.0, "completed", None, Value::Null),
+        ),
+        (
+            "Team",
+            "Private",
+            8,
+            run(6, 9_000.0, "completed", None, Value::Null),
+        ),
+    ]);
+    let (_, view) = opened(
+        cx,
+        github(Vec::new()),
+        source,
+        Route::Pull(pull(7), PullTab::AiReviews),
+    );
+    cx.update(|cx| {
+        let view = view.read(cx);
+        let Some(Ok(runs)) = &view.data.as_ref().unwrap().ai_reviews else {
+            panic!("the runs were not read");
+        };
+        let ids: Vec<_> = runs.rows.iter().map(|run| run.id.as_str()).collect();
+        // `TEAM/PRIVATE` is no spelling GitHub, the configuration or native
+        // uses, so Electron could not have saved it either.
+        assert_eq!(ids, ["run-2", "run-1"]);
+    });
+}
+
+#[test]
+fn spellings_put_the_configured_and_github_spelling_before_the_lowercase() {
+    let transport = github(Vec::new());
+    let clients = GitHubClients::with_transport(transport);
+    let spelled = |owner: &str, repo: &str| (owner.to_string(), repo.to_string());
+    for (organization, expected) in [
+        (
+            "TeaM",
+            vec![
+                spelled("TeaM", "Private"),
+                spelled("TeaM", "private"),
+                spelled("Team", "Private"),
+                spelled("Team", "private"),
+                spelled("team", "Private"),
+                spelled("team", "private"),
+            ],
+        ),
+        // Another organization's spelling never names this PR's owner.
+        (
+            "other",
+            vec![
+                spelled("Team", "Private"),
+                spelled("Team", "private"),
+                spelled("team", "Private"),
+                spelled("team", "private"),
+            ],
+        ),
+    ] {
+        let client = clients.for_account(AccountScope::new("First", organization).unwrap());
+        let found = futures::executor::block_on(spellings(&client, &pull(7), false));
+        assert_eq!(found, expected);
+    }
+}
+
+#[gpui_kit::test]
+fn a_stalled_review_service_never_holds_back_the_conversation(cx: &mut gpui_kit::TestAppContext) {
+    let source = Arc::new(Fixture {
+        runs: Mutex::new(Vec::new()),
+        reads: Mutex::new(Vec::new()),
+        fail: false,
+        stall: true,
+    });
+    let (_, view) = opened(
+        cx,
+        github(Vec::new()),
+        source.clone(),
+        Route::Pull(pull(7), PullTab::Conversation),
+    );
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert!(!view.loading, "the page read finished");
+        let data = view.data.as_ref().unwrap();
+        assert!(data.pull.is_some());
+        assert!(
+            data.rows
+                .iter()
+                .any(|row| row.body.as_deref() == Some(COMMENT))
+        );
+        assert!(
+            matches!(view.last_review, Some(Slot::Loading)),
+            "the banner is still being read"
+        );
+    });
+    assert!(!source.reads().is_empty(), "the banner read started");
+}
+
+/// One change to what the view shows.
+type Change = dyn Fn(&mut GitHubView, &mut Context<GitHubView>);
+
+#[gpui_kit::test]
+fn a_banner_read_begun_before_any_change_is_never_shown(cx: &mut gpui_kit::TestAppContext) {
+    let (_, view) = opened(
+        cx,
+        github(Vec::new()),
+        Fixture::new(Vec::new()),
+        Route::Pull(pull(7), PullTab::Conversation),
+    );
+    let banner = || {
+        Some(Ok(Banner::new(
+            summary(run(0, 1.0, "completed", Some(OLDER), Value::Null)),
+            HEAD,
+            None,
+        )))
+    };
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            // Each change: another account, another PR, another tab, a
+            // Refresh of the page, leaving the view.
+            let changes: [&Change; 5] = [
+                &|view, cx| view.change_account(Some(account("Second")), cx),
+                &|view, cx| view.navigate(Route::Pull(pull(8), PullTab::Conversation), cx),
+                &|view, cx| view.navigate(Route::Pull(pull(7), PullTab::Files), cx),
+                &|view, cx| view.load(true, false, cx),
+                &|view, cx| view.set_active(false, cx),
+            ];
+            for change in changes {
+                view.set_active(true, cx);
+                view.change_account(Some(account("First")), cx);
+                view.navigate(Route::Pull(pull(7), PullTab::Conversation), cx);
+                let generation = view.banner_generation;
+                change(view, cx);
+                view.receive_banner(generation, banner());
+                assert!(
+                    !matches!(view.last_review, Some(Slot::Ready(Some(_)))),
+                    "a stale banner was shown"
+                );
+            }
+            // Unchanged, the same read is shown.
+            let generation = view.banner_generation;
+            view.receive_banner(generation, banner());
+            assert!(matches!(view.last_review, Some(Slot::Ready(Some(Ok(_))))));
+        })
+    });
+}
+
+#[gpui_kit::test]
+fn the_ai_reviews_tab_has_no_shared_empty_state(cx: &mut gpui_kit::TestAppContext) {
+    let (_, view) = opened(
+        cx,
+        github(Vec::new()),
+        Fixture::new(vec![run(0, 1.0, "completed", Some(HEAD), Value::Null)]),
+        Route::Pull(pull(7), PullTab::AiReviews),
+    );
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            assert!(view.data.as_ref().unwrap().rows.is_empty());
+            assert!(!view.lists_rows(), "no 'No items' under the runs");
+            view.navigate(Route::Pull(pull(7), PullTab::Conversation), cx);
+            assert!(view.lists_rows());
+        })
+    });
 }

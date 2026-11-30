@@ -437,7 +437,9 @@ def ai_reviews_actions(theme):
     actions = [("sidebar", "Needs Review"), ("wait_content", LIST_ROW), ("content", LIST_ROW),
         ("tab", "AI Reviews"), ("wait_content", "Open review result"), ("capture", f"pr-ai-reviews-{theme}")]
     if theme == "dark":
-        actions += [("tab", "Conversation"), ("wait_content", "Last AI review"),
+        # The banner is read after the page: wait for its verdict, not the
+        # "Loading the last AI review…" line before it.
+        actions += [("tab", "Conversation"), ("wait_content", "Refresh needed"),
             ("capture", "pr-ai-review-banner-dark")]
     return actions
 

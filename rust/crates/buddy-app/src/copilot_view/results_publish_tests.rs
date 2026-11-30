@@ -227,21 +227,32 @@ fn settings_change_back_still_discards_the_old_confirmation(cx: &mut gpui_kit::T
     assert!(fixture.calls.lock().unwrap().is_empty());
 }
 
-/// A PR page's "Publish to PR…" for an AI review run opens its saved result
-/// with the publication confirmation prepared, and only for that result.
-#[gpui_kit::test]
-fn a_pr_pages_publish_opens_the_result_with_its_confirmation_prepared(
+fn review_pull(number: u64) -> buddy_core::github::PullRef {
+    buddy_core::github::PullRef::new(
+        buddy_core::github::RepositoryRef::parse("fixture-org/native-demo").unwrap(),
+        number,
+    )
+    .unwrap()
+}
+
+/// A completed saved review whose metadata names `fixture-org/native-demo`
+/// #`number`.
+fn saved_review(id: &str, number: u64) -> SavedResult {
+    serde_json::from_value(json!({
+        "_id": id, "prompt":"Synthetic prompt", "result":"Synthetic answer",
+        "category":"pr-review", "status":"completed", "model":"fixture-model", "createdAt":1,
+        "metadata":{"owner":"Fixture-Org", "repo":"native-demo", "prNumber":number,
+            "ghAccount":"fixture-user", "reviewedHeadSha":"a".repeat(40)}
+    }))
+    .unwrap()
+}
+
+/// A results view with one configured account and no Runtime: nothing is
+/// read or written, and each detail response is delivered by the test.
+fn with_results(
     cx: &mut gpui_kit::TestAppContext,
+    check: impl FnOnce(&mut ResultsView, &mut Context<ResultsView>),
 ) {
-    let saved = |id: &str| -> SavedResult {
-        serde_json::from_value(json!({
-            "_id": id, "prompt":"Synthetic prompt", "result":"Synthetic answer",
-            "category":"pr-review", "status":"completed", "model":"fixture-model", "createdAt":1,
-            "metadata":{"owner":"fixture-org", "repo":"native-demo", "prNumber":7,
-                "ghAccount":"fixture-user", "reviewedHeadSha":"a".repeat(40)}
-        }))
-        .unwrap()
-    };
     cx.update(|cx| {
         gpui_kit::init(cx);
         let mut config = buddy_core::config::AppConfig::default();
@@ -251,29 +262,105 @@ fn a_pr_pages_publish_opens_the_result_with_its_confirmation_prepared(
         ];
         crate::theme::install(&config, cx);
         cx.set_global(Settings::new(config));
-        // No Runtime: nothing is read or written; the detail read is delivered here.
         gpui_kit::open_window(Default::default(), cx, |window, cx| {
             cx.new(|cx| {
                 let mut view = ResultsView::new(window, cx);
                 view.initialized = true;
-                view.inspect_with("result-1".into(), true, cx);
-                let ticket = view.detail_ticket;
-                view.detail_read(ticket, "result-1".into(), Ok(Some(saved("result-1"))), cx);
-                let pending = view.publication.pending.as_ref().unwrap();
-                assert_eq!(pending.result_id, "result-1");
-                assert_eq!(pending.pull.number, 7);
-                // Opening a result, or another one, never prepares publication.
-                view.publication.pending = None;
-                view.inspect_with("result-1".into(), false, cx);
-                view.detail_read(ticket, "result-1".into(), Ok(Some(saved("result-1"))), cx);
-                assert!(view.publication.pending.is_none());
-                view.inspect_with("result-1".into(), true, cx);
-                view.detail_read(ticket, "result-2".into(), Ok(Some(saved("result-2"))), cx);
-                assert!(view.publication.pending.is_none());
-                assert!(!view.write_loading);
+                check(&mut view, cx);
                 view
             })
         })
         .unwrap();
+    });
+}
+
+/// A PR page's "Publish to PR…" for an AI review run opens its saved result
+/// with the publication confirmation prepared, and only for that result.
+#[gpui_kit::test]
+fn a_pr_pages_publish_opens_the_result_with_its_confirmation_prepared(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    with_results(cx, |view, cx| {
+        view.inspect_with("result-1".into(), Some(review_pull(7)), cx);
+        let ticket = view.detail_ticket;
+        view.detail_read(
+            ticket,
+            "result-1".into(),
+            Ok(Some(saved_review("result-1", 7))),
+            cx,
+        );
+        let pending = view.publication.pending.as_ref().unwrap();
+        assert_eq!(pending.result_id, "result-1");
+        assert_eq!(pending.pull, review_pull(7));
+        // A plain open never prepares publication.
+        view.publication.pending = None;
+        view.inspect_with("result-1".into(), None, cx);
+        view.detail_read(
+            ticket,
+            "result-1".into(),
+            Ok(Some(saved_review("result-1", 7))),
+            cx,
+        );
+        assert!(view.publication.pending.is_none());
+        assert!(!view.write_loading);
+    });
+}
+
+/// The run was listed under one PR but its result names another: nothing is
+/// prepared, and the notice names neither the account nor either PR.
+#[gpui_kit::test]
+fn a_result_for_another_pr_than_its_run_prepares_no_publication(cx: &mut gpui_kit::TestAppContext) {
+    with_results(cx, |view, cx| {
+        for (listed, saved) in [(7, 9), (9, 7)] {
+            view.notice = None;
+            view.inspect_with("result-1".into(), Some(review_pull(listed)), cx);
+            let ticket = view.detail_ticket;
+            view.detail_read(
+                ticket,
+                "result-1".into(),
+                Ok(Some(saved_review("result-1", saved))),
+                cx,
+            );
+            assert!(view.publication.pending.is_none());
+            let notice = view.notice.clone().unwrap();
+            assert!(notice.contains("different pull request"));
+            for private in ["fixture-user", "fixture-org", "native-demo", "#7", "#9"] {
+                assert!(!notice.contains(private));
+            }
+        }
+    });
+}
+
+/// Result A is still loading when "Publish to PR…" is clicked for B: A's
+/// response leaves B's intent alone, and B's response prepares B.
+#[gpui_kit::test]
+fn an_earlier_results_response_never_consumes_another_results_publish_intent(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    with_results(cx, |view, cx| {
+        // A's read is under way (as `open` leaves it, without a Runtime here).
+        view.selected_id = Some("result-a".into());
+        view.detail_loading = true;
+        let ticket = view.detail_ticket;
+        view.inspect_with("result-b".into(), Some(review_pull(7)), cx);
+        assert_eq!(view.pending_open(), Some("result-b"), "B waits for A");
+        view.detail_read(
+            ticket,
+            "result-a".into(),
+            Ok(Some(saved_review("result-a", 7))),
+            cx,
+        );
+        assert!(view.publication.pending.is_none(), "A is not published");
+        // B's read: its own response prepares its confirmation.
+        view.detail_read(
+            ticket,
+            "result-b".into(),
+            Ok(Some(saved_review("result-b", 7))),
+            cx,
+        );
+        assert_eq!(
+            view.publication.pending.as_ref().unwrap().result_id,
+            "result-b"
+        );
     });
 }

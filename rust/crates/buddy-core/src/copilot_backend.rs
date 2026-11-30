@@ -268,16 +268,21 @@ fn history_request(
 }
 
 /// `copilotNative:listReviews`: the first page of one PR's review runs,
-/// newest first, as Electron's `prReviewRuns:listByPr` reads them.
-fn reviews_request(pull: &crate::github::PullRef, num_items: u8) -> Result<Value, Error> {
-    if !(1..=25).contains(&num_items) {
+/// newest first, as Electron's `prReviewRuns:listByPr` reads them. The
+/// `by_pr` index compares exactly, so `owner` and `repo` are sent as given:
+/// Electron saved the configured organization's and GitHub's spelling.
+fn reviews_request(owner: &str, repo: &str, number: u64, num_items: u8) -> Result<Value, Error> {
+    let valid = crate::github::RepositoryRef::new(owner, repo)
+        .and_then(|repository| crate::github::PullRef::new(repository, number))
+        .is_ok();
+    if !valid || !(1..=25).contains(&num_items) {
         return Err(Error::Rejected);
     }
     Ok(json!({
         "paginationOpts":{"numItems":num_items,"cursor":null},
-        "owner":pull.repository.owner(),
-        "repo":pull.repository.name(),
-        "prNumber":pull.number,
+        "owner":owner,
+        "repo":repo,
+        "prNumber":number,
     }))
 }
 
@@ -380,14 +385,17 @@ impl CopilotBackend {
         crate::copilot_results::summaries::parse_results(&bytes).map_err(|_| Error::InvalidResponse)
     }
 
-    /// One PR's newest review runs, at most `num_items`. A page Convex
-    /// says must be split is not a complete newest range, so it is refused.
+    /// One PR's newest review runs under one owner and repository spelling,
+    /// at most `num_items`. A page Convex says must be split is not a
+    /// complete newest range, so it is refused.
     pub async fn reviews(
         &self,
-        pull: &crate::github::PullRef,
+        owner: &str,
+        repo: &str,
+        number: u64,
         num_items: u8,
     ) -> Result<Page<crate::copilot_results::summaries::ReviewSummary>, Error> {
-        let args = reviews_request(pull, num_items)?;
+        let args = reviews_request(owner, repo, number, num_items)?;
         let value = self
             .client
             .call("copilotNative:listReviews", args, false)
