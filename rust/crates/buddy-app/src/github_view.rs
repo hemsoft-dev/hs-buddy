@@ -4,6 +4,7 @@ mod address_comments;
 mod address_fixture;
 mod controls;
 mod data;
+mod issue_actions;
 mod list_actions;
 mod nudges;
 mod quota;

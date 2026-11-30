@@ -405,6 +405,49 @@ def qualify_address_comments(driver, config, api):
         config.write_text(saved, encoding="utf-8")
 
 
+# IssueContextMenu.tsx: an issue list row's right-click menu, in Electron's
+# order. The fixture's only open issue is #11; the menu covers the end of its
+# title, so its capture checks only the start.
+ISSUE_ROW = "#11 Fixture keyboard follow-up"
+ISSUE_ROW_UNDER_MENU = "#11 Fixture"
+ISSUE_MENU = ("View Details", "Start Ralph Loop", "Copy Link", "Open on GitHub")
+RALPH_ENTRY = "Start Ralph Loop…"
+# The Ralph form the entry opens: Electron's list handoff prompt names the
+# issue, and its branch is fix/issue-11.
+RALPH_FORM = ("Ralph Loop", "Launch", "Fix GitHub Issue #11", "fix/issue-11")
+
+
+def issue_menu_actions(theme):
+    return [("content", "Repositories"), ("content", "fixture-org/native-demo"), ("tab", "Open issues"),
+        ("wait_content", ISSUE_ROW), ("content_menu", ISSUE_ROW), ("wait_text", "Copy Link"),
+        ("capture", f"issue-row-menu-{theme}")]
+
+
+def qualify_issue_row_menu(driver, config, api, theme="dark"):
+    """Right-click an issue list row for Electron's menu; in the dark pass,
+    choose Start Ralph Loop and check the Ralph form it opens, pre-filled for
+    #11. Nothing is launched and nothing is written to GitHub. The
+    configuration, which the opened Ralph section changes, is restored."""
+    saved = config.read_text(encoding="utf-8-sig")
+    start = len(api.requests)
+    try:
+        reset_section(config)
+        actions = issue_menu_actions(theme)
+        if theme == "dark":
+            actions += [("content", RALPH_ENTRY), ("wait_text", "Launch"), ("sleep", 1),
+                ("capture", "issue-row-ralph-dark")]
+        else:
+            actions += [("key", "Escape"), ("sleep", 1)]
+        directory = driver.drive(f"issue-row-menu-{theme}", actions, record=theme == "dark")
+        check(directory / f"issue-row-menu-{theme}.png", ISSUE_ROW_UNDER_MENU, *ISSUE_MENU)
+        if theme == "dark":
+            check(directory / "issue-row-ralph-dark.png", *RALPH_FORM)
+        if any(request["method"] != "GET" and request["path"] != "/graphql" for request in api.requests[start:]):
+            raise RuntimeError("The issue row menu wrote to GitHub")
+    finally:
+        config.write_text(saved, encoding="utf-8")
+
+
 def require_list_approval(requests):
     """Exactly one approval of #8 at the fixture's head, as fixture-one."""
     approvals = [request for request in requests
@@ -555,6 +598,7 @@ def qualify(executable, output, session, version, backend, api):
     qualify_workbench(driver, config, backend)
     qualify_list_actions(driver, config, api)
     qualify_address_comments(driver, config, api)
+    qualify_issue_row_menu(driver, config, api)
 
     # StatusBar.tsx: the assistant indicator and brand in the centre, and the
     # background sync item for the configured accounts' PR lists.
@@ -595,6 +639,7 @@ def qualify(executable, output, session, version, backend, api):
     if json.loads(config.read_text(encoding="utf-8-sig"))["native"]["github"]["viewModes"]["pr-list-my-prs"] != "card":
         raise RuntimeError("Tab and Enter did not activate the native Cards view control")
     qualify_list_actions(driver, config, api, theme="light")
+    qualify_issue_row_menu(driver, config, api, theme="light")
 
     api.scenario = "auth"
     reset_section(config)
@@ -611,6 +656,7 @@ def qualify(executable, output, session, version, backend, api):
         checks=["four PR modes", "PR-list activity and restart persistence", "filter and card/list persistence", "all PR detail tabs", "confirmed scoped fixture comment", "monitored synthetic review completion with sound enabled; no speaker-output claim",
             "PR list row menu (dark and light)", "confirmed approval from a PR list row",
             "Address Unresolved Comments sent to the assistant",
+            "issue list row menu (dark and light)", "Start Ralph Loop from an issue row opens the pre-filled form",
             "repository/commit/issue navigation", "profile/calendar/teams", "organization rate-limit gauge", "personal-namespace current workbench", "status bar assistant, brand and PR sync items",
             "sidebar width from ui.paneSizes", "divider drag saved to ui.paneSizes", "ui.zoomLevel 125 root zoom", "Convex bookmark and favorite",
             "GitHub view and repository-list activity", "bookmarked-only repository filter",

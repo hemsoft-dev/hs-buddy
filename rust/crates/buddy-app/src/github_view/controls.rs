@@ -549,6 +549,9 @@ impl GitHubView {
             }
         }
         let item = item.child(links);
+        if let Some(issue) = self.listed_issue(row).cloned() {
+            return self.issue_row_menu(index, item, issue, cx);
+        }
         let Some(pull) = listed else {
             return item.into_any_element();
         };

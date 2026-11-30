@@ -78,6 +78,17 @@ pub struct Row {
     pub resolved: bool,
     /// The PR a PR-list row can act on: approve, request reviews, copy its link.
     pub listed: Option<ListedPull>,
+    /// The issue an issue-list row's menu acts on.
+    pub issue: Option<ListedIssue>,
+}
+
+/// What an issue list row needs for Electron's issue menu (IssueContextMenu.tsx).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedIssue {
+    pub repository: RepositoryRef,
+    pub number: u64,
+    pub title: String,
+    pub open: bool,
 }
 
 /// What a PR list row needs to approve its PR or offer Electron's card menu.
@@ -104,6 +115,7 @@ impl Row {
             thread: None,
             resolved: false,
             listed: None,
+            issue: None,
         }
     }
 }
@@ -166,6 +178,31 @@ pub(super) fn pull_row(pull: PullSummary) -> Row {
     row.route = Some(Route::Pull(pull.target, PullTab::Conversation));
     row
 }
+/// An issue list row: its title opens the issue page and its menu is
+/// Electron's issue menu.
+pub(super) fn issue_row(repo: &RepositoryRef, issue: IssueSummary) -> Row {
+    let mut row = Row::text(
+        format!("#{} {}", issue.number, issue.title),
+        format!(
+            "{} · {} · {} comments · {}",
+            issue.state,
+            issue.author,
+            issue.comment_count,
+            issue.labels.join(", ")
+        ),
+    );
+    row.issue = Some(ListedIssue {
+        repository: repo.clone(),
+        number: issue.number,
+        title: issue.title,
+        open: issue.state.eq_ignore_ascii_case("open"),
+    });
+    row.author = Some(issue.author);
+    row.route = Some(Route::Issue(repo.clone(), issue.number));
+    row.url = Some(format!("{}/issues/{}", repo.web_url(), issue.number));
+    row
+}
+
 fn repository_row(repo: RepositorySummary) -> Row {
     let mut row = Row::text(
         repo.full_name,
@@ -373,22 +410,7 @@ pub async fn load(
                     client
                         .repository_issues(&repo, tab == RepoTab::ClosedIssues, after, force)
                         .await?,
-                    |issue| {
-                        let mut row = Row::text(
-                            format!("#{} {}", issue.number, issue.title),
-                            format!(
-                                "{} · {} · {} comments · {}",
-                                issue.state,
-                                issue.author,
-                                issue.comment_count,
-                                issue.labels.join(", ")
-                            ),
-                        );
-                        row.author = Some(issue.author);
-                        row.route = Some(Route::Issue(repo.clone(), issue.number));
-                        row.url = Some(format!("{}/issues/{}", repo.web_url(), issue.number));
-                        row
-                    },
+                    |issue| issue_row(&repo, issue),
                 ),
                 RepoTab::Commits => data.paged(
                     client.repository_commits(&repo, after, force).await?,
