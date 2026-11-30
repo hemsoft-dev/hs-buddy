@@ -81,6 +81,9 @@ pub(crate) struct ChatView {
     /// Review instructions a hand-off asked for (Electron's Re-review),
     /// applied to the prompt with the captured review.
     review_instructions: Option<String>,
+    /// A discarded review's prompt is cleared on the next render: it holds
+    /// the captured PR's URL, which must not go out as another account.
+    clear_review_prompt: bool,
     /// Electron's prompt-box category, stored on a saved result.
     category: Category,
     recent: Recent,
@@ -99,6 +102,8 @@ pub(crate) struct ChatView {
 
 #[path = "chat_inject.rs"]
 mod inject;
+#[path = "chat_review_prompt.rs"]
+mod review_prompt;
 #[path = "chat_review_since.rs"]
 pub(crate) mod review_since;
 pub(crate) use inject::{AssistantPrompt, InjectOutcome, Origin};
@@ -191,6 +196,7 @@ impl ChatView {
             review_loading: false,
             apply_review: false,
             review_instructions: None,
+            clear_review_prompt: false,
             category: Category::General,
             recent: Recent::default(),
             badge: Badge::default(),
@@ -714,6 +720,9 @@ impl ChatView {
             return;
         }
         self.run = None;
+        // The prompt box was filled from the capture with its PR's URL; a new
+        // conversation may run as another account, so it starts empty.
+        self.clear_review_prompt |= self.review.is_some();
         self.review = None;
         self.apply_review = false;
         self.review_instructions = None;
@@ -888,22 +897,27 @@ impl ChatView {
 
 impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.clear_review_prompt) {
+            self.prompt
+                .update(cx, |state, cx| state.set_value(String::new(), window, cx));
+        }
         if self.apply_review {
             if let Some(review) = &self.review {
                 self.account.update(cx, |state, cx| {
                     state.set_value(review.snapshot.account.clone(), window, cx)
                 });
-                // D1: the instructions fill only an empty prompt.
-                if let Some(instructions) = self.review_instructions.take() {
-                    if self.prompt.read(cx).value().trim().is_empty() {
-                        self.prompt
-                            .update(cx, |state, cx| state.set_value(instructions, window, cx));
-                    } else {
-                        self.notice = Some(
-                            "Your draft was kept; the re-review instructions were not filled in."
-                                .into(),
-                        );
-                    }
+                // D1: a capture never discards a draft typed while it loaded.
+                // An empty prompt opens on Electron's Re-review instructions,
+                // or else on the default review prompt as Electron's panel does.
+                let instructions = self.review_instructions.take();
+                if !self.prompt.read(cx).value().trim().is_empty() {
+                    self.notice =
+                        Some("Your draft was kept; the review prompt was not filled in.".into());
+                } else if let Some(instructions) = instructions {
+                    self.prompt
+                        .update(cx, |state, cx| state.set_value(instructions, window, cx));
+                } else {
+                    self.reset_review_prompt(window, cx);
                 }
             }
             self.apply_review = false;
@@ -1195,7 +1209,7 @@ impl Render for ChatView {
             )
             .children(self.queued_block(busy, cx))
             .child(div().text_color(muted).child(if self.review.is_some() {
-                "Optional review instructions"
+                "Review prompt"
             } else {
                 "Message"
             }))
@@ -1208,6 +1222,7 @@ impl Render for ChatView {
                     }))
                     .child(Textarea::new(&self.prompt).disabled(busy || self.review_loading)),
             )
+            .children(self.review_prompt_actions(busy, cx))
             .child(div().text_color(muted).child(if self.review.is_some() {
                 "Enter runs and saves this review · Shift+Enter adds a newline"
             } else {
@@ -1841,3 +1856,6 @@ mod premium_badge_tests;
 #[cfg(test)]
 #[path = "chat_prompt_tests.rs"]
 mod prompt_tests;
+#[cfg(test)]
+#[path = "chat_review_prompt_tests.rs"]
+mod review_prompt_tests;

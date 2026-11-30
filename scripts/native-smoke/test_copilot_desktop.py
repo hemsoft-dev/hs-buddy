@@ -725,9 +725,32 @@ class CopilotQualificationTests(unittest.TestCase):
         self.assertTrue(driver.recorded)
         self.assertTrue(driver.dispatched)
         self.assertEqual(driver.model, 'gpt-4.1')
-        screenshots.assert_any_call(Path('unused-synthetic-review-output') / 'review-context-dark.png', 'synthetic-account', 'Run and save')
+        screenshots.assert_any_call(Path('unused-synthetic-review-output') / 'review-context-dark.png', 'synthetic-account', 'Run and save',
+            'Please do a thorough PR review', 'Reset to default', 'Use as default')
         review_notice.assert_called_once_with(Path('unused-synthetic-review-output') / 'review-result-dark.png',
             'Captured review', 'Captured review', 'Freshness has not been checked')
+
+    def test_both_review_scenes_capture_the_prompt_editor_before_the_run(self):
+        class Driver:
+            def __init__(self):
+                self.runs = {}
+
+            def drive(self, name, actions, record=False):
+                self.runs[name] = actions
+                return Path('unused-' + name)
+
+        driver = Driver()
+        with patch.object(copilot.github, 'check') as screenshots, patch.object(copilot.github, 'check_column'):
+            copilot.review_pull_request(driver)
+            copilot.review_publication_unconfirmed(driver)
+        for scene, capture in (('review-dark', 'review-context-dark'), ('review-unconfirmed-light', 'review-prompt-light')):
+            with self.subTest(scene=scene):
+                actions = driver.runs[scene]
+                self.assertLess(actions.index(('capture', capture)), actions.index(('content', 'Run and save')))
+                checked = [call.args for call in screenshots.call_args_list if call.args[0] == Path('unused-' + scene) / (capture + '.png')]
+                self.assertEqual(len(checked), 1)
+                for marker in copilot.REVIEW_PROMPT_MARKERS:
+                    self.assertIn(marker, checked[0])
 
     def test_privacy_gate_requires_app_logs_and_rejects_private_transport_content(self):
         with TemporaryDirectory() as temporary:
