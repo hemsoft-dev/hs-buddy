@@ -1301,6 +1301,7 @@ class AIReviews(unittest.TestCase):
                 self.assertEqual(listed.args[1:], ('AI Reviews|Al Reviews', 'Latest completed', 'deadbeefcafe', 'Open review result'))
                 if theme == 'dark':
                     self.assertEqual(seen['actions'], tab + [('tab', 'Conversation'),
+                        ('wait_scroll_up', 'Synthetic PR description'),
                         ('wait_scroll_text', 'Refresh needed', 'Nudge author…'), ('capture', 'pr-ai-review-banner-dark')])
                     banner = check.call_args_list[1]
                     self.assertEqual(banner.args[0].name, 'pr-ai-review-banner-dark.png')

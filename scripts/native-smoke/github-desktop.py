@@ -446,7 +446,11 @@ def ai_reviews_actions(theme):
     if theme == "dark":
         # The banner is read after the page: wait for its verdict, not the
         # "Loading the last AI review…" line before it.
-        actions += [("tab", "Conversation"), ("wait_scroll_text", "Refresh needed", "Nudge author…"),
+        # Windows keeps the pane's scroll position across tabs (run
+        # 46421160483 returned at the last comment): scroll to the PR's
+        # description first, then down to the banner below its actions.
+        actions += [("tab", "Conversation"), ("wait_scroll_up", "Synthetic PR description"),
+            ("wait_scroll_text", "Refresh needed", "Nudge author…"),
             ("capture", "pr-ai-review-banner-dark")]
     return actions
 
