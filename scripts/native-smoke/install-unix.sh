@@ -114,10 +114,14 @@ if [[ "$(uname -s)" == Darwin ]]; then
   test -s "$BUDDY_SETTINGS_DISPLAY_RECEIPT"
   # Baseline #901: Tempo 16m, every other scene under 6m. Give slow
   # runners headroom while ensuring one scene cannot consume the entire job.
+  # By 2026-11-29 the Copilot scene took 870-1068s on green ARM runs and
+  # 1417-1843s on Intel, and one ARM run reached the 1200s limit in its last
+  # drive (46325416567): it gets 1800s (Intel 3600s).
   scene() {
     local name="$1" seconds=1200
     shift
     if [[ "$name" == tempo ]]; then seconds=2100; fi
+    if [[ "$name" == copilot ]]; then seconds=1800; fi
     if [[ "$(uname -m)" == x86_64 ]]; then seconds=$((seconds * 2)); fi
     python3 "$script_directory/scene-runner.py" --name "$name" --timeout "$seconds" \
       --receipts "$output/scene-timings.jsonl" -- "$@"
