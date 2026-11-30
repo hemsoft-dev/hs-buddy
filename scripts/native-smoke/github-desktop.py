@@ -415,7 +415,9 @@ RALPH_ENTRY = "Start Ralph Loop…"
 # The Ralph form the entry opens after reading #11 as the list's account: as
 # the issue page's handoff, the prompt quotes the issue's body, so the user
 # reviews it before Launch, and the branch is fix/issue-11. The fixture
-# serves #11's body (github_backend.issue).
+# serves #11's body (github_backend.issue); the prompt field shows at least
+# five lines, as Electron's rows=5 textarea does, so the body's line is on
+# screen.
 ISSUE_BODY = "Synthetic issue body"
 RALPH_FORM = ("Ralph Loop", "Launch", "Fix GitHub Issue #11", "fix/issue-11", ISSUE_BODY)
 
@@ -445,7 +447,9 @@ def qualify_issue_row_menu(driver, config, api, theme="dark"):
         reset_section(config)
         actions = issue_menu_actions(theme)
         if theme == "dark":
-            actions += [("content", RALPH_ENTRY), ("wait_text", "Launch"), ("sleep", 1),
+            # Content scope: the workspace tab "Launch Ralph" also reads
+            # "Launch" (Windows run 46387294547), the form's button only below it.
+            actions += [("content", RALPH_ENTRY), ("wait_content", "Launch"), ("sleep", 1),
                 ("capture", "issue-row-ralph-dark")]
         else:
             actions += [("key", "Escape"), ("sleep", 1)]

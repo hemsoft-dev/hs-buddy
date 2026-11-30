@@ -435,7 +435,8 @@ class InstalledEvidence(unittest.TestCase):
                 self.assertEqual(desktop.ISSUE_MENU, ('View Details', 'Start Ralph Loop', 'Copy Link', 'Open on GitHub'))
                 self.assertEqual(seen['record'], theme == 'dark')
                 if theme == 'dark':
-                    self.assertEqual(actions[7:], [('content', 'Start Ralph Loop…'), ('wait_text', 'Launch'),
+                    # Content scope keeps the wait off the "Launch Ralph" workspace tab.
+                    self.assertEqual(actions[7:], [('content', 'Start Ralph Loop…'), ('wait_content', 'Launch'),
                         ('sleep', 1), ('capture', 'issue-row-ralph-dark')])
                     form = check.call_args_list[1]
                     self.assertEqual(form.args[0].name, 'issue-row-ralph-dark.png')

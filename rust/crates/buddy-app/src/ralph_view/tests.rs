@@ -469,6 +469,40 @@ fn provider_model_and_agent_share_one_row_at_the_windows_runner_width(
     );
 }
 
+/// The prompt shows at least five lines, as Electron's rows=5 textarea, so
+/// a handed-off issue's title and body are on screen before Launch (the
+/// installed Windows scene of #1037 showed only the title line).
+#[gpui_kit::test]
+fn the_prompt_shows_an_issue_handoffs_body_before_launch(cx: &mut gpui_kit::TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let (window, view) = open(cx, 1200., 820.);
+    let mut visual = VisualTestContext::from_window(window, cx);
+    attach(&view, root.path(), &mut visual);
+    visual.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.open_handoff(
+                Handoff::issue(11, "Synthetic issue", "Synthetic issue body", None, None),
+                window,
+                cx,
+            )
+        })
+    });
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    let prompt = visual.debug_bounds("ralph-prompt").unwrap();
+    let provider = visual.debug_bounds("ralph-provider").unwrap();
+    // The provider select is one control line under its label; the prompt's
+    // five lines are far taller than that whole block.
+    assert!(
+        prompt.size.height > provider.size.height * 1.5,
+        "prompt shows fewer than five lines"
+    );
+    visual.update(|_, cx| {
+        let form = view.read(cx).form.as_ref().unwrap();
+        let text = form.prompt.read(cx).value().to_string();
+        assert_eq!(text.lines().count(), 5, "title, body and instruction lines");
+    });
+}
+
 #[gpui_kit::test]
 fn the_detail_page_shows_logs_errors_and_confirms_stop(cx: &mut gpui_kit::TestAppContext) {
     let root = tempfile::tempdir().unwrap();

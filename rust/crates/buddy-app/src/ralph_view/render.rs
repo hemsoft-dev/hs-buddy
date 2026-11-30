@@ -652,7 +652,9 @@ impl RalphView {
         if script != Script::Pr {
             body = body.child(labeled(
                 "Prompt",
-                Textarea::new(&form.prompt).disabled(busy),
+                div()
+                    .debug_selector(|| "ralph-prompt".into())
+                    .child(Textarea::new(&form.prompt).disabled(busy)),
             ));
         }
         let mut options = h_flex().flex_wrap().gap_2();

@@ -12,6 +12,12 @@ use gpui_kit::{AppContext as _, Context, Entity, SharedString, Window};
 
 use super::RalphView;
 
+/// The prompt field's height: Electron's `rows={5}` at least, so a handed-off
+/// issue's title and body are on screen before Launch, growing to this many
+/// lines before it scrolls.
+pub(super) const PROMPT_ROWS: usize = 5;
+pub(super) const PROMPT_MAX_ROWS: usize = 12;
+
 /// One option of a picker; an empty value means the catalog default.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Choice {
@@ -267,12 +273,17 @@ impl Form {
                 .detach();
             fields.insert(name, input);
         }
+        // At least five lines, as Electron's rows=5 textarea, growing with a
+        // longer prompt: a handed-off issue's body must be readable before
+        // Launch, not hidden behind its first line.
         let prompt = cx.new(|cx| {
-            TextareaState::new(window, cx).placeholder(match script {
-                Script::Ralph => "What the loop should work on",
-                Script::Issues => "What to scan for, e.g. security vulnerabilities",
-                _ => "Optional: the script has its own default prompt",
-            })
+            TextareaState::new(window, cx)
+                .auto_grow(PROMPT_ROWS, PROMPT_MAX_ROWS)
+                .placeholder(match script {
+                    Script::Ralph => "What the loop should work on",
+                    Script::Issues => "What to scan for, e.g. security vulnerabilities",
+                    _ => "Optional: the script has its own default prompt",
+                })
         });
         prompt.update(cx, |input, cx| {
             input.set_value(base.prompt.clone(), window, cx)
