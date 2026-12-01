@@ -236,12 +236,17 @@ def qualify(executable, output, session, version):
         missing = driver.drive("missing-light", [
             ("content", "New loop"), ("sleep", 1), ("input", "Prompt", "quick"),
             # The form's on states: merging checked, one review agent with its model picker.
-            ("content", "Merge the PR when it is clean"), ("content", "pr-review-general"), ("sleep", 1),
-            ("capture", "form-options-light"),
+            # The prompt shows five lines (Electron's rows=5). Selecting a review
+            # agent adds its model row, which pushes the merge option below
+            # Windows' 788-pixel window. So capture the checked merge option
+            # first, then the model row, with no scrolling: Launch stays in view.
+            ("content", "Merge the PR when it is clean"), ("sleep", 1), ("capture", "form-merge-light"),
+            ("content", "pr-review-general"), ("sleep", 1), ("capture", "form-options-light"),
             ("content", "Launch"), ("wait_text", "GitHub Copilot CLI (copilot) was not found."),
             ("capture", "missing-tool-light"),
         ])
-        github.check(missing / "form-options-light.png", "Merge the PR when it is clean", "pr-review-general model")
+        github.check(missing / "form-options-light.png", "pr-review-general model")
+        github.check(missing / "form-merge-light.png", "Merge the PR when it is clean")
         github.check(missing / "missing-tool-light.png", "GitHub Copilot CLI (copilot) was not found.", "npm install")
         verify_receipts(proofs, repository_path, dict(quick=1, long=2, fail=2))
 

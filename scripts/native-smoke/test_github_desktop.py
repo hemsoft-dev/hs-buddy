@@ -383,6 +383,104 @@ class InstalledEvidence(unittest.TestCase):
         self.assertTrue(restored)
         check.assert_not_called()
 
+    def run_issue_menu(self, theme, requests=(), failure=None):
+        with TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            config = output / 'config.json'
+            original = json.dumps(dict(native=dict(activeSection='dashboard'), ui={}))
+            config.write_text(original)
+            # A write from before the step does not count against it.
+            api = Mock(requests=[self.approval()])
+            seen = {}
+            def drive(name, actions, record):
+                seen.update(name=name, actions=actions, record=record,
+                    section=json.loads(config.read_text())['native']['activeSection'])
+                # The opened Ralph form saves its section.
+                value = json.loads(config.read_text())
+                value['native']['activeSection'] = 'ralph'
+                config.write_text(json.dumps(value))
+                if failure:
+                    raise failure
+                api.requests.extend(requests)
+                return output / name
+            with patch.object(desktop, 'check') as check:
+                raised = None
+                try:
+                    desktop.qualify_issue_row_menu(Mock(drive=drive), config, api, theme=theme)
+                except Exception as error:
+                    raised = error
+            restored = config.read_text() == original
+        return seen, check, raised, restored
+
+    ISSUE_READ = dict(method='GET', path='/repos/fixture-org/native-demo/issues/11', account='fixture-one', body=None)
+
+    def test_the_issue_menu_is_right_clicked_on_the_row_and_checked_in_each_theme(self):
+        reads = [dict(method='GET', path='/repos/fixture-org/native-demo/issues', account='fixture-one', body=None),
+            self.ISSUE_READ]
+        for theme in ('dark', 'light'):
+            with self.subTest(theme=theme):
+                seen, check, raised, restored = self.run_issue_menu(theme, reads)
+                self.assertIsNone(raised)
+                self.assertTrue(restored)
+                self.assertEqual(seen['section'], 'github')
+                self.assertEqual(seen['name'], f'issue-row-menu-{theme}')
+                actions = seen['actions']
+                self.assertEqual(actions[:7], [('content', 'Repositories'), ('content', 'fixture-org/native-demo'),
+                    ('tab', 'Open issues'), ('wait_content', desktop.ISSUE_ROW), ('content_menu', desktop.ISSUE_ROW),
+                    ('wait_text', 'Copy Link'), ('capture', f'issue-row-menu-{theme}')])
+                menu = check.call_args_list[0]
+                self.assertEqual(menu.args[0].name, f'issue-row-menu-{theme}.png')
+                self.assertEqual(menu.args[1:], (desktop.ISSUE_ROW_UNDER_MENU, *desktop.ISSUE_MENU))
+                # Electron's order: View Details, Start Ralph Loop, Copy Link, Open on GitHub.
+                self.assertEqual(desktop.ISSUE_MENU, ('View Details', 'Start Ralph Loop', 'Copy Link', 'Open on GitHub'))
+                self.assertEqual(seen['record'], theme == 'dark')
+                if theme == 'dark':
+                    # Content scope keeps the wait off the "Launch Ralph" workspace tab.
+                    self.assertEqual(actions[7:], [('content', 'Start Ralph Loop…'), ('wait_content', 'Launch'),
+                        ('sleep', 1), ('capture', 'issue-row-ralph-dark')])
+                    form = check.call_args_list[1]
+                    self.assertEqual(form.args[0].name, 'issue-row-ralph-dark.png')
+                    self.assertEqual(form.args[1:], ('Ralph Loop', 'Launch', 'Fix GitHub Issue #11', 'fix/issue-11',
+                        'Synthetic issue body'))
+                else:
+                    self.assertEqual(actions[7:], [('key', 'Escape'), ('sleep', 1)])
+                    self.assertEqual(check.call_count, 1)
+
+    def test_start_ralph_loop_must_read_issue_11_as_the_listed_account(self):
+        # A read from before the step, another account's or another issue's does not count.
+        for requests in ([], [dict(self.ISSUE_READ, account='fixture-two')],
+                [dict(self.ISSUE_READ, path='/repos/fixture-org/native-demo/issues/12')]):
+            with self.subTest(requests=requests):
+                _, _, raised, restored = self.run_issue_menu('dark', requests)
+                self.assertIsInstance(raised, RuntimeError)
+                self.assertIn('did not read #11', str(raised))
+                self.assertTrue(restored)
+        # The light pass only opens the menu.
+        _, _, raised, _ = self.run_issue_menu('light', [])
+        self.assertIsNone(raised)
+
+    def test_the_issue_menu_step_fails_on_a_github_write_and_restores_the_configuration(self):
+        write = dict(method='POST', path='/repos/fixture-org/native-demo/issues/11/comments', account='fixture-one',
+            body=dict(body='x'))
+        _, _, raised, restored = self.run_issue_menu('dark', [write])
+        self.assertIsInstance(raised, RuntimeError)
+        self.assertIn('wrote', str(raised))
+        self.assertTrue(restored)
+        # A GraphQL mutation is a write too; a GraphQL query is not.
+        mutation = dict(method='POST', path='/graphql', account='fixture-one', query='mutation NativeResolve',
+            body=None, variables={})
+        _, _, raised, restored = self.run_issue_menu('dark', [mutation])
+        self.assertIsInstance(raised, RuntimeError)
+        self.assertIn('GraphQL mutation', str(raised))
+        self.assertTrue(restored)
+        _, _, raised, _ = self.run_issue_menu('dark', [dict(mutation, query='query NativeIssues'), self.ISSUE_READ])
+        self.assertIsNone(raised)
+        failure = RuntimeError('menu did not open')
+        _, check, raised, restored = self.run_issue_menu('dark', failure=failure)
+        self.assertIs(raised, failure)
+        self.assertTrue(restored)
+        check.assert_not_called()
+
     THREAD_READ = dict(method='POST', path='/graphql', account='fixture-one', query='query NativeAddressThreads',
         body=None, variables=dict(owner='fixture-org', repo='native-demo', number=8, after=None))
     COMMENT_READ = dict(method='POST', path='/graphql', account='fixture-one',

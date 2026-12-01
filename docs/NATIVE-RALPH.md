@@ -16,10 +16,14 @@ the form for Ralph Loop; choosing a script opens it for that script.
 From GitHub, Start Ralph PR review… on an open pull request opens the Ralph PR
 form with the pull request's number, and Start Ralph loop… on an issue opens
 the Ralph Loop form with branch `fix/issue-<number>` and a prompt quoting the
-issue. The repository is the shown account's repository root followed by the
-repository name when Settings has one for that account and organization. An
-account Settings doesn't list for that organization uses the organization's
-first root. Otherwise the form starts with the most recent run's repository. Nothing starts until Launch.
+issue's title and body. Start Ralph Loop… in an issue list row's menu first
+reads the issue as the list's account, then opens the same form, so the body
+is in the prompt for review before Launch. The repository is the shown
+account's repository root followed by the repository name when Settings has
+one for that account and organization. An account Settings doesn't list for
+that organization uses the organization's first root. Without a configured
+root the form opens with the repository field empty; it never offers another
+run's checkout. Nothing starts until Launch.
 
 A loop started from GitHub works as the account the GitHub view showed, not as
 whichever account `gh` has active. When the run starts, its host reads that
