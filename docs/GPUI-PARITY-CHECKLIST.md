@@ -17,24 +17,35 @@ The remaining work is tracked per area in #988 to #995.
 ## Result
 
 Of 622 capabilities found in the Electron app, 389 are ported,
-185 are partly ported, 21 are missing natively, 0 are a
-placeholder natively and 27 do not apply to a native app.
+89 are partly ported, 8 are missing natively, 0 are a
+placeholder natively and 136 do not apply to a native app.
 
 | Area | Capabilities | Missing | Placeholder | Partly ported | Ported | Not applicable |
 | --- | --- | --- | --- | --- | --- | --- |
-| [Shell, dashboard and settings](parity/shell.md) | 99 | 3 | 0 | 16 | 73 | 7 |
-| [GitHub repositories and pull requests](parity/github.md) | 82 | 8 | 0 | 41 | 32 | 1 |
-| [Terminal workspaces, prompt tools and folder explorer](parity/terminal.md) | 47 | 0 | 0 | 9 | 36 | 2 |
-| [Copilot chat, assistant, results, usage and sessions](parity/copilot.md) | 74 | 4 | 0 | 27 | 40 | 3 |
-| [Todoist and Tempo](parity/planning.md) | 71 | 1 | 0 | 19 | 49 | 2 |
-| [Automation, Ralph and Crew](parity/automation.md) | 89 | 2 | 0 | 24 | 60 | 3 |
-| [Bookmarks, embedded browser, insights and remaining routes](parity/browser.md) | 59 | 1 | 0 | 22 | 34 | 2 |
-| [Configuration, data migration, integrations and telemetry](parity/data.md) | 101 | 2 | 0 | 27 | 65 | 7 |
-| **All areas** | **622** | **21** | **0** | **185** | **389** | **27** |
+| [Shell, dashboard and settings](parity/shell.md) | 99 | 1 | 0 | 3 | 73 | 22 |
+| [GitHub repositories and pull requests](parity/github.md) | 82 | 3 | 0 | 31 | 32 | 16 |
+| [Terminal workspaces, prompt tools and folder explorer](parity/terminal.md) | 47 | 0 | 0 | 3 | 36 | 8 |
+| [Copilot chat, assistant, results, usage and sessions](parity/copilot.md) | 74 | 3 | 0 | 21 | 40 | 10 |
+| [Todoist and Tempo](parity/planning.md) | 71 | 1 | 0 | 10 | 49 | 11 |
+| [Automation, Ralph and Crew](parity/automation.md) | 89 | 0 | 0 | 10 | 60 | 19 |
+| [Bookmarks, embedded browser, insights and remaining routes](parity/browser.md) | 59 | 0 | 0 | 3 | 34 | 22 |
+| [Configuration, data migration, integrations and telemetry](parity/data.md) | 101 | 0 | 0 | 8 | 65 | 28 |
+| **All areas** | **622** | **8** | **0** | **89** | **389** | **136** |
 
 The second acceptance criterion of #823 says no implemented workflow may be
 silently dropped. The Missing and Partly ported rows are the work that remains
 against it. Each area page lists them first, with the concrete difference.
+
+Not applicable also covers 109 rows accepted as deliberate differences on
+2026-11-30, after a triage of every open row. Each says so at the start of its
+gap, with the reason. Most are Electron-only or negligible differences. The
+others record Franz's product decisions: native keeps navigation inside the
+views instead of Electron's sidebar trees, stays a separate "Buddy Native" app
+for now (cutover is #1042), drops delayed AI reviews, keeps its current
+telemetry, and starts fresh without one-time migration of Electron-only stores
+(browser storage, the Electron data cache, Crew files and Electron-held
+credentials). The upgrade criteria of #823 and #988 to #995 were amended to
+match, so these rows are decisions, not silent drops.
 
 ## How to read a row
 
@@ -50,7 +61,9 @@ against it. Each area page lists them first, with the concrete difference.
   - *Partly ported*: it has the capability with a named difference.
   - *Missing*: no native counterpart was found.
   - *Placeholder*: the native app shows a placeholder.
-  - *Not applicable*: Electron-only by nature, such as Chromium DevTools.
+  - *Not applicable*: Electron-only by nature, such as Chromium DevTools, or a
+    difference accepted as deliberate. An accepted row's gap starts with
+    "Accepted difference" and the date and reason of the decision.
 - **Native evidence**: tests or installed scenes found in the source that
   exercise the native behavior. "None found" means no test was found, not that
   the behavior is broken.
