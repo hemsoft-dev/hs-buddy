@@ -1,11 +1,11 @@
 diff --git a/package.json b/package.json
-index 94a2c14381727674b8964c1b50e5e47a9205ffbc..899aada7a3578cd06c58ace09a23bc0634f050a0 100644
+index 176d34b..a14d96c 100644
 --- a/package.json
 +++ b/package.json
-@@ -38,13 +38,12 @@
+@@ -51,13 +51,12 @@
      "build": "tsc -b ./src/tsconfig.json",
      "watch": "tsc -b -w ./src/tsconfig.json",
-     "lint": "eslint -c .eslintrc.js --ext .ts src/",
+     "lint": "eslint src/",
 -    "install": "node scripts/prebuild.js || node-gyp rebuild",
 -    "postinstall": "node scripts/post-install.js",
      "compileCommands": "node scripts/gen-compile-commands.js",
