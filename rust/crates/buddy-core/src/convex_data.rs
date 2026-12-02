@@ -47,9 +47,13 @@ fn resolve_convex_url(env: &dyn Fn(&str) -> Option<String>, roots: &[PathBuf]) -
             }
         }
     }
-    let ci = ["CI", "GITHUB_ACTIONS"]
-        .iter()
-        .any(|key| env(key).is_some_and(|value| !value.trim().is_empty()));
+    // `CI=false`, `CI=0` or a blank value is not a CI job.
+    let ci = ["CI", "GITHUB_ACTIONS"].iter().any(|key| {
+        env(key).is_some_and(|value| {
+            let value = value.trim();
+            !value.is_empty() && value != "0" && !value.eq_ignore_ascii_case("false")
+        })
+    });
     if !roots.is_empty() || ci {
         return DEFAULT_CONVEX_URL.to_string();
     }
@@ -349,9 +353,17 @@ mod tests {
             resolve_convex_url(&none, &[checkout.path().to_path_buf()]),
             DEFAULT_CONVEX_URL
         );
-        // An empty CI value does not count.
-        let empty = |name: &str| (name == "CI").then(String::new);
-        assert_eq!(resolve_convex_url(&empty, &[]), HOSTED_CONVEX_URL);
+        // An empty, `0` or `false` CI value does not count.
+        for value in ["", " ", "0", "false", "FALSE"] {
+            for key in ["CI", "GITHUB_ACTIONS"] {
+                let off = move |name: &str| (name == key).then(|| value.to_string());
+                assert_eq!(
+                    resolve_convex_url(&off, &[]),
+                    HOSTED_CONVEX_URL,
+                    "{key}={value:?}"
+                );
+            }
+        }
     }
 
     #[test]
