@@ -71,8 +71,8 @@
     "crap:check": "bun run crap:coverage && bun run crap",
     "crap:ratchet": "bun scripts/crap-report.ts --update-baseline",
     "native:dev": "cd rust && cargo run -p buddy-app",
-    "native:toolchain": "node scripts/check-native-toolchain.mjs",
-    "test:native-toolchain": "node --test scripts/check-native-toolchain.test.mjs scripts/node-pty-rebuild.test.mjs"
+    "native:pty": "node scripts/check-native-pty.mjs",
+    "test:native-pty": "node --test scripts/install-native-pty.test.mjs"
   },
   "keywords": [
     "electron",
@@ -113,7 +113,7 @@
     "electron-window-state": "^5.0.3",
     "koffi": "3.2.1",
     "lucide-react": "^1.23.0",
-    "node-pty": "^1.1.0",
+    "node-pty": "1.2.0-beta.19",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "remark-gemoji": "^8.0.0",
@@ -173,8 +173,7 @@
     "vite-plugin-electron": "^1.2.0",
     "vite-plugin-electron-renderer": "^1.0.0",
     "vitest": "5.1.0",
-    "vitest-axe": "^0.1.0",
-    "node-gyp": "12.4.0"
+    "vitest-axe": "^0.1.0"
   },
   "optionalDependencies": {
     "@github/copilot-darwin-arm64": "^1.0.95",
@@ -207,7 +206,7 @@
     "qs": "^6.15.2",
     "smol-toml": "1.8.0",
     "source-map-js": "1.2.2",
-    "tar": "^7.5.22",
+    "tar": "^8.0.2",
     "tmp": "^0.2.6",
     "undici": "^7.30.1",
     "uuid": "^11.1.1",
@@ -217,7 +216,7 @@
   },
   "patchedDependencies": {
     "app-builder-lib@26.15.3": "patches/app-builder-lib@26.15.3.patch",
-    "node-pty@1.1.0": "patches/node-pty@1.1.0.patch"
+    "node-pty@1.2.0-beta.19": "patches/node-pty@1.2.0-beta.19.patch"
   },
   "engines": {
     "node": ">=22.12.0"
