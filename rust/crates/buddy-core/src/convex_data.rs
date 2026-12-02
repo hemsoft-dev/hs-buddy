@@ -53,7 +53,9 @@ fn resolve_convex_url(env: &dyn Fn(&str) -> Option<String>, roots: &[PathBuf]) -
     if !roots.is_empty() || ci {
         return DEFAULT_CONVEX_URL.to_string();
     }
-    log::info!("convex url: hosted deployment (no configured URL)");
+    // About 30 services and views resolve the URL, so log the choice once per run.
+    static HOSTED_LOGGED: std::sync::Once = std::sync::Once::new();
+    HOSTED_LOGGED.call_once(|| log::info!("convex url: hosted deployment (no configured URL)"));
     HOSTED_CONVEX_URL.to_string()
 }
 
