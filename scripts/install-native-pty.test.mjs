@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import process from 'node:process'
@@ -30,8 +38,12 @@ function fixture(t, { prebuild = 0, cleanup = 0 } = {}) {
   return { root, pty, log }
 }
 
-function exercise(target) {
-  const result = spawnSync(process.execPath, [installer], { cwd: target.root, encoding: 'utf8' })
+function exercise(target, env = {}) {
+  const result = spawnSync(process.execPath, [installer], {
+    cwd: target.root,
+    encoding: 'utf8',
+    env: { ...process.env, npm_config_build_from_source: '', ...env },
+  })
   const calls = existsSync(target.log)
     ? readFileSync(target.log, 'utf8')
         .trim()
@@ -49,7 +61,8 @@ test('available prebuild runs upstream cleanup inside node-pty', t => {
     calls.map(call => call.stage),
     ['prebuild', 'cleanup']
   )
-  assert.ok(calls.every(call => call.cwd === target.pty))
+  const pty = realpathSync(target.pty)
+  assert.ok(calls.every(call => realpathSync(call.cwd) === pty))
 })
 
 test('missing prebuild fails without compiling or cleanup', t => {
@@ -78,4 +91,11 @@ test('upstream cleanup failure prevents installation from qualifying', t => {
     calls.map(call => call.stage),
     ['prebuild', 'cleanup']
   )
+})
+
+test('a source-build request is refused before node-pty can delete its prebuilds', t => {
+  const { result, calls } = exercise(fixture(t), { npm_config_build_from_source: 'true' })
+  assert.equal(result.status, 1)
+  assert.match(result.stderr, /npm_config_build_from_source is set/)
+  assert.deepEqual(calls, [])
 })

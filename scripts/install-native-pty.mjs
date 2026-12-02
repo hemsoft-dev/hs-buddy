@@ -19,6 +19,14 @@ export function installNativePty(root = process.cwd()) {
     return result.status ?? 1
   }
 
+  // node-pty's prebuild.js deletes every prebuild when a source build is
+  // requested, so refuse before it runs.
+  if (process.env.npm_config_build_from_source === 'true') {
+    throw new Error(
+      'npm_config_build_from_source is set, but Buddy uses only node-pty prebuilt binaries. ' +
+        'Unset it and install again.'
+    )
+  }
   const prebuildStatus = run(resolve(ptyRoot, 'scripts/prebuild.js'))
   if (prebuildStatus === 1) {
     throw new Error(

@@ -1,6 +1,7 @@
 import console from 'node:console'
+import { existsSync, readdirSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import process from 'node:process'
 import { clearTimeout, setTimeout } from 'node:timers'
 import { fileURLToPath } from 'node:url'
@@ -8,9 +9,25 @@ import { fileURLToPath } from 'node:url'
 const MARKER = 'buddy-native-pty-ok'
 
 // Load node-pty's prebuilt binary on this host and run one command through it.
-export function checkNativePty(root = process.cwd(), timeoutMs = 30_000) {
+export async function checkNativePty(root = process.cwd(), timeoutMs = 30_000) {
   const require = createRequire(resolve(root, 'package.json'))
   const { version } = require('node-pty/package.json')
+  const ptyRoot = dirname(require.resolve('node-pty/package.json'))
+  // node-pty loads build/Release and build/Debug before prebuilds, so a
+  // compiled binding there would hide a missing or broken prebuild.
+  const prebuild = join(ptyRoot, 'prebuilds', `${process.platform}-${process.arch}`)
+  if (!existsSync(prebuild)) throw new Error(`node-pty ${version} has no prebuild at ${prebuild}.`)
+  for (const dir of ['build/Release', 'build/Debug']) {
+    const full = join(ptyRoot, dir)
+    const compiled = existsSync(full)
+      ? readdirSync(full).filter(name => name.endsWith('.node'))
+      : []
+    if (compiled.length) {
+      throw new Error(
+        `A compiled node-pty binding in ${full} would be loaded instead of the prebuild.`
+      )
+    }
+  }
   const pty = require('node-pty')
   return new Promise((done, fail) => {
     let output = ''
