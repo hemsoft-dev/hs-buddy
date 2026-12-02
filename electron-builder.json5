@@ -3,6 +3,9 @@
   productName: 'Buddy',
   icon: 'public/icon',
   afterPack: 'scripts/after-pack.mjs',
+  // Every native dependency ships an N-API prebuild. A rebuild would run
+  // node-gyp, which is incompatible with the tar 8 override.
+  npmRebuild: false,
   directories: {
     output: 'release/${version}',
   },
