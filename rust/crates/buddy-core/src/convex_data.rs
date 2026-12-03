@@ -14,18 +14,29 @@ use crate::stats::BuddyStats;
 /// Local Convex dev backend (`npx convex dev` / Aspire), matching `.env.local`.
 pub const DEFAULT_CONVEX_URL: &str = "http://127.0.0.1:3210";
 
+/// Electron's hosted deployment (`electron/config.ts`), which an installed
+/// app uses when nothing else names a deployment.
+pub const HOSTED_CONVEX_URL: &str = "https://balanced-trout-451.convex.cloud";
+
 /// Resolve the deployment URL the way the Electron app effectively does:
 /// `BUDDY_CONVEX_URL`, then `VITE_CONVEX_URL` from the environment, then
 /// `VITE_CONVEX_URL` from the Buddy checkout's `.env.local` or `.env`
 /// (the checkout root found upward from the working directory or the
-/// executable), then the local backend.
+/// executable). Without any of those, an installed app reaches the hosted
+/// deployment, as Electron's main process does. A run inside a checkout or a
+/// CI job keeps the local backend instead, so development, tests and smoke
+/// runs never read or write production data.
 pub fn convex_url() -> String {
+    resolve_convex_url(&|key| std::env::var(key).ok(), &search_roots())
+}
+
+fn resolve_convex_url(env: &dyn Fn(&str) -> Option<String>, roots: &[PathBuf]) -> String {
     for key in ["BUDDY_CONVEX_URL", "VITE_CONVEX_URL"] {
-        if let Some(url) = std::env::var(key).ok().and_then(clean_url) {
+        if let Some(url) = env(key).and_then(clean_url) {
             return url;
         }
     }
-    for dir in search_roots() {
+    for dir in roots {
         for file in [".env.local", ".env"] {
             let path = dir.join(file);
             if let Ok(body) = std::fs::read_to_string(&path)
@@ -36,7 +47,20 @@ pub fn convex_url() -> String {
             }
         }
     }
-    DEFAULT_CONVEX_URL.to_string()
+    // `CI=false`, `CI=0` or a blank value is not a CI job.
+    let ci = ["CI", "GITHUB_ACTIONS"].iter().any(|key| {
+        env(key).is_some_and(|value| {
+            let value = value.trim();
+            !value.is_empty() && value != "0" && !value.eq_ignore_ascii_case("false")
+        })
+    });
+    if !roots.is_empty() || ci {
+        return DEFAULT_CONVEX_URL.to_string();
+    }
+    // About 30 services and views resolve the URL, so log the choice once per run.
+    static HOSTED_LOGGED: std::sync::Once = std::sync::Once::new();
+    HOSTED_LOGGED.call_once(|| log::info!("convex url: hosted deployment (no configured URL)"));
+    HOSTED_CONVEX_URL.to_string()
 }
 
 fn clean_url(raw: String) -> Option<String> {
@@ -304,6 +328,42 @@ mod tests {
             vec![ConvexSource::Bookmarks]
         );
         assert_eq!(log.failed(ConvexSource::Stats), log::Level::Debug);
+    }
+
+    /// An installed app with no configuration reaches Electron's hosted
+    /// deployment; a configured URL, a checkout or a CI job never does.
+    #[test]
+    fn only_an_unconfigured_installed_app_uses_the_hosted_deployment() {
+        let none = |_: &str| None;
+        assert_eq!(resolve_convex_url(&none, &[]), HOSTED_CONVEX_URL);
+        let configured = |key: &str| {
+            (key == "VITE_CONVEX_URL").then(|| "https://example.convex.cloud/".to_string())
+        };
+        assert_eq!(
+            resolve_convex_url(&configured, &[]),
+            "https://example.convex.cloud"
+        );
+        for key in ["CI", "GITHUB_ACTIONS"] {
+            let ci = move |name: &str| (name == key).then(|| "true".to_string());
+            assert_eq!(resolve_convex_url(&ci, &[]), DEFAULT_CONVEX_URL);
+        }
+        // A checkout without an env file keeps the local backend.
+        let checkout = tempfile::tempdir().unwrap();
+        assert_eq!(
+            resolve_convex_url(&none, &[checkout.path().to_path_buf()]),
+            DEFAULT_CONVEX_URL
+        );
+        // An empty, `0` or `false` CI value does not count.
+        for value in ["", " ", "0", "false", "FALSE"] {
+            for key in ["CI", "GITHUB_ACTIONS"] {
+                let off = move |name: &str| (name == key).then(|| value.to_string());
+                assert_eq!(
+                    resolve_convex_url(&off, &[]),
+                    HOSTED_CONVEX_URL,
+                    "{key}={value:?}"
+                );
+            }
+        }
     }
 
     #[test]
