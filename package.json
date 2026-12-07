@@ -87,7 +87,7 @@
     "@convex-dev/aggregate": "^0.3.0",
     "@convex-dev/migrations": "^0.3.6",
     "@github/copilot-sdk": "1.0.28",
-    "@napi-rs/keyring": "2.1.1",
+    "@napi-rs/keyring": "2.1.2",
     "@octokit/graphql": "^9.0.3",
     "@octokit/plugin-retry": "^8.1.0",
     "@octokit/plugin-throttling": "^11.0.3",
