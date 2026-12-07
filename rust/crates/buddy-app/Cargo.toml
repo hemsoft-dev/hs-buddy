@@ -40,7 +40,7 @@ rodio = { version = "=0.23.0", default-features = false, features = ["playback",
 # Child-frame navigation checks wry doesn't wire on WebView2 (`browser_view/wry_host.rs`).
 webview2-com = "0.39"
 windows = "0.62"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 x11rb = "0.14"
@@ -60,7 +60,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 
 # Reads the built binary's resources (`tests/windows_icon.rs`).
 [target.'cfg(windows)'.dev-dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Threading"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Threading"] }
 
 [[test]]
 name = "macos_menu_native"
