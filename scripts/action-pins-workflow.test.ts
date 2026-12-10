@@ -7,6 +7,7 @@ import { describe, expect, it } from 'vitest'
 const setupNodeReleases: Record<string, string> = {
   '820762786026740c76f36085b0efc47a31fe5020': 'v7.0.0',
   '949feb2413d6458794dcd2491c4babbbce0c15c1': 'v7.1.0',
+  '8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce': 'v7.2.0',
 }
 const directory = '.github/workflows'
 const workflows = readdirSync(directory).filter(
