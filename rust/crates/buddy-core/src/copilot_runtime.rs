@@ -16,7 +16,7 @@ use crate::copilot_sdk::{client_options, private_directory};
 /// The runtime bundled by the pinned `github-copilot-sdk`. Keep it equal to the
 /// `version=` line of that crate's `cli-version.txt`: a stale value rejects the
 /// extracted runtime and every turn fails as ServiceUnavailable (#912).
-pub const RUNTIME_VERSION: &str = "1.0.110";
+pub const RUNTIME_VERSION: &str = "1.0.112";
 const READY: &[u8] = b"prepare\n";
 #[cfg(windows)]
 const PROGRAM: &str = "copilot-runtime.exe";
@@ -422,20 +422,30 @@ pub(crate) async fn prepare_with_cancel(
         .map_err(|_| InstallError::Unavailable)?
 }
 
+fn embedded_version_dir(root: &Path) -> PathBuf {
+    root.join("embedded").join(RUNTIME_VERSION)
+}
+
 fn locate_runtime(root: &Path) -> Result<PathBuf, InstallError> {
     let embedded = root.join("embedded");
+    let versioned = embedded_version_dir(root);
     let mut directories = vec![embedded.clone()];
+    if std::fs::symlink_metadata(&versioned).is_ok_and(|metadata| metadata.file_type().is_dir()) {
+        directories.push(versioned.clone());
+    }
     for child in std::fs::read_dir(&embedded)
         .map_err(|_| InstallError::Unavailable)?
         .take(16)
     {
         let child = child.map_err(|_| InstallError::Unavailable)?;
-        if child
-            .file_type()
-            .map_err(|_| InstallError::Unavailable)?
-            .is_dir()
+        let path = child.path();
+        if path != versioned
+            && child
+                .file_type()
+                .map_err(|_| InstallError::Unavailable)?
+                .is_dir()
         {
-            directories.push(child.path());
+            directories.push(path);
         }
     }
     let programs: Vec<_> = directories
@@ -484,7 +494,10 @@ async fn install(root: &Path) -> Result<Receipt, InstallError> {
     )
     .map_err(|_| InstallError::Unavailable)?;
     options.program = CliProgram::Resolve;
-    options.bundled_cli_extract_dir = Some(root.join("embedded"));
+    // Scope extraction per runtime version so an existing root marker from an
+    // older SDK (e.g. 1.0.110) never redirects extraction into an unmarked
+    // subdirectory that `locate_runtime` would reject.
+    options.bundled_cli_extract_dir = Some(embedded_version_dir(root));
     let client = tokio::time::timeout(Duration::from_secs(45), Client::start(options))
         .await
         .map_err(|_| InstallError::Unavailable)?
