@@ -1,22 +1,25 @@
 use super::*;
 
 fn setup(cx: &mut gpui_kit::TestAppContext) -> Entity<TodoistView> {
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
-        // No Runtime: these tests must never read the host vault or service.
-        let (_, view) = gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            cx.new(|cx| {
-                let view = TodoistView::new(window, cx);
-                view.token.update(cx, |token, cx| {
-                    token.set_value("synthetic-unsaved-token", window, cx)
-                });
-                view
+    let (_, view) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
+            // No Runtime: these tests must never read the host vault or service.
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    let view = TodoistView::new(window, cx);
+                    view.token.update(cx, |token, cx| {
+                        token.set_value("synthetic-unsaved-token", window, cx)
+                    });
+                    view
+                })
             })
-        })
+        }))
         .unwrap();
-        view
-    })
+    view
 }
 
 fn dropped<T>() -> futures::channel::oneshot::Receiver<T> {
@@ -216,8 +219,10 @@ fn returning_to_project_reveals_first_task(cx: &mut gpui_kit::TestAppContext) {
     use gpui_kit::{Bounds, Point, VisualTestContext, WindowBounds, WindowOptions, px, size};
     use serde_json::json;
     // No Runtime: the rendered test must never use the host vault or service.
-    let (window, view) =
-        cx.update(|cx| {
+    let (window, view) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
             gpui_kit::init(cx);
             crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
             gpui_kit::open_window(
@@ -290,8 +295,8 @@ fn returning_to_project_reveals_first_task(cx: &mut gpui_kit::TestAppContext) {
                     })
                 },
             )
-            .unwrap()
-        });
+        }))
+        .unwrap();
     let mut visual = VisualTestContext::from_window(window, cx);
     visual.update(|window, cx| window.draw(cx).clear(cx));
     let initial = visual.debug_bounds("todoist-task-row-0").unwrap();
@@ -344,58 +349,61 @@ fn today_view(
 ) -> (gpui_kit::AnyWindowHandle, Entity<TodoistView>) {
     use buddy_core::todoist::{AccountCalendar, Profile, parse_projects, parse_tasks};
     use serde_json::json;
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
-        // No Runtime: the rendered test must never use the host vault or service.
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            cx.new(|cx| {
-                let mut view = TodoistView::new(window, cx);
-                let rows: Vec<_> = (0..2)
-                    .map(|i| {
-                        json!({
-                            "id": format!("task-{i}"), "content": format!("Synthetic task {i}"),
-                            "description": "", "project_id": "alpha", "priority": 4,
-                            "due": {"date": "2026-11-02", "is_recurring": false},
-                            "labels": [], "checked": false, "child_order": i
+    cx.foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
+            // No Runtime: the rendered test must never use the host vault or service.
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    let mut view = TodoistView::new(window, cx);
+                    let rows: Vec<_> = (0..2)
+                        .map(|i| {
+                            json!({
+                                "id": format!("task-{i}"), "content": format!("Synthetic task {i}"),
+                                "description": "", "project_id": "alpha", "priority": 4,
+                                "due": {"date": "2026-11-02", "is_recurring": false},
+                                "labels": [], "checked": false, "child_order": i
+                            })
                         })
-                    })
-                    .collect();
-                let tasks = parse_tasks(
-                    &serde_json::to_vec(&json!({"results": rows, "next_cursor": null})).unwrap(),
-                )
-                .unwrap()
-                .items;
-                let projects = parse_projects(
-                    &serde_json::to_vec(&json!({"results": [
+                        .collect();
+                    let tasks = parse_tasks(
+                        &serde_json::to_vec(&json!({"results": rows, "next_cursor": null}))
+                            .unwrap(),
+                    )
+                    .unwrap()
+                    .items;
+                    let projects = parse_projects(
+                        &serde_json::to_vec(&json!({"results": [
                         {"id": "alpha", "name": "Alpha", "color": "blue", "child_order": 0}
                     ], "next_cursor": null}))
-                    .unwrap(),
-                )
-                .unwrap()
-                .items;
-                let now = "2026-11-02T12:00:00Z".parse().unwrap();
-                view.data = Some(Arc::new(Dataset {
-                    account: Id::parse("synthetic-account").unwrap(),
-                    calendar: Arc::new(
-                        AccountCalendar::from_profile(&Profile {
-                            id: Id::parse("synthetic-account").unwrap(),
-                            timezone: Some("UTC".into()),
-                        })
                         .unwrap(),
-                    ),
-                    tasks,
-                    projects,
-                    read_at: now,
-                    coverage: Coverage::All,
-                    fixed_now: Some(now),
-                }));
-                view.connection_form = false;
-                view
+                    )
+                    .unwrap()
+                    .items;
+                    let now = "2026-11-02T12:00:00Z".parse().unwrap();
+                    view.data = Some(Arc::new(Dataset {
+                        account: Id::parse("synthetic-account").unwrap(),
+                        calendar: Arc::new(
+                            AccountCalendar::from_profile(&Profile {
+                                id: Id::parse("synthetic-account").unwrap(),
+                                timezone: Some("UTC".into()),
+                            })
+                            .unwrap(),
+                        ),
+                        tasks,
+                        projects,
+                        read_at: now,
+                        coverage: Coverage::All,
+                        fixed_now: Some(now),
+                    }));
+                    view.connection_form = false;
+                    view
+                })
             })
-        })
+        }))
         .unwrap()
-    })
 }
 
 #[gpui_kit::test]

@@ -3,24 +3,25 @@ use buddy_core::terminal_workspaces::WorkspaceDocument;
 use serde_json::json;
 
 pub(super) fn view(cx: &mut gpui_kit::TestAppContext) -> Entity<TerminalView> {
-    let mut result = None;
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        let config = buddy_core::config::AppConfig::default();
-        crate::theme::install(&config, cx);
-        cx.set_global(Settings::new(config));
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            let view = cx.new(|cx| {
-                let mut view = TerminalView::new(window, cx);
-                view.backend = Some(TerminalBackend::new("https://example.convex.cloud").unwrap());
-                view
-            });
-            result = Some(view.clone());
-            view
-        })
+    let (_, result) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            let config = buddy_core::config::AppConfig::default();
+            crate::theme::install(&config, cx);
+            cx.set_global(Settings::new(config));
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    let mut view = TerminalView::new(window, cx);
+                    view.backend =
+                        Some(TerminalBackend::new("https://example.convex.cloud").unwrap());
+                    view
+                })
+            })
+        }))
         .unwrap();
-    });
-    result.unwrap()
+    result
 }
 
 #[gpui_kit::test]

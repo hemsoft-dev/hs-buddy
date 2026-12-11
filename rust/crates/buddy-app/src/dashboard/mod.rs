@@ -1545,24 +1545,24 @@ mod tests {
         cx: &mut gpui_kit::TestAppContext,
     ) {
         use gpui_kit::AppContext as _;
-        let dashboard = cx.update(|cx| {
-            gpui_kit::init(cx);
-            let mut config = buddy_core::config::AppConfig::default();
-            config.native.expanded_cards.insert("weather".into(), false);
-            crate::theme::install(&config, cx);
-            cx.set_global(Settings::new(config));
-            let mut dashboard = None;
-            gpui_kit::open_window(Default::default(), cx, |window, cx| {
-                let entity = cx.new(|cx| DashboardView::new(window, cx, false));
-                dashboard = Some(entity.clone());
-                entity
-            })
+        let (_, dashboard) = cx
+            .foreground_executor()
+            .clone()
+            .block_test(cx.update(|cx| {
+                gpui_kit::init(cx);
+                let mut config = buddy_core::config::AppConfig::default();
+                config.native.expanded_cards.insert("weather".into(), false);
+                crate::theme::install(&config, cx);
+                cx.set_global(Settings::new(config));
+                gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                    cx.new(|cx| DashboardView::new(window, cx, false))
+                })
+            }))
             .expect("open dashboard test window");
-            let dashboard = dashboard.unwrap();
+        cx.update(|cx| {
             assert!(!dashboard.read(cx).started);
             assert!(!dashboard.read(cx).restore_pending);
             assert!(!dashboard.read(cx).is_expanded(CardId::Weather));
-            dashboard
         });
         cx.run_until_parked();
         cx.update(|cx| {
@@ -1594,34 +1594,36 @@ mod tests {
         cx: &mut gpui_kit::TestAppContext,
     ) {
         use gpui_kit::AppContext as _;
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            let config = buddy_core::config::AppConfig::default();
-            crate::theme::install(&config, cx);
-            cx.set_global(Settings::new(config));
-            gpui_kit::open_window(Default::default(), cx, |window, cx| {
-                cx.new(|cx| {
-                    let mut view = DashboardView::new(window, cx, false);
-                    let before = Settings::global(cx).config.clone();
-                    view.weather_error = Some("stale provider error".into());
-                    view.loaded_pollen_key = "fixture-cached-secret".into();
-                    view.copilot_period = Some((2026, 10));
-                    assert!(view.clear_cached_data(cx).is_ok());
-                    assert_eq!(view.weather_generation, 1);
-                    assert_eq!(view.pollen_generation, 1);
-                    assert_eq!(view.pollen_key_generation, 1);
-                    assert_eq!(view.finance_generation, 1);
-                    assert_eq!(view.copilot_generation, 1);
-                    assert!(view.weather_error.is_none());
-                    assert!(view.loaded_pollen_key.is_empty());
-                    assert!(view.copilot_period.is_none());
-                    assert!(!view.started);
-                    assert_eq!(Settings::global(cx).config, before);
-                    view
+        cx.foreground_executor()
+            .clone()
+            .block_test(cx.update(|cx| {
+                gpui_kit::init(cx);
+                let config = buddy_core::config::AppConfig::default();
+                crate::theme::install(&config, cx);
+                cx.set_global(Settings::new(config));
+                gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                    cx.new(|cx| {
+                        let mut view = DashboardView::new(window, cx, false);
+                        let before = Settings::global(cx).config.clone();
+                        view.weather_error = Some("stale provider error".into());
+                        view.loaded_pollen_key = "fixture-cached-secret".into();
+                        view.copilot_period = Some((2026, 10));
+                        assert!(view.clear_cached_data(cx).is_ok());
+                        assert_eq!(view.weather_generation, 1);
+                        assert_eq!(view.pollen_generation, 1);
+                        assert_eq!(view.pollen_key_generation, 1);
+                        assert_eq!(view.finance_generation, 1);
+                        assert_eq!(view.copilot_generation, 1);
+                        assert!(view.weather_error.is_none());
+                        assert!(view.loaded_pollen_key.is_empty());
+                        assert!(view.copilot_period.is_none());
+                        assert!(!view.started);
+                        assert_eq!(Settings::global(cx).config, before);
+                        view
+                    })
                 })
-            })
+            }))
             .unwrap();
-        });
     }
 
     #[gpui_kit::test]
@@ -1635,19 +1637,18 @@ mod tests {
         let temporary = path.with_extension(format!("json.{}.tmp", std::process::id()));
         // A directory at the staging-file path causes an actual private write failure.
         std::fs::create_dir(&temporary).unwrap();
-        let dashboard = cx.update(|cx| {
-            gpui_kit::init(cx);
-            crate::theme::install(&config, cx);
-            cx.set_global(Settings::new(config));
-            let mut entity = None;
-            gpui_kit::open_window(Default::default(), cx, |window, cx| {
-                let dashboard = cx.new(|cx| DashboardView::new(window, cx, false));
-                entity = Some(dashboard.clone());
-                dashboard
-            })
+        let (_, dashboard) = cx
+            .foreground_executor()
+            .clone()
+            .block_test(cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::theme::install(&config, cx);
+                cx.set_global(Settings::new(config));
+                gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                    cx.new(|cx| DashboardView::new(window, cx, false))
+                })
+            }))
             .unwrap();
-            entity.unwrap()
-        });
         cx.run_until_parked();
         cx.update(|cx| {
             dashboard.update(cx, |dashboard, cx| {

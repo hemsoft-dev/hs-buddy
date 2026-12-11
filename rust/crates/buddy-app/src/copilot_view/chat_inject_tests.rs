@@ -58,38 +58,40 @@ fn chat(
     cx: &mut gpui_kit::TestAppContext,
     sidebar: bool,
 ) -> (gpui_kit::AnyWindowHandle, Entity<ChatView>) {
-    cx.update(|cx| {
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            cx.new(|cx| {
-                let mut view = ChatView::new(window, cx);
-                // The section chat's badge reads a configured account's
-                // quota through gh; these tests make no network reads.
-                view.badge.fetch = Rc::new(|_: buddy_core::config::GitHubAccount| {
-                    Box::pin(futures::future::ready(
-                        Err("No quota in tests.".to_string()),
-                    ))
-                        as BoxFuture<
-                            'static,
-                            Result<buddy_core::copilot_usage::PremiumQuota, String>,
-                        >
-                });
-                if sidebar {
-                    view.set_sidebar_context(
-                        crate::assistant_context::AssistantContext {
-                            summary: "Pull Request #9 in other/private".into(),
-                            kind: "pr-detail",
-                            details: PAGE.into(),
-                            // Loaded as the sidebar's own account.
-                            account: Some(SIDEBAR.into()),
-                        },
-                        cx,
-                    );
-                }
-                view
+    cx.foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::open_window(Default::default(), cx, move |window, cx| {
+                cx.new(|cx| {
+                    let mut view = ChatView::new(window, cx);
+                    // The section chat's badge reads a configured account's
+                    // quota through gh; these tests make no network reads.
+                    view.badge.fetch = Rc::new(|_: buddy_core::config::GitHubAccount| {
+                        Box::pin(futures::future::ready(
+                            Err("No quota in tests.".to_string()),
+                        ))
+                            as BoxFuture<
+                                'static,
+                                Result<buddy_core::copilot_usage::PremiumQuota, String>,
+                            >
+                    });
+                    if sidebar {
+                        view.set_sidebar_context(
+                            crate::assistant_context::AssistantContext {
+                                summary: "Pull Request #9 in other/private".into(),
+                                kind: "pr-detail",
+                                details: PAGE.into(),
+                                // Loaded as the sidebar's own account.
+                                account: Some(SIDEBAR.into()),
+                            },
+                            cx,
+                        );
+                    }
+                    view
+                })
             })
-        })
+        }))
         .unwrap()
-    })
 }
 
 fn injected(model: Option<&str>, account: Option<&str>) -> AssistantPrompt {

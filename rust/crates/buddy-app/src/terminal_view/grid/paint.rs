@@ -2,9 +2,9 @@ use buddy_core::terminal::{CellColor, ScreenSnapshot, TerminalSize};
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::{
     App, Bounds, ContentMask, Element, ElementId, ElementInputHandler, Entity, FontStyle,
-    FontWeight, GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId, PaintQuad,
-    Pixels, Point, ShapedLine, Style, TextAlign, TextRun, UnderlineStyle, Window, fill, point, px,
-    relative, rgb, size,
+    FontWeight, GlobalElementId, Hsla, InspectorElementId, LayoutId, PaintQuad, Pixels, Point,
+    ShapedLine, Style, TextAlign, TextRun, UnderlineStyle, Window, fill, point, px, relative, rgb,
+    size,
 };
 
 use super::TerminalGrid;
@@ -59,13 +59,6 @@ fn color(
         }
         257 => background,
         _ => foreground,
-    }
-}
-
-impl IntoElement for GridElement {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
     }
 }
 

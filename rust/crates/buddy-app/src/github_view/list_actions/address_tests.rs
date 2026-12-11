@@ -51,27 +51,27 @@ pub(super) fn list_view(
     review: Arc<Review>,
     threads: u64,
 ) -> Entity<GitHubView> {
-    let mut entity = None;
-    cx.update(|cx| {
-        setup(cx);
-        cx.set_global(Runtime::for_test(cx.background_executor().clone()));
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            let view = cx.new(|cx| {
-                let mut view = GitHubView::new(window, cx);
-                view.clients = GitHubClients::with_transport(review);
-                view.change_account(Some(account("First")), cx);
-                view.navigate(Route::Pulls(PrMode::NeedsReview), cx);
-                show(&mut view, threads);
-                // Shown in the shell, as when the row is right-clicked.
-                view.active = true;
-                view
-            });
-            entity = Some(view.clone());
-            view
-        })
+    let (_, entity) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            setup(cx);
+            cx.set_global(Runtime::for_test(cx.background_executor().clone()));
+            gpui_kit::open_window(Default::default(), cx, move |window, cx| {
+                cx.new(|cx| {
+                    let mut view = GitHubView::new(window, cx);
+                    view.clients = GitHubClients::with_transport(review);
+                    view.change_account(Some(account("First")), cx);
+                    view.navigate(Route::Pulls(PrMode::NeedsReview), cx);
+                    show(&mut view, threads);
+                    // Shown in the shell, as when the row is right-clicked.
+                    view.active = true;
+                    view
+                })
+            })
+        }))
         .unwrap();
-    });
-    entity.unwrap()
+    entity
 }
 
 pub(super) fn show(view: &mut GitHubView, threads: u64) {
@@ -427,6 +427,11 @@ fn refresh_or_a_failed_list_read_during_a_thread_read_ends_the_click(
         view.update(cx, |view, cx| {
             show(view, 1);
             view.load(true, false, cx);
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
             show(view, 1);
             let open = view.row_target(&listed(view)).unwrap();
             view.run_row_action(&open, RowAction::AddressComments, cx);

@@ -246,24 +246,27 @@ fn opened(
     source: Arc<Fixture>,
     route: Route,
 ) -> (AnyWindowHandle, Entity<GitHubView>) {
-    let (handle, view) = cx.update(|cx| {
-        if !cx.has_global::<crate::settings::Settings>() {
-            setup(cx);
-        }
-        cx.set_global(Runtime::for_test(cx.background_executor().clone()));
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            cx.new(|cx| {
-                let mut view = GitHubView::new(window, cx);
-                view.clients = GitHubClients::with_transport(transport);
-                view.reviews = source;
-                view.active = true;
-                view.change_account(Some(account("First")), cx);
-                view.navigate(route, cx);
-                view
+    let (handle, view) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            if !cx.has_global::<crate::settings::Settings>() {
+                setup(cx);
+            }
+            cx.set_global(Runtime::for_test(cx.background_executor().clone()));
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    let mut view = GitHubView::new(window, cx);
+                    view.clients = GitHubClients::with_transport(transport);
+                    view.reviews = source;
+                    view.active = true;
+                    view.change_account(Some(account("First")), cx);
+                    view.navigate(route, cx);
+                    view
+                })
             })
-        })
-        .unwrap()
-    });
+        }))
+        .unwrap();
     cx.run_until_parked();
     (handle, view)
 }

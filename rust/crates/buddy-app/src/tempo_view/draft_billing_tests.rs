@@ -366,282 +366,299 @@ fn check(editor: &Editor, oracle: &Oracle, cx: &Context<TempoView>, trail: &str)
 /// the request property checked after every step.
 #[gpui_kit::test]
 fn random_billing_event_sequences_keep_every_invariant(cx: &mut gpui_kit::TestAppContext) {
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            cx.new(|cx| {
-                let mut view = TempoView::new(window, cx);
-                let mut rng = Rng(SEED);
-                let date = "2026-10-16".parse().unwrap();
-                let mut steps = 0;
-                for sequence in 0..SEQUENCES {
-                    let mut trail = format!("seed {SEED:#x} sequence {sequence}:");
-                    let mut step = 0;
-                    // Start: a blank create, a template, or an edit.
-                    let start = rng.below(3);
-                    let (mut editor, mut oracle) = match start {
-                        0 => (
-                            Editor::new(None, date, next_start_time(0), window, cx),
-                            Oracle {
-                                generation: 0,
-                                resolution: OracleResolution::NotLookedUp(None),
-                                choice: Choice::Untouched,
-                                existing: None,
-                            },
-                        ),
-                        1 => {
-                            let key = rng.key();
-                            let mut row = worklog();
-                            match key {
-                                Some(key) => {
-                                    row.attributes.as_mut().unwrap()[0].value = Some(key.into())
-                                }
-                                None => row
-                                    .attributes
-                                    .as_mut()
-                                    .unwrap()
-                                    .retain(|attribute| attribute.key != "_Account_"),
-                            }
-                            trail += " template";
-                            (
-                                Editor::from_template(&row, date, next_start_time(0), window, cx)
-                                    .unwrap(),
+    cx.foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    let mut view = TempoView::new(window, cx);
+                    let mut rng = Rng(SEED);
+                    let date = "2026-10-16".parse().unwrap();
+                    let mut steps = 0;
+                    for sequence in 0..SEQUENCES {
+                        let mut trail = format!("seed {SEED:#x} sequence {sequence}:");
+                        let mut step = 0;
+                        // Start: a blank create, a template, or an edit.
+                        let start = rng.below(3);
+                        let (mut editor, mut oracle) = match start {
+                            0 => (
+                                Editor::new(None, date, next_start_time(0), window, cx),
                                 Oracle {
                                     generation: 0,
                                     resolution: OracleResolution::NotLookedUp(None),
-                                    choice: Choice::Carried {
-                                        key: key.map(str::to_owned),
-                                        source: CarrySource::Template,
-                                        project: None,
-                                    },
+                                    choice: Choice::Untouched,
                                     existing: None,
                                 },
-                            )
-                        }
-                        _ => {
-                            let existing = [Some(EXISTING), Some("SYNTH-A"), None][rng.below(3)];
-                            let mut row = worklog();
-                            match existing {
-                                Some(key) => {
-                                    row.attributes.as_mut().unwrap()[0].value = Some(key.into())
-                                }
-                                None => row
-                                    .attributes
-                                    .as_mut()
-                                    .unwrap()
-                                    .retain(|attribute| attribute.key != "_Account_"),
-                            }
-                            trail += " edit";
-                            let editor =
-                                Editor::new(Some(row), date, next_start_time(0), window, cx);
-                            let existing = existing.map(str::to_owned);
-                            (
-                                editor,
-                                Oracle {
-                                    generation: 0,
-                                    resolution: OracleResolution::NotLookedUp(None),
-                                    choice: Choice::Carried {
-                                        key: existing.clone(),
-                                        source: CarrySource::Existing,
-                                        project: None,
-                                    },
-                                    existing: Some(existing),
-                                },
-                            )
-                        }
-                    };
-                    editor
-                        .issue
-                        .update(cx, |field, cx| field.set_value("19", window, cx));
-                    // The fixture's 25 hours is not a duration a save accepts.
-                    editor
-                        .hours
-                        .update(cx, |field, cx| field.set_value("1", window, cx));
-                    if start == 0 {
-                        trail += " create";
-                    }
-                    let edit = oracle.existing.is_some();
-                    // Before its first lookup any create asks for every
-                    // account; a template's lookup arrives with it at once.
-                    assert_eq!(editor.wants_catalog(), start != 2, "{trail}");
-                    check(&editor, &oracle, cx, &trail);
-                    // A template or an edit arrives with its first lookup,
-                    // through the same path as any other.
-                    if start != 0 {
-                        let (info, list) = lookup_response(&mut rng);
-                        let project = info.billing.project;
-                        editor.accept_lookup("19".into(), info, cx).unwrap();
-                        oracle.generation += 1;
-                        oracle.resolution = OracleResolution::Pending(oracle.generation);
-                        oracle.resolve(oracle.generation, project, list);
-                        trail += " first-lookup";
-                        check(&editor, &oracle, cx, &trail);
-                    }
-                    let mut older_ids = Vec::new();
-                    for _ in 0..rng.below(MAX_STEPS) + 1 {
-                        steps += 1;
-                        step += 1;
-                        trail += &format!(" [{step}]");
-                        // A response may answer the current lookup, an older
-                        // one, or one never sent.
-                        let pick_generation = |rng: &mut Rng, oracle: &Oracle| match rng.below(4) {
-                            0 => rng.below(oracle.generation as usize + 1) as u64,
-                            1 => oracle.generation + 1,
-                            _ => oracle.generation,
-                        };
-                        match rng.below(11) {
-                            0 => {
-                                let (catalog, list) = catalog_response(&mut rng);
-                                trail += " catalog-ok";
-                                let accepted = editor.accept_catalog(editor.id, Ok(catalog));
-                                let lands = !edit
-                                    && matches!(
-                                        oracle.resolution,
-                                        OracleResolution::NotLookedUp(None | Some(None))
-                                    );
-                                if lands {
-                                    oracle.resolution =
-                                        OracleResolution::NotLookedUp(Some(Some(list)));
-                                }
-                                assert_eq!(accepted, lands, "{trail}");
-                            }
+                            ),
                             1 => {
-                                trail += " catalog-err";
-                                assert!(!editor.accept_catalog(editor.id, Err("limited".into())));
-                                if !edit
-                                    && matches!(
-                                        oracle.resolution,
-                                        OracleResolution::NotLookedUp(None | Some(None))
-                                    )
-                                {
-                                    oracle.resolution = OracleResolution::NotLookedUp(Some(None));
+                                let key = rng.key();
+                                let mut row = worklog();
+                                match key {
+                                    Some(key) => {
+                                        row.attributes.as_mut().unwrap()[0].value = Some(key.into())
+                                    }
+                                    None => row
+                                        .attributes
+                                        .as_mut()
+                                        .unwrap()
+                                        .retain(|attribute| attribute.key != "_Account_"),
                                 }
-                            }
-                            2 => {
-                                trail += " stale-catalog";
-                                if let Some(old) = older_ids.last() {
-                                    assert!(!editor.accept_catalog(*old, Ok(catalog())), "{trail}");
-                                }
-                            }
-                            3 => {
-                                trail += " begin";
-                                let generation = editor.begin_lookup();
-                                oracle.generation += 1;
-                                assert_eq!(generation, oracle.generation, "{trail}");
-                                oracle.resolution = OracleResolution::Pending(generation);
-                            }
-                            4 => {
-                                let generation = pick_generation(&mut rng, &oracle);
-                                let (info, list) = lookup_response(&mut rng);
-                                trail += &format!(" lookup-ok(g{generation})");
-                                let project = info.billing.project;
-                                editor
-                                    .settle_lookup(generation, "19".into(), Ok(info), cx)
-                                    .unwrap();
-                                oracle.resolve(generation, project, list);
-                            }
-                            5 => {
-                                let generation = pick_generation(&mut rng, &oracle);
-                                trail += &format!(" lookup-err(g{generation})");
-                                let _ = editor.settle_lookup(
-                                    generation,
-                                    "19".into(),
-                                    Err("The issue lookup failed.".into()),
-                                    cx,
-                                );
-                                oracle.fail(generation);
-                            }
-                            6 => {
-                                // The view's own lookup path: begin, then
-                                // settle with a response or a failure.
-                                let fails = rng.chance(4);
-                                trail += if fails {
-                                    " view-lookup-err"
-                                } else {
-                                    " view-lookup-ok"
-                                };
-                                let id = editor.id;
-                                view.editor = Some(editor);
-                                view.begin(&Operation::Lookup(id, "19".into()), None);
-                                oracle.generation += 1;
-                                oracle.resolution = OracleResolution::Pending(oracle.generation);
-                                if fails {
-                                    view.settle(Err("The issue lookup failed.".into()), cx);
-                                    oracle.fail(oracle.generation);
-                                } else {
-                                    let (info, list) = lookup_response(&mut rng);
-                                    let project = info.billing.project;
-                                    view.settle(
-                                        Ok(actions::Update::Lookup(Box::new((
-                                            id,
-                                            "19".into(),
-                                            info,
-                                        )))),
+                                trail += " template";
+                                (
+                                    Editor::from_template(
+                                        &row,
+                                        date,
+                                        next_start_time(0),
+                                        window,
                                         cx,
-                                    );
-                                    oracle.resolve(oracle.generation, project, list);
-                                }
-                                editor = view.editor.take().unwrap();
-                            }
-                            7 | 8 => {
-                                let key = if edit && rng.chance(2) {
-                                    oracle.existing.clone().flatten()
-                                } else {
-                                    rng.key().map(str::to_owned)
-                                };
-                                trail += if key.is_some() { " pick" } else { " pick-none" };
-                                let result = editor.choose(key.as_deref());
-                                let allowed = oracle
-                                    .shown()
-                                    .is_some_and(|list| oracle.admits(list, key.as_deref()));
-                                assert_eq!(result.is_ok(), allowed, "pick admission. {trail}");
-                                if allowed {
-                                    oracle.choice = Choice::User {
-                                        key,
-                                        project: oracle.shown_project(),
-                                    };
-                                }
-                            }
-                            9 => {
-                                if edit {
-                                    continue;
-                                }
-                                let key = rng.key().map(str::to_owned);
-                                trail += " carry";
-                                editor
-                                    .billing_state_mut()
-                                    .carry(key.clone(), CarrySource::Template)
-                                    .unwrap();
-                                if !matches!(oracle.choice, Choice::User { .. }) {
-                                    oracle.choice = Choice::Carried {
-                                        key,
-                                        source: CarrySource::Template,
-                                        project: None,
-                                    };
-                                }
+                                    )
+                                    .unwrap(),
+                                    Oracle {
+                                        generation: 0,
+                                        resolution: OracleResolution::NotLookedUp(None),
+                                        choice: Choice::Carried {
+                                            key: key.map(str::to_owned),
+                                            source: CarrySource::Template,
+                                            project: None,
+                                        },
+                                        existing: None,
+                                    },
+                                )
                             }
                             _ => {
-                                trail += " recheck";
-                                older_ids.push(editor.id);
-                                editor.invalidate_connection();
-                                oracle.resolution = OracleResolution::NotLookedUp(None);
-                                assert_eq!(
-                                    editor.wants_catalog(),
-                                    !edit && oracle.generation == 0,
-                                    "{trail}"
-                                );
+                                let existing =
+                                    [Some(EXISTING), Some("SYNTH-A"), None][rng.below(3)];
+                                let mut row = worklog();
+                                match existing {
+                                    Some(key) => {
+                                        row.attributes.as_mut().unwrap()[0].value = Some(key.into())
+                                    }
+                                    None => row
+                                        .attributes
+                                        .as_mut()
+                                        .unwrap()
+                                        .retain(|attribute| attribute.key != "_Account_"),
+                                }
+                                trail += " edit";
+                                let editor =
+                                    Editor::new(Some(row), date, next_start_time(0), window, cx);
+                                let existing = existing.map(str::to_owned);
+                                (
+                                    editor,
+                                    Oracle {
+                                        generation: 0,
+                                        resolution: OracleResolution::NotLookedUp(None),
+                                        choice: Choice::Carried {
+                                            key: existing.clone(),
+                                            source: CarrySource::Existing,
+                                            project: None,
+                                        },
+                                        existing: Some(existing),
+                                    },
+                                )
                             }
+                        };
+                        editor
+                            .issue
+                            .update(cx, |field, cx| field.set_value("19", window, cx));
+                        // The fixture's 25 hours is not a duration a save accepts.
+                        editor
+                            .hours
+                            .update(cx, |field, cx| field.set_value("1", window, cx));
+                        if start == 0 {
+                            trail += " create";
                         }
+                        let edit = oracle.existing.is_some();
+                        // Before its first lookup any create asks for every
+                        // account; a template's lookup arrives with it at once.
+                        assert_eq!(editor.wants_catalog(), start != 2, "{trail}");
                         check(&editor, &oracle, cx, &trail);
+                        // A template or an edit arrives with its first lookup,
+                        // through the same path as any other.
+                        if start != 0 {
+                            let (info, list) = lookup_response(&mut rng);
+                            let project = info.billing.project;
+                            editor.accept_lookup("19".into(), info, cx).unwrap();
+                            oracle.generation += 1;
+                            oracle.resolution = OracleResolution::Pending(oracle.generation);
+                            oracle.resolve(oracle.generation, project, list);
+                            trail += " first-lookup";
+                            check(&editor, &oracle, cx, &trail);
+                        }
+                        let mut older_ids = Vec::new();
+                        for _ in 0..rng.below(MAX_STEPS) + 1 {
+                            steps += 1;
+                            step += 1;
+                            trail += &format!(" [{step}]");
+                            // A response may answer the current lookup, an older
+                            // one, or one never sent.
+                            let pick_generation =
+                                |rng: &mut Rng, oracle: &Oracle| match rng.below(4) {
+                                    0 => rng.below(oracle.generation as usize + 1) as u64,
+                                    1 => oracle.generation + 1,
+                                    _ => oracle.generation,
+                                };
+                            match rng.below(11) {
+                                0 => {
+                                    let (catalog, list) = catalog_response(&mut rng);
+                                    trail += " catalog-ok";
+                                    let accepted = editor.accept_catalog(editor.id, Ok(catalog));
+                                    let lands = !edit
+                                        && matches!(
+                                            oracle.resolution,
+                                            OracleResolution::NotLookedUp(None | Some(None))
+                                        );
+                                    if lands {
+                                        oracle.resolution =
+                                            OracleResolution::NotLookedUp(Some(Some(list)));
+                                    }
+                                    assert_eq!(accepted, lands, "{trail}");
+                                }
+                                1 => {
+                                    trail += " catalog-err";
+                                    assert!(
+                                        !editor.accept_catalog(editor.id, Err("limited".into()))
+                                    );
+                                    if !edit
+                                        && matches!(
+                                            oracle.resolution,
+                                            OracleResolution::NotLookedUp(None | Some(None))
+                                        )
+                                    {
+                                        oracle.resolution =
+                                            OracleResolution::NotLookedUp(Some(None));
+                                    }
+                                }
+                                2 => {
+                                    trail += " stale-catalog";
+                                    if let Some(old) = older_ids.last() {
+                                        assert!(
+                                            !editor.accept_catalog(*old, Ok(catalog())),
+                                            "{trail}"
+                                        );
+                                    }
+                                }
+                                3 => {
+                                    trail += " begin";
+                                    let generation = editor.begin_lookup();
+                                    oracle.generation += 1;
+                                    assert_eq!(generation, oracle.generation, "{trail}");
+                                    oracle.resolution = OracleResolution::Pending(generation);
+                                }
+                                4 => {
+                                    let generation = pick_generation(&mut rng, &oracle);
+                                    let (info, list) = lookup_response(&mut rng);
+                                    trail += &format!(" lookup-ok(g{generation})");
+                                    let project = info.billing.project;
+                                    editor
+                                        .settle_lookup(generation, "19".into(), Ok(info), cx)
+                                        .unwrap();
+                                    oracle.resolve(generation, project, list);
+                                }
+                                5 => {
+                                    let generation = pick_generation(&mut rng, &oracle);
+                                    trail += &format!(" lookup-err(g{generation})");
+                                    let _ = editor.settle_lookup(
+                                        generation,
+                                        "19".into(),
+                                        Err("The issue lookup failed.".into()),
+                                        cx,
+                                    );
+                                    oracle.fail(generation);
+                                }
+                                6 => {
+                                    // The view's own lookup path: begin, then
+                                    // settle with a response or a failure.
+                                    let fails = rng.chance(4);
+                                    trail += if fails {
+                                        " view-lookup-err"
+                                    } else {
+                                        " view-lookup-ok"
+                                    };
+                                    let id = editor.id;
+                                    view.editor = Some(editor);
+                                    view.begin(&Operation::Lookup(id, "19".into()), None);
+                                    oracle.generation += 1;
+                                    oracle.resolution =
+                                        OracleResolution::Pending(oracle.generation);
+                                    if fails {
+                                        view.settle(Err("The issue lookup failed.".into()), cx);
+                                        oracle.fail(oracle.generation);
+                                    } else {
+                                        let (info, list) = lookup_response(&mut rng);
+                                        let project = info.billing.project;
+                                        view.settle(
+                                            Ok(actions::Update::Lookup(Box::new((
+                                                id,
+                                                "19".into(),
+                                                info,
+                                            )))),
+                                            cx,
+                                        );
+                                        oracle.resolve(oracle.generation, project, list);
+                                    }
+                                    editor = view.editor.take().unwrap();
+                                }
+                                7 | 8 => {
+                                    let key = if edit && rng.chance(2) {
+                                        oracle.existing.clone().flatten()
+                                    } else {
+                                        rng.key().map(str::to_owned)
+                                    };
+                                    trail += if key.is_some() { " pick" } else { " pick-none" };
+                                    let result = editor.choose(key.as_deref());
+                                    let allowed = oracle
+                                        .shown()
+                                        .is_some_and(|list| oracle.admits(list, key.as_deref()));
+                                    assert_eq!(result.is_ok(), allowed, "pick admission. {trail}");
+                                    if allowed {
+                                        oracle.choice = Choice::User {
+                                            key,
+                                            project: oracle.shown_project(),
+                                        };
+                                    }
+                                }
+                                9 => {
+                                    if edit {
+                                        continue;
+                                    }
+                                    let key = rng.key().map(str::to_owned);
+                                    trail += " carry";
+                                    editor
+                                        .billing_state_mut()
+                                        .carry(key.clone(), CarrySource::Template)
+                                        .unwrap();
+                                    if !matches!(oracle.choice, Choice::User { .. }) {
+                                        oracle.choice = Choice::Carried {
+                                            key,
+                                            source: CarrySource::Template,
+                                            project: None,
+                                        };
+                                    }
+                                }
+                                _ => {
+                                    trail += " recheck";
+                                    older_ids.push(editor.id);
+                                    editor.invalidate_connection();
+                                    oracle.resolution = OracleResolution::NotLookedUp(None);
+                                    assert_eq!(
+                                        editor.wants_catalog(),
+                                        !edit && oracle.generation == 0,
+                                        "{trail}"
+                                    );
+                                }
+                            }
+                            check(&editor, &oracle, cx, &trail);
+                        }
                     }
-                }
-                assert!(steps > SEQUENCES * 10, "{steps} steps");
-                view
+                    assert!(steps > SEQUENCES * 10, "{steps} steps");
+                    view
+                })
             })
-        })
+        }))
         .unwrap();
-    });
 }
 
 /// Round 4, finding 1. A project with no linked accounts lists every
@@ -654,94 +671,99 @@ fn random_billing_event_sequences_keep_every_invariant(cx: &mut gpui_kit::TestAp
 fn a_failed_repeat_lookup_cannot_save_a_pick_from_the_earlier_fallback_list(
     cx: &mut gpui_kit::TestAppContext,
 ) {
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            cx.new(|cx| {
-                let mut view = TempoView::new(window, cx);
-                let date = "2026-10-16".parse().unwrap();
-                let editor = Editor::new(None, date, next_start_time(0), window, cx);
-                editor
-                    .issue
-                    .update(cx, |field, cx| field.set_value("19", window, cx));
-                let id = editor.id;
-                view.editor = Some(editor);
-                // The first lookup: no links, so every account is listed.
-                view.begin(&Operation::Lookup(id, "19".into()), None);
-                view.settle(
-                    Ok(actions::Update::Lookup(Box::new((
-                        id,
-                        "19".into(),
-                        project_lookup(false),
-                    )))),
-                    cx,
-                );
-                let editor = view.editor.as_mut().unwrap();
-                assert!(editor.billing().unwrap().lists_every_account());
-                editor.choose(Some("SYNTH-UNLINKED")).unwrap();
-                assert!(sends(editor, cx, Some("SYNTH-UNLINKED")));
+    cx.foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    let mut view = TempoView::new(window, cx);
+                    let date = "2026-10-16".parse().unwrap();
+                    let editor = Editor::new(None, date, next_start_time(0), window, cx);
+                    editor
+                        .issue
+                        .update(cx, |field, cx| field.set_value("19", window, cx));
+                    let id = editor.id;
+                    view.editor = Some(editor);
+                    // The first lookup: no links, so every account is listed.
+                    view.begin(&Operation::Lookup(id, "19".into()), None);
+                    view.settle(
+                        Ok(actions::Update::Lookup(Box::new((
+                            id,
+                            "19".into(),
+                            project_lookup(false),
+                        )))),
+                        cx,
+                    );
+                    let editor = view.editor.as_mut().unwrap();
+                    assert!(editor.billing().unwrap().lists_every_account());
+                    editor.choose(Some("SYNTH-UNLINKED")).unwrap();
+                    assert!(sends(editor, cx, Some("SYNTH-UNLINKED")));
 
-                // The project now links only SYNTH-LINKED, but the repeat
-                // lookup fails before it can say so.
-                view.begin(&Operation::Lookup(id, "19".into()), None);
-                view.settle(Err("Tempo is limiting requests.".into()), cx);
-                assert_eq!(view.error.as_deref(), Some("Tempo is limiting requests."));
-                let editor = view.editor.as_ref().unwrap();
-                assert!(!editor.has_current_issue(cx), "Create must be disabled");
-                assert!(editor.billing().is_none(), "the earlier list is gone");
-                assert!(matches!(
-                    editor.billing_state().resolution(),
-                    Resolution::Failed { .. }
-                ));
-                assert!(sent(editor, cx).err().as_deref() == Some(LOOKUP_BEFORE_SAVING));
-                // Enter refuses too.
-                view.submit_editor_on_enter(view.editor.as_ref().unwrap().hours.entity_id(), cx);
-                assert_eq!(view.error.as_deref(), Some(LOOKUP_BEFORE_SAVING));
+                    // The project now links only SYNTH-LINKED, but the repeat
+                    // lookup fails before it can say so.
+                    view.begin(&Operation::Lookup(id, "19".into()), None);
+                    view.settle(Err("Tempo is limiting requests.".into()), cx);
+                    assert_eq!(view.error.as_deref(), Some("Tempo is limiting requests."));
+                    let editor = view.editor.as_ref().unwrap();
+                    assert!(!editor.has_current_issue(cx), "Create must be disabled");
+                    assert!(editor.billing().is_none(), "the earlier list is gone");
+                    assert!(matches!(
+                        editor.billing_state().resolution(),
+                        Resolution::Failed { .. }
+                    ));
+                    assert!(sent(editor, cx).err().as_deref() == Some(LOOKUP_BEFORE_SAVING));
+                    // Enter refuses too.
+                    view.submit_editor_on_enter(
+                        view.editor.as_ref().unwrap().hours.entity_id(),
+                        cx,
+                    );
+                    assert_eq!(view.error.as_deref(), Some(LOOKUP_BEFORE_SAVING));
 
-                // A late answer to the failed lookup is ignored.
-                view.settle(
-                    Ok(actions::Update::Lookup(Box::new((
-                        id,
-                        "19".into(),
-                        project_lookup(false),
-                    )))),
-                    cx,
-                );
-                assert!(!view.editor.as_ref().unwrap().has_current_issue(cx));
+                    // A late answer to the failed lookup is ignored.
+                    view.settle(
+                        Ok(actions::Update::Lookup(Box::new((
+                            id,
+                            "19".into(),
+                            project_lookup(false),
+                        )))),
+                        cx,
+                    );
+                    assert!(!view.editor.as_ref().unwrap().has_current_issue(cx));
 
-                // The next lookup succeeds and links only SYNTH-LINKED: the
-                // pick stays the person's, and since that list refuses it,
-                // Create stays disabled with the reason (I5).
-                view.begin(&Operation::Lookup(id, "19".into()), None);
-                view.settle(
-                    Ok(actions::Update::Lookup(Box::new((
-                        id,
-                        "19".into(),
-                        project_lookup(true),
-                    )))),
-                    cx,
-                );
-                let editor = view.editor.as_mut().unwrap();
-                assert!(editor.has_current_issue(cx));
-                assert!(editor.billing_state().choice().key() == Some("SYNTH-UNLINKED"));
-                // Not `unwrap_err`: a panic must not print an account.
-                let Err(blocked) = sent(editor, cx) else {
-                    panic!("Create stays blocked")
-                };
-                assert!(
-                    blocked
-                        == "SYNTH-UNLINKED is not open for this issue (its project does not \
+                    // The next lookup succeeds and links only SYNTH-LINKED: the
+                    // pick stays the person's, and since that list refuses it,
+                    // Create stays disabled with the reason (I5).
+                    view.begin(&Operation::Lookup(id, "19".into()), None);
+                    view.settle(
+                        Ok(actions::Update::Lookup(Box::new((
+                            id,
+                            "19".into(),
+                            project_lookup(true),
+                        )))),
+                        cx,
+                    );
+                    let editor = view.editor.as_mut().unwrap();
+                    assert!(editor.has_current_issue(cx));
+                    assert!(editor.billing_state().choice().key() == Some("SYNTH-UNLINKED"));
+                    // Not `unwrap_err`: a panic must not print an account.
+                    let Err(blocked) = sent(editor, cx) else {
+                        panic!("Create stays blocked")
+                    };
+                    assert!(
+                        blocked
+                            == "SYNTH-UNLINKED is not open for this issue (its project does not \
                             link it); choose another account or No billing account."
-                );
-                // Choosing again from this list saves it.
-                editor.choose(Some("SYNTH-LINKED")).unwrap();
-                assert!(sends(editor, cx, Some("SYNTH-LINKED")));
-                view
+                    );
+                    // Choosing again from this list saves it.
+                    editor.choose(Some("SYNTH-LINKED")).unwrap();
+                    assert!(sends(editor, cx, Some("SYNTH-LINKED")));
+                    view
+                })
             })
-        })
+        }))
         .unwrap();
-    });
 }
 
 /// Round 4, finding 2. A template's first lookup arrives with it. After a
@@ -751,76 +773,78 @@ fn a_failed_repeat_lookup_cannot_save_a_pick_from_the_earlier_fallback_list(
 /// request must carry the person's choice, not the template's.
 #[gpui_kit::test]
 fn a_template_recheck_never_overrides_the_persons_newer_choice(cx: &mut gpui_kit::TestAppContext) {
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            cx.new(|cx| {
-                let view = TempoView::new(window, cx);
-                let date = "2026-11-05".parse().unwrap();
-                // The template bills SYNTH-UNLINKED; the project links it and
-                // SYNTH-LINKED (its default), both open.
-                let template = "SYNTH-UNLINKED";
-                for (case, (pick, expected)) in
-                    [(Some("SYNTH-LINKED"), Some("SYNTH-LINKED")), (None, None)]
-                        .into_iter()
-                        .enumerate()
-                {
-                    for catalog_after_recheck in [true, false] {
-                        let mut row = worklog();
-                        row.attributes.as_mut().unwrap()[0].value = Some(template.into());
-                        let mut editor =
-                            Editor::from_template(&row, date, next_start_time(0), window, cx)
+    cx.foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    let view = TempoView::new(window, cx);
+                    let date = "2026-11-05".parse().unwrap();
+                    // The template bills SYNTH-UNLINKED; the project links it and
+                    // SYNTH-LINKED (its default), both open.
+                    let template = "SYNTH-UNLINKED";
+                    for (case, (pick, expected)) in
+                        [(Some("SYNTH-LINKED"), Some("SYNTH-LINKED")), (None, None)]
+                            .into_iter()
+                            .enumerate()
+                    {
+                        for catalog_after_recheck in [true, false] {
+                            let mut row = worklog();
+                            row.attributes.as_mut().unwrap()[0].value = Some(template.into());
+                            let mut editor =
+                                Editor::from_template(&row, date, next_start_time(0), window, cx)
+                                    .unwrap();
+                            // As render.rs applies the template's lookup.
+                            editor
+                                .issue
+                                .update(cx, |field, cx| field.set_value("19", window, cx));
+                            editor
+                                .accept_lookup("19".into(), both_linked(Open), cx)
                                 .unwrap();
-                        // As render.rs applies the template's lookup.
-                        editor
-                            .issue
-                            .update(cx, |field, cx| field.set_value("19", window, cx));
-                        editor
-                            .accept_lookup("19".into(), both_linked(Open), cx)
-                            .unwrap();
-                        assert!(sends(&editor, cx, Some(template)));
+                            assert!(sends(&editor, cx, Some(template)));
 
-                        editor.invalidate_connection();
-                        // The template was looked up, so no catalog is read.
-                        assert!(!editor.wants_catalog());
-                        let case = format!("case {case} catalog={catalog_after_recheck}");
-                        if catalog_after_recheck {
-                            // The round-4 path: the catalog lands anyway and
-                            // the person picks from it.
-                            assert!(editor.accept_catalog(editor.id, Ok(catalog())));
-                            assert!(
-                                editor.billing().unwrap().selected_key() == Some(template),
-                                "{case}"
-                            );
-                            editor.choose(pick).unwrap();
+                            editor.invalidate_connection();
+                            // The template was looked up, so no catalog is read.
+                            assert!(!editor.wants_catalog());
+                            let case = format!("case {case} catalog={catalog_after_recheck}");
+                            if catalog_after_recheck {
+                                // The round-4 path: the catalog lands anyway and
+                                // the person picks from it.
+                                assert!(editor.accept_catalog(editor.id, Ok(catalog())));
+                                assert!(
+                                    editor.billing().unwrap().selected_key() == Some(template),
+                                    "{case}"
+                                );
+                                editor.choose(pick).unwrap();
+                                editor
+                                    .accept_lookup("19".into(), both_linked(Open), cx)
+                                    .unwrap();
+                            } else {
+                                editor
+                                    .accept_lookup("19".into(), both_linked(Open), cx)
+                                    .unwrap();
+                                editor.choose(pick).unwrap();
+                                // A repeat lookup keeps it too.
+                                editor
+                                    .accept_lookup("19".into(), both_linked(Open), cx)
+                                    .unwrap();
+                            }
+                            assert!(sends(&editor, cx, expected), "{case}");
+                            // Carrying the template again changes nothing.
                             editor
-                                .accept_lookup("19".into(), both_linked(Open), cx)
+                                .billing_state_mut()
+                                .carry(Some(template.into()), CarrySource::Template)
                                 .unwrap();
-                        } else {
-                            editor
-                                .accept_lookup("19".into(), both_linked(Open), cx)
-                                .unwrap();
-                            editor.choose(pick).unwrap();
-                            // A repeat lookup keeps it too.
-                            editor
-                                .accept_lookup("19".into(), both_linked(Open), cx)
-                                .unwrap();
+                            assert!(sends(&editor, cx, expected), "{case}");
                         }
-                        assert!(sends(&editor, cx, expected), "{case}");
-                        // Carrying the template again changes nothing.
-                        editor
-                            .billing_state_mut()
-                            .carry(Some(template.into()), CarrySource::Template)
-                            .unwrap();
-                        assert!(sends(&editor, cx, expected), "{case}");
                     }
-                }
-                view
+                    view
+                })
             })
-        })
+        }))
         .unwrap();
-    });
 }
 
 /// Round 5, finding 2. An edit bills SYNTH-A. The person filters the list to
@@ -832,7 +856,7 @@ fn a_template_recheck_never_overrides_the_persons_newer_choice(cx: &mut gpui_kit
 fn an_edit_whose_new_pick_closes_blocks_update_instead_of_keeping_the_original(
     cx: &mut gpui_kit::TestAppContext,
 ) {
-    cx.update(|cx| {
+    cx.foreground_executor().clone().block_test(cx.update(|cx| {
         gpui_kit::init(cx);
         crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
         gpui_kit::open_window(Default::default(), cx, |window, cx| {
@@ -924,8 +948,7 @@ fn an_edit_whose_new_pick_closes_blocks_update_instead_of_keeping_the_original(
                 view
             })
         })
-        .unwrap();
-    });
+    })).unwrap();
 }
 
 /// Round 5, finding 2, for a create. A pick that a repeat lookup closes
@@ -935,54 +958,56 @@ fn an_edit_whose_new_pick_closes_blocks_update_instead_of_keeping_the_original(
 fn a_create_whose_pick_closes_blocks_create_until_the_person_chooses_again(
     cx: &mut gpui_kit::TestAppContext,
 ) {
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            cx.new(|cx| {
-                let view = TempoView::new(window, cx);
-                let date = "2026-10-16".parse().unwrap();
-                let mut editor = Editor::new(None, date, next_start_time(0), window, cx);
-                editor
-                    .issue
-                    .update(cx, |field, cx| field.set_value("19", window, cx));
-                editor
-                    .hours
-                    .update(cx, |field, cx| field.set_value("1", window, cx));
-                // SYNTH-LINKED is the open default; SYNTH-UNLINKED is open.
-                editor
-                    .accept_lookup("19".into(), both_linked(Open), cx)
-                    .unwrap();
-                editor.choose(Some("SYNTH-UNLINKED")).unwrap();
-                assert!(sends(&editor, cx, Some("SYNTH-UNLINKED")));
-                editor
-                    .accept_lookup("19".into(), both_linked(Closed), cx)
-                    .unwrap();
-                let message = "SYNTH-UNLINKED is not open for this issue (it is closed); \
+    cx.foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    let view = TempoView::new(window, cx);
+                    let date = "2026-10-16".parse().unwrap();
+                    let mut editor = Editor::new(None, date, next_start_time(0), window, cx);
+                    editor
+                        .issue
+                        .update(cx, |field, cx| field.set_value("19", window, cx));
+                    editor
+                        .hours
+                        .update(cx, |field, cx| field.set_value("1", window, cx));
+                    // SYNTH-LINKED is the open default; SYNTH-UNLINKED is open.
+                    editor
+                        .accept_lookup("19".into(), both_linked(Open), cx)
+                        .unwrap();
+                    editor.choose(Some("SYNTH-UNLINKED")).unwrap();
+                    assert!(sends(&editor, cx, Some("SYNTH-UNLINKED")));
+                    editor
+                        .accept_lookup("19".into(), both_linked(Closed), cx)
+                        .unwrap();
+                    let message = "SYNTH-UNLINKED is not open for this issue (it is closed); \
                     choose another account or No billing account.";
-                assert!(editor.save_blocker(cx).as_deref() == Some(message));
-                assert!(sent(&editor, cx).err().as_deref() == Some(message));
-                // "No billing account" saves without an account.
-                editor.choose(None).unwrap();
-                assert!(sends(&editor, cx, None));
+                    assert!(editor.save_blocker(cx).as_deref() == Some(message));
+                    assert!(sent(&editor, cx).err().as_deref() == Some(message));
+                    // "No billing account" saves without an account.
+                    editor.choose(None).unwrap();
+                    assert!(sends(&editor, cx, None));
 
-                // A template's account, refused the same way, is carried, not
-                // chosen: it falls back to the open default.
-                let mut row = worklog();
-                row.attributes.as_mut().unwrap()[0].value = Some("SYNTH-UNLINKED".into());
-                let mut editor =
-                    Editor::from_template(&row, date, next_start_time(0), window, cx).unwrap();
-                editor
-                    .issue
-                    .update(cx, |field, cx| field.set_value("19", window, cx));
-                editor
-                    .accept_lookup("19".into(), both_linked(Closed), cx)
-                    .unwrap();
-                assert!(editor.save_blocker(cx).is_none());
-                assert!(sends(&editor, cx, Some("SYNTH-LINKED")));
-                view
+                    // A template's account, refused the same way, is carried, not
+                    // chosen: it falls back to the open default.
+                    let mut row = worklog();
+                    row.attributes.as_mut().unwrap()[0].value = Some("SYNTH-UNLINKED".into());
+                    let mut editor =
+                        Editor::from_template(&row, date, next_start_time(0), window, cx).unwrap();
+                    editor
+                        .issue
+                        .update(cx, |field, cx| field.set_value("19", window, cx));
+                    editor
+                        .accept_lookup("19".into(), both_linked(Closed), cx)
+                        .unwrap();
+                    assert!(editor.save_blocker(cx).is_none());
+                    assert!(sends(&editor, cx, Some("SYNTH-LINKED")));
+                    view
+                })
             })
-        })
+        }))
         .unwrap();
-    });
 }

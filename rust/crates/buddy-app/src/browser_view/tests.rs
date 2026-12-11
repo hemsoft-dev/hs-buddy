@@ -189,25 +189,28 @@ fn open_with(
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("config.json");
     std::fs::write(&file, serde_json::to_string(&config).unwrap()).unwrap();
-    let (window, view) = cx.update(|cx| {
-        gpui_kit::init(cx);
-        crate::theme::install(&config, cx);
-        cx.set_global(Settings::new(config));
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds {
-                    origin: Point::default(),
-                    size: size(px(1200.), px(820.)),
-                })),
-                ..Default::default()
-            },
-            cx,
-            |window, cx| {
-                cx.new(|cx| BrowserView::with_host(host, checker(), Some(file.clone()), window, cx))
-            },
-        )
-        .unwrap()
-    });
+    let (window, view) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&config, cx);
+            cx.set_global(Settings::new(config));
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(1200.), px(820.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    cx.new(|cx| BrowserView::with_host(host, checker(), Some(file), window, cx))
+                },
+            )
+        }))
+        .unwrap();
     let visual = VisualTestContext::from_window(window, cx);
     visual.run_until_parked();
     Harness {
@@ -461,37 +464,39 @@ fn browser_focus_does_not_shadow_global_tab_accelerators(cx: &mut gpui_kit::Test
     let config = buddy_core::config::AppConfig::default();
     std::fs::write(&file, serde_json::to_string(&config).unwrap()).unwrap();
     let host: Rc<dyn Host> = Rc::new(FakeHost::default());
-    let (window, root) = cx.update(|cx| {
-        gpui_kit::init(cx);
-        crate::theme::install(&config, cx);
-        cx.set_global(Settings::new(config));
-        crate::app::init_navigation(cx);
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds {
-                    origin: Point::default(),
-                    size: size(px(1200.), px(820.)),
-                })),
-                ..Default::default()
-            },
-            cx,
-            |window, cx| {
-                let browser = cx.new(|cx| {
-                    BrowserView::with_host(host, checker(), Some(file.clone()), window, cx)
-                });
-                cx.new(|cx| {
-                    let focus = cx.focus_handle();
-                    window.focus(&focus, cx);
-                    Root {
-                        focus,
-                        browser,
-                        global_actions: 0,
-                    }
-                })
-            },
-        )
-        .unwrap()
-    });
+    let (window, root) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&config, cx);
+            cx.set_global(Settings::new(config));
+            crate::app::init_navigation(cx);
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(1200.), px(820.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    let browser = cx
+                        .new(|cx| BrowserView::with_host(host, checker(), Some(file), window, cx));
+                    cx.new(|cx| {
+                        let focus = cx.focus_handle();
+                        window.focus(&focus, cx);
+                        Root {
+                            focus,
+                            browser,
+                            global_actions: 0,
+                        }
+                    })
+                },
+            )
+        }))
+        .unwrap();
     let mut visual = VisualTestContext::from_window(window, cx);
     let browser = root.read_with(&visual, |root, _| root.browser.clone());
     browser.update(&mut visual, |view, cx| {
@@ -1308,37 +1313,41 @@ fn zoom_root(cx: &mut gpui_kit::TestAppContext, host: Rc<FakeHost>) -> ZoomHarne
     let config = buddy_core::config::AppConfig::default();
     std::fs::write(&file, serde_json::to_string(&config).unwrap()).unwrap();
     let engine: Rc<dyn Host> = host;
-    let (window, root) = cx.update(|cx| {
-        gpui_kit::init(cx);
-        crate::theme::install(&config, cx);
-        cx.set_global(Settings::new(config));
-        init(cx);
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds {
-                    origin: Point::default(),
-                    size: size(px(1200.), px(820.)),
-                })),
-                ..Default::default()
-            },
-            cx,
-            |window, cx| {
-                let browser = cx.new(|cx| {
-                    BrowserView::with_host(engine, checker(), Some(file.clone()), window, cx)
-                });
-                cx.new(|cx| {
-                    let focus = cx.focus_handle();
-                    window.focus(&focus, cx);
-                    ZoomRoot {
-                        focus,
-                        browser,
-                        passed: 0,
-                    }
-                })
-            },
-        )
-        .unwrap()
-    });
+    let file_for_open = file.clone();
+    let (window, root) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&config, cx);
+            cx.set_global(Settings::new(config));
+            init(cx);
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(1200.), px(820.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    let browser = cx.new(|cx| {
+                        BrowserView::with_host(engine, checker(), Some(file_for_open), window, cx)
+                    });
+                    cx.new(|cx| {
+                        let focus = cx.focus_handle();
+                        window.focus(&focus, cx);
+                        ZoomRoot {
+                            focus,
+                            browser,
+                            passed: 0,
+                        }
+                    })
+                },
+            )
+        }))
+        .unwrap();
     let visual = VisualTestContext::from_window(window, cx);
     let browser = root.read_with(&visual, |root, _| root.browser.clone());
     ZoomHarness {

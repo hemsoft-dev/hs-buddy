@@ -45,23 +45,26 @@ fn open(
     failing: &'static [&'static str],
 ) -> (gpui_kit::AnyWindowHandle, Entity<ChatView>, Calls) {
     let calls: Calls = Rc::default();
-    let (handle, view) = cx.update(|cx| {
-        gpui_kit::init(cx);
-        let mut config = buddy_core::config::AppConfig::default();
-        config.github.accounts = vec![
-            account("alice"),
-            account("bob"),
-            account("carol"),
-            account("dave"),
-        ];
-        crate::theme::install(&config, cx);
-        cx.set_global(Settings::new(config));
-        cx.set_global(Runtime::for_test(cx.background_executor().clone()));
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            cx.new(|cx| ChatView::new(window, cx))
-        })
-        .unwrap()
-    });
+    let (handle, view) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            let mut config = buddy_core::config::AppConfig::default();
+            config.github.accounts = vec![
+                account("alice"),
+                account("bob"),
+                account("carol"),
+                account("dave"),
+            ];
+            crate::theme::install(&config, cx);
+            cx.set_global(Settings::new(config));
+            cx.set_global(Runtime::for_test(cx.background_executor().clone()));
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| ChatView::new(window, cx))
+            })
+        }))
+        .unwrap();
     let recorded = calls.clone();
     cx.update(|cx| {
         view.update(cx, |view, _| {

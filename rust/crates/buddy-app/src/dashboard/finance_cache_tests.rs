@@ -278,36 +278,44 @@ fn the_write_is_atomic_and_a_failed_one_keeps_the_previous_cache() {
 fn dashboard(cx: &mut TestAppContext, watchlist: &[&str], path: &Path) -> Entity<DashboardView> {
     let path = path.to_path_buf();
     let watchlist = symbols(watchlist);
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        let mut config = buddy_core::config::AppConfig::default();
-        config.finance.watchlist = watchlist;
-        crate::theme::install(&config, cx);
-        cx.set_global(Settings::new(config));
-        open_dashboard(cx, path)
-    })
+    let (_, dashboard) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            let mut config = buddy_core::config::AppConfig::default();
+            config.finance.watchlist = watchlist;
+            crate::theme::install(&config, cx);
+            cx.set_global(Settings::new(config));
+            open_dashboard(cx, path)
+        }))
+        .expect("open dashboard test window");
+    dashboard
 }
 
 /// Another dashboard window in the same app (a macOS window reopened after
 /// the last one closed), with its quote cache at `path`.
 fn another_dashboard(cx: &mut TestAppContext, path: &Path) -> Entity<DashboardView> {
     let path = path.to_path_buf();
-    cx.update(|cx| open_dashboard(cx, path))
+    let (_, dashboard) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| open_dashboard(cx, path)))
+        .expect("open dashboard test window");
+    dashboard
 }
 
-fn open_dashboard(cx: &mut App, path: PathBuf) -> Entity<DashboardView> {
-    let mut dashboard = None;
-    gpui_kit::open_window(Default::default(), cx, |window, cx| {
-        let entity = cx.new(|cx| {
+fn open_dashboard(
+    cx: &mut App,
+    path: PathBuf,
+) -> gpui_kit::Task<gpui_kit::Result<(gpui_kit::AnyWindowHandle, Entity<DashboardView>)>> {
+    gpui_kit::open_window(Default::default(), cx, move |window, cx| {
+        cx.new(|cx| {
             let mut view = DashboardView::new(window, cx, false);
             view.quote_cache_path = Some(path);
             view
-        });
-        dashboard = Some(entity.clone());
-        entity
+        })
     })
-    .expect("open dashboard test window");
-    dashboard.unwrap()
 }
 
 fn begin(cx: &mut TestAppContext, dashboard: &Entity<DashboardView>) -> Vec<String> {

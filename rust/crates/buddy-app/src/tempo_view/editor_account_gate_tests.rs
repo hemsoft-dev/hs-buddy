@@ -175,52 +175,57 @@ fn drive(
 /// existing account, or nothing (no other account here is a default).
 #[gpui_kit::test]
 fn no_source_sends_an_account_the_fresh_list_does_not_hold_open(cx: &mut gpui_kit::TestAppContext) {
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            cx.new(|cx| {
-                let view = TempoView::new(window, cx);
-                let statuses = [Some(Open), Some(Closed), Some(Archived), None];
-                for source in SOURCES {
-                    for linked in [true, false] {
-                        if matches!(source, Source::ProjectDefault) && !linked {
-                            // Every-account lists have no default.
-                            continue;
-                        }
-                        for status in statuses {
-                            let editor = drive(source, linked, status, window, cx);
-                            let case = format!("{source:?} linked={linked} {}", label(status));
-                            let open = status == Some(Open);
-                            let sent = sent(&editor, cx);
-                            if open {
-                                assert!(sent == Ok(Some(TARGET.to_owned())), "{case}");
-                            } else if matches!(
-                                source,
-                                Source::Retained | Source::Provisional | Source::Recheck
-                            ) {
-                                // I5: the person's pick, made where it was
-                                // open, blocks saving instead of falling back.
-                                assert!(sent.is_err_and(|error| refused_target(&error)), "{case}");
-                            } else {
-                                // Nothing the person chose is refused: a
-                                // carried value, inference or the default
-                                // fall back; a pick after the lookup was
-                                // refused outright and changed nothing.
-                                let fallback = match source {
-                                    Source::Edit => Some("SYNTH-EXISTING".to_owned()),
-                                    _ => None,
-                                };
-                                assert!(sent == Ok(fallback), "{case}");
+    cx.foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    let view = TempoView::new(window, cx);
+                    let statuses = [Some(Open), Some(Closed), Some(Archived), None];
+                    for source in SOURCES {
+                        for linked in [true, false] {
+                            if matches!(source, Source::ProjectDefault) && !linked {
+                                // Every-account lists have no default.
+                                continue;
+                            }
+                            for status in statuses {
+                                let editor = drive(source, linked, status, window, cx);
+                                let case = format!("{source:?} linked={linked} {}", label(status));
+                                let open = status == Some(Open);
+                                let sent = sent(&editor, cx);
+                                if open {
+                                    assert!(sent == Ok(Some(TARGET.to_owned())), "{case}");
+                                } else if matches!(
+                                    source,
+                                    Source::Retained | Source::Provisional | Source::Recheck
+                                ) {
+                                    // I5: the person's pick, made where it was
+                                    // open, blocks saving instead of falling back.
+                                    assert!(
+                                        sent.is_err_and(|error| refused_target(&error)),
+                                        "{case}"
+                                    );
+                                } else {
+                                    // Nothing the person chose is refused: a
+                                    // carried value, inference or the default
+                                    // fall back; a pick after the lookup was
+                                    // refused outright and changed nothing.
+                                    let fallback = match source {
+                                        Source::Edit => Some("SYNTH-EXISTING".to_owned()),
+                                        _ => None,
+                                    };
+                                    assert!(sent == Ok(fallback), "{case}");
+                                }
                             }
                         }
                     }
-                }
-                view
+                    view
+                })
             })
-        })
+        }))
         .unwrap();
-    });
 }
 
 /// The round-3 review case: pick GEN-DEV from every account, then look up a
@@ -229,51 +234,53 @@ fn no_source_sends_an_account_the_fresh_list_does_not_hold_open(cx: &mut gpui_ki
 /// blocks saving instead (I5).
 #[gpui_kit::test]
 fn a_dropped_catalog_pick_is_not_inferred_back_into_the_request(cx: &mut gpui_kit::TestAppContext) {
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            cx.new(|cx| {
-                let view = TempoView::new(window, cx);
-                for default in [None, Some(Closed), Some(Archived)] {
-                    let mut editor = Editor::new(
-                        None,
-                        "2026-10-16".parse().unwrap(),
-                        next_start_time(0),
-                        window,
-                        cx,
-                    );
-                    editor
-                        .issue
-                        .update(cx, |field, cx| field.set_value("19", window, cx));
-                    assert!(editor.accept_catalog(editor.id, Ok(catalog_with_target())));
-                    editor.choose(Some(TARGET)).unwrap();
-                    let mut info = fresh(true, None, false);
-                    if let Some(status) = default {
-                        info.billing.choices.push(ProjectBillingAccount {
-                            account: account_with(31, "SYNTH-DEFAULT", status),
-                            is_default: true,
-                        });
+    cx.foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    let view = TempoView::new(window, cx);
+                    for default in [None, Some(Closed), Some(Archived)] {
+                        let mut editor = Editor::new(
+                            None,
+                            "2026-10-16".parse().unwrap(),
+                            next_start_time(0),
+                            window,
+                            cx,
+                        );
+                        editor
+                            .issue
+                            .update(cx, |field, cx| field.set_value("19", window, cx));
+                        assert!(editor.accept_catalog(editor.id, Ok(catalog_with_target())));
+                        editor.choose(Some(TARGET)).unwrap();
+                        let mut info = fresh(true, None, false);
+                        if let Some(status) = default {
+                            info.billing.choices.push(ProjectBillingAccount {
+                                account: account_with(31, "SYNTH-DEFAULT", status),
+                                is_default: true,
+                            });
+                        }
+                        editor.accept_lookup("19".into(), info, cx).unwrap();
+                        assert!(
+                            editor.billing().unwrap().is_unchosen(),
+                            "{}",
+                            label(default)
+                        );
+                        // The pick is still the person's, so nothing is inferred
+                        // in its place: saving is blocked (I5).
+                        assert!(
+                            sent(&editor, cx).is_err_and(|error| refused_target(&error)),
+                            "{}",
+                            label(default)
+                        );
                     }
-                    editor.accept_lookup("19".into(), info, cx).unwrap();
-                    assert!(
-                        editor.billing().unwrap().is_unchosen(),
-                        "{}",
-                        label(default)
-                    );
-                    // The pick is still the person's, so nothing is inferred
-                    // in its place: saving is blocked (I5).
-                    assert!(
-                        sent(&editor, cx).is_err_and(|error| refused_target(&error)),
-                        "{}",
-                        label(default)
-                    );
-                }
-                view
+                    view
+                })
             })
-        })
+        }))
         .unwrap();
-    });
 }
 
 /// Inference follows the fresh list's status: closed or archived, or not
@@ -282,33 +289,35 @@ fn a_dropped_catalog_pick_is_not_inferred_back_into_the_request(cx: &mut gpui_ki
 fn inference_sends_an_account_only_where_the_fresh_list_has_it_open(
     cx: &mut gpui_kit::TestAppContext,
 ) {
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            cx.new(|cx| {
-                let view = TempoView::new(window, cx);
-                for linked in [true, false] {
-                    for (status, expected) in [
-                        (Some(Closed), None),
-                        (Some(Archived), None),
-                        (None, None),
-                        (Some(Open), Some(TARGET.to_owned())),
-                    ] {
-                        let editor = drive(Source::Inference, linked, status, window, cx);
-                        assert!(editor.billing().unwrap().is_unchosen());
-                        assert!(
-                            sent(&editor, cx) == Ok(expected),
-                            "{linked} {}",
-                            label(status)
-                        );
+    cx.foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    let view = TempoView::new(window, cx);
+                    for linked in [true, false] {
+                        for (status, expected) in [
+                            (Some(Closed), None),
+                            (Some(Archived), None),
+                            (None, None),
+                            (Some(Open), Some(TARGET.to_owned())),
+                        ] {
+                            let editor = drive(Source::Inference, linked, status, window, cx);
+                            assert!(editor.billing().unwrap().is_unchosen());
+                            assert!(
+                                sent(&editor, cx) == Ok(expected),
+                                "{linked} {}",
+                                label(status)
+                            );
+                        }
                     }
-                }
-                view
+                    view
+                })
             })
-        })
+        }))
         .unwrap();
-    });
 }
 
 /// A connection recheck drops a blank draft's catalog, and the draft asks
@@ -316,41 +325,44 @@ fn inference_sends_an_account_only_where_the_fresh_list_has_it_open(
 /// edit, does not.
 #[gpui_kit::test]
 fn a_recheck_asks_a_blank_draft_to_read_every_account_again(cx: &mut gpui_kit::TestAppContext) {
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            cx.new(|cx| {
-                let view = TempoView::new(window, cx);
-                let date = "2026-10-16".parse().unwrap();
-                let mut editor = Editor::new(None, date, next_start_time(0), window, cx);
-                assert!(editor.wants_catalog());
-                assert!(editor.accept_catalog(editor.id, Ok(catalog())));
-                assert!(!editor.wants_catalog());
-                let old = editor.id;
-                editor.invalidate_connection();
-                assert!(editor.billing().is_none());
-                assert!(
-                    editor.wants_catalog(),
-                    "the recheck must restart the catalog"
-                );
-                // The restarted read lands; the old connection's never does.
-                assert!(!editor.accept_catalog(old, Ok(catalog())));
-                assert!(editor.accept_catalog(editor.id, Ok(catalog())));
-                assert_eq!(editor.billing().unwrap().choices().len(), 2);
+    cx.foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    let view = TempoView::new(window, cx);
+                    let date = "2026-10-16".parse().unwrap();
+                    let mut editor = Editor::new(None, date, next_start_time(0), window, cx);
+                    assert!(editor.wants_catalog());
+                    assert!(editor.accept_catalog(editor.id, Ok(catalog())));
+                    assert!(!editor.wants_catalog());
+                    let old = editor.id;
+                    editor.invalidate_connection();
+                    assert!(editor.billing().is_none());
+                    assert!(
+                        editor.wants_catalog(),
+                        "the recheck must restart the catalog"
+                    );
+                    // The restarted read lands; the old connection's never does.
+                    assert!(!editor.accept_catalog(old, Ok(catalog())));
+                    assert!(editor.accept_catalog(editor.id, Ok(catalog())));
+                    assert_eq!(editor.billing().unwrap().choices().len(), 2);
 
-                // Once an issue lookup began, the project's list decides.
-                let mut looked_up = Editor::new(None, date, next_start_time(0), window, cx);
-                looked_up.begin_lookup();
-                looked_up.invalidate_connection();
-                assert!(!looked_up.wants_catalog());
-                // An edit never lists every account before its lookup.
-                let mut edit = Editor::new(Some(worklog()), date, next_start_time(0), window, cx);
-                edit.invalidate_connection();
-                assert!(!edit.wants_catalog());
-                view
+                    // Once an issue lookup began, the project's list decides.
+                    let mut looked_up = Editor::new(None, date, next_start_time(0), window, cx);
+                    looked_up.begin_lookup();
+                    looked_up.invalidate_connection();
+                    assert!(!looked_up.wants_catalog());
+                    // An edit never lists every account before its lookup.
+                    let mut edit =
+                        Editor::new(Some(worklog()), date, next_start_time(0), window, cx);
+                    edit.invalidate_connection();
+                    assert!(!edit.wants_catalog());
+                    view
+                })
             })
-        })
+        }))
         .unwrap();
-    });
 }

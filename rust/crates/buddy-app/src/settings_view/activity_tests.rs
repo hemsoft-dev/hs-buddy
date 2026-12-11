@@ -8,21 +8,25 @@ fn category_clicks_count_repeated_opens_but_retained_restores_do_not(
     cx: &mut gpui_kit::TestAppContext,
 ) {
     let count = Rc::new(Cell::new(0));
-    let (window, view) = cx.update(|cx| {
-        gpui_kit::init(cx);
-        let config = buddy_core::config::AppConfig::default();
-        crate::theme::install(&config, cx);
-        cx.set_global(Settings::new(config));
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            let count = count.clone();
-            cx.new(|cx| {
-                let mut view = SettingsView::new(window, cx);
-                view.on_category_open = Rc::new(move |_| count.set(count.get() + 1));
-                view
+    let count_for_open = count.clone();
+    let (window, view) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            let config = buddy_core::config::AppConfig::default();
+            crate::theme::install(&config, cx);
+            cx.set_global(Settings::new(config));
+            gpui_kit::open_window(Default::default(), cx, move |window, cx| {
+                cx.new(|cx| {
+                    let mut view = SettingsView::new(window, cx);
+                    view.on_category_open =
+                        Rc::new(move |_| count_for_open.set(count_for_open.get() + 1));
+                    view
+                })
             })
-        })
-        .unwrap()
-    });
+        }))
+        .unwrap();
     let mut visual = VisualTestContext::from_window(window, cx);
     assert_eq!(count.get(), 0);
     visual.update(|window, cx| window.click("settings-panel-Appearance", cx));

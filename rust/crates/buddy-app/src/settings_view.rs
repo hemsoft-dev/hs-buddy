@@ -1282,102 +1282,106 @@ mod tests {
     fn activation_refreshes_clean_fields_and_themes_preserve_unrelated_drafts(
         cx: &mut gpui_kit::TestAppContext,
     ) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            let config = buddy_core::config::AppConfig::default();
-            crate::theme::install(&config, cx);
-            cx.set_global(Settings::new(config));
-            gpui_kit::open_window(Default::default(), cx, |window, cx| {
-                cx.new(|cx| {
-                    let mut view = SettingsView::new(window, cx);
-                    view.fields["font"]
-                        .update(cx, |input, cx| input.set_value("Unsaved font", window, cx));
-                    view.fields["enterprise"].update(cx, |input, cx| {
-                        input.set_value("unsaved-enterprise", window, cx)
-                    });
-                    view.fields["sound"]
-                        .update(cx, |input, cx| input.set_value("unsaved.wav", window, cx));
-                    // Picker results remain drafts; acknowledged saves become
-                    // clean and must follow subsequent external edits.
-                    view.pending_fields
-                        .push(("sound".into(), "unsaved.wav".into()));
-                    view.queue_saved_field("mono-font", "Previously saved mono".into());
-                    view.install_pending(window, cx);
-                    let mut external = Settings::global(cx).config.clone();
-                    external.ui.accent_color = "#123456".into();
-                    external.ui.font_family = "External font".into();
-                    external.ui.mono_font_family = "External mono".into();
-                    external.copilot.model = "external-model".into();
-                    Settings::replace(cx, external);
-                    view.activate(cx);
-                    view.install_pending(window, cx);
-                    assert_eq!(view.value("accent", cx), "#123456");
-                    assert_eq!(view.value("mono-font", cx), "External mono");
-                    assert_eq!(view.value("model", cx), "external-model");
-                    assert_eq!(view.value("font", cx), "Unsaved font");
-                    assert_eq!(view.value("enterprise", cx), "unsaved-enterprise");
-                    assert_eq!(view.value("sound", cx), "unsaved.wav");
-                    let mut changed = Settings::global(cx).config.clone();
-                    LocalEdit::Theme(ThemeName::Light)
-                        .apply(&mut changed)
-                        .unwrap();
-                    Settings::replace(cx, changed);
-                    view.queue_color_fields(cx);
-                    view.install_pending(window, cx);
-                    assert_eq!(view.value("accent", cx), "#0078d4");
-                    assert_eq!(view.value("font", cx), "Unsaved font");
-                    assert_eq!(view.value("enterprise", cx), "unsaved-enterprise");
-                    assert_eq!(view.value("sound", cx), "unsaved.wav");
-                    let mut external = Settings::global(cx).config.clone();
-                    external.ui.accent_color = "#fedcba".into();
-                    Settings::replace(cx, external);
-                    view.activate(cx);
-                    view.install_pending(window, cx);
-                    assert_eq!(view.value("accent", cx), "#fedcba");
-                    view
+        cx.foreground_executor()
+            .clone()
+            .block_test(cx.update(|cx| {
+                gpui_kit::init(cx);
+                let config = buddy_core::config::AppConfig::default();
+                crate::theme::install(&config, cx);
+                cx.set_global(Settings::new(config));
+                gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                    cx.new(|cx| {
+                        let mut view = SettingsView::new(window, cx);
+                        view.fields["font"]
+                            .update(cx, |input, cx| input.set_value("Unsaved font", window, cx));
+                        view.fields["enterprise"].update(cx, |input, cx| {
+                            input.set_value("unsaved-enterprise", window, cx)
+                        });
+                        view.fields["sound"]
+                            .update(cx, |input, cx| input.set_value("unsaved.wav", window, cx));
+                        // Picker results remain drafts; acknowledged saves become
+                        // clean and must follow subsequent external edits.
+                        view.pending_fields
+                            .push(("sound".into(), "unsaved.wav".into()));
+                        view.queue_saved_field("mono-font", "Previously saved mono".into());
+                        view.install_pending(window, cx);
+                        let mut external = Settings::global(cx).config.clone();
+                        external.ui.accent_color = "#123456".into();
+                        external.ui.font_family = "External font".into();
+                        external.ui.mono_font_family = "External mono".into();
+                        external.copilot.model = "external-model".into();
+                        Settings::replace(cx, external);
+                        view.activate(cx);
+                        view.install_pending(window, cx);
+                        assert_eq!(view.value("accent", cx), "#123456");
+                        assert_eq!(view.value("mono-font", cx), "External mono");
+                        assert_eq!(view.value("model", cx), "external-model");
+                        assert_eq!(view.value("font", cx), "Unsaved font");
+                        assert_eq!(view.value("enterprise", cx), "unsaved-enterprise");
+                        assert_eq!(view.value("sound", cx), "unsaved.wav");
+                        let mut changed = Settings::global(cx).config.clone();
+                        LocalEdit::Theme(ThemeName::Light)
+                            .apply(&mut changed)
+                            .unwrap();
+                        Settings::replace(cx, changed);
+                        view.queue_color_fields(cx);
+                        view.install_pending(window, cx);
+                        assert_eq!(view.value("accent", cx), "#0078d4");
+                        assert_eq!(view.value("font", cx), "Unsaved font");
+                        assert_eq!(view.value("enterprise", cx), "unsaved-enterprise");
+                        assert_eq!(view.value("sound", cx), "unsaved.wav");
+                        let mut external = Settings::global(cx).config.clone();
+                        external.ui.accent_color = "#fedcba".into();
+                        Settings::replace(cx, external);
+                        view.activate(cx);
+                        view.install_pending(window, cx);
+                        assert_eq!(view.value("accent", cx), "#fedcba");
+                        view
+                    })
                 })
-            })
+            }))
             .unwrap();
-        });
     }
 
     #[gpui_kit::test]
     fn first_run_opens_accounts_and_never_prefills_a_legacy_secret(
         cx: &mut gpui_kit::TestAppContext,
     ) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            let mut config = buddy_core::config::AppConfig::default();
-            config.ui.pollen_api_key = "fixture-secret-must-remain-out-of-the-form".into();
-            crate::theme::install(&config, cx);
-            cx.set_global(Settings::new(config));
-            gpui_kit::open_window(Default::default(), cx, |window, cx| {
-                cx.new(|cx| {
-                    let mut view = SettingsView::new(window, cx);
-                    assert!(view.panel == Panel::Accounts);
-                    assert!(view.value("pollen", cx).is_empty());
-                    assert!(!view.started);
-                    view.panel = Panel::Notifications;
-                    view.status = Some("Choose an absolute audio file.".into());
-                    view.backend_warning = Some(BackendError::UnknownSaveResult.to_string());
-                    view.must_reload = true;
-                    view.confirm_reset = true;
-                    view.select_panel(Panel::Weather);
-                    assert!(view.status.is_none());
-                    assert!(!view.confirm_reset);
-                    assert!(view.must_reload);
-                    assert_eq!(
-                        view.backend_warning.as_deref(),
-                        Some(BackendError::UnknownSaveResult.to_string()).as_deref()
-                    );
-                    view.select_panel(Panel::Advanced);
-                    assert!(view.status.is_none());
-                    assert!(view.backend_warning.is_some());
-                    view
+        cx.foreground_executor()
+            .clone()
+            .block_test(cx.update(|cx| {
+                gpui_kit::init(cx);
+                let mut config = buddy_core::config::AppConfig::default();
+                config.ui.pollen_api_key = "fixture-secret-must-remain-out-of-the-form".into();
+                crate::theme::install(&config, cx);
+                cx.set_global(Settings::new(config));
+                gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                    cx.new(|cx| {
+                        let mut view = SettingsView::new(window, cx);
+                        assert!(view.panel == Panel::Accounts);
+                        assert!(view.value("pollen", cx).is_empty());
+                        assert!(!view.started);
+                        view.panel = Panel::Notifications;
+                        view.status = Some("Choose an absolute audio file.".into());
+                        view.backend_warning = Some(BackendError::UnknownSaveResult.to_string());
+                        view.must_reload = true;
+                        view.confirm_reset = true;
+                        view.select_panel(Panel::Weather);
+                        assert!(view.status.is_none());
+                        assert!(!view.confirm_reset);
+                        assert!(view.must_reload);
+                        assert_eq!(
+                            view.backend_warning.as_deref(),
+                            Some(BackendError::UnknownSaveResult.to_string()).as_deref()
+                        );
+                        view.select_panel(Panel::Advanced);
+                        assert!(view.status.is_none());
+                        assert!(view.backend_warning.is_some());
+                        view
+                    })
                 })
-            })
+            }))
             .unwrap();
-        });
     }
 }
 
@@ -1417,31 +1421,33 @@ mod global_tab_tests {
     fn selecting_a_global_tab_restores_the_panel_and_keeps_unsaved_fields(
         cx: &mut gpui_kit::TestAppContext,
     ) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            let config = buddy_core::config::AppConfig::default();
-            crate::theme::install(&config, cx);
-            cx.set_global(Settings::new(config));
-            gpui_kit::open_window(Default::default(), cx, |window, cx| {
-                let view = cx.new(|cx| SettingsView::new(window, cx));
-                let accounts = view.read(cx).destination(view.clone(), cx);
-                view.update(cx, |view, cx| {
-                    view.select_panel(Panel::Appearance);
-                    view.fields
-                        .get("font")
-                        .unwrap()
-                        .update(cx, |input, cx| input.set_value("Unsaved font", window, cx));
-                });
-                let appearance = view.read(cx).destination(view.clone(), cx);
-                assert_ne!(accounts.key, appearance.key);
-                (accounts.restore)(window, cx);
-                assert!(view.read(cx).panel == Panel::Accounts);
-                (appearance.restore)(window, cx);
-                assert!(view.read(cx).panel == Panel::Appearance);
-                assert_eq!(view.read(cx).value("font", cx), "Unsaved font");
-                view
-            })
+        cx.foreground_executor()
+            .clone()
+            .block_test(cx.update(|cx| {
+                gpui_kit::init(cx);
+                let config = buddy_core::config::AppConfig::default();
+                crate::theme::install(&config, cx);
+                cx.set_global(Settings::new(config));
+                gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                    let view = cx.new(|cx| SettingsView::new(window, cx));
+                    let accounts = view.read(cx).destination(view.clone(), cx);
+                    view.update(cx, |view, cx| {
+                        view.select_panel(Panel::Appearance);
+                        view.fields
+                            .get("font")
+                            .unwrap()
+                            .update(cx, |input, cx| input.set_value("Unsaved font", window, cx));
+                    });
+                    let appearance = view.read(cx).destination(view.clone(), cx);
+                    assert_ne!(accounts.key, appearance.key);
+                    (accounts.restore)(window, cx);
+                    assert!(view.read(cx).panel == Panel::Accounts);
+                    (appearance.restore)(window, cx);
+                    assert!(view.read(cx).panel == Panel::Appearance);
+                    assert_eq!(view.read(cx).value("font", cx), "Unsaved font");
+                    view
+                })
+            }))
             .unwrap();
-        });
     }
 }

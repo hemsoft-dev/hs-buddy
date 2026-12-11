@@ -12,7 +12,7 @@ fn publication_panes_stay_below_filters_at_compact_and_large_sizes(
     use gpui_kit::{Bounds, Point, WindowBounds, WindowOptions, px, size};
 
     for (width, height) in [(900., 650.), (1200., 820.)] {
-        let (handle, view) = cx.update(|cx| {
+        let (handle, view) = cx.foreground_executor().clone().block_test(cx.update(|cx| {
             gpui_kit::init(cx);
             let mut config = buddy_core::config::AppConfig::default();
             config.github.accounts = vec![serde_json::from_value(json!({
@@ -48,8 +48,8 @@ fn publication_panes_stay_below_filters_at_compact_and_large_sizes(
                     view.prepare_publication(cx);
                     view
                 }),
-            ).unwrap()
-        });
+            )
+        })).unwrap();
         cx.update_window(handle, |_, window, cx| {
             for status in [None, Some("Review comment published. This session will not publish this result again."),
                 Some("Publication unconfirmed. Check the PR on GitHub before any further action. This session will not resend it.")] {
@@ -108,21 +108,30 @@ fn setup(
         uncertain,
     });
     let clients = GitHubClients::with_transport(fixture.clone());
-    let view = cx.update(|cx| {
-        gpui_kit::init(cx);
-        let mut config = buddy_core::config::AppConfig::default();
-        config.github.accounts = vec![serde_json::from_value(json!({"username":"fixture-user","org":"fixture-org"})).unwrap()];
-        crate::theme::install(&config, cx);
-        cx.set_global(Settings::new(config));
-        cx.set_global(Runtime::for_test(cx.background_executor().clone()));
-        let (_, view) = gpui_kit::open_window(Default::default(), cx, |window,cx|
-            cx.new(|cx| ResultsView::new(window,cx))).unwrap();
-        view.update(cx, |view,_| {
+    let (_, view) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            let mut config = buddy_core::config::AppConfig::default();
+            config.github.accounts = vec![
+                serde_json::from_value(json!({"username":"fixture-user","org":"fixture-org"}))
+                    .unwrap(),
+            ];
+            crate::theme::install(&config, cx);
+            cx.set_global(Settings::new(config));
+            cx.set_global(Runtime::for_test(cx.background_executor().clone()));
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| ResultsView::new(window, cx))
+            })
+        }))
+        .unwrap();
+    cx.update(|cx| {
+        view.update(cx, |view, _| {
             view.publication.clients = clients;
             view.selected_id = Some("saved-review".into());
             view.selected = Some(serde_json::from_value(json!({"_id":"saved-review","prompt":"private prompt", "result":"Saved answer", "category":"pr-review", "status":"completed", "model":"fixture-model", "createdAt":1, "metadata":{"owner":"fixture-org","repo":"native-demo","prNumber":7,"ghAccount":"fixture-user","reviewedHeadSha":"a".repeat(40)}})).unwrap());
         });
-        view
     });
     (view, fixture)
 }
@@ -252,28 +261,30 @@ fn saved_review(id: &str, number: u64) -> SavedResult {
 /// delivered by the test.
 fn with_results(
     cx: &mut gpui_kit::TestAppContext,
-    check: impl FnOnce(&mut ResultsView, &mut Context<ResultsView>),
+    check: impl FnOnce(&mut ResultsView, &mut Context<ResultsView>) + 'static,
 ) {
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        let mut config = buddy_core::config::AppConfig::default();
-        config.github.accounts = vec![
-            serde_json::from_value(json!({"username":"fixture-user", "org":"fixture-org"}))
-                .unwrap(),
-        ];
-        crate::theme::install(&config, cx);
-        cx.set_global(Settings::new(config));
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            cx.new(|cx| {
-                let mut view = ResultsView::new(window, cx);
-                view.initialized = true;
-                view.offline_reads = Some(Vec::new());
-                check(&mut view, cx);
-                view
+    cx.foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            let mut config = buddy_core::config::AppConfig::default();
+            config.github.accounts = vec![
+                serde_json::from_value(json!({"username":"fixture-user", "org":"fixture-org"}))
+                    .unwrap(),
+            ];
+            crate::theme::install(&config, cx);
+            cx.set_global(Settings::new(config));
+            gpui_kit::open_window(Default::default(), cx, move |window, cx| {
+                cx.new(|cx| {
+                    let mut view = ResultsView::new(window, cx);
+                    view.initialized = true;
+                    view.offline_reads = Some(Vec::new());
+                    check(&mut view, cx);
+                    view
+                })
             })
-        })
+        }))
         .unwrap();
-    });
 }
 
 /// The newest detail read started: its ticket and result.
@@ -405,7 +416,7 @@ impl Rng {
 #[gpui_kit::test]
 fn publish_intents_keep_p1_through_seeded_sequences(cx: &mut gpui_kit::TestAppContext) {
     for seed in 1..=48u64 {
-        with_results(cx, |view, cx| {
+        with_results(cx, move |view, cx| {
             let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
             // The model: the publish click still owed its confirmation, and
             // the result whose confirmation may be shown.
