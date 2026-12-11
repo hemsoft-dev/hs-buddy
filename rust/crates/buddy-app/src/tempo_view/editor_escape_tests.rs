@@ -66,40 +66,42 @@ fn open_editor(view: &mut TempoView, edit: bool, window: &mut Window, cx: &mut C
 }
 
 fn setup(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<TempoView>) {
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
-        assert!(!cx.has_global::<Runtime>());
-        gpui_kit::open_window(
-            gpui_kit::WindowOptions {
-                window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds::new(
-                    gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(0.)),
-                    gpui_kit::size(gpui_kit::px(1200.), gpui_kit::px(1600.)),
-                ))),
-                ..Default::default()
-            },
-            cx,
-            |window, cx| {
-                cx.new(|cx| {
-                    let mut view = TempoView::new(window, cx);
-                    view.initialized = true;
-                    view.connection_form = false;
-                    view.notice = Some("Retain this notice".into());
-                    view.from
-                        .update(cx, |input, cx| input.set_value("2026-11-01", window, cx));
-                    view.to
-                        .update(cx, |input, cx| input.set_value("2026-11-30", window, cx));
-                    for (index, input) in view.credentials.iter().enumerate() {
-                        input.update(cx, |input, cx| {
-                            input.set_value(format!("synthetic-{index}"), window, cx)
-                        });
-                    }
-                    view
-                })
-            },
-        )
+    cx.foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
+            assert!(!cx.has_global::<Runtime>());
+            gpui_kit::open_window(
+                gpui_kit::WindowOptions {
+                    window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds::new(
+                        gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(0.)),
+                        gpui_kit::size(gpui_kit::px(1200.), gpui_kit::px(1600.)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    cx.new(|cx| {
+                        let mut view = TempoView::new(window, cx);
+                        view.initialized = true;
+                        view.connection_form = false;
+                        view.notice = Some("Retain this notice".into());
+                        view.from
+                            .update(cx, |input, cx| input.set_value("2026-11-01", window, cx));
+                        view.to
+                            .update(cx, |input, cx| input.set_value("2026-11-30", window, cx));
+                        for (index, input) in view.credentials.iter().enumerate() {
+                            input.update(cx, |input, cx| {
+                                input.set_value(format!("synthetic-{index}"), window, cx)
+                            });
+                        }
+                        view
+                    })
+                },
+            )
+        }))
         .unwrap()
-    })
 }
 
 #[gpui_kit::test]

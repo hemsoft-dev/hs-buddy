@@ -94,22 +94,24 @@ fn open(
     height: f32,
 ) -> (AnyWindowHandle, Entity<RalphView>) {
     use gpui_kit::{Bounds, Point, WindowBounds, WindowOptions, size};
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds {
-                    origin: Point::default(),
-                    size: size(px(width), px(height)),
-                })),
-                ..Default::default()
-            },
-            cx,
-            |window, cx| cx.new(|cx| RalphView::new(window, cx)),
-        )
+    cx.foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(width), px(height)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| cx.new(|cx| RalphView::new(window, cx)),
+            )
+        }))
         .unwrap()
-    })
 }
 
 #[test]

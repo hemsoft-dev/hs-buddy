@@ -38,16 +38,18 @@ fn open(
     cx: &mut gpui_kit::TestAppContext,
     config: buddy_core::config::AppConfig,
 ) -> (gpui_kit::AnyWindowHandle, Entity<ChatView>) {
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        crate::theme::install(&config, cx);
-        cx.set_global(Settings::new(config));
-        cx.set_global(Runtime::for_test(cx.background_executor().clone()));
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            cx.new(|cx| ChatView::new(window, cx))
-        })
+    cx.foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&config, cx);
+            cx.set_global(Settings::new(config));
+            cx.set_global(Runtime::for_test(cx.background_executor().clone()));
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| ChatView::new(window, cx))
+            })
+        }))
         .unwrap()
-    })
 }
 
 /// A captured review arrives as `prepare_review` delivers it, then a frame.

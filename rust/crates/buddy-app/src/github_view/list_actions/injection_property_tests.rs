@@ -94,16 +94,19 @@ impl Harness {
         ]]);
         review.gates = Some(gates.clone());
         let github = list_view(cx, Arc::new(review), 1);
-        let (chat_window, chat) = cx.update(|cx| {
-            let mut config = Settings::global(cx).config.clone();
-            config.copilot.premium_model = "premium-a".into();
-            config.copilot.model = "fallback-a".into();
-            cx.set_global(Settings::new(config));
-            gpui_kit::open_window(Default::default(), cx, |window, cx| {
-                cx.new(|cx| ChatView::new(window, cx))
-            })
-            .unwrap()
-        });
+        let (chat_window, chat) = cx
+            .foreground_executor()
+            .clone()
+            .block_test(cx.update(|cx| {
+                let mut config = Settings::global(cx).config.clone();
+                config.copilot.premium_model = "premium-a".into();
+                config.copilot.model = "fallback-a".into();
+                cx.set_global(Settings::new(config));
+                gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                    cx.new(|cx| ChatView::new(window, cx))
+                })
+            }))
+            .unwrap();
         let requests = Rc::new(RefCell::new(Vec::new()));
         let fail_next = Rc::new(Cell::new(false));
         let temp = Rc::new(tempfile::tempdir().unwrap());

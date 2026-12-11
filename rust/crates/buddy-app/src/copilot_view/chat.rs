@@ -1406,17 +1406,20 @@ mod tests {
     fn enter_attempts_send_without_inserting_a_newline_and_shift_enter_edits(
         cx: &mut gpui_kit::TestAppContext,
     ) {
-        let (handle, view) = cx.update(|cx| {
-            gpui_kit::init(cx);
-            let config = buddy_core::config::AppConfig::default();
-            crate::theme::install(&config, cx);
-            cx.set_global(Settings::new(config));
-            cx.set_global(Runtime::for_test(cx.background_executor().clone()));
-            gpui_kit::open_window(Default::default(), cx, |window, cx| {
-                cx.new(|cx| ChatView::new(window, cx))
-            })
-            .unwrap()
-        });
+        let (handle, view) = cx
+            .foreground_executor()
+            .clone()
+            .block_test(cx.update(|cx| {
+                gpui_kit::init(cx);
+                let config = buddy_core::config::AppConfig::default();
+                crate::theme::install(&config, cx);
+                cx.set_global(Settings::new(config));
+                cx.set_global(Runtime::for_test(cx.background_executor().clone()));
+                gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                    cx.new(|cx| ChatView::new(window, cx))
+                })
+            }))
+            .unwrap();
         let prompt = cx.update(|cx| view.read(cx).prompt.clone());
         cx.update_window(handle, |_, window, cx| {
             window.click(("input", prompt.entity_id()), cx);
@@ -1491,17 +1494,20 @@ mod review_stats_tests {
     fn a_pr_review_counts_once_when_its_run_starts_and_nothing_else_counts(
         cx: &mut gpui_kit::TestAppContext,
     ) {
-        let (handle, view) = cx.update(|cx| {
-            gpui_kit::init(cx);
-            let config = buddy_core::config::AppConfig::default();
-            crate::theme::install(&config, cx);
-            cx.set_global(Settings::new(config));
-            cx.set_global(Runtime::for_test(cx.background_executor().clone()));
-            gpui_kit::open_window(Default::default(), cx, |window, cx| {
-                cx.new(|cx| ChatView::new(window, cx))
-            })
-            .unwrap()
-        });
+        let (handle, view) = cx
+            .foreground_executor()
+            .clone()
+            .block_test(cx.update(|cx| {
+                gpui_kit::init(cx);
+                let config = buddy_core::config::AppConfig::default();
+                crate::theme::install(&config, cx);
+                cx.set_global(Settings::new(config));
+                cx.set_global(Runtime::for_test(cx.background_executor().clone()));
+                gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                    cx.new(|cx| ChatView::new(window, cx))
+                })
+            }))
+            .unwrap();
         let temp = tempfile::tempdir().unwrap();
         let counted = Rc::new(Cell::new(0));
         let send = |cx: &mut gpui_kit::TestAppContext, saved: bool, fail: bool| {
@@ -1561,17 +1567,20 @@ mod review_stats_tests {
 
     #[gpui_kit::test]
     fn a_review_capture_never_discards_a_draft(cx: &mut gpui_kit::TestAppContext) {
-        let (handle, view) = cx.update(|cx| {
-            gpui_kit::init(cx);
-            let config = buddy_core::config::AppConfig::default();
-            crate::theme::install(&config, cx);
-            cx.set_global(Settings::new(config));
-            cx.set_global(Runtime::for_test(cx.background_executor().clone()));
-            gpui_kit::open_window(Default::default(), cx, |window, cx| {
-                cx.new(|cx| ChatView::new(window, cx))
-            })
-            .unwrap()
-        });
+        let (handle, view) = cx
+            .foreground_executor()
+            .clone()
+            .block_test(cx.update(|cx| {
+                gpui_kit::init(cx);
+                let config = buddy_core::config::AppConfig::default();
+                crate::theme::install(&config, cx);
+                cx.set_global(Settings::new(config));
+                cx.set_global(Runtime::for_test(cx.background_executor().clone()));
+                gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                    cx.new(|cx| ChatView::new(window, cx))
+                })
+            }))
+            .unwrap();
         let pull = buddy_core::github::PullRef::new(
             buddy_core::github::RepositoryRef::parse("owner/repo").unwrap(),
             7,
@@ -1616,16 +1625,19 @@ mod review_stats_tests {
 
     #[gpui_kit::test]
     fn a_re_review_fills_the_captured_reviews_instructions_once(cx: &mut gpui_kit::TestAppContext) {
-        let (handle, view) = cx.update(|cx| {
-            gpui_kit::init(cx);
-            let config = buddy_core::config::AppConfig::default();
-            crate::theme::install(&config, cx);
-            cx.set_global(Settings::new(config));
-            gpui_kit::open_window(Default::default(), cx, |window, cx| {
-                cx.new(|cx| ChatView::new(window, cx))
-            })
-            .unwrap()
-        });
+        let (handle, view) = cx
+            .foreground_executor()
+            .clone()
+            .block_test(cx.update(|cx| {
+                gpui_kit::init(cx);
+                let config = buddy_core::config::AppConfig::default();
+                crate::theme::install(&config, cx);
+                cx.set_global(Settings::new(config));
+                gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                    cx.new(|cx| ChatView::new(window, cx))
+                })
+            }))
+            .unwrap();
         cx.update_window(handle, |_, window, cx| {
             view.update(cx, |view, cx| {
                 // What a successful capture leaves for the next frame.
@@ -1659,23 +1671,26 @@ mod sidebar_tests {
     fn sidebar_clear_cancels_pending_turn_and_preserves_current_context(
         cx: &mut gpui_kit::TestAppContext,
     ) {
-        let (window, sidebar) = cx.update(|cx| {
-            gpui_kit::init(cx);
-            let config = buddy_core::config::AppConfig::default();
-            crate::theme::install(&config, cx);
-            cx.set_global(Settings::new(config));
-            gpui_kit::open_window(Default::default(), cx, |window, cx| {
-                cx.new(|cx| {
-                    let mut view = ChatView::new(window, cx);
-                    view.set_sidebar_context(
-                        crate::assistant_context::AssistantContext::section(None),
-                        cx,
-                    );
-                    view
+        let (window, sidebar) = cx
+            .foreground_executor()
+            .clone()
+            .block_test(cx.update(|cx| {
+                gpui_kit::init(cx);
+                let config = buddy_core::config::AppConfig::default();
+                crate::theme::install(&config, cx);
+                cx.set_global(Settings::new(config));
+                gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                    cx.new(|cx| {
+                        let mut view = ChatView::new(window, cx);
+                        view.set_sidebar_context(
+                            crate::assistant_context::AssistantContext::section(None),
+                            cx,
+                        );
+                        view
+                    })
                 })
-            })
-            .unwrap()
-        });
+            }))
+            .unwrap();
         cx.run_until_parked();
         cx.update(|cx| {
             sidebar.update(cx, |view, cx| {
@@ -1764,17 +1779,20 @@ mod account_tests {
     use super::*;
 
     fn chat(cx: &mut gpui_kit::TestAppContext, saved_account: &str) -> Entity<ChatView> {
-        let (window, view) = cx.update(|cx| {
-            gpui_kit::init(cx);
-            let mut config = buddy_core::config::AppConfig::default();
-            config.copilot.gh_account = saved_account.into();
-            crate::theme::install(&config, cx);
-            cx.set_global(Settings::new(config));
-            gpui_kit::open_window(Default::default(), cx, |window, cx| {
-                cx.new(|cx| ChatView::new(window, cx))
-            })
-            .unwrap()
-        });
+        let (window, view) = cx
+            .foreground_executor()
+            .clone()
+            .block_test(cx.update(|cx| {
+                gpui_kit::init(cx);
+                let mut config = buddy_core::config::AppConfig::default();
+                config.copilot.gh_account = saved_account.into();
+                crate::theme::install(&config, cx);
+                cx.set_global(Settings::new(config));
+                gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                    cx.new(|cx| ChatView::new(window, cx))
+                })
+            }))
+            .unwrap();
         let mut visual = gpui_kit::VisualTestContext::from_window(window, cx);
         view.update(&mut visual, |view, cx| {
             view.set_default_account(Some("cli-login".into()), cx)

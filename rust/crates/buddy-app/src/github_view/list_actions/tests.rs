@@ -109,25 +109,25 @@ fn list_view(
     transport: Arc<Fixture>,
     pull: PullSummary,
 ) -> Entity<GitHubView> {
-    let mut entity = None;
-    cx.update(|cx| {
-        setup(cx);
-        cx.set_global(Runtime::for_test(cx.background_executor().clone()));
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            let view = cx.new(|cx| {
-                let mut view = GitHubView::new(window, cx);
-                view.clients = GitHubClients::with_transport(transport);
-                view.change_account(Some(account("First")), cx);
-                view.navigate(Route::Pulls(PrMode::NeedsReview), cx);
-                shown(&mut view, vec![data::pull_row(pull)]);
-                view
-            });
-            entity = Some(view.clone());
-            view
-        })
+    let (_, entity) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            setup(cx);
+            cx.set_global(Runtime::for_test(cx.background_executor().clone()));
+            gpui_kit::open_window(Default::default(), cx, move |window, cx| {
+                cx.new(|cx| {
+                    let mut view = GitHubView::new(window, cx);
+                    view.clients = GitHubClients::with_transport(transport);
+                    view.change_account(Some(account("First")), cx);
+                    view.navigate(Route::Pulls(PrMode::NeedsReview), cx);
+                    shown(&mut view, vec![data::pull_row(pull)]);
+                    view
+                })
+            })
+        }))
         .unwrap();
-    });
-    entity.unwrap()
+    entity
 }
 
 fn listed(view: &GitHubView) -> ListedPull {
@@ -490,20 +490,23 @@ fn right_clicking_a_row_opens_its_menu_and_request_ai_review_hands_it_over(
     cx: &mut gpui_kit::TestAppContext,
 ) {
     cx.update(setup);
-    let (window, view) = cx.update(|cx| {
-        cx.set_global(Runtime::for_test(cx.background_executor().clone()));
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            cx.new(|cx| {
-                let mut view = GitHubView::new(window, cx);
-                view.clients = GitHubClients::with_transport(Arc::new(Fixture::default()));
-                view.change_account(Some(account("First")), cx);
-                view.navigate(Route::Pulls(PrMode::NeedsReview), cx);
-                shown(&mut view, vec![data::pull_row(summary("OPEN", false))]);
-                view
+    let (window, view) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            cx.set_global(Runtime::for_test(cx.background_executor().clone()));
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    let mut view = GitHubView::new(window, cx);
+                    view.clients = GitHubClients::with_transport(Arc::new(Fixture::default()));
+                    view.change_account(Some(account("First")), cx);
+                    view.navigate(Route::Pulls(PrMode::NeedsReview), cx);
+                    shown(&mut view, vec![data::pull_row(summary("OPEN", false))]);
+                    view
+                })
             })
-        })
-        .unwrap()
-    });
+        }))
+        .unwrap();
     let handed = Rc::new(RefCell::new(Vec::new()));
     cx.update(|cx| {
         let handed = handed.clone();

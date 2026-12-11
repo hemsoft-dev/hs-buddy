@@ -34,20 +34,25 @@ impl Render for Host {
 }
 
 fn open(cx: &mut gpui_kit::TestAppContext) -> (gpui_kit::AnyWindowHandle, Entity<CopilotView>) {
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        let config = buddy_core::config::AppConfig::default();
-        crate::theme::install(&config, cx);
-        cx.set_global(crate::settings::Settings::new(config));
-        let mut copilot = None;
-        let (handle, _) = gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            let view = cx.new(|cx| CopilotView::new(window, cx));
-            copilot = Some(view.clone());
-            cx.new(|_| Host(view))
-        })
+    let copilot = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let capture = copilot.clone();
+    let (handle, _) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            let config = buddy_core::config::AppConfig::default();
+            crate::theme::install(&config, cx);
+            cx.set_global(crate::settings::Settings::new(config));
+            gpui_kit::open_window(Default::default(), cx, move |window, cx| {
+                let view = cx.new(|cx| CopilotView::new(window, cx));
+                *capture.borrow_mut() = Some(view.clone());
+                cx.new(|_| Host(view))
+            })
+        }))
         .unwrap();
-        (handle, copilot.unwrap())
-    })
+    let view = copilot.borrow_mut().take().unwrap();
+    (handle, view)
 }
 
 fn load(view: &Entity<CopilotView>, rows: Vec<ResultSummary>, cx: &mut gpui_kit::TestAppContext) {

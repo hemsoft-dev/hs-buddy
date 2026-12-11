@@ -9,22 +9,23 @@ fn setup(cx: &mut App) {
     cx.set_global(crate::settings::Settings::new(config));
 }
 fn view(cx: &mut gpui_kit::TestAppContext) -> Entity<PromptView> {
-    let mut result = None;
-    cx.update(|cx| {
-        setup(cx);
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            let view = cx.new(|cx| {
-                let mut view = PromptView::new(window, cx);
-                view.initialized = true;
-                view.record = Some(PromptRecovery::new("https://example.convex.cloud").unwrap());
-                view
-            });
-            result = Some(view.clone());
-            view
-        })
+    let (_, result) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            setup(cx);
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    let mut view = PromptView::new(window, cx);
+                    view.initialized = true;
+                    view.record =
+                        Some(PromptRecovery::new("https://example.convex.cloud").unwrap());
+                    view
+                })
+            })
+        }))
         .unwrap();
-    });
-    result.unwrap()
+    result
 }
 fn prompt() -> Prompt {
     Prompt {

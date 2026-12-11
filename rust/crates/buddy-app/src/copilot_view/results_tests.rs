@@ -2,16 +2,19 @@ use super::*;
 use gpui_kit::test::TestWindowExt as _;
 
 fn setup(cx: &mut gpui_kit::TestAppContext) -> Entity<ResultsView> {
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
-        cx.set_global(Runtime::for_test(cx.background_executor().clone()));
-        let (_, view) = gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            cx.new(|cx| ResultsView::new(window, cx))
-        })
+    let (_, view) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
+            cx.set_global(Runtime::for_test(cx.background_executor().clone()));
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| ResultsView::new(window, cx))
+            })
+        }))
         .unwrap();
-        view
-    })
+    view
 }
 fn dropped() -> futures::channel::oneshot::Receiver<()> {
     let (sender, receiver) = futures::channel::oneshot::channel();
@@ -111,17 +114,20 @@ fn saved(category: &str) -> SavedResult {
 }
 
 fn window(cx: &mut gpui_kit::TestAppContext) -> (Entity<ResultsView>, gpui_kit::VisualTestContext) {
-    let (handle, view) = cx.update(|cx| {
-        gpui_kit::init(cx);
-        crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
-        cx.set_global(crate::settings::Settings::new(
-            buddy_core::config::AppConfig::default(),
-        ));
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            cx.new(|cx| ResultsView::new(window, cx))
-        })
-        .unwrap()
-    });
+    let (handle, view) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
+            cx.set_global(crate::settings::Settings::new(
+                buddy_core::config::AppConfig::default(),
+            ));
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| ResultsView::new(window, cx))
+            })
+        }))
+        .unwrap();
     let visual = gpui_kit::VisualTestContext::from_window(handle, cx);
     (view, visual)
 }

@@ -1687,46 +1687,49 @@ mod tests {
         options: gpui_kit::WindowOptions,
         section: Option<Section>,
     ) -> (gpui_kit::AnyWindowHandle, Entity<BuddyApp>) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            crate::theme::install(&config, cx);
-            cx.set_global(Settings::new(config));
-            cx.set_global(Runtime::for_test(cx.background_executor().clone()));
-            gpui_kit::open_window(options, cx, |window, cx| {
-                let dashboard = cx.new(|cx| DashboardView::new(window, cx, false));
-                cx.new(|cx| {
-                    BuddyApp::observe_settings(window, cx);
-                    BuddyApp {
-                        active_section: section,
-                        active_account: None,
-                        dashboard,
-                        settings_view: cx.new(|cx| SettingsView::new(window, cx)),
-                        github_view: cx.new(|cx| GitHubView::new(window, cx)),
-                        terminal_view: cx.new(|cx| TerminalView::new(window, cx)),
-                        terminal_panel: cx
-                            .new(|cx| crate::terminal_view::panel::TerminalPanel::new(window, cx)),
-                        copilot_view: cx.new(|cx| CopilotView::new(window, cx)),
-                        assistant: cx
-                            .new(|cx| crate::copilot_view::chat::ChatView::new(window, cx)),
-                        todoist_view: cx.new(|cx| TodoistView::new(window, cx)),
-                        tempo_view: cx.new(|cx| TempoView::new(window, cx)),
-                        automation_view: cx.new(|cx| AutomationView::new(window, cx)),
-                        ralph_view: cx.new(|cx| RalphView::new(window, cx)),
-                        crew_view: cx.new(|cx| CrewView::new(window, cx)),
-                        bookmarks_view: cx.new(|cx| BookmarksView::new(window, cx)),
-                        browser_view: cx.new(|cx| BrowserView::new(window, cx)),
-                        insights_view: cx.new(|_| InsightsView::default()),
-                        explorer_view: cx.new(|_| crate::explorer_view::ExplorerView::new()),
-                        folder_open: false,
-                        window_state: WindowPersistence::new(),
-                        focus: BuddyApp::initial_focus(window, cx),
-                        tabs: crate::shell::navigation::Tabs::default(),
-                        sidebar_split: SidebarSplit::new(cx),
-                    }
+        cx.foreground_executor()
+            .clone()
+            .block_test(cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::theme::install(&config, cx);
+                cx.set_global(Settings::new(config));
+                cx.set_global(Runtime::for_test(cx.background_executor().clone()));
+                gpui_kit::open_window(options, cx, move |window, cx| {
+                    let dashboard = cx.new(|cx| DashboardView::new(window, cx, false));
+                    cx.new(|cx| {
+                        BuddyApp::observe_settings(window, cx);
+                        BuddyApp {
+                            active_section: section,
+                            active_account: None,
+                            dashboard,
+                            settings_view: cx.new(|cx| SettingsView::new(window, cx)),
+                            github_view: cx.new(|cx| GitHubView::new(window, cx)),
+                            terminal_view: cx.new(|cx| TerminalView::new(window, cx)),
+                            terminal_panel: cx.new(|cx| {
+                                crate::terminal_view::panel::TerminalPanel::new(window, cx)
+                            }),
+                            copilot_view: cx.new(|cx| CopilotView::new(window, cx)),
+                            assistant: cx
+                                .new(|cx| crate::copilot_view::chat::ChatView::new(window, cx)),
+                            todoist_view: cx.new(|cx| TodoistView::new(window, cx)),
+                            tempo_view: cx.new(|cx| TempoView::new(window, cx)),
+                            automation_view: cx.new(|cx| AutomationView::new(window, cx)),
+                            ralph_view: cx.new(|cx| RalphView::new(window, cx)),
+                            crew_view: cx.new(|cx| CrewView::new(window, cx)),
+                            bookmarks_view: cx.new(|cx| BookmarksView::new(window, cx)),
+                            browser_view: cx.new(|cx| BrowserView::new(window, cx)),
+                            insights_view: cx.new(|_| InsightsView::default()),
+                            explorer_view: cx.new(|_| crate::explorer_view::ExplorerView::new()),
+                            folder_open: false,
+                            window_state: WindowPersistence::new(),
+                            focus: BuddyApp::initial_focus(window, cx),
+                            tabs: crate::shell::navigation::Tabs::default(),
+                            sidebar_split: SidebarSplit::new(cx),
+                        }
+                    })
                 })
-            })
+            }))
             .unwrap()
-        })
     }
 
     /// A shell on the GitHub section in a `width` x 800 window, after
@@ -2984,22 +2987,25 @@ mod tests {
     fn history_shortcuts_leave_alt_arrows_with_terminal_and_paste_contexts(
         cx: &mut gpui_kit::TestAppContext,
     ) {
-        let (window, view) = cx.update(|cx| {
-            init_navigation(cx);
-            gpui_kit::open_window(Default::default(), cx, |window, cx| {
-                cx.new(|cx| {
-                    let focus = cx.focus_handle();
-                    window.focus(&focus, cx);
-                    HistoryShortcutProbe {
-                        focus,
-                        context: "Workspace",
-                        history: 0,
-                        terminal_keys: 0,
-                    }
+        let (window, view) = cx
+            .foreground_executor()
+            .clone()
+            .block_test(cx.update(|cx| {
+                init_navigation(cx);
+                gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                    cx.new(|cx| {
+                        let focus = cx.focus_handle();
+                        window.focus(&focus, cx);
+                        HistoryShortcutProbe {
+                            focus,
+                            context: "Workspace",
+                            history: 0,
+                            terminal_keys: 0,
+                        }
+                    })
                 })
-            })
-            .unwrap()
-        });
+            }))
+            .unwrap();
         let mut visual = gpui_kit::VisualTestContext::from_window(window, cx);
         visual.run_until_parked();
         visual.simulate_keystrokes("alt-left alt-right");
@@ -3029,51 +3035,51 @@ mod tests {
     fn reloaded_section_updates_the_shell_without_starting_hidden_dashboard_io(
         cx: &mut gpui_kit::TestAppContext,
     ) {
-        let shell = cx.update(|cx| {
-            gpui_kit::init(cx);
-            let mut config = buddy_core::config::AppConfig::default();
-            config.native.active_section = Some("github".into());
-            crate::theme::install(&config, cx);
-            cx.set_global(Settings::new(config));
-            let mut entity = None;
-            gpui_kit::open_window(Default::default(), cx, |window, cx| {
-                let dashboard = cx.new(|cx| DashboardView::new(window, cx, false));
-                let shell = cx.new(|cx| {
-                    BuddyApp::observe_settings(window, cx);
-                    BuddyApp {
-                        active_section: Some(Section::GitHub),
-                        active_account: None,
-                        dashboard,
-                        settings_view: cx.new(|cx| SettingsView::new(window, cx)),
-                        github_view: cx.new(|cx| GitHubView::new(window, cx)),
-                        terminal_view: cx.new(|cx| TerminalView::new(window, cx)),
-                        terminal_panel: cx
-                            .new(|cx| crate::terminal_view::panel::TerminalPanel::new(window, cx)),
-                        copilot_view: cx.new(|cx| CopilotView::new(window, cx)),
-                        assistant: cx
-                            .new(|cx| crate::copilot_view::chat::ChatView::new(window, cx)),
-                        todoist_view: cx.new(|cx| TodoistView::new(window, cx)),
-                        tempo_view: cx.new(|cx| TempoView::new(window, cx)),
-                        automation_view: cx.new(|cx| AutomationView::new(window, cx)),
-                        ralph_view: cx.new(|cx| RalphView::new(window, cx)),
-                        crew_view: cx.new(|cx| CrewView::new(window, cx)),
-                        bookmarks_view: cx.new(|cx| BookmarksView::new(window, cx)),
-                        browser_view: cx.new(|cx| BrowserView::new(window, cx)),
-                        insights_view: cx.new(|_| InsightsView::default()),
-                        explorer_view: cx.new(|_| crate::explorer_view::ExplorerView::new()),
-                        folder_open: false,
-                        window_state: WindowPersistence::new(),
-                        focus: BuddyApp::initial_focus(window, cx),
-                        tabs: crate::shell::navigation::Tabs::default(),
-                        sidebar_split: SidebarSplit::new(cx),
-                    }
-                });
-                entity = Some(shell.clone());
-                shell
-            })
+        let (_, shell) = cx
+            .foreground_executor()
+            .clone()
+            .block_test(cx.update(|cx| {
+                gpui_kit::init(cx);
+                let mut config = buddy_core::config::AppConfig::default();
+                config.native.active_section = Some("github".into());
+                crate::theme::install(&config, cx);
+                cx.set_global(Settings::new(config));
+                gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                    let dashboard = cx.new(|cx| DashboardView::new(window, cx, false));
+                    cx.new(|cx| {
+                        BuddyApp::observe_settings(window, cx);
+                        BuddyApp {
+                            active_section: Some(Section::GitHub),
+                            active_account: None,
+                            dashboard,
+                            settings_view: cx.new(|cx| SettingsView::new(window, cx)),
+                            github_view: cx.new(|cx| GitHubView::new(window, cx)),
+                            terminal_view: cx.new(|cx| TerminalView::new(window, cx)),
+                            terminal_panel: cx.new(|cx| {
+                                crate::terminal_view::panel::TerminalPanel::new(window, cx)
+                            }),
+                            copilot_view: cx.new(|cx| CopilotView::new(window, cx)),
+                            assistant: cx
+                                .new(|cx| crate::copilot_view::chat::ChatView::new(window, cx)),
+                            todoist_view: cx.new(|cx| TodoistView::new(window, cx)),
+                            tempo_view: cx.new(|cx| TempoView::new(window, cx)),
+                            automation_view: cx.new(|cx| AutomationView::new(window, cx)),
+                            ralph_view: cx.new(|cx| RalphView::new(window, cx)),
+                            crew_view: cx.new(|cx| CrewView::new(window, cx)),
+                            bookmarks_view: cx.new(|cx| BookmarksView::new(window, cx)),
+                            browser_view: cx.new(|cx| BrowserView::new(window, cx)),
+                            insights_view: cx.new(|_| InsightsView::default()),
+                            explorer_view: cx.new(|_| crate::explorer_view::ExplorerView::new()),
+                            folder_open: false,
+                            window_state: WindowPersistence::new(),
+                            focus: BuddyApp::initial_focus(window, cx),
+                            tabs: crate::shell::navigation::Tabs::default(),
+                            sidebar_split: SidebarSplit::new(cx),
+                        }
+                    })
+                })
+            }))
             .unwrap();
-            entity.unwrap()
-        });
         cx.run_until_parked();
         cx.update(|cx| {
             let mut config = Settings::global(cx).config.clone();

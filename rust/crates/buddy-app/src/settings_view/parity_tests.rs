@@ -24,29 +24,32 @@ fn open(
     config: AppConfig,
     panel: Panel,
 ) -> (VisualTestContext, Entity<SettingsView>) {
-    let (window, view) = cx.update(|cx| {
-        gpui_kit::init(cx);
-        crate::theme::install(&config, cx);
-        cx.set_global(Settings::new(config));
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds {
-                    origin: Point::default(),
-                    size: size(px(1200.), px(820.)),
-                })),
-                ..Default::default()
-            },
-            cx,
-            |window, cx| {
-                cx.new(|cx| {
-                    let mut settings = SettingsView::new(window, cx);
-                    settings.select_panel(panel);
-                    settings
-                })
-            },
-        )
-        .unwrap()
-    });
+    let (window, view) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&config, cx);
+            cx.set_global(Settings::new(config));
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(1200.), px(820.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    cx.new(|cx| {
+                        let mut settings = SettingsView::new(window, cx);
+                        settings.select_panel(panel);
+                        settings
+                    })
+                },
+            )
+        }))
+        .unwrap();
     let visual = VisualTestContext::from_window(window, cx);
     visual.run_until_parked();
     (visual, view)
