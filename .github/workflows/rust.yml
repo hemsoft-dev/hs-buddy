@@ -183,7 +183,7 @@ jobs:
           $tesseractDirectory | Out-File $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Setup package driver Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24.12.0
 
@@ -282,7 +282,7 @@ jobs:
       # (policy in rust/deny.toml). Once per run is enough.
       - name: Dependency audit (cargo-deny)
         if: runner.os == 'Linux'
-        uses: EmbarkStudios/cargo-deny-action@81891abc19297b21343b15ef67dc61e4aea74fda # v2.1.4
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           manifest-path: rust/Cargo.toml
           command: check
@@ -399,7 +399,7 @@ jobs:
           name: buddy-performance-binary-${{ matrix.os }}
           path: rust/target/release
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24.12.0
 

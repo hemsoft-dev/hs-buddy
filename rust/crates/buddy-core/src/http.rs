@@ -9,6 +9,9 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Select Buddy's provider independently of optional telemetry. An embedding
 /// process's existing selection is retained; repeated initialization is safe.
 pub fn initialize_tls() {
+    // Share the Ring provider already pulled in by `convex` and `reqwest` 0.12;
+    // rustls 0.23.48 deprecated `ring::default_provider` for lacking PQ support.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
