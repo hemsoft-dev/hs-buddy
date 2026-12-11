@@ -236,3 +236,43 @@ fn a_native_library_symlink_cannot_escape_the_owned_root() {
     receipt.runtime_sha256 = hash_file(&outside.path().join("outside")).unwrap();
     assert!(verify_receipt(root.path(), receipt).is_err());
 }
+
+#[test]
+fn upgraded_profile_locates_versioned_runtime_past_stale_root_and_many_entries() {
+    let root = tempfile::tempdir().unwrap();
+    let embedded = root.path().join("embedded");
+    std::fs::create_dir(&embedded).unwrap();
+    fixture(&embedded);
+    std::fs::write(embedded.join(".copilot-runtime-version"), "1.0.110").unwrap();
+    for index in 0..20 {
+        let extra = embedded.join(format!("older-{index:02}"));
+        std::fs::create_dir(&extra).unwrap();
+        std::fs::write(extra.join(".copilot-runtime-version"), "1.0.109").unwrap();
+    }
+    let versioned = embedded_version_dir(root.path());
+    assert_eq!(versioned, embedded.join(RUNTIME_VERSION));
+    std::fs::create_dir(&versioned).unwrap();
+    fixture(&versioned);
+    std::fs::write(versioned.join(".copilot-runtime-version"), RUNTIME_VERSION).unwrap();
+    assert_eq!(
+        locate_runtime(root.path()).unwrap(),
+        versioned.join(PROGRAM)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn runtime_location_ignores_symlinked_version_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let embedded = root.path().join("embedded");
+    std::fs::create_dir(&embedded).unwrap();
+    fixture(outside.path());
+    std::fs::write(
+        outside.path().join(".copilot-runtime-version"),
+        RUNTIME_VERSION,
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(outside.path(), embedded_version_dir(root.path())).unwrap();
+    assert!(locate_runtime(root.path()).is_err());
+}
