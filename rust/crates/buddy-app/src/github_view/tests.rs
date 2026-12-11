@@ -6,84 +6,88 @@ use std::sync::{Arc, Mutex};
 fn sidebar_open_effect_is_not_retained_in_tabs_or_history(cx: &mut gpui_kit::TestAppContext) {
     use crate::shell::navigation::{Destination, Tabs};
     use std::{cell::Cell, rc::Rc};
-    cx.update(|cx| {
-        setup(cx);
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            let entity = cx.new(|cx| GitHubView::new(window, cx));
-            entity.update(cx, |view, cx| {
-                view.change_account(Some(account("First")), cx)
-            });
-            let recorded = Rc::new(Cell::new(0));
-            for mut link in entity.read(cx).sidebar(entity.clone(), cx) {
-                let counter = recorded.clone();
-                link.on_open = Rc::new(move |_| counter.set(counter.get() + 1));
-                let mut tabs = Tabs::default();
-                for _ in 0..2 {
-                    // Use the actual shell click entry point, then retain its
-                    // destination without any observer replacing that object.
-                    tabs.open(link.open(cx).unwrap());
+    cx.foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            setup(cx);
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                let entity = cx.new(|cx| GitHubView::new(window, cx));
+                entity.update(cx, |view, cx| {
+                    view.change_account(Some(account("First")), cx)
+                });
+                let recorded = Rc::new(Cell::new(0));
+                for mut link in entity.read(cx).sidebar(entity.clone(), cx) {
+                    let counter = recorded.clone();
+                    link.on_open = Rc::new(move |_| counter.set(counter.get() + 1));
+                    let mut tabs = Tabs::default();
+                    for _ in 0..2 {
+                        // Use the actual shell click entry point, then retain its
+                        // destination without any observer replacing that object.
+                        tabs.open(link.open(cx).unwrap());
+                        (tabs.current().unwrap().restore)(window, cx);
+                    }
+                    let expected = recorded.get();
+                    let key = tabs.active.clone().unwrap();
+                    tabs.open(Destination::section(None));
+                    tabs.travel(false);
                     (tabs.current().unwrap().restore)(window, cx);
+                    tabs.travel(true);
+                    tabs.cycle(true);
+                    (tabs.current().unwrap().restore)(window, cx);
+                    tabs.open(Destination::section(None));
+                    tabs.close("dashboard");
+                    assert_eq!(tabs.active.as_deref(), Some(key.as_str()));
+                    (tabs.current().unwrap().restore)(window, cx);
+                    assert_eq!(
+                        recorded.get(),
+                        expected,
+                        "tab/history/close restores must not record opens"
+                    );
                 }
-                let expected = recorded.get();
-                let key = tabs.active.clone().unwrap();
-                tabs.open(Destination::section(None));
-                tabs.travel(false);
-                (tabs.current().unwrap().restore)(window, cx);
-                tabs.travel(true);
-                tabs.cycle(true);
-                (tabs.current().unwrap().restore)(window, cx);
-                tabs.open(Destination::section(None));
-                tabs.close("dashboard");
-                assert_eq!(tabs.active.as_deref(), Some(key.as_str()));
-                (tabs.current().unwrap().restore)(window, cx);
                 assert_eq!(
                     recorded.get(),
-                    expected,
-                    "tab/history/close restores must not record opens"
+                    8,
+                    "only the two explicit clicks per mode count"
                 );
-            }
-            assert_eq!(
-                recorded.get(),
-                8,
-                "only the two explicit clicks per mode count"
-            );
-            entity
-        })
+                entity
+            })
+        }))
         .unwrap();
-    });
 }
 
 #[gpui_kit::test]
 fn explicit_pr_opens_count_repeated_requests_but_restored_tabs_do_not(
     cx: &mut gpui_kit::TestAppContext,
 ) {
-    cx.update(|cx| {
-        setup(cx);
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            let entity = cx.new(|cx| GitHubView::new(window, cx));
-            let mut recorded = Vec::new();
-            entity.update(cx, |view, cx| {
-                view.change_account(Some(account("First")), cx);
-                for mode in PrMode::ALL.into_iter().chain([PrMode::NeedANudge]) {
-                    view.open_pr_list_with(mode, cx, |mode, _| recorded.push(mode));
-                    assert_eq!(view.route, Route::Pulls(mode));
-                }
-            });
-            assert_eq!(
-                recorded.len(),
-                5,
-                "a repeated open is still an explicit request"
-            );
-            let destination = entity.read(cx).destination(entity.clone(), cx);
-            entity.update(cx, |view, cx| view.navigate(Route::Repositories, cx));
-            // No Runtime global exists in this fixture. A tracked restore would
-            // try to dispatch a write and panic; a read-only restore must work.
-            (destination.restore)(window, cx);
-            assert_eq!(entity.read(cx).route, Route::Pulls(PrMode::NeedANudge));
-            entity
-        })
+    cx.foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            setup(cx);
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                let entity = cx.new(|cx| GitHubView::new(window, cx));
+                let mut recorded = Vec::new();
+                entity.update(cx, |view, cx| {
+                    view.change_account(Some(account("First")), cx);
+                    for mode in PrMode::ALL.into_iter().chain([PrMode::NeedANudge]) {
+                        view.open_pr_list_with(mode, cx, |mode, _| recorded.push(mode));
+                        assert_eq!(view.route, Route::Pulls(mode));
+                    }
+                });
+                assert_eq!(
+                    recorded.len(),
+                    5,
+                    "a repeated open is still an explicit request"
+                );
+                let destination = entity.read(cx).destination(entity.clone(), cx);
+                entity.update(cx, |view, cx| view.navigate(Route::Repositories, cx));
+                // No Runtime global exists in this fixture. A tracked restore would
+                // try to dispatch a write and panic; a read-only restore must work.
+                (destination.restore)(window, cx);
+                assert_eq!(entity.read(cx).route, Route::Pulls(PrMode::NeedANudge));
+                entity
+            })
+        }))
         .unwrap();
-    });
 }
 
 #[derive(Default)]
@@ -119,24 +123,24 @@ fn write_fixture_view(
     cx: &mut gpui_kit::TestAppContext,
     transport: Arc<WriteFixture>,
 ) -> Entity<GitHubView> {
-    let mut entity = None;
-    cx.update(|cx| {
-        setup(cx);
-        cx.set_global(Runtime::for_test(cx.background_executor().clone()));
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            let view = cx.new(|cx| {
-                let mut view = GitHubView::new(window, cx);
-                view.clients = GitHubClients::with_transport(transport);
-                view.change_account(Some(account("First")), cx);
-                view.navigate(Route::Pull(pull(), PullTab::Conversation), cx);
-                view
-            });
-            entity = Some(view.clone());
-            view
-        })
+    let (_, entity) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            setup(cx);
+            cx.set_global(Runtime::for_test(cx.background_executor().clone()));
+            gpui_kit::open_window(Default::default(), cx, move |window, cx| {
+                cx.new(|cx| {
+                    let mut view = GitHubView::new(window, cx);
+                    view.clients = GitHubClients::with_transport(transport);
+                    view.change_account(Some(account("First")), cx);
+                    view.navigate(Route::Pull(pull(), PullTab::Conversation), cx);
+                    view
+                })
+            })
+        }))
         .unwrap();
-    });
-    entity.unwrap()
+    entity
 }
 
 pub(super) fn wait_for_write(cx: &mut gpui_kit::TestAppContext, view: &Entity<GitHubView>) {
@@ -445,91 +449,97 @@ pub(super) fn setup(cx: &mut App) {
 fn changing_the_merged_window_invalidates_the_old_list_and_inflight_result(
     cx: &mut gpui_kit::TestAppContext,
 ) {
-    cx.update(|cx| {
-        setup(cx);
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            cx.new(|cx| {
-                let mut view = GitHubView::new(window, cx);
-                view.change_account(Some(account("First")), cx);
-                view.navigate(Route::Pulls(PrMode::RecentlyMerged), cx);
-                view.data = Some(PageData {
-                    title: "Old seven-day list".into(),
-                    ..Default::default()
-                });
-                let old = view.selection.begin().unwrap();
-                let mut updated = Settings::global(cx).config.clone();
-                updated.pr.recently_merged_days = 1.0;
-                Settings::replace(cx, updated);
-                view.reconcile(cx);
-                assert!(
-                    view.data.is_none(),
-                    "the old date window must not remain visible after a Settings edit"
-                );
-                assert!(!view.selection.accepts(&old));
-                view
+    cx.foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            setup(cx);
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    let mut view = GitHubView::new(window, cx);
+                    view.change_account(Some(account("First")), cx);
+                    view.navigate(Route::Pulls(PrMode::RecentlyMerged), cx);
+                    view.data = Some(PageData {
+                        title: "Old seven-day list".into(),
+                        ..Default::default()
+                    });
+                    let old = view.selection.begin().unwrap();
+                    let mut updated = Settings::global(cx).config.clone();
+                    updated.pr.recently_merged_days = 1.0;
+                    Settings::replace(cx, updated);
+                    view.reconcile(cx);
+                    assert!(
+                        view.data.is_none(),
+                        "the old date window must not remain visible after a Settings edit"
+                    );
+                    assert!(!view.selection.accepts(&old));
+                    view
+                })
             })
-        })
+        }))
         .unwrap();
-    });
 }
 
 #[gpui_kit::test]
 fn drafts_survive_appearance_updates_and_clear_with_the_account_and_confirmation(
     cx: &mut gpui_kit::TestAppContext,
 ) {
-    cx.update(|cx| {
-        setup(cx);
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            cx.new(|cx| {
-                let mut view = GitHubView::new(window, cx);
-                view.change_account(Some(account("First")), cx);
-                view.navigate(Route::Pull(pull(), PullTab::Conversation), cx);
-                drop(view.render(window, cx));
-                view.draft.update(cx, |input, cx| {
-                    input.set_value("Private\nmultiline draft", window, cx)
-                });
-                let mut appearance = Settings::global(cx).config.clone();
-                appearance.ui.font_family = "Fixture font".into();
-                Settings::replace(cx, appearance);
-                view.reconcile(cx);
-                drop(view.render(window, cx));
-                assert_eq!(
-                    view.draft.read(cx).value().to_string(),
-                    "Private\nmultiline draft"
-                );
-                view.prepare(
-                    WriteAction::Comment {
-                        pull: pull(),
-                        body: "Private draft".into(),
-                    },
-                    cx,
-                );
-                assert!(view.pending.is_some());
-                view.data = Some(PageData {
-                    title: "First account private data".into(),
-                    ..Default::default()
-                });
-                view.change_account(Some(account("Second")), cx);
-                assert!(view.pending.is_none());
-                assert!(view.data.is_none());
-                drop(view.render(window, cx));
-                assert!(view.draft.read(cx).value().is_empty());
-                assert!(view.nudge_email.read(cx).value().is_empty());
-                view
+    cx.foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            setup(cx);
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    let mut view = GitHubView::new(window, cx);
+                    view.change_account(Some(account("First")), cx);
+                    view.navigate(Route::Pull(pull(), PullTab::Conversation), cx);
+                    drop(view.render(window, cx));
+                    view.draft.update(cx, |input, cx| {
+                        input.set_value("Private\nmultiline draft", window, cx)
+                    });
+                    let mut appearance = Settings::global(cx).config.clone();
+                    appearance.ui.font_family = "Fixture font".into();
+                    Settings::replace(cx, appearance);
+                    view.reconcile(cx);
+                    drop(view.render(window, cx));
+                    assert_eq!(
+                        view.draft.read(cx).value().to_string(),
+                        "Private\nmultiline draft"
+                    );
+                    view.prepare(
+                        WriteAction::Comment {
+                            pull: pull(),
+                            body: "Private draft".into(),
+                        },
+                        cx,
+                    );
+                    assert!(view.pending.is_some());
+                    view.data = Some(PageData {
+                        title: "First account private data".into(),
+                        ..Default::default()
+                    });
+                    view.change_account(Some(account("Second")), cx);
+                    assert!(view.pending.is_none());
+                    assert!(view.data.is_none());
+                    drop(view.render(window, cx));
+                    assert!(view.draft.read(cx).value().is_empty());
+                    assert!(view.nudge_email.read(cx).value().is_empty());
+                    view
+                })
             })
-        })
+        }))
         .unwrap();
-    });
 }
 
 #[gpui_kit::test]
 fn stale_results_and_failed_reload_cannot_replace_another_account_or_unlock_an_unknown_write(
     cx: &mut gpui_kit::TestAppContext,
 ) {
-    cx.update(|cx| {
-        setup(cx);
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            cx.new(|cx| {
+    cx.foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            setup(cx);
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| {
                 let mut view = GitHubView::new(window, cx);
                 view.change_account(Some(account("First")), cx);
                 view.navigate(Route::Pull(pull(), PullTab::Conversation), cx);
@@ -610,9 +620,9 @@ fn stale_results_and_failed_reload_cannot_replace_another_account_or_unlock_an_u
                 assert!(!view.must_reload);
                 view
             })
-        })
+            })
+        }))
         .unwrap();
-    });
 }
 
 #[gpui_kit::test]
@@ -657,119 +667,125 @@ fn assistant_context_tracks_current_route_without_fetching_hidden_details(
 fn terminal_context_follows_repository_routes_without_inventing_list_context(
     cx: &mut gpui_kit::TestAppContext,
 ) {
-    cx.update(|cx| {
-        setup(cx);
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            cx.new(|cx| {
-                let mut view = GitHubView::new(window, cx);
-                let repo = RepositoryRef::parse("team/private").unwrap();
-                for route in [
-                    Route::Pull(pull(), PullTab::Files),
-                    Route::Repository(repo.clone(), RepoTab::Commits),
-                    Route::Issue(repo.clone(), 3),
-                    Route::Commit(repo, "abc".into()),
-                ] {
-                    view.route = route;
-                    let context = view.terminal_context(cx).unwrap();
-                    assert_eq!(context.repo_slug.as_deref(), Some("team/private"));
-                    assert_eq!(context.title, "private");
-                    assert_eq!(context.cwd, "");
-                }
-                view.route = Route::Pulls(PrMode::MyPrs);
-                assert!(view.terminal_context(cx).is_none());
-                view
+    cx.foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            setup(cx);
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    let mut view = GitHubView::new(window, cx);
+                    let repo = RepositoryRef::parse("team/private").unwrap();
+                    for route in [
+                        Route::Pull(pull(), PullTab::Files),
+                        Route::Repository(repo.clone(), RepoTab::Commits),
+                        Route::Issue(repo.clone(), 3),
+                        Route::Commit(repo, "abc".into()),
+                    ] {
+                        view.route = route;
+                        let context = view.terminal_context(cx).unwrap();
+                        assert_eq!(context.repo_slug.as_deref(), Some("team/private"));
+                        assert_eq!(context.title, "private");
+                        assert_eq!(context.cwd, "");
+                    }
+                    view.route = Route::Pulls(PrMode::MyPrs);
+                    assert!(view.terminal_context(cx).is_none());
+                    view
+                })
             })
-        })
+        }))
         .unwrap();
-    });
 }
 
 #[gpui_kit::test]
 fn global_tabs_restore_account_and_route_and_badges_never_cross_accounts(
     cx: &mut gpui_kit::TestAppContext,
 ) {
-    cx.update(|cx| {
-        setup(cx);
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            let view = cx.new(|cx| GitHubView::new(window, cx));
-            view.update(cx, |view, cx| {
-                view.change_account(Some(account("First")), cx);
-                view.navigate(Route::Pull(pull(), PullTab::Files), cx);
-                view.mode_badges
-                    .insert(PrMode::MyPrs.key().into(), (3, Instant::now()));
-            });
-            let destination = view.read(cx).destination(view.clone(), cx);
-            let links = view.read(cx).sidebar(view.clone(), cx);
-            assert_eq!(links[0].destination.badge.as_ref().unwrap().count, 3);
-            assert!(links[1].destination.badge.is_none());
-            view.update(cx, |view, cx| {
-                view.change_account(Some(account("Second")), cx);
-                view.navigate(Route::Repositories, cx);
-                assert!(view.mode_badges.is_empty());
-            });
-            (destination.restore)(window, cx);
-            assert_eq!(view.read(cx).account, Some(account("First")));
-            assert_eq!(view.read(cx).route, Route::Pull(pull(), PullTab::Files));
-            view
-        })
+    cx.foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            setup(cx);
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                let view = cx.new(|cx| GitHubView::new(window, cx));
+                view.update(cx, |view, cx| {
+                    view.change_account(Some(account("First")), cx);
+                    view.navigate(Route::Pull(pull(), PullTab::Files), cx);
+                    view.mode_badges
+                        .insert(PrMode::MyPrs.key().into(), (3, Instant::now()));
+                });
+                let destination = view.read(cx).destination(view.clone(), cx);
+                let links = view.read(cx).sidebar(view.clone(), cx);
+                assert_eq!(links[0].destination.badge.as_ref().unwrap().count, 3);
+                assert!(links[1].destination.badge.is_none());
+                view.update(cx, |view, cx| {
+                    view.change_account(Some(account("Second")), cx);
+                    view.navigate(Route::Repositories, cx);
+                    assert!(view.mode_badges.is_empty());
+                });
+                (destination.restore)(window, cx);
+                assert_eq!(view.read(cx).account, Some(account("First")));
+                assert_eq!(view.read(cx).route, Route::Pull(pull(), PullTab::Files));
+                view
+            })
+        }))
         .unwrap();
-    });
 }
 
 #[gpui_kit::test]
 fn removing_an_account_invalidates_tabs_history_and_retained_sidebar_callbacks(
     cx: &mut gpui_kit::TestAppContext,
 ) {
-    cx.update(|cx| {
-        setup(cx);
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            let view = cx.new(|cx| GitHubView::new(window, cx));
-            view.update(cx, |view, cx| {
-                view.change_account(Some(account("First")), cx);
-                view.navigate(Route::Pull(pull(), PullTab::Files), cx);
-            });
-            let stale = view.read(cx).destination(view.clone(), cx);
-            let sidebar = view.read(cx).sidebar(view.clone(), cx);
-            let mut tabs = crate::shell::navigation::Tabs::default();
-            tabs.open(crate::shell::navigation::Destination::section(None));
-            tabs.open(stale.clone());
-            tabs.open(crate::shell::navigation::Destination::section(Some(
-                crate::app::Section::Settings,
-            )));
-            tabs.travel(false); // Removed account is active, and also occurs in Back/Forward history.
-            let mut config = Settings::global(cx).config.clone();
-            config
-                .github
-                .accounts
-                .retain(|account| account.username == "Second");
-            Settings::replace(cx, config);
-            view.update(cx, |view, cx| {
-                view.reconcile(cx);
-                view.navigate(Route::Repositories, cx);
-            });
-            assert!(!(stale.available)(cx));
-            assert!(tabs.prune_unavailable(cx));
-            assert!(tabs.items.iter().all(|tab| tab.key != stale.key));
-            let ticket = view.update(cx, |view, _| view.selection.begin().unwrap());
-            (stale.restore)(window, cx);
-            for link in sidebar {
-                assert!(link.open(cx).is_none());
-                (link.destination.restore)(window, cx);
-            }
-            assert_eq!(view.read(cx).account, Some(account("Second")));
-            assert_eq!(view.read(cx).route, Route::Repositories);
-            assert!(
-                view.read(cx).selection.accepts(&ticket),
-                "stale callbacks must not start a new selection/read"
-            );
-            tabs.travel(false);
-            assert_eq!(tabs.active.as_deref(), Some("dashboard"));
-            tabs.travel(true);
-            assert_ne!(tabs.active.as_deref(), Some(stale.key.as_str()));
-            view
-        })
+    cx.foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            setup(cx);
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                let view = cx.new(|cx| GitHubView::new(window, cx));
+                view.update(cx, |view, cx| {
+                    view.change_account(Some(account("First")), cx);
+                    view.navigate(Route::Pull(pull(), PullTab::Files), cx);
+                });
+                let stale = view.read(cx).destination(view.clone(), cx);
+                let sidebar = view.read(cx).sidebar(view.clone(), cx);
+                let mut tabs = crate::shell::navigation::Tabs::default();
+                tabs.open(crate::shell::navigation::Destination::section(None));
+                tabs.open(stale.clone());
+                tabs.open(crate::shell::navigation::Destination::section(Some(
+                    crate::app::Section::Settings,
+                )));
+                tabs.travel(false); // Removed account is active, and also occurs in Back/Forward history.
+                let mut config = Settings::global(cx).config.clone();
+                config
+                    .github
+                    .accounts
+                    .retain(|account| account.username == "Second");
+                Settings::replace(cx, config);
+                view.update(cx, |view, cx| {
+                    view.reconcile(cx);
+                    view.navigate(Route::Repositories, cx);
+                });
+                assert!(!(stale.available)(cx));
+                assert!(tabs.prune_unavailable(cx));
+                assert!(tabs.items.iter().all(|tab| tab.key != stale.key));
+                let ticket = view.update(cx, |view, _| view.selection.begin().unwrap());
+                (stale.restore)(window, cx);
+                for link in sidebar {
+                    assert!(link.open(cx).is_none());
+                    (link.destination.restore)(window, cx);
+                }
+                assert_eq!(view.read(cx).account, Some(account("Second")));
+                assert_eq!(view.read(cx).route, Route::Repositories);
+                assert!(
+                    view.read(cx).selection.accepts(&ticket),
+                    "stale callbacks must not start a new selection/read"
+                );
+                tabs.travel(false);
+                assert_eq!(tabs.active.as_deref(), Some("dashboard"));
+                tabs.travel(true);
+                assert_ne!(tabs.active.as_deref(), Some(stale.key.as_str()));
+                view
+            })
+        }))
         .unwrap();
-    });
 }
 
 // Test-only state access for the root shell's real status-bar mouse tests.
@@ -878,51 +894,53 @@ fn open_activity_matches_electron_open_tab_and_org_expansion() {
 fn explicit_view_opens_record_each_request_but_restored_tabs_do_not(
     cx: &mut gpui_kit::TestAppContext,
 ) {
-    cx.update(|cx| {
-        setup(cx);
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            let entity = cx.new(|cx| GitHubView::new(window, cx));
-            let repo = repository("alpha");
-            let mut recorded = Vec::new();
-            entity.update(cx, |view, cx| {
-                view.change_account(Some(account("First")), cx);
-                for route in [
-                    Route::Repositories,
-                    Route::Repositories,
-                    Route::Repository(repo.clone(), RepoTab::Overview),
-                    Route::Repository(repo.clone(), RepoTab::Overview),
-                    Route::Repository(repo.clone(), RepoTab::Commits),
-                    Route::Members,
-                    Route::User("octocat".into(), UserTab::Overview),
-                    Route::User("octocat".into(), UserTab::Activity),
-                    Route::Organization,
-                ] {
-                    view.open_with(route.clone(), cx, |open, _| recorded.push(open));
-                    assert_eq!(view.route, route);
-                }
-            });
-            assert_eq!(
-                recorded,
-                [
-                    GitHubOpen::RepositoryList,
-                    GitHubOpen::View,
-                    GitHubOpen::View,
-                    GitHubOpen::View,
-                    GitHubOpen::View,
-                    GitHubOpen::View,
-                ],
-                "each Electron-equivalent open counts once, a repeated tab open included"
-            );
-            let destination = entity.read(cx).destination(entity.clone(), cx);
-            entity.update(cx, |view, cx| view.navigate(Route::Repositories, cx));
-            // No Runtime global exists in this fixture, so a restore that
-            // recorded an open would panic instead of navigating.
-            (destination.restore)(window, cx);
-            assert_eq!(entity.read(cx).route, Route::Organization);
-            entity
-        })
+    cx.foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            setup(cx);
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                let entity = cx.new(|cx| GitHubView::new(window, cx));
+                let repo = repository("alpha");
+                let mut recorded = Vec::new();
+                entity.update(cx, |view, cx| {
+                    view.change_account(Some(account("First")), cx);
+                    for route in [
+                        Route::Repositories,
+                        Route::Repositories,
+                        Route::Repository(repo.clone(), RepoTab::Overview),
+                        Route::Repository(repo.clone(), RepoTab::Overview),
+                        Route::Repository(repo.clone(), RepoTab::Commits),
+                        Route::Members,
+                        Route::User("octocat".into(), UserTab::Overview),
+                        Route::User("octocat".into(), UserTab::Activity),
+                        Route::Organization,
+                    ] {
+                        view.open_with(route.clone(), cx, |open, _| recorded.push(open));
+                        assert_eq!(view.route, route);
+                    }
+                });
+                assert_eq!(
+                    recorded,
+                    [
+                        GitHubOpen::RepositoryList,
+                        GitHubOpen::View,
+                        GitHubOpen::View,
+                        GitHubOpen::View,
+                        GitHubOpen::View,
+                        GitHubOpen::View,
+                    ],
+                    "each Electron-equivalent open counts once, a repeated tab open included"
+                );
+                let destination = entity.read(cx).destination(entity.clone(), cx);
+                entity.update(cx, |view, cx| view.navigate(Route::Repositories, cx));
+                // No Runtime global exists in this fixture, so a restore that
+                // recorded an open would panic instead of navigating.
+                (destination.restore)(window, cx);
+                assert_eq!(entity.read(cx).route, Route::Organization);
+                entity
+            })
+        }))
         .unwrap();
-    });
 }
 
 fn repository_row(name: &str) -> data::Row {
@@ -989,52 +1007,54 @@ fn bookmarked_only_toggle_persists_and_applies_only_to_the_repository_list(
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("config.json");
     std::fs::write(&path, r#"{"ui":{"showBookmarkedOnly":false,"future":7}}"#).unwrap();
-    cx.update(|cx| {
-        setup(cx);
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            cx.new(|cx| {
-                let mut view = GitHubView::new(window, cx);
-                view.change_account(Some(account("First")), cx);
-                view.bookmarks = Some(vec![bookmark("team", "alpha")]);
-                view.navigate(Route::Repositories, cx);
-                assert!(matches!(view.repository_filter(cx), RepositoryFilter::All));
+    cx.foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            setup(cx);
+            gpui_kit::open_window(Default::default(), cx, move |window, cx| {
+                cx.new(|cx| {
+                    let mut view = GitHubView::new(window, cx);
+                    view.change_account(Some(account("First")), cx);
+                    view.bookmarks = Some(vec![bookmark("team", "alpha")]);
+                    view.navigate(Route::Repositories, cx);
+                    assert!(matches!(view.repository_filter(cx), RepositoryFilter::All));
 
-                view.toggle_bookmarked_only_at(Some(&path), cx);
-                assert!(Settings::global(cx).config.ui.show_bookmarked_only);
-                let saved: serde_json::Value =
-                    serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-                assert_eq!(saved["ui"]["showBookmarkedOnly"], true);
-                assert_eq!(saved["ui"]["future"], 7);
-                assert!(matches!(
-                    view.repository_filter(cx),
-                    RepositoryFilter::Bookmarked(Some([only])) if only.repo == "alpha"
-                ));
-                // The organization overview and other views are never filtered.
-                view.navigate(Route::Organization, cx);
-                assert!(matches!(view.repository_filter(cx), RepositoryFilter::All));
+                    view.toggle_bookmarked_only_at(Some(&path), cx);
+                    assert!(Settings::global(cx).config.ui.show_bookmarked_only);
+                    let saved: serde_json::Value =
+                        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+                    assert_eq!(saved["ui"]["showBookmarkedOnly"], true);
+                    assert_eq!(saved["ui"]["future"], 7);
+                    assert!(matches!(
+                        view.repository_filter(cx),
+                        RepositoryFilter::Bookmarked(Some([only])) if only.repo == "alpha"
+                    ));
+                    // The organization overview and other views are never filtered.
+                    view.navigate(Route::Organization, cx);
+                    assert!(matches!(view.repository_filter(cx), RepositoryFilter::All));
 
-                view.toggle_bookmarked_only_at(Some(&path), cx);
-                assert!(!Settings::global(cx).config.ui.show_bookmarked_only);
-                assert!(
-                    !buddy_core::config::AppConfig::load_from(&path)
-                        .unwrap()
-                        .ui
-                        .show_bookmarked_only
-                );
+                    view.toggle_bookmarked_only_at(Some(&path), cx);
+                    assert!(!Settings::global(cx).config.ui.show_bookmarked_only);
+                    assert!(
+                        !buddy_core::config::AppConfig::load_from(&path)
+                            .unwrap()
+                            .ui
+                            .show_bookmarked_only
+                    );
 
-                // An unreadable file is not overwritten, and the filter stays off.
-                std::fs::write(&path, "{").unwrap();
-                view.toggle_bookmarked_only_at(Some(&path), cx);
-                assert!(!Settings::global(cx).config.ui.show_bookmarked_only);
-                assert_eq!(std::fs::read_to_string(&path).unwrap(), "{");
-                assert!(
-                    view.status
-                        .as_deref()
-                        .is_some_and(|s| s.contains("could not be read"))
-                );
-                view
+                    // An unreadable file is not overwritten, and the filter stays off.
+                    std::fs::write(&path, "{").unwrap();
+                    view.toggle_bookmarked_only_at(Some(&path), cx);
+                    assert!(!Settings::global(cx).config.ui.show_bookmarked_only);
+                    assert_eq!(std::fs::read_to_string(&path).unwrap(), "{");
+                    assert!(
+                        view.status
+                            .as_deref()
+                            .is_some_and(|s| s.contains("could not be read"))
+                    );
+                    view
+                })
             })
-        })
+        }))
         .unwrap();
-    });
 }

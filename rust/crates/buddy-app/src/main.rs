@@ -330,12 +330,21 @@ fn install_fixture_receiver(window: &mut gpui_kit::Window, cx: &mut App) {
     }
 }
 
+#[derive(Default)]
+struct WindowOpening {
+    in_flight: bool,
+    show_about: bool,
+    quitting: bool,
+}
+
+impl gpui_kit::Global for WindowOpening {}
+
 fn open_primary_window(cx: &mut App) {
     let mut startup =
         buddy_core::telemetry::OperationSpan::start(buddy_core::telemetry::Operation::Startup);
     let placement = initial_window_bounds(cx);
     let options = native_window_options(&placement);
-    let (_handle, _) = gpui_kit::open_window(options, cx, |window, cx| {
+    let open = gpui_kit::open_window(options, cx, move |window, cx| {
         if let Some(bounds) = placement.restore_outer {
             platform_placement::apply_restore_bounds(
                 window,
@@ -357,25 +366,60 @@ fn open_primary_window(cx: &mut App) {
         let app = cx.new(|cx| BuddyApp::new(window, cx));
         performance_probe::install(&app, window, cx);
         app
+    });
+    cx.spawn(async move |cx| {
+        let (_handle, _) = match open.await {
+            Ok(opened) => opened,
+            Err(err) => {
+                cx.update(|cx| {
+                    let state = cx.default_global::<WindowOpening>();
+                    state.in_flight = false;
+                    state.show_about = false;
+                    if !state.quitting {
+                        panic!("failed to open the Buddy window: {err:?}");
+                    }
+                });
+                return;
+            }
+        };
+        cx.update(|cx| {
+            let show_about = {
+                let state = cx.default_global::<WindowOpening>();
+                state.in_flight = false;
+                std::mem::take(&mut state.show_about)
+            };
+            #[cfg(target_os = "macos")]
+            {
+                if settings::sound_diagnostic::enabled()
+                    && _handle
+                        .update(cx, |_, window, cx| install_fixture_receiver(window, cx))
+                        .is_err()
+                {
+                    receiver_stderr_sink(
+                        serde_json::json!({"phase":"unavailable", "ownedWindow":false}),
+                    );
+                }
+                macos_menu::refresh(cx);
+            }
+            buddy_core::telemetry::record_window_open();
+            startup.success();
+            cx.activate(true);
+            if show_about {
+                shell::about::show(cx);
+            }
+        });
     })
-    .expect("failed to open the Buddy window");
-    #[cfg(target_os = "macos")]
-    {
-        if settings::sound_diagnostic::enabled()
-            && _handle
-                .update(cx, |_, window, cx| install_fixture_receiver(window, cx))
-                .is_err()
-        {
-            receiver_stderr_sink(serde_json::json!({"phase":"unavailable", "ownedWindow":false}));
-        }
-        macos_menu::refresh(cx);
-    }
-    buddy_core::telemetry::record_window_open();
-    startup.success();
-    cx.activate(true);
+    .detach();
 }
 
 fn open_when_displays_ready(cx: &mut App) {
+    {
+        let state = cx.default_global::<WindowOpening>();
+        if state.in_flight || state.quitting {
+            return;
+        }
+        state.in_flight = true;
+    }
     if !cx.displays().is_empty() {
         open_primary_window(cx);
         return;
@@ -388,11 +432,22 @@ fn open_when_displays_ready(cx: &mut App) {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(20))
                 .await;
-            if cx.update(|cx| !cx.displays().is_empty()) {
+            let stop = cx.update(|cx| {
+                cx.default_global::<WindowOpening>().quitting || !cx.displays().is_empty()
+            });
+            if stop {
                 break;
             }
         }
-        cx.update(open_primary_window);
+        cx.update(|cx| {
+            let state = cx.default_global::<WindowOpening>();
+            if state.quitting {
+                state.in_flight = false;
+                state.show_about = false;
+                return;
+            }
+            open_primary_window(cx);
+        });
     })
     .detach();
 }
@@ -464,7 +519,8 @@ fn main() {
     application.on_reopen(macos_menu::show_window);
     application.run(move |cx| {
         // Flush before GPUI's 200 ms async quit budget and OS session exit.
-        cx.on_app_quit(move |_| {
+        cx.on_app_quit(move |cx| {
+            cx.default_global::<WindowOpening>().quitting = true;
             if let Some(telemetry) = telemetry.take() {
                 telemetry.shutdown();
             }
@@ -519,7 +575,11 @@ fn main() {
         cx.on_action(|_: &About, cx| {
             #[cfg(target_os = "macos")]
             macos_menu::show_window(cx);
-            shell::about::show(cx);
+            if cx.windows().is_empty() && cx.default_global::<WindowOpening>().in_flight {
+                cx.default_global::<WindowOpening>().show_about = true;
+            } else {
+                shell::about::show(cx);
+            }
         });
         #[cfg(not(target_os = "macos"))]
         cx.on_window_closed(|cx, _| {

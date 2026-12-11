@@ -21,60 +21,62 @@ fn values(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
 fn shell_totals_follow_unfiltered_snapshots_and_preserve_stale_counts(
     cx: &mut gpui_kit::TestAppContext,
 ) {
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            cx.new(|cx| {
-                let mut view = AutomationView::new(window, cx);
-                assert_eq!(view.status_totals(), (None, None, false));
-                // A profile failure never creates a dispatcher or a snapshot.
-                view.error = Some("Automation has not started.".into());
-                assert_eq!(view.status_totals(), (None, None, true));
-                view.error = None;
-                // A dispatcher can also fail while opening its coordinator.
-                view.snapshot.error = Some("Cannot open automation journal".into());
-                assert_eq!(view.status_totals(), (None, None, true));
-                view.snapshot.error = None;
-                assert_eq!(view.status_totals(), (None, None, false));
-                view.snapshot.connection_error = Some("Offline".into());
-                assert_eq!(view.status_totals(), (None, None, true));
-                view.snapshot = sample();
-                view.snapshot.loaded = true;
-                view.snapshot.connected = true;
-                let totals = (
-                    Some(view.snapshot.jobs.len() as u64),
-                    Some(view.snapshot.schedules.len() as u64),
-                    false,
-                );
-                assert_eq!(view.status_totals(), totals);
-                view.snapshot.connected = false;
-                assert_eq!(view.status_totals(), (totals.0, totals.1, true));
-                view.snapshot.jobs.clear();
-                view.snapshot.schedules.clear();
-                view.snapshot.connected = true;
-                assert_eq!(view.status_totals(), (Some(0), Some(0), false));
-                for (target, expected) in [
-                    (ViewTarget::AutomationSchedules, Pane::Schedules),
-                    (ViewTarget::AutomationJobs, Pane::Jobs),
-                    (ViewTarget::AutomationRuns, Pane::History),
-                    (ViewTarget::AutomationJobs, Pane::Jobs),
-                ] {
-                    view.page = 3;
-                    view.job_page = 2;
-                    // An open editor or run detail would otherwise cover the list.
-                    view.form = Some(Form::new_job(None, false, window, cx));
-                    view.selected_run = Some("run-1".into());
-                    view.show_target(target, cx);
-                    assert!(view.pane == expected);
-                    assert_eq!((view.page, view.job_page), (0, 0));
-                    assert!(view.form.is_none() && view.selected_run.is_none());
-                }
-                view
+    cx.foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    let mut view = AutomationView::new(window, cx);
+                    assert_eq!(view.status_totals(), (None, None, false));
+                    // A profile failure never creates a dispatcher or a snapshot.
+                    view.error = Some("Automation has not started.".into());
+                    assert_eq!(view.status_totals(), (None, None, true));
+                    view.error = None;
+                    // A dispatcher can also fail while opening its coordinator.
+                    view.snapshot.error = Some("Cannot open automation journal".into());
+                    assert_eq!(view.status_totals(), (None, None, true));
+                    view.snapshot.error = None;
+                    assert_eq!(view.status_totals(), (None, None, false));
+                    view.snapshot.connection_error = Some("Offline".into());
+                    assert_eq!(view.status_totals(), (None, None, true));
+                    view.snapshot = sample();
+                    view.snapshot.loaded = true;
+                    view.snapshot.connected = true;
+                    let totals = (
+                        Some(view.snapshot.jobs.len() as u64),
+                        Some(view.snapshot.schedules.len() as u64),
+                        false,
+                    );
+                    assert_eq!(view.status_totals(), totals);
+                    view.snapshot.connected = false;
+                    assert_eq!(view.status_totals(), (totals.0, totals.1, true));
+                    view.snapshot.jobs.clear();
+                    view.snapshot.schedules.clear();
+                    view.snapshot.connected = true;
+                    assert_eq!(view.status_totals(), (Some(0), Some(0), false));
+                    for (target, expected) in [
+                        (ViewTarget::AutomationSchedules, Pane::Schedules),
+                        (ViewTarget::AutomationJobs, Pane::Jobs),
+                        (ViewTarget::AutomationRuns, Pane::History),
+                        (ViewTarget::AutomationJobs, Pane::Jobs),
+                    ] {
+                        view.page = 3;
+                        view.job_page = 2;
+                        // An open editor or run detail would otherwise cover the list.
+                        view.form = Some(Form::new_job(None, false, window, cx));
+                        view.selected_run = Some("run-1".into());
+                        view.show_target(target, cx);
+                        assert!(view.pane == expected);
+                        assert_eq!((view.page, view.job_page), (0, 0));
+                        assert!(view.form.is_none() && view.selected_run.is_none());
+                    }
+                    view
+                })
             })
-        })
+        }))
         .unwrap();
-    });
 }
 
 fn job_spec<'a>(original: &'a Value, target: Option<&'a str>, worker: WorkerType) -> DraftSpec<'a> {
@@ -414,16 +416,19 @@ fn run_output_shows_text_as_is_and_structures_as_json() {
 }
 
 fn setup(cx: &mut gpui_kit::TestAppContext) -> Entity<AutomationView> {
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
-        // No Runtime: the view never starts a dispatcher or reaches a backend.
-        let (_, view) = gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            cx.new(|cx| AutomationView::new(window, cx))
-        })
+    let (_, view) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
+            // No Runtime: the view never starts a dispatcher or reaches a backend.
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| AutomationView::new(window, cx))
+            })
+        }))
         .unwrap();
-        view
-    })
+    view
 }
 
 fn sample() -> Snapshot {
@@ -491,14 +496,17 @@ fn an_operation_in_flight_locks_further_changes(cx: &mut gpui_kit::TestAppContex
 fn a_stored_schedule_without_a_timezone_edits_in_the_backend_default(
     cx: &mut gpui_kit::TestAppContext,
 ) {
-    let (window, view) = cx.update(|cx| {
-        gpui_kit::init(cx);
-        crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            cx.new(|cx| AutomationView::new(window, cx))
-        })
-        .unwrap()
-    });
+    let (window, view) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| AutomationView::new(window, cx))
+            })
+        }))
+        .unwrap();
     let mut visual = gpui_kit::VisualTestContext::from_window(window, cx);
     let schedule: Schedule =
         serde_json::from_value(json!({"_id":"s-1","jobId":"job-1","name":"Old",
@@ -536,14 +544,17 @@ fn clearing_existing_input_parameters_sends_an_empty_list() {
 
 #[gpui_kit::test]
 fn a_stuck_run_outside_recent_history_still_offers_cancellation(cx: &mut gpui_kit::TestAppContext) {
-    let (window, view) = cx.update(|cx| {
-        gpui_kit::init(cx);
-        crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            cx.new(|cx| AutomationView::new(window, cx))
-        })
-        .unwrap()
-    });
+    let (window, view) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| AutomationView::new(window, cx))
+            })
+        }))
+        .unwrap();
     let mut visual = gpui_kit::VisualTestContext::from_window(window, cx);
     visual.update(|_, cx| {
         view.update(cx, |view, cx| {
@@ -581,22 +592,25 @@ fn a_stuck_run_outside_recent_history_still_offers_cancellation(cx: &mut gpui_ki
 fn the_job_editor_keeps_save_inside_a_compact_window(cx: &mut gpui_kit::TestAppContext) {
     use gpui_kit::{Bounds, Point, WindowBounds, WindowOptions, px, size};
     // A long command form once pushed Save below a 1044x788 window (#853 Windows run).
-    let (window, view) = cx.update(|cx| {
-        gpui_kit::init(cx);
-        crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds {
-                    origin: Point::default(),
-                    size: size(px(900.), px(650.)),
-                })),
-                ..Default::default()
-            },
-            cx,
-            |window, cx| cx.new(|cx| AutomationView::new(window, cx)),
-        )
-        .unwrap()
-    });
+    let (window, view) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(900.), px(650.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| cx.new(|cx| AutomationView::new(window, cx)),
+            )
+        }))
+        .unwrap();
     let mut visual = gpui_kit::VisualTestContext::from_window(window, cx);
     visual.update(|window, cx| {
         view.update(cx, |view, cx| {
@@ -739,12 +753,14 @@ fn lock_holder(
 fn open_view(
     cx: &mut gpui_kit::TestAppContext,
 ) -> (gpui_kit::AnyWindowHandle, Entity<AutomationView>) {
-    cx.update(|cx| {
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            cx.new(|cx| AutomationView::new(window, cx))
-        })
+    cx.foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| AutomationView::new(window, cx))
+            })
+        }))
         .unwrap()
-    })
 }
 
 fn init_views(cx: &mut gpui_kit::TestAppContext) {
@@ -965,15 +981,16 @@ fn recent_schedule_runs_read_like_electrons_detail_rows() {
 fn open_drawn(
     cx: &mut gpui_kit::TestAppContext,
 ) -> (gpui_kit::AnyWindowHandle, Entity<AutomationView>) {
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
-        let (window, view) = gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            cx.new(|cx| AutomationView::new(window, cx))
-        })
-        .unwrap();
-        (window, view)
-    })
+    cx.foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| AutomationView::new(window, cx))
+            })
+        }))
+        .unwrap()
 }
 
 fn half_hourly() -> Schedule {
@@ -1246,15 +1263,17 @@ fn open_with_settings(
     cx: &mut gpui_kit::TestAppContext,
     config: buddy_core::config::AppConfig,
 ) -> (gpui_kit::AnyWindowHandle, Entity<AutomationView>) {
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        crate::theme::install(&config, cx);
-        cx.set_global(Settings::new(config));
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            cx.new(|cx| AutomationView::new(window, cx))
-        })
+    cx.foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&config, cx);
+            cx.set_global(Settings::new(config));
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| AutomationView::new(window, cx))
+            })
+        }))
         .unwrap()
-    })
 }
 
 #[gpui_kit::test]

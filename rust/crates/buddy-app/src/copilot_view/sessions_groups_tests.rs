@@ -156,23 +156,28 @@ fn grouping_controls_are_reachable_by_pointer_and_keyboard_without_changing_sele
     let detail = root
         .detail(&scan.sessions[2].file, Limits::default())
         .unwrap();
-    let (window, view) = cx.update(|cx| {
-        gpui_kit::init(cx);
-        crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            cx.new(|cx| {
-                let mut view = super::super::SessionsView::new(window, cx);
-                view.groups.reconcile(&scan.sessions, false, &now());
-                view.scan = Arc::new(scan);
-                view.root = Some(root.clone());
-                view.loaded_source = Some(temp.path().to_path_buf());
-                view.selected = Some(2);
-                view.detail = Some(detail);
-                view
+    let root_for_open = root.clone();
+    let loaded_source = temp.path().to_path_buf();
+    let (window, view) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
+            gpui_kit::open_window(Default::default(), cx, move |window, cx| {
+                cx.new(|cx| {
+                    let mut view = super::super::SessionsView::new(window, cx);
+                    view.groups.reconcile(&scan.sessions, false, &now());
+                    view.scan = Arc::new(scan);
+                    view.root = Some(root_for_open);
+                    view.loaded_source = Some(loaded_source);
+                    view.selected = Some(2);
+                    view.detail = Some(detail);
+                    view
+                })
             })
-        })
-        .unwrap()
-    });
+        }))
+        .unwrap();
     let mut visual = VisualTestContext::from_window(window, cx);
     visual.update(|window, cx| window.click("copilot-session-workspace-a", cx));
     visual.update(|window, cx| {

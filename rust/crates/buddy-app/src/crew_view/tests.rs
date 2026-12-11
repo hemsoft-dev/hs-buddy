@@ -131,34 +131,36 @@ fn open(
     use gpui_kit::{Bounds, Point, WindowBounds, WindowOptions, size};
     let starter = assistant.starter();
     let executor = cx.executor();
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        let mut config = buddy_core::config::AppConfig::default();
-        config.copilot.model = "gpt-4.1".into();
-        let account = |username: &str, org: &str| buddy_core::config::GitHubAccount {
-            username: username.into(),
-            org: org.into(),
-            repo_root: None,
-            usage_provider: None,
-            extra: Default::default(),
-        };
-        config.github.accounts = vec![account("someone", "elsewhere"), account("octo", "o")];
-        crate::theme::install(&config, cx);
-        cx.set_global(Settings::new(config));
-        cx.set_global(Runtime::for_test(executor));
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds {
-                    origin: Point::default(),
-                    size: size(px(width), px(height)),
-                })),
-                ..Default::default()
-            },
-            cx,
-            |window, cx| cx.new(|cx| CrewView::with_starter(starter, window, cx)),
-        )
+    cx.foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            let mut config = buddy_core::config::AppConfig::default();
+            config.copilot.model = "gpt-4.1".into();
+            let account = |username: &str, org: &str| buddy_core::config::GitHubAccount {
+                username: username.into(),
+                org: org.into(),
+                repo_root: None,
+                usage_provider: None,
+                extra: Default::default(),
+            };
+            config.github.accounts = vec![account("someone", "elsewhere"), account("octo", "o")];
+            crate::theme::install(&config, cx);
+            cx.set_global(Settings::new(config));
+            cx.set_global(Runtime::for_test(executor));
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(width), px(height)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| cx.new(|cx| CrewView::with_starter(starter, window, cx)),
+            )
+        }))
         .unwrap()
-    })
 }
 
 fn attach(view: &Entity<CrewView>, root: &Path, cx: &mut VisualTestContext) {

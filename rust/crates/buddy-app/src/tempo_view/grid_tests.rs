@@ -139,47 +139,49 @@ fn setup_with<H: Render>(
     height: f32,
     harness: impl FnOnce(Entity<TempoView>) -> H + 'static,
 ) -> (AnyWindowHandle, Entity<TempoView>, Entity<H>) {
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
-        assert!(!cx.has_global::<Runtime>());
-        let mut view = None;
-        let mut root = None;
-        let (handle, _) = gpui_kit::open_window(
-            gpui_kit::WindowOptions {
-                window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds::new(
-                    gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(0.)),
-                    gpui_kit::size(gpui_kit::px(1200.), gpui_kit::px(height)),
-                ))),
-                ..Default::default()
-            },
-            cx,
-            |window, cx| {
-                let tempo = cx.new(|cx| {
-                    let mut tempo = TempoView::new(window, cx);
-                    tempo.initialized = true;
-                    tempo.connection_form = false;
-                    tempo.today = Some(day(16));
-                    tempo.test_days = Some(week());
-                    let mut metadata = metadata::Metadata::default();
-                    metadata
-                        .classifications
-                        .insert(IssueId::parse(19).unwrap(), Some(true));
-                    metadata
-                        .classifications
-                        .insert(IssueId::parse(21).unwrap(), Some(false));
-                    tempo.metadata = Arc::new(metadata);
-                    tempo
-                });
-                view = Some(tempo.clone());
-                let harness = cx.new(|_| harness(tempo));
-                root = Some(harness.clone());
-                harness
-            },
-        )
+    let view = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let capture = view.clone();
+    let (handle, root) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
+            assert!(!cx.has_global::<Runtime>());
+            gpui_kit::open_window(
+                gpui_kit::WindowOptions {
+                    window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds::new(
+                        gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(0.)),
+                        gpui_kit::size(gpui_kit::px(1200.), gpui_kit::px(height)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    let tempo = cx.new(|cx| {
+                        let mut tempo = TempoView::new(window, cx);
+                        tempo.initialized = true;
+                        tempo.connection_form = false;
+                        tempo.today = Some(day(16));
+                        tempo.test_days = Some(week());
+                        let mut metadata = metadata::Metadata::default();
+                        metadata
+                            .classifications
+                            .insert(IssueId::parse(19).unwrap(), Some(true));
+                        metadata
+                            .classifications
+                            .insert(IssueId::parse(21).unwrap(), Some(false));
+                        tempo.metadata = Arc::new(metadata);
+                        tempo
+                    });
+                    *capture.borrow_mut() = Some(tempo.clone());
+                    cx.new(|_| harness(tempo))
+                },
+            )
+        }))
         .unwrap();
-        (handle, view.unwrap(), root.unwrap())
-    })
+    let tempo = view.borrow_mut().take().unwrap();
+    (handle, tempo, root)
 }
 
 fn overlays(cx: &gpui_kit::App) -> usize {

@@ -1,17 +1,20 @@
 use super::*;
 
 fn setup(cx: &mut gpui_kit::TestAppContext) -> Entity<UsageView> {
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        let config = buddy_core::config::AppConfig::default();
-        crate::theme::install(&config, cx);
-        cx.set_global(Settings::new(config));
-        let (_, view) = gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            cx.new(|cx| UsageView::new(window, cx))
-        })
+    let (_, view) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            let config = buddy_core::config::AppConfig::default();
+            crate::theme::install(&config, cx);
+            cx.set_global(Settings::new(config));
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| UsageView::new(window, cx))
+            })
+        }))
         .unwrap();
-        view
-    })
+    view
 }
 fn pool(used: i64) -> UsagePool {
     UsagePool {
@@ -123,16 +126,19 @@ fn each_usage_card_opens_electrons_settings_link_only_with_its_data(
         (true, "copilot-usage-github-settings", COPILOT_SETTINGS_URL),
         (false, "codex-usage-settings", CODEX_USAGE_SETTINGS_URL),
     ] {
-        let (handle, view) = cx.update(|cx| {
-            gpui_kit::init(cx);
-            let config = buddy_core::config::AppConfig::default();
-            crate::theme::install(&config, cx);
-            cx.set_global(Settings::new(config));
-            gpui_kit::open_window(Default::default(), cx, |window, cx| {
-                cx.new(|cx| UsageView::new(window, cx))
-            })
-            .unwrap()
-        });
+        let (handle, view) = cx
+            .foreground_executor()
+            .clone()
+            .block_test(cx.update(|cx| {
+                gpui_kit::init(cx);
+                let config = buddy_core::config::AppConfig::default();
+                crate::theme::install(&config, cx);
+                cx.set_global(Settings::new(config));
+                gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                    cx.new(|cx| UsageView::new(window, cx))
+                })
+            }))
+            .unwrap();
         let mut visual = gpui_kit::VisualTestContext::from_window(handle, cx);
         visual.update(|window, cx| {
             window.render_frame(cx);

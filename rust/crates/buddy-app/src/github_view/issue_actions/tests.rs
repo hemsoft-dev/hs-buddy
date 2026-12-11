@@ -90,24 +90,27 @@ fn issue_window(
     api: Arc<IssueApi>,
 ) -> (gpui_kit::AnyWindowHandle, Entity<GitHubView>) {
     let state = state.to_string();
-    cx.update(|cx| {
-        setup(cx);
-        let mut config = Settings::global(cx).config.clone();
-        config.github.accounts[0].repo_root = Some("/code/team".into());
-        cx.set_global(Settings::new(config));
-        cx.set_global(Runtime::for_test(cx.background_executor().clone()));
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            cx.new(|cx| {
-                let mut view = GitHubView::new(window, cx);
-                view.clients = GitHubClients::with_transport(api);
-                view.change_account(Some(account("First")), cx);
-                view.navigate(Route::Repository(repo(), RepoTab::Issues), cx);
-                shown(&mut view, vec![data::issue_row(&repo(), summary(&state))]);
-                view
+    cx.foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            setup(cx);
+            let mut config = Settings::global(cx).config.clone();
+            config.github.accounts[0].repo_root = Some("/code/team".into());
+            cx.set_global(Settings::new(config));
+            cx.set_global(Runtime::for_test(cx.background_executor().clone()));
+            let row = data::issue_row(&repo(), summary(&state));
+            gpui_kit::open_window(Default::default(), cx, move |window, cx| {
+                cx.new(|cx| {
+                    let mut view = GitHubView::new(window, cx);
+                    view.clients = GitHubClients::with_transport(api);
+                    view.change_account(Some(account("First")), cx);
+                    view.navigate(Route::Repository(repo(), RepoTab::Issues), cx);
+                    shown(&mut view, vec![row]);
+                    view
+                })
             })
-        })
+        }))
         .unwrap()
-    })
 }
 
 fn calls(api: &IssueApi) -> Vec<(String, String)> {

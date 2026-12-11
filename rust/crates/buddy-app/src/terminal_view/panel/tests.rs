@@ -12,20 +12,20 @@ fn tab(title: &str) -> PanelTab {
 }
 
 fn panel(cx: &mut TestAppContext) -> Entity<TerminalPanel> {
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        let config = buddy_core::config::AppConfig::default();
-        crate::theme::install(&config, cx);
-        cx.set_global(Settings::new(config));
-        let mut result = None;
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            let view = cx.new(|cx| TerminalPanel::new(window, cx));
-            result = Some(view.clone());
-            view
-        })
+    let (_, view) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            let config = buddy_core::config::AppConfig::default();
+            crate::theme::install(&config, cx);
+            cx.set_global(Settings::new(config));
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| TerminalPanel::new(window, cx))
+            })
+        }))
         .unwrap();
-        result.unwrap()
-    })
+    view
 }
 
 #[gpui_kit::test]

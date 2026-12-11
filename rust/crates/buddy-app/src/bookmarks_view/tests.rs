@@ -189,36 +189,38 @@ fn open_with(
     use gpui_kit::{Bounds, Point, WindowBounds, WindowOptions, size};
     let service: Arc<dyn Service> = fake.clone();
     let executor = cx.executor();
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        init(cx);
-        let mut config = buddy_core::config::AppConfig::default();
-        config.copilot.model = "gpt-4.1".into();
-        if accounts {
-            config.github.accounts = vec![buddy_core::config::GitHubAccount {
-                username: "octo".into(),
-                org: "o".into(),
-                repo_root: None,
-                usage_provider: None,
-                extra: Default::default(),
-            }];
-        }
-        crate::theme::install(&config, cx);
-        cx.set_global(Settings::new(config));
-        cx.set_global(Runtime::for_test(executor));
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds {
-                    origin: Point::default(),
-                    size: size(px(width), px(height)),
-                })),
-                ..Default::default()
-            },
-            cx,
-            |window, cx| cx.new(|cx| BookmarksView::with_service(service, window, cx)),
-        )
+    cx.foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            init(cx);
+            let mut config = buddy_core::config::AppConfig::default();
+            config.copilot.model = "gpt-4.1".into();
+            if accounts {
+                config.github.accounts = vec![buddy_core::config::GitHubAccount {
+                    username: "octo".into(),
+                    org: "o".into(),
+                    repo_root: None,
+                    usage_provider: None,
+                    extra: Default::default(),
+                }];
+            }
+            crate::theme::install(&config, cx);
+            cx.set_global(Settings::new(config));
+            cx.set_global(Runtime::for_test(executor));
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(width), px(height)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| cx.new(|cx| BookmarksView::with_service(service, window, cx)),
+            )
+        }))
         .unwrap()
-    })
 }
 
 fn open(

@@ -206,12 +206,15 @@ mod tests {
             ("automation-jobs", "Content"),
             ("insights-activity", "Activity"),
         ] {
-            let (window, _) = cx.update(|cx| {
-                gpui_kit::open_window(Default::default(), cx, |_, cx| {
-                    cx.new(|_| Unrouted(view_id))
-                })
-                .unwrap()
-            });
+            let (window, _) = cx
+                .foreground_executor()
+                .clone()
+                .block_test(cx.update(|cx| {
+                    gpui_kit::open_window(Default::default(), cx, |_, cx| {
+                        cx.new(|_| Unrouted(view_id))
+                    })
+                }))
+                .unwrap();
             cx.update_window(window, |_, window, cx| {
                 window.render_frame(cx);
                 assert_eq!(window.find("coming-soon-heading").label(), Some(heading));
