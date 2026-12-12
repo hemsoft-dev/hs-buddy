@@ -1635,9 +1635,6 @@ class MacStabilityTests(unittest.TestCase):
                     self.driver().locate(Mock(), image, "click", "Send message")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 class DiagnosticsEnvironment(unittest.TestCase):
     def test_unix_launch_preserves_caller_trace_filters_and_keeps_secrets_scrubbed(self):
         # Every process/window operation is mocked. The fixture flag exercises
@@ -1687,3 +1684,7 @@ class DiagnosticsEnvironment(unittest.TestCase):
                 self.assertEqual(wait_visible.call_args.kwargs["min_scroll_steps"], desktop.REVEAL_MIN_SCROLL_STEPS)
                 wait_visible.call_args.kwargs["scroll"]()
                 driver.reveal_scroll.assert_called_once_with(window, (100, 200))
+
+
+if __name__ == "__main__":
+    unittest.main()

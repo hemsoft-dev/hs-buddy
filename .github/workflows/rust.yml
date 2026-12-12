@@ -177,10 +177,11 @@ jobs:
           if [[ "$MATRIX_OS" == "macos-15-intel" ]]; then
             tools_dir="$RUNNER_TEMP/macos-intel-tools"
             mkdir -p "$tools_dir"
-            for tool in tesseract ffmpeg; do
-              printf '#!/usr/bin/env bash\nexec "%s/bin/%s" "$@"\n' "$INTEL_TOOLS_ENV" "$tool" > "$tools_dir/$tool"
-              chmod +x "$tools_dir/$tool"
-            done
+            # conda-forge builds macOS Tesseract with llvm-openmp; limit
+            # OpenMP to one thread so OCR does not contend on 3-core Intel VMs.
+            printf '#!/usr/bin/env bash\nexport OMP_THREAD_LIMIT=1\nexport OMP_NUM_THREADS=1\nexec "%s/bin/tesseract" "$@"\n' "$INTEL_TOOLS_ENV" > "$tools_dir/tesseract"
+            printf '#!/usr/bin/env bash\nexec "%s/bin/ffmpeg" "$@"\n' "$INTEL_TOOLS_ENV" > "$tools_dir/ffmpeg"
+            chmod +x "$tools_dir/tesseract" "$tools_dir/ffmpeg"
             export TESSDATA_PREFIX="$INTEL_TOOLS_ENV/share/tessdata"
             export PATH="$tools_dir:$PATH"
             printf 'TESSDATA_PREFIX=%s\n' "$TESSDATA_PREFIX" >> "$GITHUB_ENV"
