@@ -337,6 +337,70 @@ struct WindowOpening {
     quitting: bool,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum OpenCompletion {
+    Ready { show_about: bool },
+    SuppressedDuringQuit,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum OpenFailure {
+    Fatal,
+    IgnoredDuringQuit,
+}
+
+impl WindowOpening {
+    fn begin_open(&mut self) -> bool {
+        if self.in_flight || self.quitting {
+            return false;
+        }
+        self.in_flight = true;
+        true
+    }
+
+    fn defer_about(&mut self, has_windows: bool) -> bool {
+        if !has_windows && self.in_flight && !self.quitting {
+            self.show_about = true;
+            return true;
+        }
+        false
+    }
+
+    fn begin_quit(&mut self) {
+        self.quitting = true;
+        self.show_about = false;
+    }
+
+    fn abort_if_quitting(&mut self) -> bool {
+        if !self.quitting {
+            return false;
+        }
+        self.in_flight = false;
+        self.show_about = false;
+        true
+    }
+
+    fn complete_open(&mut self) -> OpenCompletion {
+        self.in_flight = false;
+        let show_about = std::mem::take(&mut self.show_about);
+        if self.quitting {
+            OpenCompletion::SuppressedDuringQuit
+        } else {
+            OpenCompletion::Ready { show_about }
+        }
+    }
+
+    fn fail_open(&mut self) -> OpenFailure {
+        self.in_flight = false;
+        self.show_about = false;
+        if self.quitting {
+            OpenFailure::IgnoredDuringQuit
+        } else {
+            OpenFailure::Fatal
+        }
+    }
+}
+
 impl gpui_kit::Global for WindowOpening {}
 
 fn open_primary_window(cx: &mut App) {
@@ -372,10 +436,7 @@ fn open_primary_window(cx: &mut App) {
             Ok(opened) => opened,
             Err(err) => {
                 cx.update(|cx| {
-                    let state = cx.default_global::<WindowOpening>();
-                    state.in_flight = false;
-                    state.show_about = false;
-                    if !state.quitting {
+                    if cx.default_global::<WindowOpening>().fail_open() == OpenFailure::Fatal {
                         panic!("failed to open the Buddy window: {err:?}");
                     }
                 });
@@ -383,10 +444,9 @@ fn open_primary_window(cx: &mut App) {
             }
         };
         cx.update(|cx| {
-            let show_about = {
-                let state = cx.default_global::<WindowOpening>();
-                state.in_flight = false;
-                std::mem::take(&mut state.show_about)
+            let show_about = match cx.default_global::<WindowOpening>().complete_open() {
+                OpenCompletion::Ready { show_about } => show_about,
+                OpenCompletion::SuppressedDuringQuit => return,
             };
             #[cfg(target_os = "macos")]
             {
@@ -413,12 +473,8 @@ fn open_primary_window(cx: &mut App) {
 }
 
 fn open_when_displays_ready(cx: &mut App) {
-    {
-        let state = cx.default_global::<WindowOpening>();
-        if state.in_flight || state.quitting {
-            return;
-        }
-        state.in_flight = true;
+    if !cx.default_global::<WindowOpening>().begin_open() {
+        return;
     }
     if !cx.displays().is_empty() {
         open_primary_window(cx);
@@ -440,10 +496,7 @@ fn open_when_displays_ready(cx: &mut App) {
             }
         }
         cx.update(|cx| {
-            let state = cx.default_global::<WindowOpening>();
-            if state.quitting {
-                state.in_flight = false;
-                state.show_about = false;
+            if cx.default_global::<WindowOpening>().abort_if_quitting() {
                 return;
             }
             open_primary_window(cx);
@@ -520,7 +573,7 @@ fn main() {
     application.run(move |cx| {
         // Flush before GPUI's 200 ms async quit budget and OS session exit.
         cx.on_app_quit(move |cx| {
-            cx.default_global::<WindowOpening>().quitting = true;
+            cx.default_global::<WindowOpening>().begin_quit();
             if let Some(telemetry) = telemetry.take() {
                 telemetry.shutdown();
             }
@@ -575,9 +628,11 @@ fn main() {
         cx.on_action(|_: &About, cx| {
             #[cfg(target_os = "macos")]
             macos_menu::show_window(cx);
-            if cx.windows().is_empty() && cx.default_global::<WindowOpening>().in_flight {
-                cx.default_global::<WindowOpening>().show_about = true;
-            } else {
+            let has_windows = !cx.windows().is_empty();
+            if !cx
+                .default_global::<WindowOpening>()
+                .defer_about(has_windows)
+            {
                 shell::about::show(cx);
             }
         });
@@ -753,5 +808,68 @@ mod placement_tests {
         assert_eq!(saved_display_index(Some("disconnected"), &displays), None);
         assert_eq!(saved_display_index(None, &displays), None);
         assert_eq!(saved_display_index(Some("secondary"), &[]), None);
+    }
+}
+
+#[cfg(test)]
+mod window_opening_tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_open_requests_coalesce_and_consume_deferred_about_once() {
+        let mut state = WindowOpening::default();
+        assert!(state.begin_open());
+        assert!(!state.begin_open());
+        assert!(state.defer_about(false));
+        assert!(!state.defer_about(true));
+        assert_eq!(
+            state.complete_open(),
+            OpenCompletion::Ready { show_about: true }
+        );
+        // Subsequent open starts cleanly and does not replay the consumed About.
+        assert!(state.begin_open());
+        assert_eq!(
+            state.complete_open(),
+            OpenCompletion::Ready { show_about: false }
+        );
+    }
+
+    #[test]
+    fn failed_open_clears_pending_state_and_is_fatal_outside_shutdown() {
+        let mut state = WindowOpening::default();
+        assert!(state.begin_open());
+        assert!(state.defer_about(false));
+        assert_eq!(state.fail_open(), OpenFailure::Fatal);
+        assert!(!state.in_flight);
+        assert!(!state.show_about);
+        // After a non-fatal recovery or retry, a new open can proceed.
+        assert!(state.begin_open());
+    }
+
+    #[test]
+    fn quitting_blocks_new_opens_and_suppresses_late_completion_and_failure() {
+        let mut state = WindowOpening::default();
+        assert!(state.begin_open());
+        assert!(state.defer_about(false));
+        state.begin_quit();
+        assert!(!state.begin_open());
+        assert!(!state.defer_about(false));
+        assert_eq!(state.complete_open(), OpenCompletion::SuppressedDuringQuit);
+        assert!(!state.in_flight);
+        assert!(!state.show_about);
+
+        let mut failing = WindowOpening::default();
+        assert!(failing.begin_open());
+        failing.begin_quit();
+        assert_eq!(failing.fail_open(), OpenFailure::IgnoredDuringQuit);
+        assert!(!failing.in_flight);
+
+        let mut waiting = WindowOpening::default();
+        assert!(waiting.begin_open());
+        assert!(waiting.defer_about(false));
+        waiting.begin_quit();
+        assert!(waiting.abort_if_quitting());
+        assert!(!waiting.in_flight);
+        assert!(!waiting.show_about);
     }
 }

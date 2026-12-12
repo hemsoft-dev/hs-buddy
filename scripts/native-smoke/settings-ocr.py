@@ -162,18 +162,29 @@ def status_content_image(path, run, suffix=".content-ocr.png", border=False, zoo
 
 def chrome_rows(words):
     """Measure the menu bottom and following workspace-tab row bottom."""
-    chrome = words
-    chrome = [word for word in chrome if normalize(word["text"])]
+    chrome = [word for word in words if normalize(word["text"])]
+
+    def matches_pattern(row, pattern):
+        labels = [[word for word in row if normalize(word["text"]) == label]
+            for label in pattern]
+        if not all(len(matches) == 1 for matches in labels):
+            return False
+        positions = [matches[0]["left"] for matches in labels]
+        return positions == sorted(set(positions))
+
     menus = []
-    for candidate in (word for word in chrome if normalize(word["text"]) == "file"):
+    for candidate in (word for word in chrome if normalize(word["text"]) in ("file", "buddy")):
         row = [word for word in chrome if abs(word["top"] - candidate["top"])
             <= max(word["height"], candidate["height"]) / 2]
-        labels = [[word for word in row if normalize(word["text"]) == label]
-            for label in ("file", "view", "help")]
-        if all(len(matches) == 1 for matches in labels):
-            positions = [matches[0]["left"] for matches in labels]
-            if positions == sorted(set(positions)):
+        if normalize(candidate["text"]) == "file":
+            if matches_pattern(row, ("file", "view", "help")):
                 menus.append(candidate)
+        elif (matches_pattern(row, ("buddy", "edit", "view", "help"))
+                and not any(normalize(word["text"]) == "file" for word in row)
+                and not any(abs(existing["top"] - candidate["top"])
+                    <= max(existing["height"], candidate["height"]) / 2
+                    for existing in menus)):
+            menus.append(candidate)
     if len(menus) > 1:
         raise AmbiguousLabel("More than one native menu row is visible")
     if not menus:
@@ -245,14 +256,30 @@ def workspace_target(image, labels):
     except RuntimeError:
         top, bottom = workspace_geometry(image)
         cropped = image.with_suffix('.workspace-band.png')
-        subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", str(image),
-            "-vf", f"crop=iw:{bottom-top}:0:{top}:exact=1", "-frames:v", "1", str(cropped)],
-            capture_output=True, check=True, timeout=30,
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
-        words = engine(cropped)
-        cropped.with_suffix('.ocr.json').write_text(json.dumps(words), encoding='utf-8')
-        label = locate_label(words, labels)
-        return dict(label, top=label['top'] + top)
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+
+        def run_ffmpeg(*args):
+            subprocess.run([str(arg) for arg in args], capture_output=True, check=True,
+                timeout=30, creationflags=flags)
+
+        run_ffmpeg("ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", image,
+            "-vf", f"crop=iw:{bottom-top}:0:{top}:exact=1", "-frames:v", "1", cropped)
+        failure = None
+        for candidate in analysis_images(cropped, run_ffmpeg):
+            scale = 1 if candidate == cropped else 3
+            raw = engine(candidate)
+            candidate.with_suffix('.ocr.json').write_text(json.dumps(raw), encoding='utf-8')
+            scaled = (raw if scale == 1 else
+                [dict(word, **{key: word[key] / scale for key in ("left", "top", "width", "height")})
+                 for word in raw])
+            try:
+                label = locate_label(scaled, labels)
+                return dict(label, top=label['top'] + top)
+            except AmbiguousLabel:
+                raise
+            except RuntimeError as error:
+                failure = error
+        raise failure
 
 
 def content_words(words, chrome=None, *, workspace_bottom=None):
