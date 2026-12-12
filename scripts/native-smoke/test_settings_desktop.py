@@ -536,6 +536,83 @@ class LabeledInputs(unittest.TestCase):
             desktop.wait_visible(Mock(), MagicMock(), "Saved to results", scroll=scroll)
         scroll.assert_not_called()
 
+    def test_slow_ocr_still_gets_minimum_reveal_scroll_steps_and_stays_bounded(self):
+        clock = [0.0]
+        scroll_count = [0]
+
+        def slow_then_visible(_image, _text):
+            clock[0] += 20.0
+            if scroll_count[0] < desktop.REVEAL_MIN_SCROLL_STEPS:
+                raise RuntimeError("still below fold")
+            return dict(left=10)
+
+        def scroll():
+            scroll_count[0] += 1
+
+        window = Mock()
+        with patch.object(desktop.ocr, "locate_image", side_effect=slow_then_visible), \
+                patch.object(desktop.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(desktop.time, "sleep"):
+            desktop.wait_visible(
+                window,
+                MagicMock(),
+                "Open review",
+                scroll=scroll,
+                min_scroll_steps=desktop.REVEAL_MIN_SCROLL_STEPS,
+            )
+        self.assertEqual(scroll_count[0], desktop.REVEAL_MIN_SCROLL_STEPS)
+        self.assertEqual(window.screenshot.call_count, desktop.REVEAL_MIN_SCROLL_STEPS + 1)
+
+        # When the text never appears, the wait stays bounded at the minimum steps.
+        clock[0] = 0.0
+        scroll_count[0] = 0
+        window = Mock()
+
+        def always_missing(_image, _text):
+            clock[0] += 20.0
+            raise RuntimeError("absent")
+
+        with patch.object(desktop.ocr, "locate_image", side_effect=always_missing), \
+                patch.object(desktop.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(desktop.time, "sleep"):
+            with self.assertRaisesRegex(RuntimeError, "did not show the expected status"):
+                desktop.wait_visible(
+                    window,
+                    MagicMock(),
+                    "Open review",
+                    scroll=scroll,
+                    min_scroll_steps=desktop.REVEAL_MIN_SCROLL_STEPS,
+                )
+        self.assertEqual(scroll_count[0], desktop.REVEAL_MIN_SCROLL_STEPS)
+        self.assertEqual(window.screenshot.call_count, desktop.REVEAL_MIN_SCROLL_STEPS + 1)
+
+        # Already-visible text returns immediately without scrolling.
+        scroll_mock = Mock()
+        with patch.object(desktop.ocr, "locate_image", return_value=dict(left=10)):
+            desktop.wait_visible(
+                Mock(),
+                MagicMock(),
+                "Open review",
+                scroll=scroll_mock,
+                min_scroll_steps=desktop.REVEAL_MIN_SCROLL_STEPS,
+            )
+        scroll_mock.assert_not_called()
+
+        # Without a scroll callback, min_scroll_steps cannot loop indefinitely.
+        clock[0] = 0.0
+        window = Mock()
+        with patch.object(desktop.ocr, "locate_image", side_effect=always_missing), \
+                patch.object(desktop.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(desktop.time, "sleep"):
+            with self.assertRaisesRegex(RuntimeError, "did not show the expected status"):
+                desktop.wait_visible(
+                    window,
+                    MagicMock(),
+                    "Open review",
+                    min_scroll_steps=desktop.REVEAL_MIN_SCROLL_STEPS,
+                )
+        self.assertEqual(window.screenshot.call_count, 2)
+
     def test_status_barrier_waits_for_an_observed_acknowledgment_without_posting_input(self):
         window, directory = Mock(), MagicMock()
         with patch.object(desktop.ocr, "locate_image", side_effect=[RuntimeError("not ready"), dict(left=10)]) as locate, \
@@ -1587,3 +1664,26 @@ class DiagnosticsEnvironment(unittest.TestCase):
                 self.assertEqual(os.environ["RUST_LOG"], caller)
                 for key in ("GH_TOKEN", "GITHUB_TOKEN", "ELECTRON_RUN_AS_NODE"):
                     self.assertNotIn(key, observed)
+
+    def test_reveal_text_requests_minimum_scroll_steps_on_unix(self):
+        with tempfile.TemporaryDirectory(prefix="buddy-reveal-min-steps-") as temporary:
+            directory = Path(temporary)
+            driver = object.__new__(desktop.Driver)
+            driver.profile, driver.session, driver.large_size = directory, "x11", (1200, 820)
+            driver.executable, driver.config = directory / "unused-owned.exe", directory / "config.json"
+            driver.backend = Mock(url="http://127.0.0.1:9")
+            driver.scroll_anchor = Mock(return_value=(100, 200))
+            driver.reveal_scroll = Mock()
+            process = Mock(pid=123, poll=Mock(return_value=None), wait=Mock(return_value=0))
+            window = Mock(ready=Mock(return_value=True))
+            with patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}), \
+                    patch.object(desktop.subprocess, "Popen", return_value=process), \
+                    patch.object(desktop, "UnixWindow", return_value=window), \
+                    patch.object(desktop, "wait_visible") as wait_visible, \
+                    patch.object(desktop, "run"), patch.object(desktop.time, "sleep"):
+                driver.unix(directory, [("reveal_text", "Open review", "Nudge author…")], concurrent=False, record=False)
+                wait_visible.assert_called_once()
+                self.assertEqual(wait_visible.call_args.args[2], "Open review")
+                self.assertEqual(wait_visible.call_args.kwargs["min_scroll_steps"], desktop.REVEAL_MIN_SCROLL_STEPS)
+                wait_visible.call_args.kwargs["scroll"]()
+                driver.reveal_scroll.assert_called_once_with(window, (100, 200))
