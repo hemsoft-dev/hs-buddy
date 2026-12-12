@@ -157,6 +157,7 @@ jobs:
           micromamba-root-path: ${{ runner.temp }}/micromamba
           environment-name: native-smoke-tools
           init-shell: none
+          generate-run-shell: false
           condarc: |
             channels:
               - conda-forge
@@ -180,14 +181,17 @@ jobs:
             # conda-forge builds macOS Tesseract with llvm-openmp; limit
             # OpenMP to one thread so OCR does not contend on 3-core Intel VMs.
             printf '#!/usr/bin/env bash\nexport OMP_THREAD_LIMIT=1\nexport OMP_NUM_THREADS=1\nexec "%s/bin/tesseract" "$@"\n' "$INTEL_TOOLS_ENV" > "$tools_dir/tesseract"
-            printf '#!/usr/bin/env bash\nexec "%s/bin/ffmpeg" "$@"\n' "$INTEL_TOOLS_ENV" > "$tools_dir/ffmpeg"
-            chmod +x "$tools_dir/tesseract" "$tools_dir/ffmpeg"
+            for tool in ffmpeg ffprobe; do
+              printf '#!/usr/bin/env bash\nexec "%s/bin/%s" "$@"\n' "$INTEL_TOOLS_ENV" "$tool" > "$tools_dir/$tool"
+            done
+            chmod +x "$tools_dir/tesseract" "$tools_dir/ffmpeg" "$tools_dir/ffprobe"
             export TESSDATA_PREFIX="$INTEL_TOOLS_ENV/share/tessdata"
             export PATH="$tools_dir:$PATH"
             printf 'TESSDATA_PREFIX=%s\n' "$TESSDATA_PREFIX" >> "$GITHUB_ENV"
             printf '%s\n' "$tools_dir" >> "$GITHUB_PATH"
             tesseract --list-langs | grep -qx 'eng'
             ffmpeg -hide_banner -encoders | grep -q 'libx264'
+            ffprobe -version >/dev/null
           else
             brew install tesseract ffmpeg
           fi
