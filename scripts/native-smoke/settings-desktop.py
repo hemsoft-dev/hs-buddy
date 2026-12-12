@@ -170,27 +170,38 @@ def drag_values(values):
     return tuple(values)
 
 
-def wait_visible(window, directory, text, timeout=15, scroll=None, content=False):
+REVEAL_MIN_SCROLL_STEPS = 3
+
+
+def wait_visible(window, directory, text, timeout=15, scroll=None, content=False, min_scroll_steps=0):
     """Read an owned window until one OCR layout has the exact visible status.
 
     By default this never posts input. A caller may explicitly scroll its
     owned content to reveal an offscreen status, while still requiring OCR.
+    When `min_scroll_steps` is set with `scroll`, a slow OCR pass cannot end
+    the wait before that many scroll steps have been tried and observed.
     """
+    if min_scroll_steps < 0:
+        raise ValueError("min_scroll_steps must be non-negative")
     image = directory / "wait-status.png"
     deadline = time.monotonic() + timeout
+    scroll_steps = 0
     while True:
         # A slow OCR pass can outlast the timeout. Give up only after a frame
-        # captured at or after the deadline, so the full wait is observed.
+        # captured at or after the deadline, and after any required scroll
+        # steps have been observed, so slow OCR cannot end a reveal after one
+        # step.
         started = time.monotonic()
         window.screenshot(image)
         try:
             ocr.locate_image(image, text, **({"content": True} if content else {}))
             return
         except RuntimeError as failure:
-            if started >= deadline:
+            if started >= deadline and (scroll is None or scroll_steps >= min_scroll_steps):
                 raise RuntimeError(f"The owned window did not show the expected status {text!r}") from failure
             if scroll is not None:
                 scroll()
+                scroll_steps += 1
         time.sleep(0.1)
 
 
@@ -444,7 +455,13 @@ class Driver:
                                     **({"content": True} if kind == "wait_content" else {}))
                         elif kind == "reveal_text":
                             point = self.scroll_anchor(window, directory, values[1])
-                            wait_visible(window, directory, values[0], scroll=lambda: self.reveal_scroll(window, point))
+                            wait_visible(
+                                window,
+                                directory,
+                                values[0],
+                                scroll=lambda: self.reveal_scroll(window, point),
+                                min_scroll_steps=REVEAL_MIN_SCROLL_STEPS,
+                            )
                         elif kind == "sleep":
                             time.sleep(values[0])
                         elif kind == "wheel":
