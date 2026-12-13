@@ -120,6 +120,23 @@ async fn issue_read_rejects_same_slug_reuse_and_mismatched_repository_url() {
 }
 
 #[tokio::test]
+async fn issue_browsing_survives_transient_graphql_binding_failure_with_no_repo_id() {
+    let item = issue(21);
+    let (client, _) = fixture(vec![
+        response(item, false),
+        ApiResponse {
+            status: 403,
+            headers: BTreeMap::new(),
+            body: json!({"message": "GraphQL denied"}),
+        },
+    ]);
+    let detail = client.issue(&repository(), 21, true).await.unwrap();
+    assert_eq!(detail.issue.number, 21);
+    // Ordinary issue browsing succeeds, while missing repository_id keeps Ralph handoff disabled.
+    assert_eq!(detail.repository_id, None);
+}
+
+#[tokio::test]
 async fn profile_searches_keep_all_open_authored_prs_and_separate_recent_merges() {
     let empty = || {
         response(

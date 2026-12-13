@@ -137,6 +137,8 @@ pub struct RalphView {
     /// A run whose Stop button was pressed once and awaits confirmation.
     stop_confirm: Option<String>,
     busy: bool,
+    /// Stop runs independently of launch/retry preparation so active loops stay stoppable.
+    stopping: bool,
     error: Option<String>,
     notice: Option<String>,
     /// The run a notice is about; the notice goes once that run is no longer active.
@@ -183,6 +185,7 @@ impl RalphView {
             log_scroll: ScrollHandle::new(),
             stop_confirm: None,
             busy: false,
+            stopping: false,
             error: None,
             notice: None,
             notice_run: None,
@@ -460,28 +463,6 @@ impl RalphView {
         .detach();
     }
 
-    /// Runs `work` against the store off the UI thread; `Ok(Some(id))` opens that run.
-    /// The notice describes `subject`, or the opened run.
-    fn operate(
-        &mut self,
-        work: impl FnOnce(&mut Store, &std::path::Path) -> Result<Option<String>, String>
-        + Send
-        + 'static,
-        notice: &'static str,
-        subject: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        self.operate_unlocked(
-            move |store, executable| {
-                let mut store = store.lock().unwrap_or_else(|error| error.into_inner());
-                work(&mut store, executable)
-            },
-            notice,
-            subject,
-            cx,
-        );
-    }
-
     fn launch(&mut self, cx: &mut Context<Self>) {
         let Some(form) = &self.form else {
             return;
@@ -542,13 +523,40 @@ impl RalphView {
 
     fn stop(&mut self, id: String, cx: &mut Context<Self>) {
         self.stop_confirm = None;
+        if self.stopping {
+            return;
+        }
+        let Some(store) = self.store.clone() else {
+            self.error = Some("Ralph loops are unavailable in this session.".into());
+            cx.notify();
+            return;
+        };
         let subject = id.clone();
-        self.operate(
-            move |store, _| store.request_stop(&id).map(|_| None),
-            "Stop requested. The loop's own processes are being ended.",
-            Some(subject),
-            cx,
-        );
+        self.stopping = true;
+        self.error = None;
+        cx.notify();
+        let task = cx.background_executor().spawn(async move {
+            let mut guard = store.lock().unwrap_or_else(|error| error.into_inner());
+            guard.request_stop(&id)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.stopping = false;
+                match result {
+                    Ok(()) => {
+                        this.notice = Some(
+                            "Stop requested. The loop's own processes are being ended.".into(),
+                        );
+                        this.notice_run = Some(subject);
+                    }
+                    Err(error) => this.error = Some(error),
+                }
+                this.refresh(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }
 

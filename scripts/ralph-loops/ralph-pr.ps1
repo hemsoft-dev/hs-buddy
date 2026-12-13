@@ -816,12 +816,13 @@ function Resolve-MergeConflicts {
         return $false
     }
     if (Test-RalphBoundMode) {
-        $verifiedSlug = Confirm-RalphGitHubRepo -Slug $repoSlug
+        $verifiedSlug = Confirm-RalphGitHubRepo -Slug $script:repoSlug
         if (-not $verifiedSlug -or -not (Sync-RalphBoundOrigin -Slug $verifiedSlug)) {
             Write-Status "GitHub could not verify the bound repository before force-pushing."
             return $false
         }
-        $repoSlug = $verifiedSlug
+        $script:repoSlug = $verifiedSlug
+        $script:owner, $script:repo = $verifiedSlug -split '/'
     }
     Write-Status "Rebase succeeded. Force-pushing..."
     $hooksPath = Get-RalphEmptyHooksPath
@@ -1042,14 +1043,23 @@ Read each comment carefully and address the feedback in the code. After fixing t
 "@
             }
 
-            $promptParts += @"
+            if (Test-RalphBoundMode) {
+                $promptParts += @"
+
+IMPORTANT: Make all fixes first, run the build and tests locally to verify, then resolve every review thread on GitHub, then make a single commit at the very end. Do NOT push; the loop script verifies the bound repository and pushes after your work completes. Do NOT commit multiple times.
+"@
+            }
+            else {
+                $promptParts += @"
 
 IMPORTANT: Make all fixes first, run the build and tests locally to verify, then resolve every review thread on GitHub, then make a single commit and push at the very end. Do NOT commit multiple times. You are not done until all issues are addressed in code, all review threads are resolved on GitHub, and changes are committed and pushed.
 "@
+            }
 
             $fullPrompt = $promptParts -join "`n"
             Invoke-Audio "start-pr-processing.mp3"
 
+            $headBeforeFix = git rev-parse HEAD 2>$null
             $tempOut = [System.IO.Path]::GetTempFileName()
             $workCycles++
             $copilotInvocations++
@@ -1057,6 +1067,25 @@ IMPORTANT: Make all fixes first, run the build and tests locally to verify, then
             $cmdExe = $cmdArgs[0]; $cmdTail = $cmdArgs[1..($cmdArgs.Count-1)]
             & $cmdExe @cmdTail 2>&1 | Tee-Object -FilePath $tempOut
             Test-AgentExit $LASTEXITCODE
+
+            if (Test-RalphBoundMode) {
+                $headAfterFix = git rev-parse HEAD 2>$null
+                if ($headAfterFix -and $headAfterFix -ne $headBeforeFix) {
+                    $verifiedSlug = Confirm-RalphGitHubRepo -Slug $script:repoSlug
+                    if (-not $verifiedSlug -or -not (Sync-RalphBoundOrigin -Slug $verifiedSlug)) {
+                        Write-Status "GitHub could not verify the bound repository before pushing fixes."
+                        exit 1
+                    }
+                    $script:repoSlug = $verifiedSlug
+                    $script:owner, $script:repo = $verifiedSlug -split '/'
+                    $hooksPath = Get-RalphEmptyHooksPath
+                    git -c "core.hooksPath=$hooksPath" push origin "HEAD:$prBranch" 2>$null | Out-Null
+                    if ($LASTEXITCODE -ne 0) {
+                        Write-Status "Push of fixes to the bound repository failed."
+                        exit 1
+                    }
+                }
+            }
 
             $captured = Get-Content $tempOut -Encoding UTF8
             $statsLines = $captured |

@@ -11,6 +11,7 @@ fn repo() -> RepositoryRef {
 
 fn summary(state: &str) -> IssueSummary {
     IssueSummary {
+        id: Some(9012),
         repository: repo(),
         number: 12,
         title: "Crash on save".into(),
@@ -40,6 +41,8 @@ const BODY: &str = "Saving a draft crashes.\n\nSteps: open a draft, press save."
 struct IssueApi {
     calls: std::sync::Mutex<Vec<(String, String)>>,
     fail: bool,
+    /// Optional replacement issue ID to simulate a same-slug replacement repository.
+    issue_id_override: Option<u64>,
 }
 
 impl github::Transport for IssueApi {
@@ -56,6 +59,7 @@ impl github::Transport for IssueApi {
                 .lock()
                 .unwrap()
                 .push((account.username().to_owned(), request.path.clone()));
+            let returned_issue_id = self.issue_id_override.unwrap_or(9012);
             let (status, body) = if self.fail {
                 (404, serde_json::json!({"message": "Not Found"}))
             } else if request.path == "/graphql" {
@@ -66,7 +70,7 @@ impl github::Transport for IssueApi {
                             "repository": {
                                 "databaseId": 42,
                                 "nameWithOwner": "team/private",
-                                "issue": { "databaseId": 9012 }
+                                "issue": { "databaseId": returned_issue_id }
                             }
                         }
                     }),
@@ -75,7 +79,7 @@ impl github::Transport for IssueApi {
                 (
                     200,
                     serde_json::json!({
-                        "id": 9012,
+                        "id": returned_issue_id,
                         "number": 12, "title": "Crash on save", "state": "open", "body": BODY,
                         "repository_url": "https://api.github.com/repos/team/private",
                         "user": {"login": "fixture-author"},
@@ -282,6 +286,30 @@ fn start_ralph_loop_reads_the_issue_and_hands_its_body_to_ralph(cx: &mut gpui_ki
             );
             assert_eq!(view.status, None);
         })
+    });
+}
+
+#[gpui_kit::test]
+fn a_replaced_same_slug_issue_with_different_global_id_is_refused(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    // Displayed row came from repo A (issue id 9012), but fresh reads at the same slug
+    // return repo B's issue #12 (issue id 99999). Must refuse with ISSUE_MENU_STALE.
+    let api = Arc::new(IssueApi {
+        issue_id_override: Some(99999),
+        ..IssueApi::default()
+    });
+    let (_, view) = issue_window(cx, "open", api);
+    let handed = subscribe(cx, &view);
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.run_issue_action(&opened(view), IssueAction::StartRalph, cx);
+        })
+    });
+    cx.run_until_parked();
+    assert!(handed.borrow().is_empty(), "replacement issue opened form");
+    cx.update(|cx| {
+        assert_eq!(view.read(cx).status.as_deref(), Some(ISSUE_MENU_STALE));
     });
 }
 

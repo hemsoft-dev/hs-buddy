@@ -556,9 +556,16 @@ fn the_detail_page_shows_logs_errors_and_confirms_stop(cx: &mut gpui_kit::TestAp
     });
     visual.update(|window, cx| window.draw(cx).clear(cx));
     assert!(!live.join("stop").exists());
-    visual.update(|_, cx| view.update(cx, |view, cx| view.stop("live".into(), cx)));
+    // Stop must remain responsive even while a launch or retry preparation is in flight (`busy = true`).
+    visual.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.busy = true;
+            view.stop("live".into(), cx);
+        })
+    });
     visual.run_until_parked();
     assert!(live.join("stop").exists());
+    visual.update(|_, cx| view.update(cx, |view, _| view.busy = false));
     let state = view.read_with(&visual, |view, _| view.run("live").map(|run| run.state));
     assert_eq!(state, Some(RunState::Stopping));
     drop(lock);

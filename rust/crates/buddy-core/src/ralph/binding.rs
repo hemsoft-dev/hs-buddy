@@ -106,6 +106,10 @@ pub struct BoundPlan {
     pub default_branch: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit_identity: Option<CommitIdentity>,
+    /// Leave the isolated clone on a detached HEAD (used by `ralph-pr.ps1` so even a PR
+    /// whose head branch is the default branch can be checked out into its own worktree).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub detach_head: bool,
 }
 
 impl BoundPlan {
@@ -531,13 +535,14 @@ pub fn resolve_account_token_bounded(
 }
 
 /// Resolves `binding.repository_id` directly against `github.com` as `account` within
-/// `deadline`, verifying the returned numeric ID, canonical `full_name`, and default branch.
-pub fn resolve_bound_repository(
+/// `deadline`, returning both the verified repository metadata and the freshly obtained
+/// account token (kept in memory only).
+pub fn resolve_bound_repository_with_token(
     tools: &Tools,
     binding: &GitHubBinding,
     account: Option<&str>,
     deadline: Instant,
-) -> Result<ResolvedRepository, BindingError> {
+) -> Result<(ResolvedRepository, String), BindingError> {
     binding.validate()?;
     let token = resolve_account_token_bounded(&tools.gh, &tools.path, account, deadline)?;
     let mut command = Command::new(&tools.gh);
@@ -559,7 +564,20 @@ pub fn resolve_bound_repository(
         BoundedError::TimedOut => BindingError::LookupTimedOut,
         BoundedError::Oversized | BoundedError::Failed => BindingError::LookupFailed,
     })?;
-    parse_repository_response(&bytes, binding.repository_id)
+    let resolved = parse_repository_response(&bytes, binding.repository_id)?;
+    Ok((resolved, token))
+}
+
+/// Resolves `binding.repository_id` directly against `github.com` as `account` within
+/// `deadline`, verifying the returned numeric ID, canonical `full_name`, and default branch.
+pub fn resolve_bound_repository(
+    tools: &Tools,
+    binding: &GitHubBinding,
+    account: Option<&str>,
+    deadline: Instant,
+) -> Result<ResolvedRepository, BindingError> {
+    resolve_bound_repository_with_token(tools, binding, account, deadline)
+        .map(|(resolved, _)| resolved)
 }
 
 fn parse_repository_response(
@@ -784,12 +802,14 @@ fn create_private_dir(path: &Path) -> Result<(), BindingError> {
     if path.is_dir() {
         return Ok(());
     }
-    let mut builder = std::fs::DirBuilder::new();
+    let builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
-    {
+    let builder = {
         use std::os::unix::fs::DirBuilderExt as _;
+        let mut builder = builder;
         builder.mode(0o700);
-    }
+        builder
+    };
     builder
         .create(path)
         .map_err(|_| BindingError::WorkspaceFailed)
@@ -864,23 +884,34 @@ pub fn isolated_init_commands(
         )
         .into(),
     ]);
-    commands.push(vec![
-        "-C".into(),
-        repo_str.clone(),
-        "checkout".into(),
-        "-q".into(),
-        "-B".into(),
-        bound.default_branch.clone().into(),
-        format!("origin/{}", bound.default_branch).into(),
-    ]);
-    commands.push(vec![
-        "-C".into(),
-        repo_str,
-        "branch".into(),
-        "-q".into(),
-        "--set-upstream-to".into(),
-        format!("origin/{}", bound.default_branch).into(),
-    ]);
+    if bound.detach_head {
+        commands.push(vec![
+            "-C".into(),
+            repo_str,
+            "checkout".into(),
+            "-q".into(),
+            "--detach".into(),
+            format!("origin/{}", bound.default_branch).into(),
+        ]);
+    } else {
+        commands.push(vec![
+            "-C".into(),
+            repo_str.clone(),
+            "checkout".into(),
+            "-q".into(),
+            "-B".into(),
+            bound.default_branch.clone().into(),
+            format!("origin/{}", bound.default_branch).into(),
+        ]);
+        commands.push(vec![
+            "-C".into(),
+            repo_str,
+            "branch".into(),
+            "-q".into(),
+            "--set-upstream-to".into(),
+            format!("origin/{}", bound.default_branch).into(),
+        ]);
+    }
     commands
 }
 

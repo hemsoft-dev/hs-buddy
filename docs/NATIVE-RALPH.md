@@ -40,7 +40,7 @@ use, and the run page shows it after the repository. A loop started from New
 loop uses `gh`'s active account, as in Electron Buddy. Git remotes reached
 over SSH use your SSH key, whatever the account.
 
-### Repository binding for GitHub handoffs
+## Repository binding for GitHub handoffs
 
 Every GitHub handoff (the PR detail page, the issue detail page, and the issue
 list row menu) captures the repository's immutable numeric GitHub ID and stores

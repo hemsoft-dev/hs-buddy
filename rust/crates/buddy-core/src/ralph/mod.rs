@@ -41,6 +41,20 @@ pub struct PreparedLaunch {
 /// Validates `launch`, checks external tools, and resolves GitHub repository identity
 /// (when bound) within a bounded deadline. Runs without holding the [`Store`] lock.
 pub fn prepare(root: &Path, launch: Launch) -> Result<PreparedLaunch, String> {
+    prepare_with(
+        root,
+        launch,
+        launch::discover_installed,
+        binding::LOOKUP_DEADLINE,
+    )
+}
+
+pub(crate) fn prepare_with(
+    root: &Path,
+    launch: Launch,
+    discover: impl FnOnce() -> Result<launch::Tools, String>,
+    lookup_budget: std::time::Duration,
+) -> Result<PreparedLaunch, String> {
     let scripts = if launch.github_binding.is_some() {
         Scripts::prepare_bundled(root)?
     } else {
@@ -50,12 +64,12 @@ pub fn prepare(root: &Path, launch: Launch) -> Result<PreparedLaunch, String> {
     let (script, declared) = launch.validate(&catalog, &scripts)?;
     // Recorded with Default spelled out, so Retry repeats the same choices.
     let mut launch = launch.resolved(&catalog);
-    let tools = launch::discover_installed()?;
+    let tools = discover()?;
     let (repository_key, base, bound) = if let Some(binding) = launch.github_binding.clone() {
         let repository_key = (!launch.repository.as_os_str().is_empty())
             .then(|| binding::verify_repository_bounded(&launch.repository, &tools))
             .flatten();
-        let deadline = Instant::now() + binding::LOOKUP_DEADLINE;
+        let deadline = Instant::now() + lookup_budget;
         let resolved = binding::resolve_bound_repository(
             &tools,
             &binding,
@@ -78,6 +92,7 @@ pub fn prepare(root: &Path, launch: Launch) -> Result<PreparedLaunch, String> {
             canonical_slug: resolved.canonical_slug,
             default_branch: resolved.default_branch,
             commit_identity,
+            detach_head: launch.script == launch::Script::Pr,
         };
         (repository_key, None, Some(bound))
     } else {

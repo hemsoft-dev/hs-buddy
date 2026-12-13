@@ -7,6 +7,8 @@ use super::{ApiRequest, GitHubClient, GitHubError, Page, PageCursor, PullRef, Re
 
 #[derive(Debug, Clone)]
 pub struct IssueSummary {
+    /// GitHub's globally unique numeric issue ID (`id` in REST), when returned.
+    pub id: Option<u64>,
     pub repository: RepositoryRef,
     pub number: u64,
     pub title: String,
@@ -52,6 +54,7 @@ impl IssueSummary {
         let issue_number = number(value, "number")?;
         PullRef::new(repository.clone(), issue_number)?;
         Ok(Self {
+            id: value["id"].as_u64().filter(|&id| id > 0),
             repository: repository.clone(),
             number: issue_number,
             title: text(value, "title")?.into(),
@@ -138,9 +141,17 @@ impl GitHubClient {
         if issue.number != issue_number {
             return Err(GitHubError::InvalidData);
         }
-        let (repository_id, repository_full_name) = self
+        let (repository_id, repository_full_name) = match self
             .resolve_issue_repository(repository, value, force)
-            .await?;
+            .await
+        {
+            Ok(resolved) => resolved,
+            // Active correlation mismatch (e.g. same-slug reuse) must fail closed.
+            Err(GitHubError::InvalidData) => return Err(GitHubError::InvalidData),
+            // Transient/permission GraphQL failures must not block ordinary issue browsing;
+            // leaving repository_id as None keeps Ralph handoff disabled (fail-closed).
+            Err(_) => (None, repository.full_name()),
+        };
         Ok(IssueDetail {
             issue,
             repository_id,

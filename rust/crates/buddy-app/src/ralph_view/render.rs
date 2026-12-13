@@ -331,7 +331,7 @@ impl RalphView {
                     } else {
                         "Stop"
                     })
-                    .disabled(self.busy || run.state == RunState::Stopping)
+                    .disabled(self.stopping || run.state == RunState::Stopping)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         // Stop is confirmed on the run's own page, next to its log.
                         this.open_detail(act.clone(), cx);
@@ -775,7 +775,7 @@ impl RalphView {
                         Button::new("ralph-stop-confirm")
                             .label("Stop now")
                             .danger()
-                            .disabled(self.busy)
+                            .disabled(self.stopping)
                             .on_click(
                                 cx.listener(move |this, _, _, cx| this.stop(confirm.clone(), cx)),
                             ),
@@ -796,7 +796,7 @@ impl RalphView {
                         } else {
                             "Stop loop"
                         })
-                        .disabled(self.busy || run.state == RunState::Stopping)
+                        .disabled(self.stopping || run.state == RunState::Stopping)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.stop_confirm = Some(stop.clone());
                             cx.notify();

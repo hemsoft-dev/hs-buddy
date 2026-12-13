@@ -87,6 +87,7 @@ pub struct Row {
 /// What an issue list row needs for Electron's issue menu (IssueContextMenu.tsx).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListedIssue {
+    pub id: Option<u64>,
     pub repository: RepositoryRef,
     pub number: u64,
     pub title: String,
@@ -202,6 +203,7 @@ pub(super) fn issue_row(repo: &RepositoryRef, issue: IssueSummary) -> Row {
         ),
     );
     row.issue = Some(ListedIssue {
+        id: issue.id,
         repository: repo.clone(),
         number: issue.number,
         title: issue.title,

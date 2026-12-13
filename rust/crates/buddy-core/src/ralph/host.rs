@@ -21,9 +21,10 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use super::binding::{
+    BOUND_HOOKS_PATH_VARIABLE, BOUND_MODE_VARIABLE, BOUND_REPO_ID_VARIABLE, BOUND_REPO_VARIABLE,
     BindingError, BoundPlan, GitHubBinding, IsolatedPaths, LOOKUP_DEADLINE,
     bound_process_environment, git_credential_helper_value, isolated_init_commands,
-    resolve_account_token_bounded, resolve_bound_repository,
+    resolve_account_token_bounded, resolve_bound_repository_with_token,
 };
 use super::launch::{Plan, Tools};
 use super::progress::{Progress, strip_ansi};
@@ -753,8 +754,7 @@ impl Host {
     /// Re-verifies the bound repository by immutable ID and updates the Buddy-owned
     /// isolated repository between repeat cycles using controlled HTTPS and clean env.
     fn refresh_bound(&mut self, plan: &Plan, bound: &BoundPlan) -> Outcome {
-        let (Some(paths), Some(token)) = (self.bound_workspace.clone(), self.bound_token.clone())
-        else {
+        let Some(paths) = self.bound_workspace.clone() else {
             return Outcome::Error(BindingError::RefreshFailed.to_string());
         };
         let mut current = self.bound_plan.clone().unwrap_or_else(|| bound.clone());
@@ -766,7 +766,7 @@ impl Host {
         };
         let lookup = match GitHubBinding::new(current.repository_id, current.canonical_slug.clone())
         {
-            Ok(binding) => resolve_bound_repository(
+            Ok(binding) => resolve_bound_repository_with_token(
                 &tools,
                 &binding,
                 plan.account.as_deref(),
@@ -774,8 +774,8 @@ impl Host {
             ),
             Err(error) => Err(error),
         };
-        let resolved = match lookup {
-            Ok(resolved) => resolved,
+        let (resolved, fresh_token) = match lookup {
+            Ok(pair) => pair,
             Err(error) => return Outcome::Error(error.to_string()),
         };
         let slug_changed = !resolved
@@ -787,8 +787,13 @@ impl Host {
             Ok(url) => url,
             Err(error) => return Outcome::Error(error.to_string()),
         };
+        // Update stored credentials, redaction set, and bound env with the refreshed token.
+        self.credentials = TOKEN_VARIABLES
+            .map(|name| (name.to_owned(), fresh_token.clone()))
+            .to_vec();
+        self.bound_token = Some(fresh_token.clone());
         self.bound_env =
-            bound_process_environment(&current, &paths, plan.account.as_deref(), &token);
+            bound_process_environment(&current, &paths, plan.account.as_deref(), &fresh_token);
         self.bound_plan = Some(current.clone());
         let mut steps: Vec<Vec<OsString>> = Vec::new();
         if slug_changed {
@@ -1014,8 +1019,14 @@ impl Host {
                 directory: plan.directory.clone(),
                 path: plan.path.clone(),
                 environment: self.credentials.clone(),
-                // Only the host binds a run to an account.
-                clear: vec![ACCOUNT_VARIABLE.into()],
+                // Only the host binds a run to an account or to bound repository mode.
+                clear: vec![
+                    ACCOUNT_VARIABLE.into(),
+                    BOUND_MODE_VARIABLE.into(),
+                    BOUND_REPO_ID_VARIABLE.into(),
+                    BOUND_REPO_VARIABLE.into(),
+                    BOUND_HOOKS_PATH_VARIABLE.into(),
+                ],
                 clear_env: false,
                 lock: None,
             }

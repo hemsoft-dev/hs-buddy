@@ -654,6 +654,8 @@ try {
         # Prepend worktree context so Copilot knows where it is
         $pushInstruction = if ($NoPR) {
             "Work directly in this directory. Make changes, test locally, and commit on the current branch. Do NOT push."
+        } elseif (Test-RalphBoundMode) {
+            "Work directly in this directory. Make changes, test locally, and commit on the current branch. Do NOT push; the loop script verifies the bound repository and pushes after your work completes."
         } else {
             "Work directly in this directory. Make changes, test locally, commit on the current branch, and push when finished."
         }
@@ -782,6 +784,7 @@ finally {
 
 # --- PR creation and handoff to ralph-pr ---
 $handedOff = $false
+$boundPublishFailed = $false
 if (-not $NoPR) {
     # Match gh account to repo owner (same fix as ralph-pr.ps1)
     $rsOwner = ($originRepo.Slug -split '/')[0]
@@ -799,14 +802,16 @@ if (-not $NoPR) {
     $repoSlug = Confirm-RalphGitHubRepo -Slug $originRepo.Slug
     if (-not $repoSlug) {
         if (Test-RalphBoundMode) {
-            Write-Host "GitHub could not verify the bound repository before pushing. Skipping PR creation." -ForegroundColor Yellow
+            $boundPublishFailed = $true
+            Write-Host "GitHub could not verify the bound repository before pushing. Skipping PR creation." -ForegroundColor Red
         }
         else {
             Write-Host "gh repo view could not resolve origin as the GitHub repository $($originRepo.Slug). Skipping PR creation." -ForegroundColor Yellow
         }
     }
     elseif ((Test-RalphBoundMode) -and -not (Sync-RalphBoundOrigin -Slug $repoSlug -RepoPath $worktreeDir)) {
-        Write-Host "Could not synchronize the bound repository remote before pushing. Skipping PR creation." -ForegroundColor Yellow
+        $boundPublishFailed = $true
+        Write-Host "Could not synchronize the bound repository remote before pushing. Skipping PR creation." -ForegroundColor Red
     }
     else {
         # Ensure branch is pushed, tracking origin: ralph-pr.ps1 refuses a worktree without an upstream
@@ -819,7 +824,13 @@ if (-not $NoPR) {
             git -C $worktreeDir push -u origin $Branch 2>$null | Out-Null
         }
         if ($LASTEXITCODE -ne 0) {
-            Write-Host "Push failed or nothing to push. Skipping PR creation." -ForegroundColor Yellow
+            if (Test-RalphBoundMode) {
+                $boundPublishFailed = $true
+                Write-Host "Push to the bound repository failed. Skipping PR creation." -ForegroundColor Red
+            }
+            else {
+                Write-Host "Push failed or nothing to push. Skipping PR creation." -ForegroundColor Yellow
+            }
         }
         else {
             # Check for existing PR on this branch
@@ -1038,6 +1049,10 @@ if ($handedOff -and $prExitCode) {
 if ($copilotInvocations -gt 0 -and $agentFailures -eq $copilotInvocations) {
     Write-Host "The agent CLI failed on every iteration; no work was done." -ForegroundColor Red
     exit 4
+}
+if ($boundPublishFailed) {
+    Write-Host "Bound repository verification or push failed; the run did not complete." -ForegroundColor Red
+    exit 1
 }
 # A requested merge is confirmed only by ralph-pr.ps1 -RequireMerge succeeding. Without a
 # handoff (no commits, a failed push or PR creation) nothing was merged.

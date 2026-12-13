@@ -99,6 +99,7 @@ fn github_binding_and_bound_plan_validate_identity_and_https_url() {
         canonical_slug: "HemSoft/hs-buddy".into(),
         default_branch: "main".into(),
         commit_identity: CommitIdentity::new("Franz", "franz@example.test"),
+        detach_head: false,
     };
     assert_eq!(
         plan.https_url().unwrap(),
@@ -110,6 +111,7 @@ fn github_binding_and_bound_plan_validate_identity_and_https_url() {
         canonical_slug: "bad slug".into(),
         default_branch: "main".into(),
         commit_identity: None,
+        detach_head: false,
     };
     assert_eq!(bad_plan.https_url(), Err(BindingError::InvalidRepository));
 
@@ -123,7 +125,7 @@ fn github_binding_and_bound_plan_validate_identity_and_https_url() {
 
 #[test]
 fn safe_base_environment_strips_git_ssh_gh_proxy_tls_and_script_overrides() {
-    let mut hostile: Vec<(OsString, OsString)> = vec![
+    let hostile: Vec<(OsString, OsString)> = vec![
         ("HOME".into(), "/home/tester".into()),
         ("USERPROFILE".into(), "C:\\Users\\tester".into()),
         ("GIT_CONFIG".into(), "/tmp/evil.gitconfig".into()),
@@ -158,12 +160,14 @@ fn safe_base_environment_strips_git_ssh_gh_proxy_tls_and_script_overrides() {
         ("BUDDY_RALPH_SCRIPTS_DIR".into(), "/tmp/evil-scripts".into()),
     ];
     #[cfg(unix)]
-    {
+    let hostile = {
         use std::os::unix::ffi::OsStringExt as _;
+        let mut hostile = hostile;
         // Unrelated non-UTF-8 variables must be ignored without panicking.
         hostile.push((OsString::from_vec(vec![0xff, 0xfe]), "ignored".into()));
         hostile.push(("UNRELATED_NON_UTF8".into(), OsString::from_vec(vec![0xff])));
-    }
+        hostile
+    };
     let kept = safe_base_environment_from(hostile);
     let keys: Vec<&str> = kept.iter().map(|(k, _)| k.as_str()).collect();
     for forbidden in [
@@ -400,6 +404,7 @@ fn isolated_repository_defeats_hostile_checkout_git_ssh_and_env_config_and_never
         canonical_slug: "acme/intended".into(),
         default_branch: "main".into(),
         commit_identity: Some(identity),
+        detach_head: false,
     };
     let intended_url = format!("file://{}", intended_norm);
     let paths = prepare_isolated_repository_for_test(
@@ -715,6 +720,7 @@ fn retry_persists_immutable_binding_and_store_enforces_bound_concurrency_guard()
             canonical_slug: "acme/project".into(),
             default_branch: "main".into(),
             commit_identity: CommitIdentity::new("HemSoft", "HemSoft@users.noreply.github.com"),
+            detach_head: false,
         }),
         script: folder.join("ralph.ps1"),
         arguments: vec![],
@@ -811,6 +817,7 @@ fn retry_after_rename_and_old_slug_reuse_resolves_immutable_id_without_holding_s
                         canonical_slug: "acme/old-name".into(),
                         default_branch: "main".into(),
                         commit_identity: None,
+                        detach_head: false,
                     }),
                     script: folder.join("ralph.ps1"),
                     arguments: vec![],
@@ -860,27 +867,20 @@ fn retry_after_rename_and_old_slug_reuse_resolves_immutable_id_without_holding_s
     );
     let tools = tools_with_fake_gh(fake_gh);
 
-    // Run the exact off-lock retry preparation flow from RalphView::retry.
+    // Run the real production `ralph::prepare_with` retry flow off the store lock.
     let retry_store = store.clone();
     let retry_id = first_id.clone();
     let handle = std::thread::spawn(move || {
-        // 1. Brief lock to read persisted launch
-        let launch = {
+        // 1. Brief lock to read persisted launch and store root.
+        let (store_root, launch) = {
             let mut guard = retry_store.lock().unwrap();
             let run = guard.run(&retry_id).unwrap();
             assert!(!run.state.is_active());
-            run.request.launch
+            (guard.root().to_path_buf(), run.request.launch)
         };
-        // 2. Off-lock identity resolution by immutable ID
-        let binding = launch.github_binding.unwrap();
-        assert_eq!(binding.repository_id, 42);
-        resolve_bound_repository(
-            &tools,
-            &binding,
-            launch.account.as_deref(),
-            Instant::now() + Duration::from_secs(5),
-        )
-        .unwrap()
+        // 2. Call the real production preparation pipeline off-lock.
+        crate::ralph::prepare_with(&store_root, launch, || Ok(tools), Duration::from_secs(5))
+            .unwrap()
     });
 
     // While retry preparation is waiting on GitHub, the Store mutex is free for concurrent reads.
@@ -892,10 +892,58 @@ fn retry_after_rename_and_old_slug_reuse_resolves_immutable_id_without_holding_s
         assert_eq!(guard.runs().len(), 1);
     }
 
-    let resolved = handle.join().unwrap();
-    assert_eq!(resolved.repository_id, 42);
-    assert_eq!(resolved.canonical_slug, "acme/moved");
-    assert_eq!(resolved.default_branch, "trunk");
+    let prepared = handle.join().unwrap();
+    let bound = prepared.bound.expect("bound plan produced");
+    assert_eq!(bound.repository_id, 42);
+    assert_eq!(bound.canonical_slug, "acme/moved");
+    assert_eq!(bound.default_branch, "trunk");
+    assert!(!bound.detach_head);
+
+    // A bound PR launch sets detach_head=true so a PR whose head is the default branch can
+    // still create its own worktree cleanly.
+    let pr_folder = root.path().join("pr-run");
+    std::fs::create_dir(&pr_folder).unwrap();
+    let intended = seed_bare_repo(root.path(), "pr-default-head", "main");
+    let intended_url = format!("file://{}", intended.to_str().unwrap().replace('\\', "/"));
+    let git_bin = crate::ralph::launch::locate("git").expect("git installed");
+    let pr_tools = Tools {
+        pwsh: git_bin.clone(),
+        git: git_bin.clone(),
+        gh: git_bin,
+        path: std::env::var_os("PATH").unwrap_or_default(),
+    };
+    let pr_bound = BoundPlan {
+        repository_id: 42,
+        canonical_slug: "acme/moved".into(),
+        default_branch: "main".into(),
+        commit_identity: None,
+        detach_head: true,
+    };
+    let pr_paths = prepare_isolated_repository_for_test(
+        &pr_folder,
+        &pr_tools,
+        &pr_bound,
+        &intended_url,
+        "gho_token_12345678",
+        Some("HemSoft"),
+        None,
+    )
+    .expect("detached PR workspace prepared");
+    // Creating a worktree for `main` (the default branch itself) succeeds because HEAD is detached.
+    let wt = pr_folder.join("repo.worktrees").join("main");
+    run_git(
+        &pr_paths.repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "main",
+            wt.to_str().unwrap(),
+            "origin/main",
+        ],
+    );
+    assert!(wt.join("README.md").is_file());
 }
 
 #[test]
