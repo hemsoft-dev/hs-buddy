@@ -549,9 +549,13 @@ impl Store {
 
     /// Deletes the oldest finished runs beyond the newest hundred.
     pub fn prune(&mut self) {
-        // The newest KEEP_RUNS finished runs stay, plus every active run, which does not
-        // count toward the limit.
-        let finished = self.runs().into_iter().filter(|run| !run.state.is_active());
+        // The newest KEEP_RUNS finished runs stay, plus every active run (which does not
+        // count toward the limit) and any finished bound `-NoPR` run whose isolated repo
+        // folder may hold the user's only copy of unpushed commits.
+        let finished = self.runs().into_iter().filter(|run| {
+            !run.state.is_active()
+                && !(run.request.launch.no_pr && run.request.launch.github_binding.is_some())
+        });
         for run in finished.skip(KEEP_RUNS) {
             let folder = self.folder(&run.request.id);
             if !locked(&folder.join(LOCK)) {

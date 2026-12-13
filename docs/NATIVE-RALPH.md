@@ -28,17 +28,19 @@ run's checkout. Nothing starts until Launch.
 A loop started from GitHub works as the account the GitHub view showed, not as
 whichever account `gh` has active. When the run starts, its host reads that
 account's token with `gh auth token --user <account>` and gives it to the loop
-as `GH_TOKEN` and `GITHUB_TOKEN`. The loop's `gh` commands, the Copilot CLI
-and Git over HTTPS with `gh` as its credential helper then use that account; a
-`COPILOT_GITHUB_TOKEN` you set yourself still wins for Copilot. The host also
-sets `RALPH_GH_ACCOUNT`, and the scripts then keep that account instead of
-switching to the repository owner's `gh` login as they otherwise do. The token
-is never written to the run's folder, and a loop that prints it has it
-replaced with `[token redacted]` in the log. If `gh` has no login for the account, the
-run fails before the loop starts. The form says which account the loop will
-use, and the run page shows it after the repository. A loop started from New
-loop uses `gh`'s active account, as in Electron Buddy. Git remotes reached
-over SSH use your SSH key, whatever the account.
+as `GH_TOKEN` and `GITHUB_TOKEN`. The loop's `gh` commands and the Copilot CLI
+then use that account; a `COPILOT_GITHUB_TOKEN` you set yourself still wins for
+Copilot. For GitHub handoffs, Git over HTTPS authenticates through Buddy's
+built-in `--ralph-git-credential` helper instead of the user's `gh` Git
+credential helper or SSH keys, as described below. The host also sets
+`RALPH_GH_ACCOUNT`, and the scripts then keep that account instead of switching
+to the repository owner's `gh` login as they otherwise do. The token is never
+written to the run's folder, and a loop that prints it has it replaced with
+`[token redacted]` in the log. If `gh` has no login for the account, the run
+fails before the loop starts. The form says which account the loop will use,
+and the run page shows it after the repository. A loop started manually from
+New loop uses `gh`'s active account, as in Electron Buddy, and uses your
+configured Git transport (`gh` HTTPS credentials or your SSH key).
 
 ## Repository binding for GitHub handoffs
 
@@ -59,19 +61,24 @@ empty global Git config, an empty hooks directory, `http.followRedirects=false`,
 `github.com` and the exact canonical repository path resolved from the bound
 ID. Commit author and committer identity (`user.name` and `user.email`) are
 read separately, validated, and passed through Git identity environment
-variables without copying `.gitconfig` or signing configuration. Because the
-isolated clone starts from the canonical repository on GitHub, renamed or
-transferred repositories continue to launch and retry cleanly, and local
-`pushurl`, `insteadOf`, `pushInsteadOf`, `includeIf`, SSH aliases, or inherited
-`GIT_*` variables cannot redirect pushes or fetches.
+variables without copying `.gitconfig` or signing configuration. Because the isolated clone starts from the canonical repository on GitHub,
+renamed or transferred repositories continue to launch and retry cleanly, and
+local `pushurl`, `insteadOf`, `pushInsteadOf`, `includeIf`, SSH aliases, or
+inherited `GIT_*` variables cannot redirect pushes or fetches. Bound handoffs
+require Git 2.32 or later so `GIT_CONFIG_GLOBAL` is honored, and finished bound
+`No pull request` runs are exempt from 100-run auto-pruning so unpushed local
+commits in the isolated `repo/` folder are not silently deleted.
 
 **Trust boundary:** This isolation defeats checkout-controlled Git, SSH,
 environment, rename, and retry redirects, and bound runs start from the
-canonical GitHub branch rather than unverified local unpublished commits. The
-AI agent subprocess still receives the selected account's `gh` token in memory
-for GitHub operations; server-enforced single-repository isolation against an
-adversarial agent would require a GitHub App installation token restricted to
-one repository ID as separate future work.
+canonical GitHub branch rather than unverified local unpublished commits. Two
+client-side limitations remain by design under the current `gh`-token model:
+the AI agent subprocess receives the selected account's `gh` token in memory
+for GitHub operations, and a narrow client-side TOCTOU window exists if a
+repository is renamed and its former slug is immediately reassigned to another
+repository between the ID verification lookup and the subsequent HTTPS Git
+operation. Eliminating both requires server-enforced single-repository GitHub
+App installation tokens as separate future work.
 
 Ralph PR works on the pull request's current head and pushes its fixes to that
 branch on `origin`. A pull request from a fork fails at once with a message
@@ -96,7 +103,7 @@ and passes the folders it found to the loop.
 | Program                       | Install                                                                                     |
 | ----------------------------- | ------------------------------------------------------------------------------------------- |
 | PowerShell 7 (`pwsh`)         | [aka.ms/powershell](https://aka.ms/powershell)                                              |
-| Git 2.15 or later             | [git-scm.com/downloads](https://git-scm.com/downloads)                                      |
+| Git 2.15 or later (2.32 or later for GitHub handoffs) | [git-scm.com/downloads](https://git-scm.com/downloads) |
 | GitHub CLI (`gh`)             | [cli.github.com](https://cli.github.com/), then `gh auth login`                             |
 | GitHub Copilot CLI (`copilot`) | `npm install -g @github/copilot`                                                            |
 
@@ -178,17 +185,21 @@ Loops always run with `-NoAudio`. The scripts' status clips are not part of
 the repository, and their repository announcement needs `edge-tts` and saves
 an mp3 into the repository, so Buddy offers no audio option.
 
-Launch checks every input before anything starts: the repository exists and
-is inside a Git repository, the provider and model exist and the provider can
-run the model, the agents exist, and the numbers, branch and labels are valid
-(branches follow Git's own naming rules). Then it checks the programs above and
-asks Git to confirm the repository, as the scripts do, and that its `origin`
-is a GitHub repository: on github.com, or an SSH alias whose host is
-github.com. A local or other host's `origin` is refused before a run is
-recorded; the scripts stop on it too, rather than reading a same-named GitHub
-repository from its path. Only one loop can be
-active per repository, counting every subfolder and linked worktree of it as
-the same repository; a second launch there names the active run instead.
+Launch checks every input before anything starts: the provider and model exist
+and the provider can run the model, the agents exist, and the numbers, branch
+and labels are valid (branches follow Git's own naming rules). For manual
+launches from New loop, Launch also verifies that the repository folder exists
+and is inside a Git repository, checks the programs above, and asks Git to
+confirm that `origin` is a GitHub repository on `github.com` or an SSH alias
+whose host is `github.com`; a local or other host's `origin` is refused before
+a run is recorded, and the scripts stop on it too rather than reading a
+same-named GitHub repository from its path. For GitHub handoffs, the local
+repository path is optional metadata for display and local concurrency
+bookkeeping: Launch checks Git 2.32 or later and resolves the immutable
+repository ID directly on `github.com`, while the detached host clones into an
+isolated `repo/` folder inside the run directory. Only one loop can be active
+per repository, counting every subfolder and linked worktree of it as the same
+repository; a second launch there names the active run instead.
 
 ## Following a run
 
@@ -280,8 +291,9 @@ host has not started within 30 seconds is shown as interrupted too, and its
 repository is free again; a host that starts after that gives up without
 starting the loop, so two loops never share a repository. A host that cannot save the run's
 first status never starts the loop; a later failed save is noted in the log,
-and the final result is retried for a few seconds. Buddy keeps the newest 100 finished runs and
-every active run, and deletes older finished ones. Output beyond 64 MB is not saved; the loop keeps
+and the final result is retried for a few seconds. Buddy keeps the newest 100 finished runs,
+every active run, and finished bound `No pull request` runs, and deletes older
+finished ones. Output beyond 64 MB is not saved; the loop keeps
 running. On macOS and Linux the run folders are readable only by you (`0700`
 folders, `0600` files), since prompts and loop output can be sensitive.
 

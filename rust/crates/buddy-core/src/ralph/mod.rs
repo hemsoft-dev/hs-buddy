@@ -66,10 +66,11 @@ pub(crate) fn prepare_with(
     let mut launch = launch.resolved(&catalog);
     let tools = discover()?;
     let (repository_key, base, bound) = if let Some(binding) = launch.github_binding.clone() {
+        let deadline = Instant::now() + lookup_budget;
+        binding::verify_git_version_for_binding(&tools, deadline).map_err(String::from)?;
         let repository_key = (!launch.repository.as_os_str().is_empty())
             .then(|| binding::verify_repository_bounded(&launch.repository, &tools))
             .flatten();
-        let deadline = Instant::now() + lookup_budget;
         let resolved = binding::resolve_bound_repository(
             &tools,
             &binding,

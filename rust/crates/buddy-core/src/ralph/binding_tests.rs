@@ -967,3 +967,168 @@ fn commit_identity_falls_back_to_account_when_git_has_none() {
     assert_eq!(identity.email, "HemSoft@users.noreply.github.com");
     assert!(read_commit_identity(&tools, None, None).is_none());
 }
+
+#[test]
+fn legacy_saved_handoff_without_github_binding_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("legacy-repo");
+    std::fs::create_dir(&repo).unwrap();
+    run_git(&repo, &["init", "-q"]);
+    let scripts = crate::ralph::scripts::Scripts::at(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../scripts/ralph-loops"),
+    );
+    let catalog = scripts.catalog().unwrap();
+    let launch = Launch {
+        repository: repo,
+        script: Script::Ralph,
+        prompt: "Retry legacy handoff".into(),
+        account: Some("HemSoft".into()),
+        github_binding: None,
+        ..Launch::default()
+    };
+    let error = launch
+        .validate(&catalog, &scripts)
+        .expect_err("legacy account-scoped handoff without github_binding must fail closed");
+    assert_eq!(error, BindingError::MissingIdentity.message());
+}
+
+#[test]
+fn git_version_check_requires_2_32_or_newer_for_bound_handoffs() {
+    assert_eq!(parse_git_version("git version 2.15.0"), Some((2, 15)));
+    assert_eq!(
+        parse_git_version("git version 2.47.1.windows.2"),
+        Some((2, 47))
+    );
+    assert_eq!(
+        parse_git_version("git version 2.39.3 (Apple Git-146)"),
+        Some((2, 39))
+    );
+    assert_eq!(parse_git_version("git version 3.0.0"), Some((3, 0)));
+    assert_eq!(parse_git_version("not a version"), None);
+
+    let root = tempfile::tempdir().unwrap();
+    let git = crate::ralph::launch::locate("git").expect("git installed");
+    let old_git = write_executable(
+        &root.path().join("git-old"),
+        "#!/bin/sh\necho 'git version 2.31.1'\n",
+        "@echo off\r\necho git version 2.31.1\r\n",
+    );
+    let old_tools = Tools {
+        pwsh: git.clone(),
+        git: old_git,
+        gh: git.clone(),
+        path: std::env::var_os("PATH").unwrap_or_default(),
+    };
+    assert_eq!(
+        verify_git_version_for_binding(&old_tools, Instant::now() + Duration::from_secs(5)),
+        Err(BindingError::UnsupportedGitVersion)
+    );
+
+    let ok_git = write_executable(
+        &root.path().join("git-ok"),
+        "#!/bin/sh\necho 'git version 2.32.0'\n",
+        "@echo off\r\necho git version 2.32.0\r\n",
+    );
+    let ok_tools = Tools {
+        pwsh: git.clone(),
+        git: ok_git,
+        gh: git,
+        path: std::env::var_os("PATH").unwrap_or_default(),
+    };
+    assert_eq!(
+        verify_git_version_for_binding(&ok_tools, Instant::now() + Duration::from_secs(5)),
+        Ok(())
+    );
+}
+
+#[test]
+fn store_prune_preserves_finished_bound_no_pr_runs() {
+    use crate::ralph::store::{HostState, Status};
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Store::at(root.path().join("store")).unwrap();
+    let git = crate::ralph::launch::locate("git").expect("git installed");
+    let make_plan = |folder: &Path| crate::ralph::launch::Plan {
+        program: git.clone(),
+        git: git.clone(),
+        gh: git.clone(),
+        account: None,
+        base: None,
+        bound: None,
+        script: folder.join("ralph.ps1"),
+        arguments: vec![],
+        directory: PathBuf::new(),
+        path: OsString::new(),
+        cycles: 1,
+    };
+    let mark_finished = |store: &Store, id: &str, created_at: i64| {
+        let folder = store.folder(id);
+        let req_path = folder.join("request.json");
+        let mut req: crate::ralph::store::Request =
+            serde_json::from_slice(&std::fs::read(&req_path).unwrap()).unwrap();
+        req.created_at = created_at;
+        std::fs::write(&req_path, serde_json::to_vec(&req).unwrap()).unwrap();
+        let done = Status {
+            state: HostState::Completed,
+            host_pid: 1,
+            cycle: 1,
+            progress: Default::default(),
+            exit_code: Some(0),
+            error: None,
+            started_at: created_at,
+            updated_at: created_at + 1,
+            finished_at: Some(created_at + 1),
+        };
+        std::fs::write(
+            folder.join("status.json"),
+            serde_json::to_vec(&done).unwrap(),
+        )
+        .unwrap();
+    };
+
+    // Oldest run: finished bound NoPR run whose isolated repo/ folder holds unpushed commits.
+    let no_pr_launch = Launch {
+        repository: root.path().join("repo"),
+        script: Script::Ralph,
+        prompt: "Keep bound NoPR commits".into(),
+        no_pr: true,
+        account: Some("HemSoft".into()),
+        github_binding: Some(GitHubBinding::new(42, "acme/bound").unwrap()),
+        ..Launch::default()
+    };
+    let no_pr_id = store.create(no_pr_launch, None, None, make_plan).unwrap();
+    mark_finished(&store, &no_pr_id, 1);
+
+    // Create 102 ordinary finished runs so pruning exceeds KEEP_RUNS (100).
+    let mut ordinary_ids = Vec::new();
+    for idx in 2..=103i64 {
+        let launch = Launch {
+            repository: root.path().join(format!("repo-{idx}")),
+            script: Script::Ralph,
+            prompt: "Ordinary run".into(),
+            ..Launch::default()
+        };
+        let id = store.create(launch, None, None, make_plan).unwrap();
+        mark_finished(&store, &id, idx);
+        ordinary_ids.push(id);
+    }
+
+    // Reopen store so cached requests reflect our deterministic created_at values.
+    let mut reloaded = Store::at(root.path().join("store")).unwrap();
+    reloaded.prune();
+    assert!(
+        reloaded.folder(&no_pr_id).is_dir(),
+        "bound NoPR run must not be auto-pruned"
+    );
+    assert!(
+        !reloaded.folder(&ordinary_ids[0]).exists(),
+        "oldest ordinary run beyond KEEP_RUNS should be pruned"
+    );
+    assert!(
+        !reloaded.folder(&ordinary_ids[1]).exists(),
+        "second oldest ordinary run beyond KEEP_RUNS should be pruned"
+    );
+    assert!(
+        reloaded.folder(&ordinary_ids[2]).is_dir(),
+        "newest 100 ordinary runs should remain"
+    );
+}

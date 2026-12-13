@@ -703,10 +703,15 @@ impl Launch {
                 ));
             }
         }
-        if let Some(account) = &self.account
-            && !crate::gh::is_valid_slug(account)
-        {
-            return Err(format!("{account} is not a valid GitHub account name."));
+        if let Some(account) = &self.account {
+            if !crate::gh::is_valid_slug(account) {
+                return Err(format!("{account} is not a valid GitHub account name."));
+            }
+            // Only GitHub handoffs set `account`. A saved pre-upgrade handoff without
+            // `github_binding` must fail closed rather than falling back to unbound mode.
+            if self.github_binding.is_none() {
+                return Err(super::binding::BindingError::MissingIdentity.into());
+            }
         }
         if let Script::Template(file) = &self.script
             && !scripts

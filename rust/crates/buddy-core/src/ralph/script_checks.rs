@@ -342,6 +342,24 @@ fn loop_scripts_use_the_shared_checks() {
     assert!(pr.contains("--json headRefName,baseRefName,state,isCrossRepository"));
     assert!(pr.contains("$rebaseError = Invoke-RalphRebaseOnto -Base $script:PRBase"));
     assert!(!pr.contains("origin/main"));
+    assert!(pr.contains("function Invoke-RalphBoundPush"));
+    assert!(
+        pr.contains("Invoke-RalphBoundPush -HeadBefore $headBeforeConflict -ForceWithLease"),
+        "conflict-resolution fallback must verify and push in bound mode"
+    );
+    assert!(
+        pr.contains("Invoke-RalphBoundPush -HeadBefore $headBeforeFix"),
+        "generic fix loop must verify and push in bound mode"
+    );
+    assert!(
+        pr.contains("Invoke-RalphBoundPush -HeadBefore $headBeforeReviewerFix"),
+        "reviewer fix loop must verify and push in bound mode"
+    );
+    let ralph = text("ralph.ps1");
+    assert!(
+        ralph.contains("if (Test-RalphBoundMode -and -not $newPRNumber)"),
+        "failed bound PR creation must mark $boundPublishFailed"
+    );
 }
 
 #[test]

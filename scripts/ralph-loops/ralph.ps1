@@ -852,12 +852,17 @@ if (-not $NoPR) {
                 }
                 else {
                     if (Test-RalphBoundMode) {
-                        Write-Host "Failed to create PR." -ForegroundColor Yellow
+                        $boundPublishFailed = $true
+                        Write-Host "Failed to create PR." -ForegroundColor Red
                     }
                     else {
                         Write-Host "Failed to create PR: $prOutput" -ForegroundColor Yellow
                     }
                 }
+            }
+
+            if (Test-RalphBoundMode -and -not $newPRNumber) {
+                $boundPublishFailed = $true
             }
 
             if ($newPRNumber) {
@@ -1051,7 +1056,7 @@ if ($copilotInvocations -gt 0 -and $agentFailures -eq $copilotInvocations) {
     exit 4
 }
 if ($boundPublishFailed) {
-    Write-Host "Bound repository verification or push failed; the run did not complete." -ForegroundColor Red
+    Write-Host "Bound repository verification, push, or PR creation failed; the run did not complete." -ForegroundColor Red
     exit 1
 }
 # A requested merge is confirmed only by ralph-pr.ps1 -RequireMerge succeeding. Without a

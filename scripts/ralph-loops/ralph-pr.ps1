@@ -840,6 +840,35 @@ function Resolve-MergeConflicts {
     return $true
 }
 
+function Invoke-RalphBoundPush {
+    param(
+        [string]$HeadBefore,
+        [switch]$ForceWithLease
+    )
+    if (-not (Test-RalphBoundMode)) { return $true }
+    $headAfter = git rev-parse HEAD 2>$null
+    if (-not $headAfter -or $headAfter -eq $HeadBefore) { return $true }
+    $verifiedSlug = Confirm-RalphGitHubRepo -Slug $script:repoSlug
+    if (-not $verifiedSlug -or -not (Sync-RalphBoundOrigin -Slug $verifiedSlug)) {
+        Write-Status "GitHub could not verify the bound repository before pushing fixes."
+        return $false
+    }
+    $script:repoSlug = $verifiedSlug
+    $script:owner, $script:repo = $verifiedSlug -split '/'
+    $hooksPath = Get-RalphEmptyHooksPath
+    if ($ForceWithLease) {
+        git -c "core.hooksPath=$hooksPath" push --force-with-lease origin "HEAD:$prBranch" 2>$null | Out-Null
+    }
+    else {
+        git -c "core.hooksPath=$hooksPath" push origin "HEAD:$prBranch" 2>$null | Out-Null
+    }
+    if ($LASTEXITCODE -ne 0) {
+        Write-Status "Push of fixes to the bound repository failed."
+        return $false
+    }
+    return $true
+}
+
 function ConvertFrom-TokenString {
     param([string]$Value)
     $v = $Value.Trim() -replace ',', ''
@@ -918,14 +947,24 @@ try {
                     break
                 }
                 Write-Status "Handing off to Copilot to resolve merge conflicts (attempt $conflictAttempts)..."
-                $conflictPrompt = "PR #$PRNumber in $repoSlug has merge conflicts with its base branch origin/$script:PRBase. Resolve them by fetching origin/$script:PRBase and rebasing branch '$prBranch' on it, fixing all conflict markers in the affected files, then force-push. Working directory: $(Get-Location)"
+                $conflictPrompt = if (Test-RalphBoundMode) {
+                    "PR #$PRNumber in $repoSlug has merge conflicts with its base branch origin/$script:PRBase. Resolve them by fetching origin/$script:PRBase and rebasing branch '$prBranch' on it, fixing all conflict markers in the affected files, and finishing the rebase locally. Do NOT push; the loop script verifies the bound repository and force-pushes after your work completes. Working directory: $(Get-Location)"
+                }
+                else {
+                    "PR #$PRNumber in $repoSlug has merge conflicts with its base branch origin/$script:PRBase. Resolve them by fetching origin/$script:PRBase and rebasing branch '$prBranch' on it, fixing all conflict markers in the affected files, then force-push. Working directory: $(Get-Location)"
+                }
                 "[$logTag] Merge conflict — invoking copilot (attempt $conflictAttempts): $conflictPrompt" | Out-File $logFile -Append -Encoding UTF8
+                $headBeforeConflict = git rev-parse HEAD 2>$null
                 $workCycles++
                 $copilotInvocations++
                 $cmdArgs = Build-RalphCommand -ModelId $script:ModelId -Agent $script:DevAgentName -Prompt $conflictPrompt -Yolo -Provider $script:ProviderName
                 $cmdExe = $cmdArgs[0]; $cmdTail = $cmdArgs[1..($cmdArgs.Count-1)]
                 & $cmdExe @cmdTail 2>&1 | Out-Null
+                $conflictFailed = $LASTEXITCODE -ne 0
                 Test-AgentExit $LASTEXITCODE
+                if (-not $conflictFailed -and -not (Invoke-RalphBoundPush -HeadBefore $headBeforeConflict -ForceWithLease)) {
+                    exit 1
+                }
                 $actionTaken = $true
                 continue
             }
@@ -1066,25 +1105,11 @@ IMPORTANT: Make all fixes first, run the build and tests locally to verify, then
             $cmdArgs = Build-RalphCommand -ModelId $script:ModelId -Agent $script:DevAgentName -Prompt $fullPrompt -Yolo -Provider $script:ProviderName
             $cmdExe = $cmdArgs[0]; $cmdTail = $cmdArgs[1..($cmdArgs.Count-1)]
             & $cmdExe @cmdTail 2>&1 | Tee-Object -FilePath $tempOut
+            $fixPhaseFailed = $LASTEXITCODE -ne 0
             Test-AgentExit $LASTEXITCODE
 
-            if (Test-RalphBoundMode) {
-                $headAfterFix = git rev-parse HEAD 2>$null
-                if ($headAfterFix -and $headAfterFix -ne $headBeforeFix) {
-                    $verifiedSlug = Confirm-RalphGitHubRepo -Slug $script:repoSlug
-                    if (-not $verifiedSlug -or -not (Sync-RalphBoundOrigin -Slug $verifiedSlug)) {
-                        Write-Status "GitHub could not verify the bound repository before pushing fixes."
-                        exit 1
-                    }
-                    $script:repoSlug = $verifiedSlug
-                    $script:owner, $script:repo = $verifiedSlug -split '/'
-                    $hooksPath = Get-RalphEmptyHooksPath
-                    git -c "core.hooksPath=$hooksPath" push origin "HEAD:$prBranch" 2>$null | Out-Null
-                    if ($LASTEXITCODE -ne 0) {
-                        Write-Status "Push of fixes to the bound repository failed."
-                        exit 1
-                    }
-                }
+            if (-not $fixPhaseFailed -and -not (Invoke-RalphBoundPush -HeadBefore $headBeforeFix)) {
+                exit 1
             }
 
             $captured = Get-Content $tempOut -Encoding UTF8
@@ -1404,6 +1429,12 @@ Your only output is the JSON findings file at the path above.
                     if ($reviewBody) {
                         # Run dev agent to address the review findings
                         Write-Status "Running dev agent to address review findings..."
+                        $commitStep = if (Test-RalphBoundMode) {
+                            "3. Make a single commit locally (do NOT push; the loop script verifies the bound repository and pushes after your work completes)"
+                        }
+                        else {
+                            "3. Make a single commit and push"
+                        }
                         $fixPrompt = @"
 WORKTREE CONTEXT: You are inside the git worktree for branch ``$prBranch`` (PR #$PRNumber in $repoSlug).
 Working directory: $(Get-Location)
@@ -1423,8 +1454,9 @@ Address every actionable issue raised in the review above.
 If there are issues to fix:
 1. Make all fixes
 2. Run the build and tests locally to verify
-3. Make a single commit and push
+$commitStep
 "@
+                        $headBeforeReviewerFix = git rev-parse HEAD 2>$null
                         $fixTempOut = [System.IO.Path]::GetTempFileName()
                         $workCycles++
                         $copilotInvocations++
@@ -1433,6 +1465,9 @@ If there are issues to fix:
                         & $cmdExe @cmdTail 2>&1 | Tee-Object -FilePath $fixTempOut
                         $fixFailed = $LASTEXITCODE -ne 0
                         Test-AgentExit $LASTEXITCODE
+                        if (-not $fixFailed -and -not (Invoke-RalphBoundPush -HeadBefore $headBeforeReviewerFix)) {
+                            exit 1
+                        }
 
                         # Track fix cycle stats (even if exit code is nonzero)
                         $fixCaptured = Get-Content $fixTempOut -Encoding UTF8

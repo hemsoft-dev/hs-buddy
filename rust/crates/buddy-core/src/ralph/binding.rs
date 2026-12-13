@@ -134,6 +134,7 @@ pub enum BindingError {
     LookupFailed,
     IdentityMismatch,
     InvalidRepository,
+    UnsupportedGitVersion,
     WorkspaceFailed,
     RefreshFailed,
 }
@@ -156,6 +157,9 @@ impl BindingError {
             }
             Self::InvalidRepository => {
                 "GitHub returned an invalid repository name or default branch for this launch."
+            }
+            Self::UnsupportedGitVersion => {
+                "Git 2.32 or later is required for bound GitHub loops. Update Git, then try again."
             }
             Self::WorkspaceFailed => {
                 "The isolated workspace for this bound loop could not be prepared."
@@ -607,6 +611,44 @@ fn parse_repository_response(
         canonical_slug: full_name.to_owned(),
         default_branch: default_branch.to_owned(),
     })
+}
+
+/// Parses `git --version` output (e.g. `git version 2.47.1.windows.2`) into `(major, minor)`.
+pub(crate) fn parse_git_version(output: &str) -> Option<(u32, u32)> {
+    let token = output
+        .split_whitespace()
+        .find(|part| part.chars().next().is_some_and(|c| c.is_ascii_digit()))?;
+    let mut parts = token.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    Some((major, minor))
+}
+
+/// Verifies the discovered Git binary is 2.32 or newer so `GIT_CONFIG_GLOBAL` is honored
+/// and global `insteadOf` / `pushInsteadOf` rewrites cannot leak into bound operations.
+pub fn verify_git_version_for_binding(
+    tools: &Tools,
+    deadline: Instant,
+) -> Result<(), BindingError> {
+    let mut command = Command::new(&tools.git);
+    command
+        .env_clear()
+        .envs(safe_base_environment())
+        .env("PATH", &tools.path)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .arg("--version");
+    let bytes = run_bounded(command, deadline, MAX_SMALL_OUTPUT).map_err(|error| match error {
+        BoundedError::TimedOut => BindingError::LookupTimedOut,
+        BoundedError::Oversized | BoundedError::Failed => BindingError::UnsupportedGitVersion,
+    })?;
+    let version = parse_git_version(&String::from_utf8_lossy(&bytes))
+        .ok_or(BindingError::UnsupportedGitVersion)?;
+    if version.0 > 2 || (version.0 == 2 && version.1 >= 32) {
+        Ok(())
+    } else {
+        Err(BindingError::UnsupportedGitVersion)
+    }
 }
 
 /// Optionally resolves the shared Git common directory of `checkout` within a bounded

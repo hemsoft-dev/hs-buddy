@@ -25,6 +25,7 @@ use super::binding::{
     BindingError, BoundPlan, GitHubBinding, IsolatedPaths, LOOKUP_DEADLINE,
     bound_process_environment, git_credential_helper_value, isolated_init_commands,
     resolve_account_token_bounded, resolve_bound_repository_with_token,
+    verify_git_version_for_binding,
 };
 use super::launch::{Plan, Tools};
 use super::progress::{Progress, strip_ansi};
@@ -686,13 +687,23 @@ impl Host {
     /// folder for a GitHub-bound run. Never reads or uses the user checkout's remotes,
     /// SSH config, or Git config.
     fn prepare_bound_run(&mut self, plan: &Plan, bound: &BoundPlan) -> Outcome {
+        let deadline = Instant::now() + LOOKUP_DEADLINE;
+        let tools = Tools {
+            pwsh: plan.program.clone(),
+            git: plan.git.clone(),
+            gh: plan.gh.clone(),
+            path: plan.path.clone(),
+        };
+        if let Err(error) = verify_git_version_for_binding(&tools, deadline) {
+            return Outcome::Error(error.to_string());
+        }
         // Private credential capture: never passes through log redaction, so an inherited
         // GH_TOKEN matching the account's stored token cannot corrupt authentication.
         let token = match resolve_account_token_bounded(
             &plan.gh,
             &plan.path,
             plan.account.as_deref(),
-            Instant::now() + LOOKUP_DEADLINE,
+            deadline,
         ) {
             Ok(token) => token,
             Err(error) => return Outcome::Error(error.to_string()),
