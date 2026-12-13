@@ -160,7 +160,8 @@ it('keeps pull requests fast and qualifies installed packages after merge', () =
   )
   // Pushes to main always run paired benchmarks; workflow_dispatch defaults them on
   // while allowing non-performance PR dispatches to pass -f run_performance=false.
-  const dispatch = native.split('\n  workflow_dispatch:\n')[1]?.split('\npermissions:\n', 1)[0] ?? ''
+  const dispatch =
+    native.split('\n  workflow_dispatch:\n')[1]?.split('\npermissions:\n', 1)[0] ?? ''
   expect(dispatch).toContain('run_performance:')
   expect(dispatch).toContain('type: boolean')
   expect(dispatch).toContain('default: true')
