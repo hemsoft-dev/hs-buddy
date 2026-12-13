@@ -38,7 +38,8 @@ def user(login="fixture-author"):
 
 
 def repository(name="native-demo"):
-    return dict(full_name="fixture-org/" + name, description="Synthetic repository for installed qualification",
+    ids = {"native-demo": 101, "workbench-demo": 102, "denied": 103, "limited": 104}
+    return dict(id=ids.get(name, 199), full_name="fixture-org/" + name, description="Synthetic repository for installed qualification",
         language="Rust", default_branch="main", visibility="private", private=True, archived=False, fork=False,
         stargazers_count=12, forks_count=2, subscribers_count=3, open_issues_count=4, size=128,
         updated_at=NOW, pushed_at=NOW, homepage=None, license=dict(name="MIT"), topics=["fixture"])
@@ -59,7 +60,7 @@ def pull(account, number=7, approved=False, merged=False):
         state="MERGED" if merged else "OPEN", body="Synthetic PR description. This account's data is isolated.",
         createdAt=NOW, updatedAt=NOW, mergedAt=NOW if merged else None, headRefName="feature/navigation",
         baseRefName="main", headRefOid=SHA, changedFiles=2, isDraft=False, reviewDecision="APPROVED" if approved else "REVIEW_REQUIRED",
-        author=dict(login="fixture-author"), repository=dict(nameWithOwner=REPO),
+        author=dict(login="fixture-author"), repository=dict(nameWithOwner=REPO, databaseId=101),
         latestOpinion=dict(nodes=[dict(state="APPROVED")] if approved else []),
         recentReviews=dict(nodes=[dict(state="APPROVED", author=dict(login=account))] if approved else [], pageInfo=dict(hasPreviousPage=False)),
         reviewThreads=dict(totalCount=1))
@@ -72,7 +73,8 @@ def comment(identifier="IC_fixture", body="Please keep keyboard navigation avail
 
 
 def issue(number=11):
-    return dict(number=number, title="Fixture keyboard follow-up", state="open", body="Synthetic issue body",
+    return dict(id=9000 + number, number=number, title="Fixture keyboard follow-up", state="open", body="Synthetic issue body",
+        repository_url="https://api.github.com/repos/" + REPO,
         user=dict(login="fixture-author"), created_at=NOW, updated_at=NOW, closed_at=None, state_reason=None,
         milestone=None, labels=[dict(name="enhancement")], assignees=[], comments=1)
 
@@ -175,6 +177,8 @@ class GitHubBackend:
                 return ok(dict(data=dict(search=dict(connection(nodes, more), issueCount=2 if more else len(nodes)))))
             if "NativeRepositoryCounts(" in query:
                 return ok(dict(data=dict(repository=dict(issues=dict(totalCount=2), pullRequests=dict(totalCount=2)))))
+            if "NativeIssueRepository(" in query:
+                return ok(dict(data=dict(repository=dict(databaseId=101, nameWithOwner=REPO, issue=dict(databaseId=9000 + variables["number"])))))
             if "NativeUserContributions(" in query:
                 days = [dict(date=str(date(2026, 10, 15) - timedelta(days=364-index)), contributionCount=index % 6, color="#238636") for index in range(365)]
                 return ok(dict(data=dict(user=dict(status=dict(message="Working on native Buddy", emoji=""), contributionsCollection=dict(contributionCalendar=dict(totalContributions=sum(day["contributionCount"] for day in days), weeks=[dict(contributionDays=days[i:i+7]) for i in range(0,365,7)]))))))

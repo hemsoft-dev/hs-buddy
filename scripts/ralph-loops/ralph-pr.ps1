@@ -1,4 +1,4 @@
-# ralph-pr.ps1 — PR comment resolver with fix loop and agent reviews.
+﻿# ralph-pr.ps1 — PR comment resolver with fix loop and agent reviews.
 # Version: 1.6.3
 param(
     [int]$PRNumber,
@@ -227,8 +227,10 @@ $owner, $repo = $originRepo.Slug -split '/'
 # Buddy Native runs a loop as the account its GitHub view showed: RALPH_GH_ACCOUNT names
 # it and GH_TOKEN holds its token. That account is kept, never traded for the owner's.
 $activeGhUser = gh api user --jq '.login' 2>$null
-if ($env:RALPH_GH_ACCOUNT) {
-    Write-Host "  gh account: $env:RALPH_GH_ACCOUNT (chosen in Buddy)" -ForegroundColor DarkGray
+if ($env:RALPH_GH_ACCOUNT -or (Test-RalphBoundMode)) {
+    if ($env:RALPH_GH_ACCOUNT) {
+        Write-Host "  gh account: $env:RALPH_GH_ACCOUNT (chosen in Buddy)" -ForegroundColor DarkGray
+    }
 }
 elseif ($activeGhUser -and $activeGhUser -ne $owner) {
     $ownerToken = gh auth token --user $owner 2>$null
@@ -252,8 +254,17 @@ elseif ($activeGhUser -and $activeGhUser -ne $owner) {
 
 $repoSlug = Confirm-RalphGitHubRepo -Slug $originRepo.Slug
 if (-not $repoSlug) {
-    Write-Host "gh repo view could not resolve origin as the GitHub repository $($originRepo.Slug)." -ForegroundColor Red
-    Write-Host "  Check that it exists and that your gh account can read it." -ForegroundColor DarkGray
+    if (Test-RalphBoundMode) {
+        Write-Host "GitHub could not verify the bound repository for this loop." -ForegroundColor Red
+    }
+    else {
+        Write-Host "gh repo view could not resolve origin as the GitHub repository $($originRepo.Slug)." -ForegroundColor Red
+        Write-Host "  Check that it exists and that your gh account can read it." -ForegroundColor DarkGray
+    }
+    exit 1
+}
+if ((Test-RalphBoundMode) -and -not (Sync-RalphBoundOrigin -Slug $repoSlug)) {
+    Write-Host "Could not synchronize the bound repository remote." -ForegroundColor Red
     exit 1
 }
 $owner, $repo = $repoSlug -split '/'
@@ -340,7 +351,9 @@ if ($prData.isCrossRepository) {
 $fetchOutput = git fetch origin $prBranch 2>&1
 if ($LASTEXITCODE -ne 0) {
     Write-Host "Failed to fetch branch '$prBranch' from origin." -ForegroundColor Red
-    Write-Host "  $fetchOutput" -ForegroundColor DarkGray
+    if (-not (Test-RalphBoundMode)) {
+        Write-Host "  $fetchOutput" -ForegroundColor DarkGray
+    }
     Write-Host "  Ensure you have access to the remote and the branch exists." -ForegroundColor Yellow
     exit 1
 }
@@ -632,6 +645,46 @@ query {
     return $totalUnresolved
 }
 
+function Get-UnresolvedThreadIds {
+    $ids = @()
+    $cursor = $null
+
+    do {
+        $afterClause = if ($null -ne $cursor) { ", after: `"$cursor`"" } else { "" }
+        $query = @"
+query {
+  repository(owner: "$owner", name: "$repo") {
+    pullRequest(number: $PRNumber) {
+      reviewThreads(first: 100$afterClause) {
+        nodes {
+          id
+          isResolved
+        }
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+      }
+    }
+  }
+}
+"@
+        $result = gh api graphql -f query="$query" 2>&1 | ConvertFrom-Json
+        if ($result.errors -or -not $result.data -or -not $result.data.repository -or -not $result.data.repository.pullRequest) {
+            return @()
+        }
+        $reviewThreads = $result.data.repository.pullRequest.reviewThreads
+        foreach ($node in @($reviewThreads.nodes)) {
+            if (-not $node.isResolved -and $node.id) {
+                $ids += [string]$node.id
+            }
+        }
+        $cursor = $reviewThreads.pageInfo.endCursor
+    } while ($reviewThreads.pageInfo.hasNextPage)
+
+    return @($ids)
+}
+
 function Get-LastCommitDate {
     $commits = gh api "repos/$owner/$repo/pulls/$PRNumber/commits" --paginate 2>&1 | ConvertFrom-Json
     return [DateTimeOffset]::Parse($commits[-1].commit.committer.date).UtcDateTime
@@ -802,13 +855,82 @@ function Resolve-MergeConflicts {
         Write-Status "REBASE OUTPUT:`n$rebaseError"
         return $false
     }
+    if (Test-RalphBoundMode) {
+        $verifiedSlug = Confirm-RalphGitHubRepo -Slug $script:repoSlug
+        if (-not $verifiedSlug -or -not (Sync-RalphBoundOrigin -Slug $verifiedSlug)) {
+            Write-Status "GitHub could not verify the bound repository before force-pushing."
+            return $false
+        }
+        $script:repoSlug = $verifiedSlug
+        $script:owner, $script:repo = $verifiedSlug -split '/'
+    }
     Write-Status "Rebase succeeded. Force-pushing..."
-    $pushOutput = git -c core.hooksPath=NUL push --force-with-lease 2>&1
+    $hooksPath = Get-RalphEmptyHooksPath
+    $pushOutput = git -c "core.hooksPath=$hooksPath" push --force-with-lease origin "HEAD:$prBranch" 2>&1
     if ($LASTEXITCODE -ne 0) {
-        Write-Status "Force-push failed: $($pushOutput | Out-String)"
+        if (Test-RalphBoundMode) {
+            Write-Status "Force-push to the bound repository failed."
+        }
+        else {
+            Write-Status "Force-push failed: $($pushOutput | Out-String)"
+        }
         return $false
     }
     Write-Status "Merge conflicts resolved and pushed. Waiting for CI and Copilot review."
+    return $true
+}
+
+$script:LastBoundPushPublished = $false
+
+function Sync-RalphBoundSlug {
+    if (-not (Test-RalphBoundMode)) { return $true }
+    $verifiedSlug = Confirm-RalphGitHubRepo -Slug $script:repoSlug
+    if (-not $verifiedSlug) {
+        Write-Status "GitHub could not verify the bound repository."
+        return $false
+    }
+    $script:repoSlug = $verifiedSlug
+    $script:owner, $script:repo = $verifiedSlug -split '/'
+    return $true
+}
+
+function Invoke-RalphBoundPush {
+    param(
+        [string]$HeadBefore,
+        [switch]$ForceWithLease
+    )
+    $script:LastBoundPushPublished = $false
+    if (-not (Test-RalphBoundMode)) { return $true }
+    $headAfter = (git rev-parse HEAD 2>$null | Out-String).Trim()
+    if (-not $headAfter) {
+        Write-Status "Could not read HEAD before pushing to the bound repository."
+        return $false
+    }
+    if ($headAfter -eq $HeadBefore) { return $true }
+    if (-not (Sync-RalphBoundSlug) -or -not (Sync-RalphBoundOrigin -Slug $script:repoSlug)) {
+        Set-RalphUnpublishedMarker
+        Write-Status "GitHub could not verify the bound repository before pushing fixes."
+        return $false
+    }
+    $hooksPath = Get-RalphEmptyHooksPath
+    if ($ForceWithLease) {
+        git -c "core.hooksPath=$hooksPath" push --force-with-lease origin "HEAD:$prBranch" 2>$null | Out-Null
+    }
+    else {
+        git -c "core.hooksPath=$hooksPath" push origin "HEAD:$prBranch" 2>$null | Out-Null
+    }
+    if ($LASTEXITCODE -ne 0) {
+        Set-RalphUnpublishedMarker
+        Write-Status "Push of fixes to the bound repository failed."
+        return $false
+    }
+    $remoteRef = (git -c "core.hooksPath=$hooksPath" ls-remote origin "refs/heads/$prBranch" 2>$null | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or -not ($remoteRef -match ("^" + [regex]::Escape($headAfter) + "\s"))) {
+        Set-RalphUnpublishedMarker
+        Write-Status "Remote branch head could not be confirmed after pushing to the bound repository."
+        return $false
+    }
+    $script:LastBoundPushPublished = $true
     return $true
 }
 
@@ -890,14 +1012,24 @@ try {
                     break
                 }
                 Write-Status "Handing off to Copilot to resolve merge conflicts (attempt $conflictAttempts)..."
-                $conflictPrompt = "PR #$PRNumber in $repoSlug has merge conflicts with its base branch origin/$script:PRBase. Resolve them by fetching origin/$script:PRBase and rebasing branch '$prBranch' on it, fixing all conflict markers in the affected files, then force-push. Working directory: $(Get-Location)"
+                $conflictPrompt = if (Test-RalphBoundMode) {
+                    "PR #$PRNumber in $repoSlug has merge conflicts with its base branch origin/$script:PRBase. Resolve them by fetching origin/$script:PRBase and rebasing branch '$prBranch' on it, fixing all conflict markers in the affected files, and finishing the rebase locally. Do NOT push; the loop script verifies the bound repository and force-pushes after your work completes. Working directory: $(Get-Location)"
+                }
+                else {
+                    "PR #$PRNumber in $repoSlug has merge conflicts with its base branch origin/$script:PRBase. Resolve them by fetching origin/$script:PRBase and rebasing branch '$prBranch' on it, fixing all conflict markers in the affected files, then force-push. Working directory: $(Get-Location)"
+                }
                 "[$logTag] Merge conflict — invoking copilot (attempt $conflictAttempts): $conflictPrompt" | Out-File $logFile -Append -Encoding UTF8
+                $headBeforeConflict = (git rev-parse HEAD 2>$null | Out-String).Trim()
                 $workCycles++
                 $copilotInvocations++
                 $cmdArgs = Build-RalphCommand -ModelId $script:ModelId -Agent $script:DevAgentName -Prompt $conflictPrompt -Yolo -Provider $script:ProviderName
                 $cmdExe = $cmdArgs[0]; $cmdTail = $cmdArgs[1..($cmdArgs.Count-1)]
                 & $cmdExe @cmdTail 2>&1 | Out-Null
+                $conflictFailed = $LASTEXITCODE -ne 0
                 Test-AgentExit $LASTEXITCODE
+                if (-not $conflictFailed -and -not (Invoke-RalphBoundPush -HeadBefore $headBeforeConflict -ForceWithLease)) {
+                    exit 1
+                }
                 $actionTaken = $true
                 continue
             }
@@ -1006,36 +1138,88 @@ Do NOT attempt to fix or investigate Snyk failures. They are not caused by code 
 "@
             }
 
+            $preFixOpenThreadIds = @()
             if ($unresolvedCount -gt 0) {
                 Write-Status "Found $unresolvedCount unresolved PR comment(s)."
-                $promptParts += @"
+                if (Test-RalphBoundMode) {
+                    $preFixOpenThreadIds = @(Get-UnresolvedThreadIds)
+                    $promptParts += @"
+
+UNRESOLVED PR COMMENTS - There are $unresolvedCount unresolved review comments on PR #$PRNumber.
+Read each comment carefully and address the feedback in the code. Do NOT resolve review threads on GitHub and do NOT push. For each review thread you addressed in your commit, print one line in your final output in the exact format ``RESOLVED_THREAD_ID:<THREAD_NODE_ID>`` (you may query the PR's review threads via GraphQL to read their node IDs). The loop script verifies the bound repository, pushes your commit, and resolves only those reported threads after publication is confirmed.
+"@
+                }
+                else {
+                    $promptParts += @"
 
 UNRESOLVED PR COMMENTS - There are $unresolvedCount unresolved review comments on PR #$PRNumber.
 Read each comment carefully and address the feedback in the code. After fixing the code for each comment, you MUST also resolve the review thread on GitHub. A comment is not done until BOTH the code is fixed AND the thread is marked as resolved. Use the GitHub CLI to resolve each thread: ``gh api graphql -f query='mutation { resolveReviewThread(input: {threadId: "THREAD_NODE_ID"}) { thread { isResolved } } }'``. To find thread IDs, query the PR's review threads via GraphQL.
 "@
+                }
             }
 
-            $promptParts += @"
+            if (Test-RalphBoundMode) {
+                $promptParts += @"
+
+IMPORTANT: Make all fixes first, run the build and tests locally to verify, then make a single commit at the very end. Do NOT resolve review threads on GitHub and do NOT push; the loop script verifies the bound repository, pushes your commit, and resolves your reported ``RESOLVED_THREAD_ID:<THREAD_NODE_ID>`` entries after publication is confirmed. Do NOT commit multiple times.
+"@
+            }
+            else {
+                $promptParts += @"
 
 IMPORTANT: Make all fixes first, run the build and tests locally to verify, then resolve every review thread on GitHub, then make a single commit and push at the very end. Do NOT commit multiple times. You are not done until all issues are addressed in code, all review threads are resolved on GitHub, and changes are committed and pushed.
 "@
+            }
 
             $fullPrompt = $promptParts -join "`n"
             Invoke-Audio "start-pr-processing.mp3"
 
+            $headBeforeFix = (git rev-parse HEAD 2>$null | Out-String).Trim()
             $tempOut = [System.IO.Path]::GetTempFileName()
             $workCycles++
             $copilotInvocations++
             $cmdArgs = Build-RalphCommand -ModelId $script:ModelId -Agent $script:DevAgentName -Prompt $fullPrompt -Yolo -Provider $script:ProviderName
             $cmdExe = $cmdArgs[0]; $cmdTail = $cmdArgs[1..($cmdArgs.Count-1)]
-            & $cmdExe @cmdTail 2>&1 | Tee-Object -FilePath $tempOut
-            Test-AgentExit $LASTEXITCODE
+            $captured = @()
+            try {
+                & $cmdExe @cmdTail 2>&1 | Tee-Object -FilePath $tempOut
+                $fixPhaseFailed = $LASTEXITCODE -ne 0
+                Test-AgentExit $LASTEXITCODE
+                $captured = @(Get-Content $tempOut -Encoding UTF8 -ErrorAction SilentlyContinue)
+            }
+            finally {
+                Remove-Item $tempOut -ErrorAction SilentlyContinue
+            }
 
-            $captured = Get-Content $tempOut -Encoding UTF8
+            if (-not $fixPhaseFailed -and -not (Invoke-RalphBoundPush -HeadBefore $headBeforeFix)) {
+                exit 1
+            }
+
+            if ((Test-RalphBoundMode) -and -not $fixPhaseFailed -and $script:LastBoundPushPublished -and $preFixOpenThreadIds.Count -gt 0) {
+                $reportedIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+                foreach ($line in $captured) {
+                    if ($line -cmatch '^\s*RESOLVED_THREAD_ID:([A-Za-z0-9_=-]+)\s*$') {
+                        [void]$reportedIds.Add($Matches[1])
+                    }
+                }
+                $seenMatched = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+                $matchedIds = @()
+                foreach ($tid in $preFixOpenThreadIds) {
+                    if ($reportedIds.Contains($tid) -and $seenMatched.Add($tid)) {
+                        $matchedIds += $tid
+                    }
+                }
+                foreach ($tid in $matchedIds) {
+                    gh api graphql -f query="mutation { resolveReviewThread(input: {threadId: `"$tid`"}) { thread { isResolved } } }" 2>&1 | Out-Null
+                }
+                if ($matchedIds.Count -gt 0) {
+                    Write-Status "Resolved $($matchedIds.Count) reported review thread(s) after confirming bound push."
+                }
+            }
+
             $statsLines = $captured |
                 Select-String -Pattern '^\s*(Changes|Requests|Tokens)\s' |
                 ForEach-Object { $_.Line.Trim() }
-            Remove-Item $tempOut -ErrorAction SilentlyContinue
 
             # --- Parse round stats and display summary ---
             $roundAdded = 0; $roundRemoved = 0
@@ -1348,6 +1532,12 @@ Your only output is the JSON findings file at the path above.
                     if ($reviewBody) {
                         # Run dev agent to address the review findings
                         Write-Status "Running dev agent to address review findings..."
+                        $commitStep = if (Test-RalphBoundMode) {
+                            "3. Make a single commit locally (do NOT push; the loop script verifies the bound repository and pushes after your work completes)"
+                        }
+                        else {
+                            "3. Make a single commit and push"
+                        }
                         $fixPrompt = @"
 WORKTREE CONTEXT: You are inside the git worktree for branch ``$prBranch`` (PR #$PRNumber in $repoSlug).
 Working directory: $(Get-Location)
@@ -1367,23 +1557,32 @@ Address every actionable issue raised in the review above.
 If there are issues to fix:
 1. Make all fixes
 2. Run the build and tests locally to verify
-3. Make a single commit and push
+$commitStep
 "@
+                        $headBeforeReviewerFix = (git rev-parse HEAD 2>$null | Out-String).Trim()
                         $fixTempOut = [System.IO.Path]::GetTempFileName()
                         $workCycles++
                         $copilotInvocations++
                         $fixCmdArgs = Build-RalphCommand -ModelId $script:ModelId -Agent $script:DevAgentName -Prompt $fixPrompt -Yolo -Provider $script:ProviderName
                         $cmdExe = $fixCmdArgs[0]; $cmdTail = $fixCmdArgs[1..($fixCmdArgs.Count-1)]
-                        & $cmdExe @cmdTail 2>&1 | Tee-Object -FilePath $fixTempOut
-                        $fixFailed = $LASTEXITCODE -ne 0
-                        Test-AgentExit $LASTEXITCODE
+                        $fixCaptured = @()
+                        try {
+                            & $cmdExe @cmdTail 2>&1 | Tee-Object -FilePath $fixTempOut
+                            $fixFailed = $LASTEXITCODE -ne 0
+                            Test-AgentExit $LASTEXITCODE
+                            $fixCaptured = @(Get-Content $fixTempOut -Encoding UTF8 -ErrorAction SilentlyContinue)
+                        }
+                        finally {
+                            Remove-Item $fixTempOut -ErrorAction SilentlyContinue
+                        }
+                        if (-not $fixFailed -and -not (Invoke-RalphBoundPush -HeadBefore $headBeforeReviewerFix)) {
+                            exit 1
+                        }
 
                         # Track fix cycle stats (even if exit code is nonzero)
-                        $fixCaptured = Get-Content $fixTempOut -Encoding UTF8
                         $fixStats = $fixCaptured |
                             Select-String -Pattern '^\s*(Changes|Requests|Tokens)\s' |
                             ForEach-Object { $_.Line.Trim() }
-                        Remove-Item $fixTempOut -ErrorAction SilentlyContinue
 
                         $fixPremium = 0
                         foreach ($stat in $fixStats) {
@@ -1412,32 +1611,37 @@ If there are issues to fix:
                             }
                         }
                         elseif ($postedReviewId) {
-                            $cursor = $null
-                            $threadsToResolve = @()
-                            do {
-                                $afterClause = if ($null -ne $cursor) { ", after: `"$cursor`"" } else { "" }
-                                $tq = @"
+                            if ((Test-RalphBoundMode) -and -not $script:LastBoundPushPublished) {
+                                Write-Status "No bound commit was published; the threads of review $postedReviewId stay open."
+                            }
+                            else {
+                                $cursor = $null
+                                $threadsToResolve = @()
+                                do {
+                                    $afterClause = if ($null -ne $cursor) { ", after: `"$cursor`"" } else { "" }
+                                    $tq = @"
 query { repository(owner: "$owner", name: "$repo") { pullRequest(number: $PRNumber) { reviewThreads(first: 100$afterClause) { nodes { id isResolved comments(first: 1) { nodes { pullRequestReview { databaseId } } } } pageInfo { hasNextPage endCursor } } } } }
 "@
-                                $tr = gh api graphql -f query="$tq" 2>&1 | ConvertFrom-Json
-                                if ($tr.data) {
-                                    $nodes = @($tr.data.repository.pullRequest.reviewThreads.nodes)
-                                    $threadsToResolve += @($nodes | Where-Object {
-                                        -not $_.isResolved -and
-                                        $_.comments -and $_.comments.nodes -and $_.comments.nodes.Count -gt 0 -and
-                                        $_.comments.nodes[0].pullRequestReview -and
-                                        $_.comments.nodes[0].pullRequestReview.databaseId -eq $postedReviewId
-                                    })
-                                    $cursor = $tr.data.repository.pullRequest.reviewThreads.pageInfo.endCursor
-                                }
-                            } while ($tr.data -and $tr.data.repository.pullRequest.reviewThreads.pageInfo.hasNextPage)
+                                    $tr = gh api graphql -f query="$tq" 2>&1 | ConvertFrom-Json
+                                    if ($tr.data) {
+                                        $nodes = @($tr.data.repository.pullRequest.reviewThreads.nodes)
+                                        $threadsToResolve += @($nodes | Where-Object {
+                                            -not $_.isResolved -and
+                                            $_.comments -and $_.comments.nodes -and $_.comments.nodes.Count -gt 0 -and
+                                            $_.comments.nodes[0].pullRequestReview -and
+                                            $_.comments.nodes[0].pullRequestReview.databaseId -eq $postedReviewId
+                                        })
+                                        $cursor = $tr.data.repository.pullRequest.reviewThreads.pageInfo.endCursor
+                                    }
+                                } while ($tr.data -and $tr.data.repository.pullRequest.reviewThreads.pageInfo.hasNextPage)
 
-                            foreach ($thread in $threadsToResolve) {
-                                gh api graphql -f query="mutation { resolveReviewThread(input: {threadId: `"$($thread.id)`"}) { thread { isResolved } } }" 2>&1 | Out-Null
-                            }
-                            if ($threadsToResolve.Count -gt 0) {
-                                Write-Host "    Resolved $($threadsToResolve.Count) agent review thread(s)" -ForegroundColor DarkGray
-                                "[$logTag] Resolved $($threadsToResolve.Count) agent review threads for review $postedReviewId" | Out-File $logFile -Append -Encoding UTF8
+                                foreach ($thread in $threadsToResolve) {
+                                    gh api graphql -f query="mutation { resolveReviewThread(input: {threadId: `"$($thread.id)`"}) { thread { isResolved } } }" 2>&1 | Out-Null
+                                }
+                                if ($threadsToResolve.Count -gt 0) {
+                                    Write-Host "    Resolved $($threadsToResolve.Count) agent review thread(s)" -ForegroundColor DarkGray
+                                    "[$logTag] Resolved $($threadsToResolve.Count) agent review threads for review $postedReviewId" | Out-File $logFile -Append -Encoding UTF8
+                                }
                             }
                         }
                     } else {
@@ -1700,26 +1904,46 @@ if ($RequireMerge -and $script:FixFailed -and $prClean) {
 # and the merge is pinned to the head that passed.
 $script:MergeHead = $null
 if ($RequireMerge -and $prClean) {
-    $script:MergeHead = Get-VerifiedMergeHead
-    if (-not $script:MergeHead) {
-        Write-Host "PR #$PRNumber did not pass the final merge check, so it is neither approved nor merged." -ForegroundColor Yellow
-        "[$logTag] Final merge check failed; skipped approve and merge." | Out-File $logFile -Append -Encoding UTF8
+    if (-not (Sync-RalphBoundSlug)) {
+        Write-Host "GitHub could not verify the bound repository before the final merge check, so PR #$PRNumber is neither approved nor merged." -ForegroundColor Yellow
+        "[$logTag] Bound repository check failed before final merge check; skipped approve and merge." | Out-File $logFile -Append -Encoding UTF8
         $prClean = $false
+    }
+    else {
+        $script:MergeHead = Get-VerifiedMergeHead
+        if (-not $script:MergeHead) {
+            Write-Host "PR #$PRNumber did not pass the final merge check, so it is neither approved nor merged." -ForegroundColor Yellow
+            "[$logTag] Final merge check failed; skipped approve and merge." | Out-File $logFile -Append -Encoding UTF8
+            $prClean = $false
+        }
     }
 }
 
 # --- Auto-approve PR if requested and clean ---
 if ($prClean -and $AutoApprove) {
-    Write-Host ""
-    Write-Host "Auto-approving PR #$PRNumber..." -ForegroundColor Cyan
-    $approveOutput = gh pr review $PRNumber --repo $repoSlug --approve --body "Approved by Ralph (auto-approve)" 2>&1
-    if ($LASTEXITCODE -eq 0) {
-        Write-Host "PR #$PRNumber approved." -ForegroundColor Green
-        "[$logTag] PR #$PRNumber auto-approved." | Out-File $logFile -Append -Encoding UTF8
+    if (-not (Sync-RalphBoundSlug)) {
+        Write-Host "GitHub could not verify the bound repository before approval, so PR #$PRNumber is neither approved nor merged." -ForegroundColor Yellow
+        "[$logTag] Bound repository check failed before approval; skipped approve and merge." | Out-File $logFile -Append -Encoding UTF8
+        $prClean = $false
     }
     else {
-        Write-Host "Auto-approve failed: $approveOutput" -ForegroundColor Yellow
-        "[$logTag] Auto-approve failed: $approveOutput" | Out-File $logFile -Append -Encoding UTF8
+        Write-Host ""
+        Write-Host "Auto-approving PR #$PRNumber..." -ForegroundColor Cyan
+        $approveOutput = gh pr review $PRNumber --repo $repoSlug --approve --body "Approved by Ralph (auto-approve)" 2>&1
+        if ($LASTEXITCODE -eq 0) {
+            Write-Host "PR #$PRNumber approved." -ForegroundColor Green
+            "[$logTag] PR #$PRNumber auto-approved." | Out-File $logFile -Append -Encoding UTF8
+        }
+        else {
+            if (Test-RalphBoundMode) {
+                Write-Host "Auto-approve failed for the bound repository." -ForegroundColor Yellow
+                "[$logTag] Auto-approve failed for the bound repository." | Out-File $logFile -Append -Encoding UTF8
+            }
+            else {
+                Write-Host "Auto-approve failed: $approveOutput" -ForegroundColor Yellow
+                "[$logTag] Auto-approve failed: $approveOutput" | Out-File $logFile -Append -Encoding UTF8
+            }
+        }
     }
 }
 
@@ -1756,6 +1980,12 @@ if ($prClean) {
         }
     }
 
+    if ($doMerge -and -not (Sync-RalphBoundSlug)) {
+        Write-Host "GitHub could not verify the bound repository before merging, so PR #$PRNumber was not merged." -ForegroundColor Red
+        "[$logTag] Bound repository check failed before merge; skipped merge." | Out-File $logFile -Append -Encoding UTF8
+        $doMerge = $false
+    }
+
     if ($doMerge) {
         Write-Host "Merging PR #$PRNumber via gh..." -ForegroundColor Cyan
         "[$logTag] Merging PR #$PRNumber with gh pr merge." | Out-File $logFile -Append -Encoding UTF8
@@ -1768,8 +1998,13 @@ if ($prClean) {
         # base branch's rules are not met, and the run fails.
         $admin = if ($RequireMerge) { @() } else { @('--admin') }
         $mergeOutput = gh pr merge $PRNumber --repo $repoSlug --squash --delete-branch @admin @pin 2>&1
-        $mergeOutput | Out-File $logFile -Append -Encoding UTF8
         $mergeExit = $LASTEXITCODE
+        if (-not (Test-RalphBoundMode)) {
+            $mergeOutput | Out-File $logFile -Append -Encoding UTF8
+        }
+        elseif ($mergeExit -ne 0) {
+            "[$logTag] Merge failed for the bound repository (exit code $mergeExit)." | Out-File $logFile -Append -Encoding UTF8
+        }
         # With a merge queue, a successful gh pr merge may only have queued the PR, so the
         # merge counts once GitHub reports it MERGED.
         $mergedState = if ($mergeExit -eq 0) { Wait-PRMerged } else { $null }
@@ -1816,7 +2051,9 @@ if ($prClean) {
         }
         else {
             Write-Host "Merge failed. Check output above." -ForegroundColor Red
-            Write-Host $mergeOutput
+            if (-not (Test-RalphBoundMode)) {
+                Write-Host $mergeOutput
+            }
             "[$logTag] Merge failed." | Out-File $logFile -Append -Encoding UTF8
         }
     }

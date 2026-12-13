@@ -27,6 +27,7 @@ pub(super) fn target() -> PullRef {
 pub(super) fn summary(threads: u64) -> PullSummary {
     PullSummary {
         target: target(),
+        repository_id: Some(101),
         title: "Listed fixture review".into(),
         author: "fixture-author".into(),
         body: None,

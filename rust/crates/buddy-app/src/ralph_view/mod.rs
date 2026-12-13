@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use buddy_core::ralph::{
+    binding::GitHubBinding,
     launch::{Launch, Script},
     scripts::{Catalog, Scripts, Template},
     store::{Run, Store},
@@ -25,6 +26,8 @@ const POLL: Duration = Duration::from_millis(1000);
 /// A launch prepared from a GitHub pull request or issue, opened in the form for review.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Handoff {
+    /// Immutable GitHub repository identity the loop stays bound to across edits and retries.
+    pub binding: GitHubBinding,
     pub script: Script,
     /// The local clone, when the account has a repository root.
     pub repository: Option<PathBuf>,
@@ -36,8 +39,14 @@ pub struct Handoff {
 }
 
 impl Handoff {
-    pub fn pull_request(number: u64, repository: Option<PathBuf>, account: Option<String>) -> Self {
+    pub fn pull_request(
+        binding: GitHubBinding,
+        number: u64,
+        repository: Option<PathBuf>,
+        account: Option<String>,
+    ) -> Self {
         Self {
+            binding,
             script: Script::Pr,
             repository,
             pr_number: u32::try_from(number).ok(),
@@ -49,6 +58,7 @@ impl Handoff {
 
     /// Electron's issue handoff: a `fix/issue-N` branch and a prompt quoting the issue.
     pub fn issue(
+        binding: GitHubBinding,
         number: u64,
         title: &str,
         body: &str,
@@ -61,12 +71,13 @@ impl Handoff {
             body
         };
         Self {
+            binding,
             script: Script::Ralph,
             repository,
             pr_number: None,
             branch: format!("fix/issue-{number}"),
             prompt: format!(
-                "Fix GitHub Issue #{number}: {title}\n\n{body}\n\nImplement the fix, run tests, commit, and push."
+                "Fix GitHub Issue #{number}: {title}\n\n{body}\n\nImplement the fix, run tests, and commit your changes."
             ),
             account,
         }
@@ -126,6 +137,8 @@ pub struct RalphView {
     /// A run whose Stop button was pressed once and awaits confirmation.
     stop_confirm: Option<String>,
     busy: bool,
+    /// Stop runs independently of launch/retry preparation so active loops stay stoppable.
+    stopping: bool,
     error: Option<String>,
     notice: Option<String>,
     /// The run a notice is about; the notice goes once that run is no longer active.
@@ -172,6 +185,7 @@ impl RalphView {
             log_scroll: ScrollHandle::new(),
             stop_confirm: None,
             busy: false,
+            stopping: false,
             error: None,
             notice: None,
             notice_run: None,
@@ -385,6 +399,7 @@ impl RalphView {
             branch: handoff.branch,
             prompt: handoff.prompt,
             account: handoff.account,
+            github_binding: Some(handoff.binding),
             ..Launch::default()
         };
         self.new_form(handoff.script, Some(&launch), window, cx);
@@ -398,11 +413,11 @@ impl RalphView {
             .unwrap_or_default()
     }
 
-    /// Runs `work` against the store off the UI thread; `Ok(Some(id))` opens that run.
-    /// The notice describes `subject`, or the opened run.
-    fn operate(
+    /// Runs `work` off the UI thread with shared store access; `work` locks `store`
+    /// only for brief local state reads/writes, never while waiting on network lookups.
+    fn operate_unlocked(
         &mut self,
-        work: impl FnOnce(&mut Store, &std::path::Path) -> Result<Option<String>, String>
+        work: impl FnOnce(Arc<Mutex<Store>>, &std::path::Path) -> Result<Option<String>, String>
         + Send
         + 'static,
         notice: &'static str,
@@ -421,10 +436,9 @@ impl RalphView {
         self.error = None;
         self.notice = None;
         cx.notify();
-        let task = cx.background_executor().spawn(async move {
-            let mut store = store.lock().unwrap_or_else(|error| error.into_inner());
-            work(&mut store, &executable)
-        });
+        let task = cx
+            .background_executor()
+            .spawn(async move { work(store, &executable) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -463,9 +477,16 @@ impl RalphView {
     }
 
     fn start_run(&mut self, launch: Launch, cx: &mut Context<Self>) {
-        self.operate(
+        self.operate_unlocked(
             move |store, executable| {
-                buddy_core::ralph::start(store, executable, launch, None).map(Some)
+                let root = {
+                    let guard = store.lock().unwrap_or_else(|error| error.into_inner());
+                    guard.root().to_path_buf()
+                };
+                // Prepare (including bounded GitHub identity verification) runs off-lock.
+                let prepared = buddy_core::ralph::prepare(&root, launch)?;
+                let mut guard = store.lock().unwrap_or_else(|error| error.into_inner());
+                buddy_core::ralph::start_prepared(&mut guard, executable, prepared, None).map(Some)
             },
             "Loop started. It keeps running if Buddy closes.",
             None,
@@ -474,8 +495,26 @@ impl RalphView {
     }
 
     fn retry(&mut self, id: String, cx: &mut Context<Self>) {
-        self.operate(
-            move |store, executable| buddy_core::ralph::retry(store, executable, &id).map(Some),
+        self.operate_unlocked(
+            move |store, executable| {
+                let (root, launch) = {
+                    let mut guard = store.lock().unwrap_or_else(|error| error.into_inner());
+                    let run = guard.run(&id).ok_or("This run no longer exists.")?;
+                    if run.state.is_active() {
+                        return Err("This run is still active. Stop it before retrying.".into());
+                    }
+                    (guard.root().to_path_buf(), run.request.launch)
+                };
+                // Re-resolve immutable repository binding off-lock.
+                let prepared = buddy_core::ralph::prepare(&root, launch)?;
+                let mut guard = store.lock().unwrap_or_else(|error| error.into_inner());
+                let run = guard.run(&id).ok_or("This run no longer exists.")?;
+                if run.state.is_active() {
+                    return Err("This run is still active. Stop it before retrying.".into());
+                }
+                buddy_core::ralph::start_prepared(&mut guard, executable, prepared, Some(id))
+                    .map(Some)
+            },
             "Started again as a new run.",
             None,
             cx,
@@ -484,13 +523,40 @@ impl RalphView {
 
     fn stop(&mut self, id: String, cx: &mut Context<Self>) {
         self.stop_confirm = None;
+        if self.stopping {
+            return;
+        }
+        let Some(store) = self.store.clone() else {
+            self.error = Some("Ralph loops are unavailable in this session.".into());
+            cx.notify();
+            return;
+        };
         let subject = id.clone();
-        self.operate(
-            move |store, _| store.request_stop(&id).map(|_| None),
-            "Stop requested. The loop's own processes are being ended.",
-            Some(subject),
-            cx,
-        );
+        self.stopping = true;
+        self.error = None;
+        cx.notify();
+        let task = cx.background_executor().spawn(async move {
+            let mut guard = store.lock().unwrap_or_else(|error| error.into_inner());
+            guard.request_stop(&id)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.stopping = false;
+                match result {
+                    Ok(()) => {
+                        this.notice = Some(
+                            "Stop requested. The loop's own processes are being ended.".into(),
+                        );
+                        this.notice_run = Some(subject);
+                    }
+                    Err(error) => this.error = Some(error),
+                }
+                this.refresh(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }
 

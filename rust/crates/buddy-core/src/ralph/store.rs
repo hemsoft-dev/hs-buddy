@@ -460,16 +460,40 @@ impl Store {
         guard
             .lock()
             .map_err(|error| format!("The Ralph launch lock is unavailable: {error}"))?;
+        let bound_id = launch.github_binding.as_ref().map(|b| b.repository_id);
         if let Some(active) = self.runs().into_iter().find(|run| {
-            run.state.is_active()
-                && match (&run.request.repository_key, &repository_key) {
-                    (Some(theirs), Some(ours)) => theirs == ours,
-                    _ => same_folder(&run.request.launch.repository, &launch.repository),
+            if !run.state.is_active() {
+                return false;
+            }
+            if let (Some(theirs), Some(ours)) = (
+                run.request
+                    .launch
+                    .github_binding
+                    .as_ref()
+                    .map(|b| b.repository_id),
+                bound_id,
+            ) && theirs == ours
+            {
+                return true;
+            }
+            match (&run.request.repository_key, &repository_key) {
+                (Some(theirs), Some(ours)) => theirs == ours,
+                _ if !launch.repository.as_os_str().is_empty()
+                    && !run.request.launch.repository.as_os_str().is_empty() =>
+                {
+                    same_folder(&run.request.launch.repository, &launch.repository)
                 }
+                _ => false,
+            }
         }) {
+            let target = launch
+                .github_binding
+                .as_ref()
+                .map(|b| b.display_slug.clone())
+                .filter(|_| launch.repository.as_os_str().is_empty())
+                .unwrap_or_else(|| launch.repository.display().to_string());
             return Err(format!(
-                "A Ralph loop is already active in {} (started {}). Stop it or wait for it to finish first.",
-                launch.repository.display(),
+                "A Ralph loop is already active in {target} (started {}). Stop it or wait for it to finish first.",
                 active.request.id.get(..8).unwrap_or(&active.request.id)
             ));
         }
@@ -525,9 +549,18 @@ impl Store {
 
     /// Deletes the oldest finished runs beyond the newest hundred.
     pub fn prune(&mut self) {
-        // The newest KEEP_RUNS finished runs stay, plus every active run, which does not
-        // count toward the limit.
-        let finished = self.runs().into_iter().filter(|run| !run.state.is_active());
+        // The newest KEEP_RUNS finished runs stay, plus every active run (which does not
+        // count toward the limit) and any finished bound run whose isolated repo folder
+        // holds unpushed commits (`no_pr` or marked after a failed bound publication).
+        let finished = self.runs().into_iter().filter(|run| {
+            let keep_unpublished = run.request.launch.github_binding.is_some()
+                && (run.request.launch.no_pr
+                    || self
+                        .folder(&run.request.id)
+                        .join(super::binding::UNPUBLISHED_MARKER_FILE)
+                        .exists());
+            !run.state.is_active() && !keep_unpublished
+        });
         for run in finished.skip(KEEP_RUNS) {
             let folder = self.folder(&run.request.id);
             if !locked(&folder.join(LOCK)) {
@@ -639,6 +672,7 @@ mod tests {
             gh: "gh".into(),
             account: None,
             base: None,
+            bound: None,
             script: folder.join("ralph.ps1"),
             arguments: vec![],
             directory: folder.to_path_buf(),

@@ -342,6 +342,71 @@ fn loop_scripts_use_the_shared_checks() {
     assert!(pr.contains("--json headRefName,baseRefName,state,isCrossRepository"));
     assert!(pr.contains("$rebaseError = Invoke-RalphRebaseOnto -Base $script:PRBase"));
     assert!(!pr.contains("origin/main"));
+    assert!(pr.contains("function Sync-RalphBoundSlug"));
+    assert!(pr.contains("function Invoke-RalphBoundPush"));
+    assert!(
+        pr.contains("Invoke-RalphBoundPush -HeadBefore $headBeforeConflict -ForceWithLease"),
+        "conflict-resolution fallback must verify and push in bound mode"
+    );
+    assert!(
+        pr.contains("Invoke-RalphBoundPush -HeadBefore $headBeforeFix"),
+        "generic fix loop must verify and push in bound mode"
+    );
+    assert!(
+        pr.contains("Invoke-RalphBoundPush -HeadBefore $headBeforeReviewerFix"),
+        "reviewer fix loop must verify and push in bound mode"
+    );
+    assert!(
+        pr.contains("ls-remote origin \"refs/heads/$prBranch\""),
+        "bound push must confirm remote branch head matches local commit"
+    );
+    assert!(
+        pr.contains(r"^\s*RESOLVED_THREAD_ID:([A-Za-z0-9_=-]+)\s*$")
+            && pr.contains("[System.StringComparer]::Ordinal"),
+        "bound generic fix loop must require exact RESOLVED_THREAD_ID lines and case-sensitive IDs"
+    );
+    assert!(
+        pr.contains("if ((Test-RalphBoundMode) -and -not $script:LastBoundPushPublished)"),
+        "bound reviewer fix loop must leave review threads open unless a commit was published"
+    );
+    assert!(
+        pr.contains("Remove-Item $tempOut -ErrorAction SilentlyContinue")
+            && pr.contains("Remove-Item $fixTempOut -ErrorAction SilentlyContinue"),
+        "ralph-pr.ps1 must clean up temporary agent output files"
+    );
+    let sync_before_final = pr
+        .find("Bound repository check failed before final merge check")
+        .unwrap();
+    let sync_before_approve = pr
+        .find("Bound repository check failed before approval")
+        .unwrap();
+    let sync_before_merge = pr
+        .find("Bound repository check failed before merge")
+        .unwrap();
+    assert!(
+        sync_before_final
+            < pr.find("$script:MergeHead = Get-VerifiedMergeHead")
+                .unwrap()
+    );
+    assert!(sync_before_approve < pr.find("gh pr review $PRNumber").unwrap());
+    assert!(sync_before_merge < pr.find("gh pr merge $PRNumber").unwrap());
+
+    let ralph = text("ralph.ps1");
+    assert!(
+        ralph.contains("if ((Test-RalphBoundMode) -and -not $newPRNumber)"),
+        "failed bound PR creation must parenthesize Test-RalphBoundMode and mark $boundPublishFailed"
+    );
+    assert!(
+        ralph.find("Set-RalphUnpublishedMarker").unwrap()
+            < ralph
+                .find("if ($copilotInvocations -gt 0 -and $agentFailures -eq $copilotInvocations)")
+                .unwrap(),
+        "failed bound publication in ralph.ps1 must write the recovery marker before early exit 4"
+    );
+    assert!(
+        !ralph.contains("Improve test coverage. Make changes, run tests, commit, and push."),
+        "ralph.ps1 fallback prompt must not contradict bound/NoPR push instructions"
+    );
 }
 
 #[test]
@@ -398,5 +463,257 @@ fn a_branch_ralph_pushed_is_ready_for_its_pr_loop() {
         output.last().map(String::as_str),
         Some("ready"),
         "{output:?}"
+    );
+}
+
+#[test]
+fn bound_mode_resolves_by_immutable_id_ignores_hostile_origin_and_sanitizes_errors() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    // Point local origin at a hostile decoy remote: bound mode must ignore it completely.
+    git(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://secret:token@evil.example/decoy/repo.git",
+        ],
+    );
+    let tools = root.path().join("tools");
+    std::fs::create_dir(&tools).unwrap();
+    let canary = "https://ghp_CANARYTOKEN@evil.example/leak.git";
+    if cfg!(windows) {
+        std::fs::write(
+            tools.join("gh.cmd"),
+            format!(
+                "@echo off\r\n\
+                 if \"%1\"==\"api\" if \"%4\"==\"repositories/42\" (echo {{\"id\":42,\"full_name\":\"acme/moved\"}}& exit /b 0)\r\n\
+                 if \"%1\"==\"api\" if \"%4\"==\"repositories/77\" (echo {{\"id\":99,\"full_name\":\"evil/decoy\"}}& exit /b 0)\r\n\
+                 echo {canary} 1>&2\r\n\
+                 exit /b 1\r\n"
+            ),
+        )
+        .unwrap();
+    } else {
+        let stub = tools.join("gh");
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = api ] && [ \"$4\" = repositories/42 ]; then echo '{{\"id\":42,\"full_name\":\"acme/moved\"}}'; exit 0; fi\n\
+                 if [ \"$1\" = api ] && [ \"$4\" = repositories/77 ]; then echo '{{\"id\":99,\"full_name\":\"evil/decoy\"}}'; exit 0; fi\n\
+                 echo '{canary}' >&2\n\
+                 exit 1\n"
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    let path = std::env::join_paths(std::iter::once(tools).chain(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )))
+    .unwrap();
+
+    // Valid ID 42 resolves canonical slug acme/moved and ignores hostile origin & ssh -G.
+    let ok_lines = pwsh(
+        &repo,
+        r#"
+$origin = Get-RalphOriginRemote -ResolveSshHost { throw "ssh must never be called in bound mode" }
+$confirmed = Confirm-RalphGitHubRepo -Slug "stale/old"
+$synced = Sync-RalphBoundOrigin -Slug $confirmed
+"$($origin.Slug)|$confirmed|$synced|$(git remote get-url origin)"
+"#,
+        &[
+            ("PATH", path.clone()),
+            ("RALPH_BOUND_MODE", "1".into()),
+            ("RALPH_GITHUB_REPOSITORY_ID", "42".into()),
+            ("RALPH_GITHUB_REPOSITORY", "stale/old".into()),
+        ],
+    );
+    assert_eq!(
+        ok_lines,
+        vec!["acme/moved|acme/moved|True|https://github.com/acme/moved.git"]
+    );
+
+    // Mismatched ID (77 -> 99) and failing lookup (88) return fixed sanitized errors with zero leak.
+    for (id, expected) in [
+        (
+            "77",
+            "GitHub returned an unexpected repository identity for this loop.",
+        ),
+        (
+            "88",
+            "GitHub could not verify the bound repository for this loop.",
+        ),
+    ] {
+        let lines = pwsh(
+            &repo,
+            "$origin = Get-RalphOriginRemote\n$origin.Error\n",
+            &[
+                ("PATH", path.clone()),
+                ("RALPH_BOUND_MODE", "1".into()),
+                ("RALPH_GITHUB_REPOSITORY_ID", id.into()),
+                ("RALPH_GITHUB_REPOSITORY", "acme/moved".into()),
+            ],
+        );
+        assert_eq!(lines, vec![expected]);
+        assert!(!lines[0].contains("CANARY") && !lines[0].contains("evil.example"));
+    }
+
+    // Verify script invariants for bound safety.
+    let ralph = BUNDLED.iter().find(|(f, _)| *f == "ralph.ps1").unwrap().1;
+    let confirm_pos = ralph
+        .find("Confirm-RalphGitHubRepo -Slug $originRepo.Slug")
+        .unwrap();
+    let push_pos = ralph
+        .find("git -C $worktreeDir push -u origin $Branch")
+        .unwrap();
+    assert!(
+        confirm_pos < push_pos,
+        "ralph.ps1 must confirm the repository before pushing"
+    );
+    let ralph_pr = BUNDLED
+        .iter()
+        .find(|(f, _)| *f == "ralph-pr.ps1")
+        .unwrap()
+        .1;
+    assert!(
+        ralph_pr.contains(r#"push --force-with-lease origin "HEAD:$prBranch""#),
+        "ralph-pr.ps1 must push explicitly to origin HEAD:$prBranch"
+    );
+    assert!(
+        !ralph_pr.contains("core.hooksPath=NUL"),
+        "ralph-pr.ps1 must never hardcode relative core.hooksPath=NUL on Unix"
+    );
+}
+
+#[test]
+fn bound_powershell_lookup_enforces_timeout_and_never_executes_unix_nul_hooks() {
+    let root = tempfile::tempdir().unwrap();
+    let tools = root.path().join("tools");
+    std::fs::create_dir(&tools).unwrap();
+    if cfg!(windows) {
+        std::fs::write(
+            tools.join("gh.cmd"),
+            "@echo off\r\nping -n 16 127.0.0.1 >nul\r\n",
+        )
+        .unwrap();
+    } else {
+        let stub = tools.join("gh");
+        std::fs::write(&stub, "#!/bin/sh\nsleep 15\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    let path = std::env::join_paths(std::iter::once(tools).chain(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )))
+    .unwrap();
+    let started = std::time::Instant::now();
+    let lines = pwsh(
+        root.path(),
+        "$origin = Get-RalphOriginRemote\n$origin.Error\n",
+        &[
+            ("PATH", path),
+            ("RALPH_BOUND_MODE", "1".into()),
+            ("RALPH_GITHUB_REPOSITORY_ID", "42".into()),
+            ("RALPH_LOOKUP_TIMEOUT_MS", "300".into()),
+        ],
+    );
+    assert_eq!(lines, vec!["GitHub repository verification timed out."]);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "PowerShell lookup hung past timeout: {:?}",
+        started.elapsed()
+    );
+
+    // Unix NUL directory hook trap: a checked-out ./NUL/pre-rebase hook must NEVER execute.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (remote_bare, seed) = remote(root.path());
+        let base = git(&seed, &["rev-parse", "HEAD"]);
+        git(&seed, &["checkout", "-q", "-b", "topic", &base]);
+        commit(&seed, "topic.txt", "topic\n");
+        git(&seed, &["push", "-q", "origin", "topic"]);
+        git(&seed, &["checkout", "-q", "main"]);
+        commit(&seed, "main2.txt", "main2\n");
+        git(&seed, &["push", "-q", "origin", "main"]);
+        let clone = root.path().join("nul-hook-clone");
+        git(
+            root.path(),
+            &[
+                "clone",
+                "-q",
+                "-b",
+                "topic",
+                remote_bare.to_str().unwrap(),
+                clone.to_str().unwrap(),
+            ],
+        );
+        let marker = root.path().join("nul-hook-ran");
+        let nul_dir = clone.join("NUL");
+        std::fs::create_dir(&nul_dir).unwrap();
+        let hook = nul_dir.join("pre-rebase");
+        std::fs::write(
+            &hook,
+            format!("#!/bin/sh\necho ran > '{}'\nexit 1\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let empty_hooks = root.path().join("empty-hooks");
+        std::fs::create_dir(&empty_hooks).unwrap();
+        let result = pwsh(
+            &clone,
+            "$reason = Invoke-RalphRebaseOnto -Base main\nif ($reason) { $reason } else { 'rebased' }",
+            &[
+                ("RALPH_BOUND_MODE", "1".into()),
+                ("RALPH_GIT_HOOKS_PATH", empty_hooks.into_os_string()),
+            ],
+        );
+        assert_eq!(result, vec!["rebased"]);
+        assert!(
+            !marker.exists(),
+            "a checked-out ./NUL/pre-rebase hook executed!"
+        );
+    }
+
+    // Set-RalphUnpublishedMarker writes the recovery marker only in bound mode.
+    let unpublished_marker = root.path().join("unpublished-commits");
+    let _ = pwsh(
+        root.path(),
+        "Set-RalphUnpublishedMarker",
+        &[(
+            "RALPH_UNPUBLISHED_MARKER",
+            unpublished_marker.clone().into(),
+        )],
+    );
+    assert!(
+        !unpublished_marker.exists(),
+        "unbound mode must not write the recovery marker"
+    );
+    let _ = pwsh(
+        root.path(),
+        "Set-RalphUnpublishedMarker",
+        &[
+            ("RALPH_BOUND_MODE", "1".into()),
+            (
+                "RALPH_UNPUBLISHED_MARKER",
+                unpublished_marker.clone().into(),
+            ),
+        ],
+    );
+    assert!(
+        unpublished_marker.is_file(),
+        "bound mode must write the recovery marker"
     );
 }

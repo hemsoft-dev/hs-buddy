@@ -8,6 +8,7 @@ use super::{
 
 #[derive(Debug, Clone)]
 pub struct RepositorySummary {
+    pub id: Option<u64>,
     pub target: RepositoryRef,
     pub full_name: String,
     pub description: Option<String>,
@@ -34,6 +35,7 @@ impl RepositorySummary {
         let full_name = text(value, "full_name")?.to_string();
         let private = value["private"].as_bool().ok_or(GitHubError::InvalidData)?;
         Ok(Self {
+            id: value["id"].as_u64().filter(|&id| id > 0),
             target: RepositoryRef::parse(&full_name)?,
             full_name,
             description: value["description"].as_str().map(Into::into),

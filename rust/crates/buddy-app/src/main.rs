@@ -535,6 +535,9 @@ fn main() {
         Ok(command_line::Command::RalphExec) => {
             std::process::exit(buddy_core::ralph::run_ralph_exec());
         }
+        Ok(command_line::Command::RalphGitCredential(action)) => {
+            std::process::exit(buddy_core::ralph::run_ralph_git_credential(&action));
+        }
         Ok(command_line::Command::PrepareCopilotRuntime(root)) => {
             std::process::exit(buddy_core::copilot_runtime::helper_main(&root));
         }

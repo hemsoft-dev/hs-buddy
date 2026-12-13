@@ -58,6 +58,13 @@ impl Scripts {
             }
             return Ok(Self { root });
         }
+        Self::prepare_bundled(state)
+    }
+
+    /// Always prepares the compiled-in bundled scripts below `state`, ignoring
+    /// `BUDDY_RALPH_SCRIPTS_DIR`. Used for GitHub-bound launches so an inherited
+    /// environment variable cannot substitute loop scripts.
+    pub fn prepare_bundled(state: &Path) -> Result<Self, String> {
         extract(state, BUNDLED)
             .map_err(|error| format!("The bundled Ralph scripts could not be prepared: {error}"))
     }

@@ -2,6 +2,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use buddy_core::ralph::binding::GitHubBinding;
 use buddy_core::ralph::launch::{Launch, MAX_CYCLES, MAX_ITERATIONS, ReviewAgent, Script};
 use buddy_core::ralph::scripts::{Catalog, Template};
 use gpui_kit::component::IndexPath;
@@ -164,6 +165,8 @@ pub(super) struct Form {
     pub merge: bool,
     /// The GitHub account a handoff came from; the loop works as it.
     pub account: Option<String>,
+    /// Immutable GitHub repository binding carried from a GitHub handoff or retried run.
+    pub github_binding: Option<GitHubBinding>,
     /// The Advanced options Electron's launch accepts but its form never shows.
     pub skip_review: bool,
     pub no_pr: bool,
@@ -340,6 +343,7 @@ impl Form {
             dry_run: base.dry_run,
             merge: base.merge,
             account: base.account.clone(),
+            github_binding: base.github_binding.clone(),
             skip_review: base.skip_review,
             no_pr: base.no_pr,
             announce: base.announce,
@@ -438,6 +442,7 @@ impl Form {
             skip_review: self.offers_skip_review() && self.skip_review,
             no_pr: self.offers_no_pr() && self.no_pr,
             announce: self.announce,
+            github_binding: self.github_binding.clone(),
         })
     }
 

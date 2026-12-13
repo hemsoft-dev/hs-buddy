@@ -17,6 +17,7 @@ fn target() -> PullRef {
 fn summary(state: &str, i_approved: bool) -> PullSummary {
     PullSummary {
         target: target(),
+        repository_id: Some(101),
         title: "Listed fixture review".into(),
         author: "fixture-author".into(),
         body: None,

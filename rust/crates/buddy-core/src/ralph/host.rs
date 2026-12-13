@@ -20,7 +20,14 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use super::launch::Plan;
+use super::binding::{
+    BOUND_HOOKS_PATH_VARIABLE, BOUND_MODE_VARIABLE, BOUND_REPO_ID_VARIABLE, BOUND_REPO_VARIABLE,
+    BOUND_UNPUBLISHED_MARKER_VARIABLE, BindingError, BoundPlan, GitHubBinding, IsolatedPaths,
+    LOOKUP_DEADLINE, bound_process_environment, git_credential_helper_value,
+    isolated_init_commands, resolve_account_token_bounded, resolve_bound_repository_with_token,
+    verify_git_version_for_binding,
+};
+use super::launch::{Plan, Tools};
 use super::progress::{Progress, strip_ansi};
 use super::store::{
     EXEC_LOCK, HostState, LOCK, OUTPUT, REQUEST, Request, START_GRACE, STARTED, STATUS, STOP,
@@ -210,12 +217,16 @@ struct Start {
     arguments: Vec<OsString>,
     directory: PathBuf,
     path: OsString,
-    /// Variables added to the inherited environment.
+    /// Variables added to the inherited (or cleared) environment.
     #[serde(default)]
     environment: Vec<(String, String)>,
     /// Variables removed from the inherited environment before those are added.
     #[serde(default)]
     clear: Vec<String>,
+    /// When true, `--ralph-exec` clears the inherited environment completely before adding
+    /// `PATH` and `environment`. Used for GitHub-bound runs.
+    #[serde(default)]
+    clear_env: bool,
     /// The run folder's exec lock, held by the exec process until it ends.
     #[serde(default)]
     lock: Option<PathBuf>,
@@ -294,8 +305,12 @@ pub fn run_ralph_exec() -> i32 {
         .map(|(_, run)| run.clone());
     parent_death(input, run.clone());
     let mut command = Command::new(&start.program);
-    for name in &start.clear {
-        command.env_remove(name);
+    if start.clear_env {
+        command.env_clear();
+    } else {
+        for name in &start.clear {
+            command.env_remove(name);
+        }
     }
     command
         .args(&start.arguments)
@@ -508,6 +523,14 @@ struct Host {
     unsaved: bool,
     /// `GH_TOKEN` for the launch's account, given to the loop and to Git. Never saved.
     credentials: Vec<(String, String)>,
+    /// Buddy-owned isolated repository paths for a GitHub-bound run.
+    bound_workspace: Option<IsolatedPaths>,
+    /// Latest resolved bound repository metadata (updated across repeat-cycle renames).
+    bound_plan: Option<BoundPlan>,
+    /// Clean allowlisted environment for a GitHub-bound run (kept in memory only).
+    bound_env: Vec<(String, String)>,
+    /// In-memory bound GitHub token (kept in memory only, never saved).
+    bound_token: Option<String>,
     /// The run's ID, which marks every process it starts.
     run: String,
 }
@@ -533,6 +556,10 @@ impl Host {
             dirty: false,
             unsaved: false,
             credentials: vec![],
+            bound_workspace: None,
+            bound_plan: None,
+            bound_env: vec![],
+            bound_token: None,
             run: folder
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
@@ -599,10 +626,18 @@ impl Host {
     }
 
     fn run(&mut self, plan: &Plan) {
-        match self.sign_in(plan) {
-            Outcome::Exited(_) => {}
-            Outcome::Stopped => return self.finish(HostState::Stopped, None, None),
-            Outcome::Error(error) => return self.finish(HostState::Failed, None, Some(error)),
+        if let Some(bound) = &plan.bound {
+            match self.prepare_bound_run(plan, bound) {
+                Outcome::Exited(_) => {}
+                Outcome::Stopped => return self.finish(HostState::Stopped, None, None),
+                Outcome::Error(error) => return self.finish(HostState::Failed, None, Some(error)),
+            }
+        } else {
+            match self.sign_in(plan) {
+                Outcome::Exited(_) => {}
+                Outcome::Stopped => return self.finish(HostState::Stopped, None, None),
+                Outcome::Error(error) => return self.finish(HostState::Failed, None, Some(error)),
+            }
         }
         let cycles = plan.cycles.max(1);
         for cycle in 1..=cycles {
@@ -610,7 +645,12 @@ impl Host {
                 return self.finish(HostState::Stopped, None, None);
             }
             if cycle > 1 {
-                match self.refresh(plan) {
+                let refreshed = if let Some(bound) = &plan.bound {
+                    self.refresh_bound(plan, bound)
+                } else {
+                    self.refresh(plan)
+                };
+                match refreshed {
                     Outcome::Exited(_) => {}
                     Outcome::Stopped => return self.finish(HostState::Stopped, None, None),
                     Outcome::Error(error) => {
@@ -643,6 +683,188 @@ impl Host {
         self.finish(HostState::Completed, Some(0), None)
     }
 
+    /// Authenticates and prepares an independent Buddy-owned repository inside the run
+    /// folder for a GitHub-bound run. Never reads or uses the user checkout's remotes,
+    /// SSH config, or Git config.
+    fn prepare_bound_run(&mut self, plan: &Plan, bound: &BoundPlan) -> Outcome {
+        let deadline = Instant::now() + LOOKUP_DEADLINE;
+        let tools = Tools {
+            pwsh: plan.program.clone(),
+            git: plan.git.clone(),
+            gh: plan.gh.clone(),
+            path: plan.path.clone(),
+        };
+        if let Err(error) = verify_git_version_for_binding(&tools, deadline) {
+            return Outcome::Error(error.to_string());
+        }
+        // Private credential capture: never passes through log redaction, so an inherited
+        // GH_TOKEN matching the account's stored token cannot corrupt authentication.
+        let token = match resolve_account_token_bounded(
+            &plan.gh,
+            &plan.path,
+            plan.account.as_deref(),
+            deadline,
+        ) {
+            Ok(token) => token,
+            Err(error) => return Outcome::Error(error.to_string()),
+        };
+        self.credentials = TOKEN_VARIABLES
+            .map(|name| (name.to_owned(), token.clone()))
+            .to_vec();
+        let remote_url = match bound.https_url() {
+            Ok(url) => url,
+            Err(error) => return Outcome::Error(error.to_string()),
+        };
+        let executable = match std::env::current_exe() {
+            Ok(path) => path,
+            Err(_) => return Outcome::Error(BindingError::WorkspaceFailed.to_string()),
+        };
+        let helper = match git_credential_helper_value(&executable) {
+            Ok(helper) => helper,
+            Err(error) => return Outcome::Error(error.to_string()),
+        };
+        let paths = IsolatedPaths::in_run_folder(&self.folder);
+        if let Err(error) = paths.create() {
+            return Outcome::Error(error.to_string());
+        }
+        let bound_env = bound_process_environment(bound, &paths, plan.account.as_deref(), &token);
+        self.log.line(&format!(
+            "[Buddy] Preparing isolated workspace for {}.",
+            bound.canonical_slug
+        ));
+        for args in isolated_init_commands(&paths, bound, &remote_url, Some(&helper)) {
+            let step = Start {
+                program: plan.git.clone(),
+                arguments: args,
+                directory: self.folder.clone(),
+                path: plan.path.clone(),
+                environment: bound_env.clone(),
+                clear: vec![],
+                clear_env: true,
+                lock: None,
+            };
+            match self.supervise(&step, Sink::Capture, Some(GIT_LIMIT)).0 {
+                Outcome::Exited(0) => {}
+                Outcome::Exited(_) => {
+                    return Outcome::Error(BindingError::WorkspaceFailed.to_string());
+                }
+                other => return other,
+            }
+        }
+        if let Some(account) = &plan.account {
+            self.log
+                .line(&format!("[Buddy] GitHub operations run as {account}."));
+        }
+        self.bound_token = Some(token);
+        self.bound_plan = Some(bound.clone());
+        self.bound_env = bound_env;
+        self.bound_workspace = Some(paths);
+        Outcome::Exited(0)
+    }
+
+    /// Re-verifies the bound repository by immutable ID and updates the Buddy-owned
+    /// isolated repository between repeat cycles using controlled HTTPS and clean env.
+    fn refresh_bound(&mut self, plan: &Plan, bound: &BoundPlan) -> Outcome {
+        let Some(paths) = self.bound_workspace.clone() else {
+            return Outcome::Error(BindingError::RefreshFailed.to_string());
+        };
+        let mut current = self.bound_plan.clone().unwrap_or_else(|| bound.clone());
+        let tools = Tools {
+            pwsh: plan.program.clone(),
+            git: plan.git.clone(),
+            gh: plan.gh.clone(),
+            path: plan.path.clone(),
+        };
+        let lookup = match GitHubBinding::new(current.repository_id, current.canonical_slug.clone())
+        {
+            Ok(binding) => resolve_bound_repository_with_token(
+                &tools,
+                &binding,
+                plan.account.as_deref(),
+                Instant::now() + LOOKUP_DEADLINE,
+            ),
+            Err(error) => Err(error),
+        };
+        let (resolved, fresh_token) = match lookup {
+            Ok(pair) => pair,
+            Err(error) => return Outcome::Error(error.to_string()),
+        };
+        let slug_changed = !resolved
+            .canonical_slug
+            .eq_ignore_ascii_case(&current.canonical_slug);
+        current.canonical_slug = resolved.canonical_slug;
+        current.default_branch = resolved.default_branch;
+        let remote_url = match current.https_url() {
+            Ok(url) => url,
+            Err(error) => return Outcome::Error(error.to_string()),
+        };
+        // Update stored credentials, redaction set, and bound env with the refreshed token.
+        self.credentials = TOKEN_VARIABLES
+            .map(|name| (name.to_owned(), fresh_token.clone()))
+            .to_vec();
+        self.bound_token = Some(fresh_token.clone());
+        self.bound_env =
+            bound_process_environment(&current, &paths, plan.account.as_deref(), &fresh_token);
+        self.bound_plan = Some(current.clone());
+        let mut steps: Vec<Vec<OsString>> = Vec::new();
+        if slug_changed {
+            steps.push(vec![
+                "remote".into(),
+                "set-url".into(),
+                "origin".into(),
+                remote_url.into(),
+            ]);
+        }
+        self.log.line(&format!(
+            "[Buddy] Updating isolated workspace from origin/{} before the next cycle.",
+            current.default_branch
+        ));
+        steps.extend([
+            vec![
+                "fetch".into(),
+                "-q".into(),
+                "--no-tags".into(),
+                "origin".into(),
+                format!(
+                    "+refs/heads/{0}:refs/remotes/origin/{0}",
+                    current.default_branch
+                )
+                .into(),
+            ],
+            vec![
+                "checkout".into(),
+                "-q".into(),
+                current.default_branch.clone().into(),
+            ],
+            vec![
+                "merge".into(),
+                "-q".into(),
+                "--ff-only".into(),
+                format!("origin/{}", current.default_branch).into(),
+            ],
+        ]);
+        for args in steps {
+            let step = Start {
+                program: plan.git.clone(),
+                arguments: args,
+                directory: paths.repo.clone(),
+                path: plan.path.clone(),
+                environment: self.bound_env.clone(),
+                clear: vec![],
+                clear_env: true,
+                lock: None,
+            };
+            match self.supervise(&step, Sink::Capture, Some(GIT_LIMIT)).0 {
+                Outcome::Exited(0) => {}
+                Outcome::Exited(_) => {
+                    return Outcome::Error(BindingError::RefreshFailed.to_string());
+                }
+                other => return other,
+            }
+        }
+        Outcome::Exited(0)
+    }
+
     /// For a launch that names a GitHub account, reads that account's token from `gh` so
     /// the loop's `gh`, Git and Copilot CLI work as it rather than as gh's active account.
     /// The token stays in memory: it reaches the loop only through its start packet.
@@ -667,6 +889,7 @@ impl Host {
             environment: vec![("GH_PROMPT_DISABLED".into(), "1".into())],
             // An inherited token would be printed instead of the account's own.
             clear: TOKEN_VARIABLES.map(String::from).to_vec(),
+            clear_env: false,
             lock: None,
         };
         let (outcome, lines) = self.supervise(&start, Sink::Capture, Some(GIT_LIMIT));
@@ -789,15 +1012,36 @@ impl Host {
         if let Err(error) = write_private(&launcher, plan.launcher().as_bytes()) {
             return Outcome::Error(format!("The loop launcher could not be written: {error}"));
         }
-        let start = Start {
-            program: plan.program.clone(),
-            arguments: plan.command_line(&launcher),
-            directory: plan.directory.clone(),
-            path: plan.path.clone(),
-            environment: self.credentials.clone(),
-            // Only the host binds a run to an account.
-            clear: vec![ACCOUNT_VARIABLE.into()],
-            lock: None,
+        let start = if let Some(paths) = &self.bound_workspace {
+            Start {
+                program: plan.program.clone(),
+                arguments: plan.command_line(&launcher),
+                directory: paths.repo.clone(),
+                path: plan.path.clone(),
+                environment: self.bound_env.clone(),
+                clear: vec![],
+                clear_env: true,
+                lock: None,
+            }
+        } else {
+            Start {
+                program: plan.program.clone(),
+                arguments: plan.command_line(&launcher),
+                directory: plan.directory.clone(),
+                path: plan.path.clone(),
+                environment: self.credentials.clone(),
+                // Only the host binds a run to an account or to bound repository mode.
+                clear: vec![
+                    ACCOUNT_VARIABLE.into(),
+                    BOUND_MODE_VARIABLE.into(),
+                    BOUND_REPO_ID_VARIABLE.into(),
+                    BOUND_REPO_VARIABLE.into(),
+                    BOUND_HOOKS_PATH_VARIABLE.into(),
+                    BOUND_UNPUBLISHED_MARKER_VARIABLE.into(),
+                ],
+                clear_env: false,
+                lock: None,
+            }
         };
         self.supervise(&start, Sink::Loop, None).0
     }
@@ -828,7 +1072,13 @@ impl Host {
         let (sender, receiver) = mpsc::sync_channel(LINE_QUEUE);
         // The account's token is in the loop's environment; a loop that prints it must not
         // put it in the log, which is kept on disk and shown in the app.
-        let secrets = secrets(&self.credentials, |name| std::env::var(name).ok());
+        // Sink::Capture never writes to disk or logs, so skip redacting it (otherwise an
+        // inherited GH_TOKEN matching the selected account's token corrupts sign_in).
+        let secrets = if sink == Sink::Capture {
+            vec![]
+        } else {
+            secrets(&self.credentials, |name| std::env::var(name).ok())
+        };
         if let Some(stdout) = owned.child.stdout.take() {
             read_lines(Box::new(stdout), false, sender.clone(), secrets.clone());
         }
@@ -932,6 +1182,7 @@ fn git_start(plan: &Plan, arguments: &[&str], credentials: &[(String, String)]) 
         path: plan.path.clone(),
         environment,
         clear: vec![],
+        clear_env: false,
         lock: None,
     }
 }
@@ -1182,6 +1433,7 @@ mod tests {
             path: "x".into(),
             environment: vec![("GIT_TERMINAL_PROMPT".into(), "0".into())],
             clear: vec!["GH_TOKEN".into()],
+            clear_env: false,
             lock: Some(std::env::temp_dir().join("exec.lock")),
         };
         let mut bytes = vec![];

@@ -43,6 +43,7 @@ pub(super) struct IssueMenuEntry {
 #[derive(Debug, Clone)]
 pub(super) struct IssueTarget {
     list: RequestTicket,
+    issue_id: Option<u64>,
     repository: RepositoryRef,
     number: u64,
 }
@@ -80,6 +81,7 @@ impl GitHubView {
         }
         Some(IssueTarget {
             list: self.selection.ticket()?,
+            issue_id: issue.id,
             repository: issue.repository.clone(),
             number: issue.number,
         })
@@ -257,9 +259,32 @@ impl GitHubView {
         }
         match result {
             Ok(detail) => {
+                // Verify the freshly fetched issue has the exact same globally unique
+                // GitHub issue ID as the displayed row, defeating same-slug repo reuse.
+                if let Some(expected_issue_id) = read.target.issue_id
+                    && detail.issue.id != Some(expected_issue_id)
+                {
+                    self.status = Some(ISSUE_MENU_STALE.into());
+                    cx.notify();
+                    return;
+                }
+                let Some(binding) = detail.repository_id.and_then(|id| {
+                    buddy_core::ralph::binding::GitHubBinding::new(
+                        id,
+                        detail.repository_full_name.clone(),
+                    )
+                    .ok()
+                }) else {
+                    self.status = Some(format!(
+                        "Could not verify the repository identity for {name}. Nothing was opened."
+                    ));
+                    cx.notify();
+                    return;
+                };
                 // The issue page's handoff: the title and body the user
                 // reviews in the form before Launch.
                 let handoff = crate::ralph_view::Handoff::issue(
+                    binding,
                     *number,
                     &detail.issue.title,
                     &detail.body,

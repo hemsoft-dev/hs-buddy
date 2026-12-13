@@ -87,6 +87,7 @@ pub struct Row {
 /// What an issue list row needs for Electron's issue menu (IssueContextMenu.tsx).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListedIssue {
+    pub id: Option<u64>,
     pub repository: RepositoryRef,
     pub number: u64,
     pub title: String,
@@ -122,6 +123,14 @@ impl Row {
     }
 }
 
+/// An issue's title, body, and immutable repository binding for Ralph handoff.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IssueHandoff {
+    pub title: String,
+    pub body: String,
+    pub binding: Option<buddy_core::ralph::binding::GitHubBinding>,
+}
+
 #[derive(Default)]
 pub struct PageData {
     pub title: String,
@@ -132,8 +141,8 @@ pub struct PageData {
     pub pull: Option<PullSummary>,
     pub coderabbit: Option<bool>,
     pub contribution_days: Vec<ContributionDay>,
-    /// An issue's title and body, for starting a Ralph loop on it.
-    pub issue: Option<(String, String)>,
+    /// An issue's title, body, and repository identity, for starting a Ralph loop on it.
+    pub issue: Option<IssueHandoff>,
     /// The organization overview's repositories, which its workbench ranks
     /// recent activity against once the list is shown.
     pub repositories: Vec<RepositorySummary>,
@@ -194,6 +203,7 @@ pub(super) fn issue_row(repo: &RepositoryRef, issue: IssueSummary) -> Row {
         ),
     );
     row.issue = Some(ListedIssue {
+        id: issue.id,
         repository: repo.clone(),
         number: issue.number,
         title: issue.title,
@@ -545,7 +555,18 @@ pub async fn load(
         Route::Issue(repo, number) => {
             let detail = client.issue(&repo, number, force).await?;
             data.title = format!("#{} {}", number, detail.issue.title);
-            data.issue = Some((detail.issue.title.clone(), detail.body.clone()));
+            let binding = detail.repository_id.and_then(|id| {
+                buddy_core::ralph::binding::GitHubBinding::new(
+                    id,
+                    detail.repository_full_name.clone(),
+                )
+                .ok()
+            });
+            data.issue = Some(IssueHandoff {
+                title: detail.issue.title.clone(),
+                body: detail.body.clone(),
+                binding,
+            });
             data.description = Some(format!(
                 "{} · {} · {}\n\n{}",
                 detail.issue.state,

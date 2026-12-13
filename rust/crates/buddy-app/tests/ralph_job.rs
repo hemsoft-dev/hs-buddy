@@ -63,6 +63,7 @@ fn a_host_inside_a_kill_on_close_job_says_what_ends_it() {
             gh: PathBuf::new(),
             account: None,
             base: None,
+            bound: None,
             script: script.clone(),
             arguments: vec![],
             directory: repository.clone(),

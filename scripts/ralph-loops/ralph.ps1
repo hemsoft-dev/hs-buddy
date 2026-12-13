@@ -1,4 +1,4 @@
-# ralph.ps1 — Iterative autopilot work loop with PR creation and handoff.
+﻿# ralph.ps1 — Iterative autopilot work loop with PR creation and handoff.
 # Version: 1.5.2
 param(
     [int]$Max = 0,
@@ -326,12 +326,14 @@ $repoName = Split-Path $repoRoot -Leaf
 $repoParent = Split-Path $repoRoot -Parent
 $subPrefix = (git rev-parse --show-prefix 2>$null).Trim().TrimEnd('/')
 
-# --- GitHub origin: the pull request is opened there, so check it before any work ---
-if (-not $NoPR) {
+# --- GitHub origin: verify before any work (in bound mode, even with -NoPR) ---
+if (-not $NoPR -or (Test-RalphBoundMode)) {
     $originRepo = Get-RalphOriginRemote
     if ($originRepo.Error) {
         Write-Host $originRepo.Error -ForegroundColor Red
-        Write-Host "  Use -NoPR to run the loop without opening a pull request." -ForegroundColor DarkGray
+        if (-not (Test-RalphBoundMode)) {
+            Write-Host "  Use -NoPR to run the loop without opening a pull request." -ForegroundColor DarkGray
+        }
         exit 1
     }
 }
@@ -650,11 +652,18 @@ try {
         if ($i -eq 1) { Write-Host "Prompt source: $promptSource" }
 
         # Prepend worktree context so Copilot knows where it is
+        $pushInstruction = if ($NoPR) {
+            "Work directly in this directory. Make changes, test locally, and commit on the current branch. Do NOT push."
+        } elseif (Test-RalphBoundMode) {
+            "Work directly in this directory. Make changes, test locally, and commit on the current branch. Do NOT push; the loop script verifies the bound repository and pushes after your work completes."
+        } else {
+            "Work directly in this directory. Make changes, test locally, commit on the current branch, and push when finished."
+        }
         $worktreeContext = @"
 WORKTREE CONTEXT: You are already inside the correct git worktree for branch ``$Branch``.
 Working directory: $(Get-Location)
 IMPORTANT: Do NOT run ``git switch``, ``git checkout``, or create another worktree.
-Work directly in this directory. Make changes, test locally, commit on the current branch, and push when finished.
+$pushInstruction
 COMPLETION SIGNAL: If you determine the task goal has been fully achieved and no further improvements can be made, include the exact marker RALPH_TASK_COMPLETE on its own line in your final output.
 
 "@
@@ -674,7 +683,7 @@ Original goal: $promptBrief
             $effectivePrompt = "${worktreeContext}${promptText}"
         }
         else {
-            $effectivePrompt = "${worktreeContext}Improve test coverage. Make changes, run tests, commit, and push."
+            $effectivePrompt = "${worktreeContext}Improve test coverage. Make changes, run tests, and commit your changes."
         }
 
         $headBefore = git rev-parse HEAD 2>$null
@@ -690,22 +699,26 @@ Original goal: $promptBrief
         if ($useContinue) { $buildArgs['Continue'] = $true }
         $cmdArgs = Build-RalphCommand @buildArgs
         $cmdExe = $cmdArgs[0]; $cmdTail = $cmdArgs[1..($cmdArgs.Count-1)]
-        & $cmdExe @cmdTail 2>&1 | Tee-Object -FilePath $tempOut
-        if ($LASTEXITCODE -ne 0) {
-            $agentFailures++
-            Write-Host "The agent CLI exited with code $LASTEXITCODE." -ForegroundColor Red
+        try {
+            & $cmdExe @cmdTail 2>&1 | Tee-Object -FilePath $tempOut
+            if ($LASTEXITCODE -ne 0) {
+                $agentFailures++
+                Write-Host "The agent CLI exited with code $LASTEXITCODE." -ForegroundColor Red
+            }
+
+            $iterEnd = Get-Date
+            $iterDuration = $iterEnd - $iterStart
+            $iterDurStr = "{0:hh\:mm\:ss}" -f $iterDuration
+            $totalElapsed = $iterEnd - $runStart
+            $totalStr = "{0:hh\:mm\:ss}" -f $totalElapsed
+
+            $captured = @(Get-Content $tempOut -Encoding UTF8 -ErrorAction SilentlyContinue)
+            $statsLines = $captured | Select-String -Pattern '^\s*(Changes|Requests|Tokens)\s' | ForEach-Object { $_.Line.Trim() }
+            $statsBlock = if ($statsLines) { ($statsLines -join "`n") } else { "(no stats captured)" }
         }
-
-        $iterEnd = Get-Date
-        $iterDuration = $iterEnd - $iterStart
-        $iterDurStr = "{0:hh\:mm\:ss}" -f $iterDuration
-        $totalElapsed = $iterEnd - $runStart
-        $totalStr = "{0:hh\:mm\:ss}" -f $totalElapsed
-
-        $captured = Get-Content $tempOut -Encoding UTF8
-        $statsLines = $captured | Select-String -Pattern '^\s*(Changes|Requests|Tokens)\s' | ForEach-Object { $_.Line.Trim() }
-        $statsBlock = if ($statsLines) { ($statsLines -join "`n") } else { "(no stats captured)" }
-        Remove-Item $tempOut -ErrorAction SilentlyContinue
+        finally {
+            Remove-Item $tempOut -ErrorAction SilentlyContinue
+        }
 
         # Parse premium request count and token stats
         $iterPremium = 0
@@ -775,31 +788,55 @@ finally {
 
 # --- PR creation and handoff to ralph-pr ---
 $handedOff = $false
+$boundPublishFailed = $false
 if (-not $NoPR) {
-    # Ensure branch is pushed, tracking origin: ralph-pr.ps1 refuses a worktree without an upstream
-    Write-Host ""
-    Write-Host "Pushing branch '$Branch' to origin..." -ForegroundColor Cyan
-    git -C $worktreeDir push -u origin $Branch 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host "Push failed or nothing to push. Skipping PR creation." -ForegroundColor Yellow
+    # Match gh account to repo owner (same fix as ralph-pr.ps1)
+    $rsOwner = ($originRepo.Slug -split '/')[0]
+    # Buddy Native's chosen account (RALPH_GH_ACCOUNT, token in GH_TOKEN) and bound mode are kept.
+    $rsActiveUser = gh api user --jq '.login' 2>$null
+    if (-not $env:RALPH_GH_ACCOUNT -and -not (Test-RalphBoundMode) -and $rsActiveUser -and $rsActiveUser -ne $rsOwner) {
+        $rsToken = gh auth token --user $rsOwner 2>$null
+        if ($rsToken) {
+            $env:GH_TOKEN = $rsToken
+            Write-Host "  Using gh token for $rsOwner (repo owner)" -ForegroundColor DarkGray
+        }
+    }
+
+    # Verify the target GitHub repository before pushing any branch
+    $repoSlug = Confirm-RalphGitHubRepo -Slug $originRepo.Slug
+    if (-not $repoSlug) {
+        if (Test-RalphBoundMode) {
+            $boundPublishFailed = $true
+            Write-Host "GitHub could not verify the bound repository before pushing. Skipping PR creation." -ForegroundColor Red
+        }
+        else {
+            Write-Host "gh repo view could not resolve origin as the GitHub repository $($originRepo.Slug). Skipping PR creation." -ForegroundColor Yellow
+        }
+    }
+    elseif ((Test-RalphBoundMode) -and -not (Sync-RalphBoundOrigin -Slug $repoSlug -RepoPath $worktreeDir)) {
+        $boundPublishFailed = $true
+        Write-Host "Could not synchronize the bound repository remote before pushing. Skipping PR creation." -ForegroundColor Red
     }
     else {
-        # Match gh account to repo owner (same fix as ralph-pr.ps1)
-        $rsOwner = ($originRepo.Slug -split '/')[0]
-        # Buddy Native's chosen account (RALPH_GH_ACCOUNT, token in GH_TOKEN) is kept.
-        $rsActiveUser = gh api user --jq '.login' 2>$null
-        if (-not $env:RALPH_GH_ACCOUNT -and $rsActiveUser -and $rsActiveUser -ne $rsOwner) {
-            $rsToken = gh auth token --user $rsOwner 2>$null
-            if ($rsToken) {
-                $env:GH_TOKEN = $rsToken
-                Write-Host "  Using gh token for $rsOwner (repo owner)" -ForegroundColor DarkGray
+        # Ensure branch is pushed, tracking origin: ralph-pr.ps1 refuses a worktree without an upstream
+        Write-Host ""
+        Write-Host "Pushing branch '$Branch' to origin..." -ForegroundColor Cyan
+        if (-not (Test-RalphBoundMode)) {
+            git -C $worktreeDir push -u origin $Branch 2>&1
+        }
+        else {
+            git -C $worktreeDir push -u origin $Branch 2>$null | Out-Null
+        }
+        if ($LASTEXITCODE -ne 0) {
+            if (Test-RalphBoundMode) {
+                $boundPublishFailed = $true
+                Write-Host "Push to the bound repository failed. Skipping PR creation." -ForegroundColor Red
+            }
+            else {
+                Write-Host "Push failed or nothing to push. Skipping PR creation." -ForegroundColor Yellow
             }
         }
-
-        # The repository origin names, as gh resolves it
-        $repoSlug = Confirm-RalphGitHubRepo -Slug $originRepo.Slug
-
-        if ($repoSlug) {
+        else {
             # Check for existing PR on this branch
             $existingPRNum = gh pr view $Branch --repo $repoSlug --json number -q '.number' 2>$null
             $newPRNumber = $null
@@ -818,8 +855,18 @@ if (-not $NoPR) {
                     Write-Host "Created PR #$newPRNumber" -ForegroundColor Green
                 }
                 else {
-                    Write-Host "Failed to create PR: $prOutput" -ForegroundColor Yellow
+                    if (Test-RalphBoundMode) {
+                        $boundPublishFailed = $true
+                        Write-Host "Failed to create PR." -ForegroundColor Red
+                    }
+                    else {
+                        Write-Host "Failed to create PR: $prOutput" -ForegroundColor Yellow
+                    }
                 }
+            }
+
+            if ((Test-RalphBoundMode) -and -not $newPRNumber) {
+                $boundPublishFailed = $true
             }
 
             if ($newPRNumber) {
@@ -859,9 +906,6 @@ if (-not $NoPR) {
                     Remove-Item $prStatsPath -Force -ErrorAction SilentlyContinue
                 }
             }
-        }
-        else {
-            Write-Host "gh repo view could not resolve origin as the GitHub repository $($originRepo.Slug). Skipping PR creation." -ForegroundColor Yellow
         }
     }
 }
@@ -1008,12 +1052,19 @@ if ($script:SavedByokEnv -and $script:SavedByokEnv.Count -gt 0) {
 }
 
 # --- Exit with PR phase exit code if applicable, otherwise success ---
+if ($boundPublishFailed) {
+    Set-RalphUnpublishedMarker
+}
 if ($handedOff -and $prExitCode) {
     exit $prExitCode
 }
 if ($copilotInvocations -gt 0 -and $agentFailures -eq $copilotInvocations) {
     Write-Host "The agent CLI failed on every iteration; no work was done." -ForegroundColor Red
     exit 4
+}
+if ($boundPublishFailed) {
+    Write-Host "Bound repository verification, push, or PR creation failed; the run did not complete." -ForegroundColor Red
+    exit 1
 }
 # A requested merge is confirmed only by ralph-pr.ps1 -RequireMerge succeeding. Without a
 # handoff (no commits, a failed push or PR creation) nothing was merged.

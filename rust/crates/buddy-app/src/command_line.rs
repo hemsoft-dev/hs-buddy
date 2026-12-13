@@ -15,6 +15,7 @@ pub enum Command {
     AutomationHost,
     RalphHost(PathBuf),
     RalphExec,
+    RalphGitCredential(String),
     PrepareCopilotRuntime(PathBuf),
     QualifyCopilot(PathBuf),
 }
@@ -47,6 +48,17 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, &
             return Err("A single absolute run folder is required.");
         }
         return Ok(Command::RalphHost(run));
+    }
+    if argument == "--ralph-git-credential" {
+        let action = arguments
+            .next()
+            .and_then(|value| value.into_string().ok())
+            .filter(|action| matches!(action.as_str(), "get" | "store" | "erase"))
+            .ok_or("A valid Git credential action is required.")?;
+        if arguments.next().is_some() {
+            return Err("A single Git credential action is required.");
+        }
+        return Ok(Command::RalphGitCredential(action));
     }
     if arguments.next().is_some() {
         return Err("Unexpected arguments. Use --help for usage.");
@@ -149,6 +161,24 @@ mod tests {
         assert!(parse(["--ralph-host".into(), run.into_os_string(), "extra".into()]).is_err());
         assert_eq!(parse(["--ralph-exec".into()]), Ok(Command::RalphExec));
         assert!(parse(["--ralph-exec".into(), "unexpected".into()]).is_err());
+        for action in ["get", "store", "erase"] {
+            assert_eq!(
+                parse(["--ralph-git-credential".into(), action.into()]),
+                Ok(Command::RalphGitCredential(action.into()))
+            );
+        }
+        for bad in [
+            vec!["--ralph-git-credential".into()],
+            vec!["--ralph-git-credential".into(), "secret-verb".into()],
+            vec![
+                "--ralph-git-credential".into(),
+                "get".into(),
+                "extra".into(),
+            ],
+        ] {
+            let error = parse(bad).unwrap_err();
+            assert!(!error.contains("secret-verb") && !error.contains("extra"));
+        }
     }
 
     #[test]
