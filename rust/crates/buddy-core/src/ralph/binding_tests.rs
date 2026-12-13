@@ -157,6 +157,7 @@ fn safe_base_environment_strips_git_ssh_gh_proxy_tls_and_script_overrides() {
         ("NODE_EXTRA_CA_CERTS".into(), "/tmp/evil-ca.pem".into()),
         ("RALPH_BOUND_MODE".into(), "0".into()),
         ("RALPH_GITHUB_REPOSITORY_ID".into(), "999".into()),
+        ("RALPH_UNPUBLISHED_MARKER".into(), "/tmp/evil-marker".into()),
         ("BUDDY_RALPH_SCRIPTS_DIR".into(), "/tmp/evil-scripts".into()),
     ];
     #[cfg(unix)]
@@ -194,6 +195,7 @@ fn safe_base_environment_strips_git_ssh_gh_proxy_tls_and_script_overrides() {
         "NODE_EXTRA_CA_CERTS",
         "RALPH_BOUND_MODE",
         "RALPH_GITHUB_REPOSITORY_ID",
+        "RALPH_UNPUBLISHED_MARKER",
         "BUDDY_RALPH_SCRIPTS_DIR",
     ] {
         assert!(
@@ -459,6 +461,9 @@ fn isolated_repository_defeats_hostile_checkout_git_ssh_and_env_config_and_never
             .iter()
             .any(|(k, v)| { k == BOUND_HOOKS_PATH_VARIABLE && Path::new(v) == paths.empty_hooks })
     );
+    assert!(bound_env.iter().any(|(k, v)| {
+        k == BOUND_UNPUBLISHED_MARKER_VARIABLE && Path::new(v) == paths.unpublished_marker
+    }));
     let run_bound_git = |args: &[&str]| {
         let mut command = Command::new(&git_bin);
         command
@@ -1085,7 +1090,7 @@ fn store_prune_preserves_finished_bound_no_pr_runs() {
         .unwrap();
     };
 
-    // Oldest run: finished bound NoPR run whose isolated repo/ folder holds unpushed commits.
+    // Oldest run 1: finished bound NoPR run whose isolated repo/ folder holds unpushed commits.
     let no_pr_launch = Launch {
         repository: root.path().join("repo"),
         script: Script::Ralph,
@@ -1098,9 +1103,46 @@ fn store_prune_preserves_finished_bound_no_pr_runs() {
     let no_pr_id = store.create(no_pr_launch, None, None, make_plan).unwrap();
     mark_finished(&store, &no_pr_id, 1);
 
+    // Oldest run 2: failed bound run that recorded the unpublished-commits recovery marker.
+    let marked_failed_launch = Launch {
+        repository: root.path().join("repo-marked"),
+        script: Script::Ralph,
+        prompt: "Keep failed bound push commits".into(),
+        no_pr: false,
+        account: Some("HemSoft".into()),
+        github_binding: Some(GitHubBinding::new(43, "acme/bound-failed").unwrap()),
+        ..Launch::default()
+    };
+    let marked_failed_id = store
+        .create(marked_failed_launch, None, None, make_plan)
+        .unwrap();
+    mark_finished(&store, &marked_failed_id, 2);
+    std::fs::write(
+        store
+            .folder(&marked_failed_id)
+            .join(UNPUBLISHED_MARKER_FILE),
+        b"1\n",
+    )
+    .unwrap();
+
+    // Oldest run 3: ordinary failed bound run with NO recovery marker (stays subject to KEEP_RUNS).
+    let unmarked_failed_launch = Launch {
+        repository: root.path().join("repo-unmarked"),
+        script: Script::Ralph,
+        prompt: "Prunable failed bound run".into(),
+        no_pr: false,
+        account: Some("HemSoft".into()),
+        github_binding: Some(GitHubBinding::new(44, "acme/bound-prunable").unwrap()),
+        ..Launch::default()
+    };
+    let unmarked_failed_id = store
+        .create(unmarked_failed_launch, None, None, make_plan)
+        .unwrap();
+    mark_finished(&store, &unmarked_failed_id, 3);
+
     // Create 102 ordinary finished runs so pruning exceeds KEEP_RUNS (100).
     let mut ordinary_ids = Vec::new();
-    for idx in 2..=103i64 {
+    for idx in 4..=105i64 {
         let launch = Launch {
             repository: root.path().join(format!("repo-{idx}")),
             script: Script::Ralph,
@@ -1118,6 +1160,14 @@ fn store_prune_preserves_finished_bound_no_pr_runs() {
     assert!(
         reloaded.folder(&no_pr_id).is_dir(),
         "bound NoPR run must not be auto-pruned"
+    );
+    assert!(
+        reloaded.folder(&marked_failed_id).is_dir(),
+        "bound run with unpublished-commits marker must not be auto-pruned"
+    );
+    assert!(
+        !reloaded.folder(&unmarked_failed_id).exists(),
+        "ordinary failed bound run without marker should still be pruned past KEEP_RUNS"
     );
     assert!(
         !reloaded.folder(&ordinary_ids[0]).exists(),

@@ -683,7 +683,7 @@ Original goal: $promptBrief
             $effectivePrompt = "${worktreeContext}${promptText}"
         }
         else {
-            $effectivePrompt = "${worktreeContext}Improve test coverage. Make changes, run tests, commit, and push."
+            $effectivePrompt = "${worktreeContext}Improve test coverage. Make changes, run tests, and commit your changes."
         }
 
         $headBefore = git rev-parse HEAD 2>$null
@@ -699,22 +699,26 @@ Original goal: $promptBrief
         if ($useContinue) { $buildArgs['Continue'] = $true }
         $cmdArgs = Build-RalphCommand @buildArgs
         $cmdExe = $cmdArgs[0]; $cmdTail = $cmdArgs[1..($cmdArgs.Count-1)]
-        & $cmdExe @cmdTail 2>&1 | Tee-Object -FilePath $tempOut
-        if ($LASTEXITCODE -ne 0) {
-            $agentFailures++
-            Write-Host "The agent CLI exited with code $LASTEXITCODE." -ForegroundColor Red
+        try {
+            & $cmdExe @cmdTail 2>&1 | Tee-Object -FilePath $tempOut
+            if ($LASTEXITCODE -ne 0) {
+                $agentFailures++
+                Write-Host "The agent CLI exited with code $LASTEXITCODE." -ForegroundColor Red
+            }
+
+            $iterEnd = Get-Date
+            $iterDuration = $iterEnd - $iterStart
+            $iterDurStr = "{0:hh\:mm\:ss}" -f $iterDuration
+            $totalElapsed = $iterEnd - $runStart
+            $totalStr = "{0:hh\:mm\:ss}" -f $totalElapsed
+
+            $captured = @(Get-Content $tempOut -Encoding UTF8 -ErrorAction SilentlyContinue)
+            $statsLines = $captured | Select-String -Pattern '^\s*(Changes|Requests|Tokens)\s' | ForEach-Object { $_.Line.Trim() }
+            $statsBlock = if ($statsLines) { ($statsLines -join "`n") } else { "(no stats captured)" }
         }
-
-        $iterEnd = Get-Date
-        $iterDuration = $iterEnd - $iterStart
-        $iterDurStr = "{0:hh\:mm\:ss}" -f $iterDuration
-        $totalElapsed = $iterEnd - $runStart
-        $totalStr = "{0:hh\:mm\:ss}" -f $totalElapsed
-
-        $captured = Get-Content $tempOut -Encoding UTF8
-        $statsLines = $captured | Select-String -Pattern '^\s*(Changes|Requests|Tokens)\s' | ForEach-Object { $_.Line.Trim() }
-        $statsBlock = if ($statsLines) { ($statsLines -join "`n") } else { "(no stats captured)" }
-        Remove-Item $tempOut -ErrorAction SilentlyContinue
+        finally {
+            Remove-Item $tempOut -ErrorAction SilentlyContinue
+        }
 
         # Parse premium request count and token stats
         $iterPremium = 0
@@ -1056,6 +1060,7 @@ if ($copilotInvocations -gt 0 -and $agentFailures -eq $copilotInvocations) {
     exit 4
 }
 if ($boundPublishFailed) {
+    Set-RalphUnpublishedMarker
     Write-Host "Bound repository verification, push, or PR creation failed; the run did not complete." -ForegroundColor Red
     exit 1
 }

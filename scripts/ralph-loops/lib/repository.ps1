@@ -265,3 +265,16 @@ function Invoke-RalphRebaseOnto {
     }
     return $null
 }
+
+# Records that a bound run holds local commits that failed to publish so Buddy's run
+# retention keeps the isolated repository available for manual recovery.
+function Set-RalphUnpublishedMarker {
+    if (-not (Test-RalphBoundMode)) { return }
+    $marker = $env:RALPH_UNPUBLISHED_MARKER
+    if (-not $marker) { return }
+    try {
+        [System.IO.File]::WriteAllText($marker, "1`n")
+    }
+    catch {
+    }
+}

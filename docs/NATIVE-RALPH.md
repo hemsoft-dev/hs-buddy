@@ -66,8 +66,9 @@ renamed or transferred repositories continue to launch and retry cleanly, and
 local `pushurl`, `insteadOf`, `pushInsteadOf`, `includeIf`, SSH aliases, or
 inherited `GIT_*` variables cannot redirect pushes or fetches. Bound handoffs
 require Git 2.32 or later so `GIT_CONFIG_GLOBAL` is honored, and finished bound
-`No pull request` runs are exempt from 100-run auto-pruning so unpushed local
-commits in the isolated `repo/` folder are not silently deleted.
+`No pull request` runs plus bound runs marked as holding unpublished local
+commits after a failed push or PR creation are exempt from 100-run auto-pruning
+so local commits in the isolated `repo/` folder are not silently deleted.
 
 **Trust boundary:** This isolation defeats checkout-controlled Git, SSH,
 environment, rename, and retry redirects, and bound runs start from the
@@ -199,7 +200,10 @@ bookkeeping: Launch checks Git 2.32 or later and resolves the immutable
 repository ID directly on `github.com`, while the detached host clones into an
 isolated `repo/` folder inside the run directory. Only one loop can be active
 per repository, counting every subfolder and linked worktree of it as the same
-repository; a second launch there names the active run instead.
+repository; a second launch there names the active run instead. Because manual
+launches from New loop do not resolve an immutable GitHub repository ID, a
+GitHub handoff with no local checkout path and a manual launch from a local
+clone of the same repository are not matched by the local concurrency check.
 
 ## Following a run
 
@@ -292,7 +296,8 @@ repository is free again; a host that starts after that gives up without
 starting the loop, so two loops never share a repository. A host that cannot save the run's
 first status never starts the loop; a later failed save is noted in the log,
 and the final result is retried for a few seconds. Buddy keeps the newest 100 finished runs,
-every active run, and finished bound `No pull request` runs, and deletes older
+every active run, finished bound `No pull request` runs, and bound runs marked
+with unpublished local commits after a failed publication, and deletes older
 finished ones. Output beyond 64 MB is not saved; the loop keeps
 running. On macOS and Linux the run folders are readable only by you (`0700`
 folders, `0600` files), since prompts and loop output can be sensitive.

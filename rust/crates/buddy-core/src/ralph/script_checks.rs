@@ -342,6 +342,7 @@ fn loop_scripts_use_the_shared_checks() {
     assert!(pr.contains("--json headRefName,baseRefName,state,isCrossRepository"));
     assert!(pr.contains("$rebaseError = Invoke-RalphRebaseOnto -Base $script:PRBase"));
     assert!(!pr.contains("origin/main"));
+    assert!(pr.contains("function Sync-RalphBoundSlug"));
     assert!(pr.contains("function Invoke-RalphBoundPush"));
     assert!(
         pr.contains("Invoke-RalphBoundPush -HeadBefore $headBeforeConflict -ForceWithLease"),
@@ -355,10 +356,48 @@ fn loop_scripts_use_the_shared_checks() {
         pr.contains("Invoke-RalphBoundPush -HeadBefore $headBeforeReviewerFix"),
         "reviewer fix loop must verify and push in bound mode"
     );
+    assert!(
+        pr.contains("ls-remote origin \"refs/heads/$prBranch\""),
+        "bound push must confirm remote branch head matches local commit"
+    );
+    assert!(
+        pr.contains("RESOLVED_THREAD_ID:"),
+        "bound generic fix loop must resolve reported threads only after confirmed push"
+    );
+    assert!(
+        pr.contains("if ((Test-RalphBoundMode) -and -not $script:LastBoundPushPublished)"),
+        "bound reviewer fix loop must leave review threads open unless a commit was published"
+    );
+    assert!(
+        pr.contains("Remove-Item $tempOut -ErrorAction SilentlyContinue")
+            && pr.contains("Remove-Item $fixTempOut -ErrorAction SilentlyContinue"),
+        "ralph-pr.ps1 must clean up temporary agent output files"
+    );
+    let sync_before_final = pr
+        .find("Bound repository check failed before final merge check")
+        .unwrap();
+    let sync_before_approve = pr
+        .find("Bound repository check failed before approval")
+        .unwrap();
+    let sync_before_merge = pr
+        .find("Bound repository check failed before merge")
+        .unwrap();
+    assert!(sync_before_final < pr.find("$script:MergeHead = Get-VerifiedMergeHead").unwrap());
+    assert!(sync_before_approve < pr.find("gh pr review $PRNumber").unwrap());
+    assert!(sync_before_merge < pr.find("gh pr merge $PRNumber").unwrap());
+
     let ralph = text("ralph.ps1");
     assert!(
         ralph.contains("if (Test-RalphBoundMode -and -not $newPRNumber)"),
         "failed bound PR creation must mark $boundPublishFailed"
+    );
+    assert!(
+        ralph.contains("Set-RalphUnpublishedMarker"),
+        "failed bound publication in ralph.ps1 must write the recovery marker"
+    );
+    assert!(
+        !ralph.contains("Improve test coverage. Make changes, run tests, commit, and push."),
+        "ralph.ps1 fallback prompt must not contradict bound/NoPR push instructions"
     );
 }
 
@@ -639,4 +678,34 @@ fn bound_powershell_lookup_enforces_timeout_and_never_executes_unix_nul_hooks() 
             "a checked-out ./NUL/pre-rebase hook executed!"
         );
     }
+
+    // Set-RalphUnpublishedMarker writes the recovery marker only in bound mode.
+    let unpublished_marker = root.path().join("unpublished-commits");
+    let _ = pwsh(
+        root.path(),
+        "Set-RalphUnpublishedMarker",
+        &[(
+            "RALPH_UNPUBLISHED_MARKER",
+            unpublished_marker.clone().into(),
+        )],
+    );
+    assert!(
+        !unpublished_marker.exists(),
+        "unbound mode must not write the recovery marker"
+    );
+    let _ = pwsh(
+        root.path(),
+        "Set-RalphUnpublishedMarker",
+        &[
+            ("RALPH_BOUND_MODE", "1".into()),
+            (
+                "RALPH_UNPUBLISHED_MARKER",
+                unpublished_marker.clone().into(),
+            ),
+        ],
+    );
+    assert!(
+        unpublished_marker.is_file(),
+        "bound mode must write the recovery marker"
+    );
 }

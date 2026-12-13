@@ -263,7 +263,7 @@ fn start_ralph_loop_reads_the_issue_and_hands_its_body_to_ralph(cx: &mut gpui_ki
     assert_eq!(
         handed[0].prompt,
         format!(
-            "Fix GitHub Issue #12: Crash on save\n\n{BODY}\n\nImplement the fix, run tests, commit, and push."
+            "Fix GitHub Issue #12: Crash on save\n\n{BODY}\n\nImplement the fix, run tests, and commit your changes."
         )
     );
     // Read the issue and its repository identity once, as the list's account.

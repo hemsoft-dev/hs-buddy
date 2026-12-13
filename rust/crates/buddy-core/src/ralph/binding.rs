@@ -27,6 +27,11 @@ pub const BOUND_MODE_VARIABLE: &str = "RALPH_BOUND_MODE";
 pub const BOUND_REPO_ID_VARIABLE: &str = "RALPH_GITHUB_REPOSITORY_ID";
 /// The canonical `owner/repo` slug resolved from [`BOUND_REPO_ID_VARIABLE`].
 pub const BOUND_REPO_VARIABLE: &str = "RALPH_GITHUB_REPOSITORY";
+/// Path to a recovery marker written inside a bound run's folder when local commits could
+/// not be published, exempting that run from auto-pruning.
+pub const BOUND_UNPUBLISHED_MARKER_VARIABLE: &str = "RALPH_UNPUBLISHED_MARKER";
+/// Filename of the recovery marker inside a bound run's folder.
+pub const UNPUBLISHED_MARKER_FILE: &str = "unpublished-commits";
 
 /// Total wall-clock budget for GitHub authentication and repository ID verification.
 pub const LOOKUP_DEADLINE: Duration = Duration::from_secs(15);
@@ -334,6 +339,10 @@ pub fn bound_process_environment(
     env.push((
         BOUND_HOOKS_PATH_VARIABLE.into(),
         paths.empty_hooks.to_string_lossy().into_owned(),
+    ));
+    env.push((
+        BOUND_UNPUBLISHED_MARKER_VARIABLE.into(),
+        paths.unpublished_marker.to_string_lossy().into_owned(),
     ));
     env.push(("GIT_TERMINAL_PROMPT".into(), "0".into()));
     env.push(("GIT_SSH_COMMAND".into(), DISABLED_SSH_COMMAND.into()));
@@ -818,6 +827,7 @@ pub struct IsolatedPaths {
     pub empty_global_config: PathBuf,
     pub empty_hooks: PathBuf,
     pub empty_template: PathBuf,
+    pub unpublished_marker: PathBuf,
 }
 
 impl IsolatedPaths {
@@ -827,6 +837,7 @@ impl IsolatedPaths {
             empty_global_config: folder.join("git-global.empty"),
             empty_hooks: folder.join("git-hooks.empty"),
             empty_template: folder.join("git-template.empty"),
+            unpublished_marker: folder.join(UNPUBLISHED_MARKER_FILE),
         }
     }
 

@@ -77,7 +77,7 @@ impl Handoff {
             pr_number: None,
             branch: format!("fix/issue-{number}"),
             prompt: format!(
-                "Fix GitHub Issue #{number}: {title}\n\n{body}\n\nImplement the fix, run tests, commit, and push."
+                "Fix GitHub Issue #{number}: {title}\n\n{body}\n\nImplement the fix, run tests, and commit your changes."
             ),
             account,
         }

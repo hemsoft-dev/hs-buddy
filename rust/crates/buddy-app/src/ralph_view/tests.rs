@@ -588,7 +588,7 @@ fn github_handoffs_match_electrons_prefill() {
     assert_eq!(issue.branch, "fix/issue-12");
     assert_eq!(
         issue.prompt,
-        "Fix GitHub Issue #12: Crash on save\n\n(no description provided)\n\nImplement the fix, run tests, commit, and push."
+        "Fix GitHub Issue #12: Crash on save\n\n(no description provided)\n\nImplement the fix, run tests, and commit your changes."
     );
     let pull = Handoff::pull_request(binding.clone(), 7, None, None);
     assert_eq!(pull.binding, binding);

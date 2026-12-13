@@ -22,9 +22,9 @@ use serde::{Deserialize, Serialize};
 
 use super::binding::{
     BOUND_HOOKS_PATH_VARIABLE, BOUND_MODE_VARIABLE, BOUND_REPO_ID_VARIABLE, BOUND_REPO_VARIABLE,
-    BindingError, BoundPlan, GitHubBinding, IsolatedPaths, LOOKUP_DEADLINE,
-    bound_process_environment, git_credential_helper_value, isolated_init_commands,
-    resolve_account_token_bounded, resolve_bound_repository_with_token,
+    BOUND_UNPUBLISHED_MARKER_VARIABLE, BindingError, BoundPlan, GitHubBinding, IsolatedPaths,
+    LOOKUP_DEADLINE, bound_process_environment, git_credential_helper_value,
+    isolated_init_commands, resolve_account_token_bounded, resolve_bound_repository_with_token,
     verify_git_version_for_binding,
 };
 use super::launch::{Plan, Tools};
@@ -1037,6 +1037,7 @@ impl Host {
                     BOUND_REPO_ID_VARIABLE.into(),
                     BOUND_REPO_VARIABLE.into(),
                     BOUND_HOOKS_PATH_VARIABLE.into(),
+                    BOUND_UNPUBLISHED_MARKER_VARIABLE.into(),
                 ],
                 clear_env: false,
                 lock: None,
