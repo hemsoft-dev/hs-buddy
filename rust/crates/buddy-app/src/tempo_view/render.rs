@@ -1339,22 +1339,26 @@ mod scroll_area_tests {
         // Installed month views on c14ca7c7 opened scrolled to today, and the
         // overlay moved with the scrolled content, so no scrollbar was visible.
         let handle = gpui_kit::ScrollHandle::new();
-        let (window, _) = cx.update(|cx| {
-            gpui_kit::init(cx);
-            crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
-            gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds {
-                        origin: Point::default(),
-                        size: size(px(812.), px(300.)),
-                    })),
-                    ..Default::default()
-                },
-                cx,
-                |_, cx| cx.new(|_| Grid(handle.clone())),
-            )
-            .unwrap()
-        });
+        let handle_for_open = handle.clone();
+        let (window, _) = cx
+            .foreground_executor()
+            .clone()
+            .block_test(cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
+                gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds {
+                            origin: Point::default(),
+                            size: size(px(812.), px(300.)),
+                        })),
+                        ..Default::default()
+                    },
+                    cx,
+                    move |_, cx| cx.new(|_| Grid(handle_for_open)),
+                )
+            }))
+            .unwrap();
         let mut visual = VisualTestContext::from_window(window, cx);
         visual.update(|window, cx| window.draw(cx).clear(cx));
         handle.set_offset(point(px(-900.), px(0.)));

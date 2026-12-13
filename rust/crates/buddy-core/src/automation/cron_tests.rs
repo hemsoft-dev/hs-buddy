@@ -445,29 +445,31 @@ fn a_day_that_starts_in_a_clock_change_follows_cron_parsers_move_to_that_day() {
         .unwrap(),
         ["2026-04-24T21:00:00Z", "2026-04-25T21:00:00Z"]
     );
-    // Havana repeats midnight on 1 November 2026: the move to that day lands in
-    // the second pass, unless the forecast opens inside the first pass.
+    // Havana repeated midnight on 2 November 2025 (a completed historical clock
+    // change present in both bundled and updated system tzdata, unlike 2026):
+    // the move to that day lands in the second pass, unless the forecast opens
+    // inside the first pass.
     assert_eq!(
         times(
             "30 0 * * *",
             "America/Havana",
-            1_793_462_400_000,
-            1_793_462_400_000 + 3 * day,
+            1_762_012_800_000,
+            1_762_012_800_000 + 3 * day,
             2
         )
         .unwrap(),
-        ["2026-11-01T05:30:00Z", "2026-11-02T05:30:00Z"]
+        ["2025-11-02T05:30:00Z", "2025-11-03T05:30:00Z"]
     );
     assert_eq!(
         times(
             "30 0 * * *",
             "America/Havana",
-            1_793_505_600_000,
-            1_793_505_600_000 + 3 * day,
+            1_762_056_000_000,
+            1_762_056_000_000 + 3 * day,
             2
         )
         .unwrap(),
-        ["2026-11-01T04:30:00Z", "2026-11-02T05:30:00Z"]
+        ["2025-11-02T04:30:00Z", "2025-11-03T05:30:00Z"]
     );
 }
 

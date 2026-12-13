@@ -8,49 +8,52 @@ fn compact_session_status_reserves_space_below_reachable_request_paging(
     cx: &mut gpui_kit::TestAppContext,
 ) {
     // The app frame, rail, navigation and padding leave this body at 900x650.
-    let (window, view) = cx.update(|cx| {
-        gpui_kit::init(cx);
-        crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
-        cx.set_global(Runtime::for_test(cx.background_executor().clone()));
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds {
-                    origin: Point::default(),
-                    size: size(px(812.0), px(484.0)),
-                })),
-                ..Default::default()
-            },
-            cx,
-            |window, cx| {
-                cx.new(|cx| {
-                    let mut view = SessionsView::new(window, cx);
-                    let session = SessionDetail {
-                        session_id: "layout-fixture".into(),
-                        title: "Retained session".into(),
-                        start_time: 0,
-                        model: None,
-                        results: (0..21)
-                            .map(|i| RequestResult {
-                                prompt: format!("Synthetic request {}", i + 1),
-                                ..Default::default()
-                            })
-                            .collect(),
-                        malformed_lines: 0,
-                    };
-                    view.digest = Some(session.digest("project", "", 0));
-                    view.detail = Some(session);
-                    view.loaded_source = Some(PathBuf::from(format!(
-                        "/retained/{}/editor User directory 界",
-                        "long Unicode workspace 界/".repeat(5)
-                    )));
-                    view.error =
-                        Some("The selected VS Code session directory is unavailable.".into());
-                    view
-                })
-            },
-        )
-        .unwrap()
-    });
+    let (window, view) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
+            cx.set_global(Runtime::for_test(cx.background_executor().clone()));
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(812.0), px(484.0)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    cx.new(|cx| {
+                        let mut view = SessionsView::new(window, cx);
+                        let session = SessionDetail {
+                            session_id: "layout-fixture".into(),
+                            title: "Retained session".into(),
+                            start_time: 0,
+                            model: None,
+                            results: (0..21)
+                                .map(|i| RequestResult {
+                                    prompt: format!("Synthetic request {}", i + 1),
+                                    ..Default::default()
+                                })
+                                .collect(),
+                            malformed_lines: 0,
+                        };
+                        view.digest = Some(session.digest("project", "", 0));
+                        view.detail = Some(session);
+                        view.loaded_source = Some(PathBuf::from(format!(
+                            "/retained/{}/editor User directory 界",
+                            "long Unicode workspace 界/".repeat(5)
+                        )));
+                        view.error =
+                            Some("The selected VS Code session directory is unavailable.".into());
+                        view
+                    })
+                },
+            )
+        }))
+        .unwrap();
     let mut visual = VisualTestContext::from_window(window, cx);
     visual.update(|window, cx| window.draw(cx).clear(cx));
     let pager = visual.debug_bounds("session-request-pager").unwrap();

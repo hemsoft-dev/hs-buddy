@@ -30,24 +30,27 @@ impl Render for Fixture {
     }
 }
 fn setup(cx: &mut gpui_kit::TestAppContext, source: &str) -> (AnyWindowHandle, Entity<Fixture>) {
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
-        // GPUI's test platform owns an in-memory clipboard, with no host UI or Runtime.
-        cx.write_to_clipboard(ClipboardItem::new_string("clipboard sentinel".into()));
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            cx.new(|cx| {
-                let focus = cx.focus_handle();
-                window.focus(&focus, cx);
-                Fixture {
-                    source: source.into(),
-                    second: None,
-                    focus,
-                }
+    let source: String = source.into();
+    cx.foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
+            // GPUI's test platform owns an in-memory clipboard, with no host UI or Runtime.
+            cx.write_to_clipboard(ClipboardItem::new_string("clipboard sentinel".into()));
+            gpui_kit::open_window(Default::default(), cx, move |window, cx| {
+                cx.new(|cx| {
+                    let focus = cx.focus_handle();
+                    window.focus(&focus, cx);
+                    Fixture {
+                        source,
+                        second: None,
+                        focus,
+                    }
+                })
             })
-        })
+        }))
         .unwrap()
-    })
 }
 fn clipboard(cx: &gpui_kit::App) -> String {
     cx.read_from_clipboard().unwrap().text().unwrap()

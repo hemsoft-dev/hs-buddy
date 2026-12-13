@@ -181,14 +181,6 @@ pub fn zoomed(cx: &App, child: impl IntoElement) -> WithRemSize {
     }
 }
 
-impl IntoElement for WithRemSize {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for WithRemSize {
     type RequestLayoutState = ();
     type PrepaintState = ();
@@ -416,21 +408,23 @@ mod ui_tests {
         path: PathBuf,
         root_percent: f64,
     ) -> AnyWindowHandle {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            init_at(Some(path), root_percent, cx);
-            let bounds = Bounds {
-                origin: point(px(0.0), px(0.0)),
-                size: size(px(640.0), px(480.0)),
-            };
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                ..Default::default()
-            };
-            gpui_kit::open_window(options, cx, |_, cx| cx.new(|_| Probe))
-                .expect("open test window")
-                .0
-        })
+        cx.foreground_executor()
+            .clone()
+            .block_test(cx.update(|cx| {
+                gpui_kit::init(cx);
+                init_at(Some(path), root_percent, cx);
+                let bounds = Bounds {
+                    origin: point(px(0.0), px(0.0)),
+                    size: size(px(640.0), px(480.0)),
+                };
+                let options = WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                };
+                gpui_kit::open_window(options, cx, |_, cx| cx.new(|_| Probe))
+            }))
+            .expect("open test window")
+            .0
     }
 
     fn width(window: &mut Window, id: &'static str, cx: &mut App) -> f32 {

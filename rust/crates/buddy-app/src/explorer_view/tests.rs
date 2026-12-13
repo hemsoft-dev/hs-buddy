@@ -35,22 +35,25 @@ impl Render for ShortcutProbe {
 fn open_folder_shortcut_preserves_control_o_in_terminal_contexts(
     cx: &mut gpui_kit::TestAppContext,
 ) {
-    let (window, view) = cx.update(|cx| {
-        init(cx);
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            cx.new(|cx| {
-                let focus = cx.focus_handle();
-                window.focus(&focus, cx);
-                ShortcutProbe {
-                    focus,
-                    context: "Editor",
-                    opened: 0,
-                    terminal_input: 0,
-                }
+    let (window, view) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            init(cx);
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    let focus = cx.focus_handle();
+                    window.focus(&focus, cx);
+                    ShortcutProbe {
+                        focus,
+                        context: "Editor",
+                        opened: 0,
+                        terminal_input: 0,
+                    }
+                })
             })
-        })
-        .unwrap()
-    });
+        }))
+        .unwrap();
     let mut visual = gpui_kit::VisualTestContext::from_window(window, cx);
     visual.run_until_parked();
     let shortcut = if cfg!(target_os = "macos") {
@@ -241,22 +244,23 @@ fn rapid_selection_keeps_the_latest_file_and_failure_clears_old_content(
     let last = root.path().join("last.rs");
     fs::write(&first, "old").unwrap();
     fs::write(&last, "fn latest() {}\n").unwrap();
-    let (window, view) = cx.update(|cx| {
-        gpui_kit::init(cx);
-        crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
-        let mut view = None;
-        let (window, _) = gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            let entity = cx.new(|_| ExplorerView::new());
-            entity.update(cx, |view, cx| {
-                view.select(first, window, cx);
-                view.select(last.clone(), window, cx);
-            });
-            view = Some(entity.clone());
-            entity
-        })
+    let last_for_open = last.clone();
+    let (window, view) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
+            gpui_kit::open_window(Default::default(), cx, move |window, cx| {
+                let entity = cx.new(|_| ExplorerView::new());
+                entity.update(cx, |view, cx| {
+                    view.select(first, window, cx);
+                    view.select(last_for_open, window, cx);
+                });
+                entity
+            })
+        }))
         .unwrap();
-        (window, view.unwrap())
-    });
     let mut visual = gpui_kit::VisualTestContext::from_window(window, cx);
     visual.run_until_parked();
     view.update(&mut visual, |view, cx| {
@@ -296,18 +300,21 @@ fn a_folder_can_be_opened_by_path_and_enter_without_an_os_dialog(
 ) {
     let root = tempfile::tempdir().unwrap();
     fs::write(root.path().join("visible.txt"), "fixture").unwrap();
-    let (window, view) = cx.update(|cx| {
-        gpui_kit::init(cx);
-        crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            cx.new(|cx| {
-                let mut view = ExplorerView::new();
-                view.choose(window, cx);
-                view
+    let (window, view) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    let mut view = ExplorerView::new();
+                    view.choose(window, cx);
+                    view
+                })
             })
-        })
-        .unwrap()
-    });
+        }))
+        .unwrap();
     let mut visual = gpui_kit::VisualTestContext::from_window(window, cx);
     visual.run_until_parked();
     visual.simulate_keystrokes("enter");
@@ -332,22 +339,25 @@ fn closing_a_folder_chooser_tab_restores_the_original_folder_even_at_the_same_ro
     cx: &mut gpui_kit::TestAppContext,
 ) {
     let root = tempfile::tempdir().unwrap();
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            let view = cx.new(|_| ExplorerView::new());
-            view.update(cx, |view, cx| view.open(root.path().into(), cx));
-            let folder = view.read(cx).destination(view.clone());
-            view.update(cx, |view, cx| view.choose(window, cx));
-            let chooser = view.read(cx).destination(view.clone());
-            assert_ne!(folder.key, chooser.key);
-            assert_eq!(chooser.key, "folder:chooser");
-            (folder.restore)(window, cx);
-            assert!(view.read(cx).chooser.is_none());
-            assert_eq!(view.read(cx).root, root.path());
-            view
-        })
+    let root_path = root.path().to_path_buf();
+    cx.foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
+            gpui_kit::open_window(Default::default(), cx, move |window, cx| {
+                let view = cx.new(|_| ExplorerView::new());
+                view.update(cx, |view, cx| view.open(root_path.clone(), cx));
+                let folder = view.read(cx).destination(view.clone());
+                view.update(cx, |view, cx| view.choose(window, cx));
+                let chooser = view.read(cx).destination(view.clone());
+                assert_ne!(folder.key, chooser.key);
+                assert_eq!(chooser.key, "folder:chooser");
+                (folder.restore)(window, cx);
+                assert!(view.read(cx).chooser.is_none());
+                assert_eq!(view.read(cx).root, root_path);
+                view
+            })
+        }))
         .unwrap();
-    });
 }

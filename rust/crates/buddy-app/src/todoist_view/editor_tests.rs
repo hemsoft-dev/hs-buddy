@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 fn editing_name_preserves_timed_recurrence_and_uses_the_visible_priority(
     cx: &mut gpui_kit::TestAppContext,
 ) {
-    cx.update(|cx| {
+    cx.foreground_executor().clone().block_test(cx.update(|cx| {
         gpui_kit::init(cx);
         crate::theme::install(&buddy_core::config::AppConfig::default(),cx);
         gpui_kit::open_window(Default::default(),cx,|window,cx| {
@@ -34,98 +34,108 @@ fn editing_name_preserves_timed_recurrence_and_uses_the_visible_priority(
                 assert_eq!(commands[0]["args"]["due"],json!({"date":"2026-11-05"}));
                 view
             })
-        }).unwrap();
-    });
+        })
+    })).unwrap();
 }
 
 #[gpui_kit::test]
 fn creating_an_undated_project_task_freezes_its_context_and_rejects_invalid_dates(
     cx: &mut gpui_kit::TestAppContext,
 ) {
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            cx.new(|cx| {
-                let view = TodoistView::new(window, cx);
-                let editor =
-                    Editor::new(None, Some(Id::parse("project-beta").unwrap()), window, cx);
-                editor.content.update(cx, |field, cx| {
-                    field.set_value("Synthetic new task", window, cx)
-                });
-                let TaskChange::Create(draft) = editor.change(cx).unwrap() else {
-                    panic!("Expected creation");
-                };
-                let request = WriteRequest::create(WriteScope::new(), &draft).unwrap();
-                let commands: Value = serde_json::from_str(request.commands()).unwrap();
-                assert_eq!(commands[0]["args"]["project_id"], "project-beta");
-                assert!(commands[0]["args"].get("due").is_none());
-                editor
-                    .due
-                    .update(cx, |field, cx| field.set_value("2026-02-30", window, cx));
-                assert!(editor.change(cx).is_err());
-                assert_eq!(editor.content.read(cx).value(), "Synthetic new task");
-                assert_eq!(editor.due.read(cx).value(), "2026-02-30");
-                view
+    cx.foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    let view = TodoistView::new(window, cx);
+                    let editor =
+                        Editor::new(None, Some(Id::parse("project-beta").unwrap()), window, cx);
+                    editor.content.update(cx, |field, cx| {
+                        field.set_value("Synthetic new task", window, cx)
+                    });
+                    let TaskChange::Create(draft) = editor.change(cx).unwrap() else {
+                        panic!("Expected creation");
+                    };
+                    let request = WriteRequest::create(WriteScope::new(), &draft).unwrap();
+                    let commands: Value = serde_json::from_str(request.commands()).unwrap();
+                    assert_eq!(commands[0]["args"]["project_id"], "project-beta");
+                    assert!(commands[0]["args"].get("due").is_none());
+                    editor
+                        .due
+                        .update(cx, |field, cx| field.set_value("2026-02-30", window, cx));
+                    assert!(editor.change(cx).is_err());
+                    assert_eq!(editor.content.read(cx).value(), "Synthetic new task");
+                    assert_eq!(editor.due.read(cx).value(), "2026-02-30");
+                    view
+                })
             })
-        })
+        }))
         .unwrap();
-    });
 }
 
 #[gpui_kit::test]
 fn a_due_date_is_ten_characters_and_may_be_unpadded(cx: &mut gpui_kit::TestAppContext) {
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            cx.new(|cx| {
-                let view = TodoistView::new(window, cx);
-                let editor = Editor::new(None, None, window, cx);
-                editor.content.update(cx, |field, cx| {
-                    field.set_value("Synthetic new task", window, cx)
-                });
-                for (text, sent) in [
-                    ("2026-11-05", Ok("2026-11-05")),
-                    ("2028-02-29", Ok("2028-02-29")),
-                    ("0001-01-01", Ok("0001-01-01")),
-                    ("9999-12-31", Ok("9999-12-31")),
-                    (" 2026-11-5", Ok("2026-11-05")),
-                    ("2026-11- 5", Ok("2026-11-05")),
-                    ("+2026-11-5", Ok("2026-11-05")),
-                    ("2026-11-5", Err("Enter a due date as YYYY-MM-DD.")),
-                    ("2026-11-005", Err("Enter a due date as YYYY-MM-DD.")),
-                    ("2026-02-30", Err("Enter a valid due date as YYYY-MM-DD.")),
-                    ("2026-11-5 ", Err("Enter a valid due date as YYYY-MM-DD.")),
-                    ("2026/11/05", Err("Enter a valid due date as YYYY-MM-DD.")),
-                    ("05-11-2026", Err("Enter a valid due date as YYYY-MM-DD.")),
-                    // chrono read this as the year 10000, which was refused when
-                    // the change was captured. jiff has no such year.
-                    ("+10000-1-1", Err("Enter a valid due date as YYYY-MM-DD.")),
-                ] {
-                    editor
-                        .due
-                        .update(cx, |field, cx| field.set_value(text, window, cx));
-                    let result = editor.change(cx).map(|change| {
-                        let TaskChange::Create(draft) = change else {
-                            panic!("Expected creation");
-                        };
-                        let request = WriteRequest::create(WriteScope::new(), &draft).unwrap();
-                        serde_json::from_str::<Value>(request.commands()).unwrap()
+    cx.foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    let view = TodoistView::new(window, cx);
+                    let editor = Editor::new(None, None, window, cx);
+                    editor.content.update(cx, |field, cx| {
+                        field.set_value("Synthetic new task", window, cx)
                     });
-                    match (result, sent) {
-                        (Ok(commands), Ok(sent)) => {
-                            assert_eq!(commands[0]["args"]["due"], json!({"date":sent}), "{text:?}")
+                    for (text, sent) in [
+                        ("2026-11-05", Ok("2026-11-05")),
+                        ("2028-02-29", Ok("2028-02-29")),
+                        ("0001-01-01", Ok("0001-01-01")),
+                        ("9999-12-31", Ok("9999-12-31")),
+                        (" 2026-11-5", Ok("2026-11-05")),
+                        ("2026-11- 5", Ok("2026-11-05")),
+                        ("+2026-11-5", Ok("2026-11-05")),
+                        ("2026-11-5", Err("Enter a due date as YYYY-MM-DD.")),
+                        ("2026-11-005", Err("Enter a due date as YYYY-MM-DD.")),
+                        ("2026-02-30", Err("Enter a valid due date as YYYY-MM-DD.")),
+                        ("2026-11-5 ", Err("Enter a valid due date as YYYY-MM-DD.")),
+                        ("2026/11/05", Err("Enter a valid due date as YYYY-MM-DD.")),
+                        ("05-11-2026", Err("Enter a valid due date as YYYY-MM-DD.")),
+                        // chrono read this as the year 10000, which was refused when
+                        // the change was captured. jiff has no such year.
+                        ("+10000-1-1", Err("Enter a valid due date as YYYY-MM-DD.")),
+                    ] {
+                        editor
+                            .due
+                            .update(cx, |field, cx| field.set_value(text, window, cx));
+                        let result = editor.change(cx).map(|change| {
+                            let TaskChange::Create(draft) = change else {
+                                panic!("Expected creation");
+                            };
+                            let request = WriteRequest::create(WriteScope::new(), &draft).unwrap();
+                            serde_json::from_str::<Value>(request.commands()).unwrap()
+                        });
+                        match (result, sent) {
+                            (Ok(commands), Ok(sent)) => {
+                                assert_eq!(
+                                    commands[0]["args"]["due"],
+                                    json!({"date":sent}),
+                                    "{text:?}"
+                                )
+                            }
+                            (Err(message), Err(expected)) => {
+                                assert_eq!(message, expected, "{text:?}")
+                            }
+                            (result, _) => panic!("{text:?}: {:?}", result.map(|_| ())),
                         }
-                        (Err(message), Err(expected)) => assert_eq!(message, expected, "{text:?}"),
-                        (result, _) => panic!("{text:?}: {:?}", result.map(|_| ())),
                     }
-                }
-                view
+                    view
+                })
             })
-        })
+        }))
         .unwrap();
-    });
 }
 
 /// Input events reach their subscribers when the window update that pressed
@@ -139,19 +149,22 @@ fn press(cx: &mut gpui_kit::TestAppContext, handle: gpui_kit::AnyWindowHandle, k
 #[gpui_kit::test]
 fn enter_submits_the_task_form_and_escape_cancels_it(cx: &mut gpui_kit::TestAppContext) {
     use gpui_kit::test::TestWindowExt as _;
-    let (handle, view) = cx.update(|cx| {
-        gpui_kit::init(cx);
-        crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
-        // No Runtime or planner: nothing here can reach the vault or service.
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            cx.new(|cx| {
-                let mut view = TodoistView::new(window, cx);
-                view.connection_form = false;
-                view
+    let (handle, view) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
+            // No Runtime or planner: nothing here can reach the vault or service.
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    let mut view = TodoistView::new(window, cx);
+                    view.connection_form = false;
+                    view
+                })
             })
-        })
-        .unwrap()
-    });
+        }))
+        .unwrap();
     // Open a new-task form with a name and due date, focusing one field.
     let open = |cx: &mut gpui_kit::TestAppContext, name: &str, due: &str, focus: &str| {
         cx.update_window(handle, |_, window, cx| {

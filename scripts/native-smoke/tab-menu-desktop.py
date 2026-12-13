@@ -155,21 +155,45 @@ def tab_band_words(capture):
     return words
 
 
+def tab_band_scaled_words(band):
+    """Try 3x neighbor and 3x inverted Tesseract passes on an existing tab band."""
+    if sys.platform == "win32" or not band.is_file():
+        return
+    ocr = settings.ocr
+    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+
+    def run_ffmpeg(*args):
+        subprocess.run([str(arg) for arg in args], capture_output=True, check=True,
+            timeout=30, creationflags=flags)
+
+    for candidate in ocr.analysis_images(band, run_ffmpeg):
+        if candidate == band:
+            continue
+        words = ocr.recognize(candidate, 11)
+        candidate.with_suffix(".ocr.json").write_text(json.dumps(words), encoding="utf-8")
+        yield words
+
+
 def require_tab_row(capture, present, absent=()):
     """Require open and closed workspace tabs by the titles in the tab row.
 
     A title counts as closed only on a frame whose remaining titles the same
     read found, so an unreadable row cannot pass for a closed tab. The GitHub
     view repeats these names below the row, where they never count. When the
-    full-frame read misses an open title, the cropped band is read instead,
-    and every title, open and closed, is then judged on that one read.
+    full-frame read misses an open title, the cropped band is read instead
+    (including 3x Unix Tesseract analysis copies if 1x misreads a glyph), and
+    every title, open and closed, is then judged on that one read.
     """
     if not present:
         raise RuntimeError("A closed tab needs another title read from the same frame")
+
+    def check_present(words):
+        for title in present:
+            settings.ocr.locate_label(words, title)
+
     row = tab_row_words(capture)
     try:
-        for title in present:
-            settings.ocr.locate_label(row, title)
+        check_present(row)
     except settings.ocr.AmbiguousLabel:
         raise
     except RuntimeError as missing:
@@ -177,8 +201,25 @@ def require_tab_row(capture, present, absent=()):
             row = tab_band_words(capture)
         except RuntimeError as failure:
             raise failure from missing
-        for title in present:
-            settings.ocr.locate_label(row, title)
+        try:
+            check_present(row)
+        except settings.ocr.AmbiguousLabel:
+            raise
+        except RuntimeError as band_missing:
+            matched = None
+            failure = band_missing
+            for candidate_words in tab_band_scaled_words(capture.with_suffix(".tab-band.png")):
+                try:
+                    check_present(candidate_words)
+                    matched = candidate_words
+                    break
+                except settings.ocr.AmbiguousLabel:
+                    raise
+                except RuntimeError as error:
+                    failure = error
+            if matched is None:
+                raise failure from missing
+            row = matched
     for title in absent:
         try:
             settings.ocr.locate_label(row, title)

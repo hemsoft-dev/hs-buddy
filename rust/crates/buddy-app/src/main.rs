@@ -330,12 +330,85 @@ fn install_fixture_receiver(window: &mut gpui_kit::Window, cx: &mut App) {
     }
 }
 
+#[derive(Default)]
+struct WindowOpening {
+    in_flight: bool,
+    show_about: bool,
+    quitting: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum OpenCompletion {
+    Ready { show_about: bool },
+    SuppressedDuringQuit,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum OpenFailure {
+    Fatal,
+    IgnoredDuringQuit,
+}
+
+impl WindowOpening {
+    fn begin_open(&mut self) -> bool {
+        if self.in_flight || self.quitting {
+            return false;
+        }
+        self.in_flight = true;
+        true
+    }
+
+    fn defer_about(&mut self, has_windows: bool) -> bool {
+        if !has_windows && self.in_flight && !self.quitting {
+            self.show_about = true;
+            return true;
+        }
+        false
+    }
+
+    fn begin_quit(&mut self) {
+        self.quitting = true;
+        self.show_about = false;
+    }
+
+    fn abort_if_quitting(&mut self) -> bool {
+        if !self.quitting {
+            return false;
+        }
+        self.in_flight = false;
+        self.show_about = false;
+        true
+    }
+
+    fn complete_open(&mut self) -> OpenCompletion {
+        self.in_flight = false;
+        let show_about = std::mem::take(&mut self.show_about);
+        if self.quitting {
+            OpenCompletion::SuppressedDuringQuit
+        } else {
+            OpenCompletion::Ready { show_about }
+        }
+    }
+
+    fn fail_open(&mut self) -> OpenFailure {
+        self.in_flight = false;
+        self.show_about = false;
+        if self.quitting {
+            OpenFailure::IgnoredDuringQuit
+        } else {
+            OpenFailure::Fatal
+        }
+    }
+}
+
+impl gpui_kit::Global for WindowOpening {}
+
 fn open_primary_window(cx: &mut App) {
     let mut startup =
         buddy_core::telemetry::OperationSpan::start(buddy_core::telemetry::Operation::Startup);
     let placement = initial_window_bounds(cx);
     let options = native_window_options(&placement);
-    let (_handle, _) = gpui_kit::open_window(options, cx, |window, cx| {
+    let open = gpui_kit::open_window(options, cx, move |window, cx| {
         if let Some(bounds) = placement.restore_outer {
             platform_placement::apply_restore_bounds(
                 window,
@@ -357,25 +430,52 @@ fn open_primary_window(cx: &mut App) {
         let app = cx.new(|cx| BuddyApp::new(window, cx));
         performance_probe::install(&app, window, cx);
         app
+    });
+    cx.spawn(async move |cx| {
+        let (_handle, _) = match open.await {
+            Ok(opened) => opened,
+            Err(err) => {
+                cx.update(|cx| {
+                    if cx.default_global::<WindowOpening>().fail_open() == OpenFailure::Fatal {
+                        panic!("failed to open the Buddy window: {err:?}");
+                    }
+                });
+                return;
+            }
+        };
+        cx.update(|cx| {
+            let show_about = match cx.default_global::<WindowOpening>().complete_open() {
+                OpenCompletion::Ready { show_about } => show_about,
+                OpenCompletion::SuppressedDuringQuit => return,
+            };
+            #[cfg(target_os = "macos")]
+            {
+                if settings::sound_diagnostic::enabled()
+                    && _handle
+                        .update(cx, |_, window, cx| install_fixture_receiver(window, cx))
+                        .is_err()
+                {
+                    receiver_stderr_sink(
+                        serde_json::json!({"phase":"unavailable", "ownedWindow":false}),
+                    );
+                }
+                macos_menu::refresh(cx);
+            }
+            buddy_core::telemetry::record_window_open();
+            startup.success();
+            cx.activate(true);
+            if show_about {
+                shell::about::show(cx);
+            }
+        });
     })
-    .expect("failed to open the Buddy window");
-    #[cfg(target_os = "macos")]
-    {
-        if settings::sound_diagnostic::enabled()
-            && _handle
-                .update(cx, |_, window, cx| install_fixture_receiver(window, cx))
-                .is_err()
-        {
-            receiver_stderr_sink(serde_json::json!({"phase":"unavailable", "ownedWindow":false}));
-        }
-        macos_menu::refresh(cx);
-    }
-    buddy_core::telemetry::record_window_open();
-    startup.success();
-    cx.activate(true);
+    .detach();
 }
 
 fn open_when_displays_ready(cx: &mut App) {
+    if !cx.default_global::<WindowOpening>().begin_open() {
+        return;
+    }
     if !cx.displays().is_empty() {
         open_primary_window(cx);
         return;
@@ -388,11 +488,19 @@ fn open_when_displays_ready(cx: &mut App) {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(20))
                 .await;
-            if cx.update(|cx| !cx.displays().is_empty()) {
+            let stop = cx.update(|cx| {
+                cx.default_global::<WindowOpening>().quitting || !cx.displays().is_empty()
+            });
+            if stop {
                 break;
             }
         }
-        cx.update(open_primary_window);
+        cx.update(|cx| {
+            if cx.default_global::<WindowOpening>().abort_if_quitting() {
+                return;
+            }
+            open_primary_window(cx);
+        });
     })
     .detach();
 }
@@ -464,7 +572,8 @@ fn main() {
     application.on_reopen(macos_menu::show_window);
     application.run(move |cx| {
         // Flush before GPUI's 200 ms async quit budget and OS session exit.
-        cx.on_app_quit(move |_| {
+        cx.on_app_quit(move |cx| {
+            cx.default_global::<WindowOpening>().begin_quit();
             if let Some(telemetry) = telemetry.take() {
                 telemetry.shutdown();
             }
@@ -519,7 +628,13 @@ fn main() {
         cx.on_action(|_: &About, cx| {
             #[cfg(target_os = "macos")]
             macos_menu::show_window(cx);
-            shell::about::show(cx);
+            let has_windows = !cx.windows().is_empty();
+            if !cx
+                .default_global::<WindowOpening>()
+                .defer_about(has_windows)
+            {
+                shell::about::show(cx);
+            }
         });
         #[cfg(not(target_os = "macos"))]
         cx.on_window_closed(|cx, _| {
@@ -693,5 +808,68 @@ mod placement_tests {
         assert_eq!(saved_display_index(Some("disconnected"), &displays), None);
         assert_eq!(saved_display_index(None, &displays), None);
         assert_eq!(saved_display_index(Some("secondary"), &[]), None);
+    }
+}
+
+#[cfg(test)]
+mod window_opening_tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_open_requests_coalesce_and_consume_deferred_about_once() {
+        let mut state = WindowOpening::default();
+        assert!(state.begin_open());
+        assert!(!state.begin_open());
+        assert!(state.defer_about(false));
+        assert!(!state.defer_about(true));
+        assert_eq!(
+            state.complete_open(),
+            OpenCompletion::Ready { show_about: true }
+        );
+        // Subsequent open starts cleanly and does not replay the consumed About.
+        assert!(state.begin_open());
+        assert_eq!(
+            state.complete_open(),
+            OpenCompletion::Ready { show_about: false }
+        );
+    }
+
+    #[test]
+    fn failed_open_clears_pending_state_and_is_fatal_outside_shutdown() {
+        let mut state = WindowOpening::default();
+        assert!(state.begin_open());
+        assert!(state.defer_about(false));
+        assert_eq!(state.fail_open(), OpenFailure::Fatal);
+        assert!(!state.in_flight);
+        assert!(!state.show_about);
+        // After a non-fatal recovery or retry, a new open can proceed.
+        assert!(state.begin_open());
+    }
+
+    #[test]
+    fn quitting_blocks_new_opens_and_suppresses_late_completion_and_failure() {
+        let mut state = WindowOpening::default();
+        assert!(state.begin_open());
+        assert!(state.defer_about(false));
+        state.begin_quit();
+        assert!(!state.begin_open());
+        assert!(!state.defer_about(false));
+        assert_eq!(state.complete_open(), OpenCompletion::SuppressedDuringQuit);
+        assert!(!state.in_flight);
+        assert!(!state.show_about);
+
+        let mut failing = WindowOpening::default();
+        assert!(failing.begin_open());
+        failing.begin_quit();
+        assert_eq!(failing.fail_open(), OpenFailure::IgnoredDuringQuit);
+        assert!(!failing.in_flight);
+
+        let mut waiting = WindowOpening::default();
+        assert!(waiting.begin_open());
+        assert!(waiting.defer_about(false));
+        waiting.begin_quit();
+        assert!(waiting.abort_if_quitting());
+        assert!(!waiting.in_flight);
+        assert!(!waiting.show_about);
     }
 }

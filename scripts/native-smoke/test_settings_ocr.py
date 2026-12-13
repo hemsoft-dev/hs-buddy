@@ -591,6 +591,73 @@ class LabelGuards(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             ocr.find_label(words[2:], "Jobs", content=True)
 
+    def test_chrome_rows_accepts_buddy_edit_view_help_when_file_is_misread(self):
+        # Ubuntu pr-list-actions-dark: Tesseract read File as Fle while Buddy,
+        # Edit, View, Help remained ordered on the top menu row.
+        words = [word("Buddy", 45, 11, "menu"), word("Fle", 90, 11, "menu"),
+            word("Edit", 125, 11, "menu"), word("View", 160, 11, "menu"),
+            word("Help", 200, 11, "menu"),
+            word("Dashboard", 70, 44, "tab"),
+            word("#8", 662, 369, "pr"), word("Paginated", 687, 368, "pr")]
+        self.assertEqual(ocr.chrome_rows(words), (23, 56))
+        self.assertEqual(ocr.find_label(words, "#8 Paginated", content=True)["top"], 368)
+        # All four menu labels together stay one unique menu row, never two.
+        full = [word("Buddy", 45, 11, "menu"), word("File", 90, 11, "menu"),
+            word("Edit", 125, 11, "menu"), word("View", 160, 11, "menu"),
+            word("Help", 200, 11, "menu"), word("Dashboard", 70, 44, "tab")]
+        self.assertEqual(ocr.chrome_rows(full), (23, 56))
+        # Competing File+View+Help and Buddy+Edit+View+Help rows are ambiguous.
+        competing = full + [word(label, left, 300, "second") for label, left
+            in (("Buddy", 45), ("Edit", 125), ("View", 160), ("Help", 200))]
+        with self.assertRaises(ocr.AmbiguousLabel):
+            ocr.chrome_rows(competing)
+        # Duplicate, reversed, or unanchored Edit+View+Help rows still fail.
+        for bad in (
+            words + [word("Buddy", 10, 11, "dup")],
+            [word("Buddy", 220, 11, "menu"), word("Edit", 125, 11, "menu"),
+             word("View", 160, 11, "menu"), word("Help", 200, 11, "menu"),
+             word("Dashboard", 70, 44, "tab")],
+            [word("Edit", 125, 11, "menu"), word("View", 160, 11, "menu"),
+             word("Help", 200, 11, "menu"), word("Dashboard", 70, 44, "tab")],
+        ):
+            with self.assertRaises(RuntimeError):
+                ocr.chrome_rows(bad)
+
+    def test_workspace_target_scales_cropped_band_and_preserves_ambiguity(self):
+        with tempfile.TemporaryDirectory() as root:
+            image = Path(root) / "locator.png"
+            image.write_bytes(b"owned capture")
+            misread_full = [word("GitHub:", 312, 44, "tab"), word("Repostories", 361, 44, "tab")]
+            misread_crop = [word("GitHub:", 312, 10, "tab"), word("Repostries", 359, 10, "tab")]
+            scaled_hit = [word("GitHub:", 936, 30, "tab"),
+                dict(text="Repositories", left=1077, top=30, width=189, height=27, line="tab")]
+            with patch.object(ocr.sys, "platform", "darwin"), \
+                    patch.object(ocr, "workspace_geometry", return_value=(34, 68)), \
+                    patch.object(ocr.subprocess, "run"), \
+                    patch.object(ocr, "recognize", side_effect=[misread_full, misread_crop, scaled_hit]) as recognize:
+                found = ocr.workspace_target(image, "Repositories")
+                self.assertEqual(found, dict(left=359.0, top=44.0, width=63.0, height=9.0))
+                self.assertEqual(recognize.call_count, 3)
+            self.assertTrue(image.with_suffix(".workspace-band.ocr.json").is_file())
+            self.assertTrue(image.with_suffix(".workspace-band.ocr-scale3.ocr.json").is_file())
+            # Ambiguity on the original crop fails immediately without scaled retries.
+            ambiguous_crop = [word("Repositories", 100, 10, "tab"), word("Repositories", 300, 10, "tab")]
+            with patch.object(ocr.sys, "platform", "darwin"), \
+                    patch.object(ocr, "workspace_geometry", return_value=(34, 68)), \
+                    patch.object(ocr.subprocess, "run"), \
+                    patch.object(ocr, "recognize", side_effect=[misread_full, ambiguous_crop]) as recognize:
+                with self.assertRaises(ocr.AmbiguousLabel):
+                    ocr.workspace_target(image, "Repositories")
+                self.assertEqual(recognize.call_count, 2)
+            # Windows stays on the 1x band to avoid exceeding OcrEngine.MaxImageDimension.
+            with patch.object(ocr.sys, "platform", "win32"), \
+                    patch.object(ocr, "workspace_geometry", return_value=(34, 68)), \
+                    patch.object(ocr.subprocess, "run"), \
+                    patch.object(ocr, "recognize_windows", side_effect=[misread_full, misread_crop]) as native:
+                with self.assertRaises(RuntimeError):
+                    ocr.workspace_target(image, "Repositories")
+                self.assertEqual(native.call_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

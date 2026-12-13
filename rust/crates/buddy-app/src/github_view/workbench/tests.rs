@@ -146,36 +146,36 @@ fn overview(
     cx: &mut gpui_kit::TestAppContext,
     fixture: Arc<OverviewFixture>,
 ) -> Entity<GitHubView> {
-    let mut entity = None;
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        let mut config = buddy_core::config::AppConfig::default();
-        config.github.accounts = vec![buddy_core::config::GitHubAccount {
-            username: "First".into(),
-            org: "team".into(),
-            repo_root: None,
-            usage_provider: None,
-            extra: BTreeMap::new(),
-        }];
-        crate::theme::install(&config, cx);
-        cx.set_global(Settings::new(config));
-        cx.set_global(Runtime::for_test(cx.background_executor().clone()));
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            let view = cx.new(|cx| {
-                let mut view = GitHubView::new(window, cx);
-                view.clients = GitHubClients::with_transport(fixture);
-                view.active = true;
-                view.change_account(Some(AccountScope::new("First", "team").unwrap()), cx);
-                view.navigate(Route::Organization, cx);
-                view
-            });
-            entity = Some(view.clone());
-            view
-        })
+    let (_, entity) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            let mut config = buddy_core::config::AppConfig::default();
+            config.github.accounts = vec![buddy_core::config::GitHubAccount {
+                username: "First".into(),
+                org: "team".into(),
+                repo_root: None,
+                usage_provider: None,
+                extra: BTreeMap::new(),
+            }];
+            crate::theme::install(&config, cx);
+            cx.set_global(Settings::new(config));
+            cx.set_global(Runtime::for_test(cx.background_executor().clone()));
+            gpui_kit::open_window(Default::default(), cx, move |window, cx| {
+                cx.new(|cx| {
+                    let mut view = GitHubView::new(window, cx);
+                    view.clients = GitHubClients::with_transport(fixture);
+                    view.active = true;
+                    view.change_account(Some(AccountScope::new("First", "team").unwrap()), cx);
+                    view.navigate(Route::Organization, cx);
+                    view
+                })
+            })
+        }))
         .unwrap();
-    });
     cx.run_until_parked();
-    entity.unwrap()
+    entity
 }
 
 fn first() -> AccountScope {

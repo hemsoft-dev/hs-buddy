@@ -167,12 +167,16 @@ mod tests {
 
     #[gpui_kit::test]
     fn about_shows_the_build_and_opens_the_repository(cx: &mut gpui_kit::TestAppContext) {
-        let window = cx.update(|cx| {
-            gpui_kit::init(cx);
-            let config = buddy_core::config::AppConfig::default();
-            crate::theme::install(&config, cx);
-            gpui_kit::open_window(Default::default(), cx, |_, cx| cx.new(|_| Empty)).unwrap()
-        });
+        let window = cx
+            .foreground_executor()
+            .clone()
+            .block_test(cx.update(|cx| {
+                gpui_kit::init(cx);
+                let config = buddy_core::config::AppConfig::default();
+                crate::theme::install(&config, cx);
+                gpui_kit::open_window(Default::default(), cx, |_, cx| cx.new(|_| Empty))
+            }))
+            .unwrap();
         let mut visual = gpui_kit::VisualTestContext::from_window(window.0, cx);
         visual.update(|window, cx| {
             open(window, cx);
@@ -186,12 +190,16 @@ mod tests {
     #[gpui_kit::test]
     fn about_opens_from_a_menu_inside_its_window(cx: &mut gpui_kit::TestAppContext) {
         use gpui_kit::component::WindowExt as _;
-        let window = cx.update(|cx| {
-            gpui_kit::init(cx);
-            let config = buddy_core::config::AppConfig::default();
-            crate::theme::install(&config, cx);
-            gpui_kit::open_window(Default::default(), cx, |_, cx| cx.new(|_| Empty)).unwrap()
-        });
+        let window = cx
+            .foreground_executor()
+            .clone()
+            .block_test(cx.update(|cx| {
+                gpui_kit::init(cx);
+                let config = buddy_core::config::AppConfig::default();
+                crate::theme::install(&config, cx);
+                gpui_kit::open_window(Default::default(), cx, |_, cx| cx.new(|_| Empty))
+            }))
+            .unwrap();
         let mut visual = gpui_kit::VisualTestContext::from_window(window.0, cx);
         visual.update(|window, cx| {
             assert!(!window.has_active_dialog(cx));

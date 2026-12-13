@@ -48,22 +48,23 @@ fn setup(
     cx: &mut gpui_kit::TestAppContext,
     data: Arc<Dataset>,
 ) -> (gpui_kit::AnyWindowHandle, Entity<TodoistView>) {
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
-        // No Runtime or Planner: no host credential, service or configuration access.
-        let (handle, view) = gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            cx.new(|cx| {
-                let mut view = TodoistView::new(window, cx);
-                view.data = Some(data);
-                view.connection_form = false;
-                view.pane = Pane::Upcoming;
-                view
+    cx.foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
+            // No Runtime or Planner: no host credential, service or configuration access.
+            gpui_kit::open_window(Default::default(), cx, move |window, cx| {
+                cx.new(|cx| {
+                    let mut view = TodoistView::new(window, cx);
+                    view.data = Some(data);
+                    view.connection_form = false;
+                    view.pane = Pane::Upcoming;
+                    view
+                })
             })
-        })
-        .unwrap();
-        (handle, view)
-    })
+        }))
+        .unwrap()
 }
 
 #[gpui_kit::test]

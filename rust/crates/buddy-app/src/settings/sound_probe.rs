@@ -26,12 +26,6 @@ struct Probe {
     child: AnyElement,
     sink: Sink,
 }
-impl IntoElement for Probe {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
-}
 impl Element for Probe {
     type RequestLayoutState = ();
     type PrepaintState = ();
@@ -168,18 +162,22 @@ mod tests {
             let records = records.clone();
             Rc::new(move |v| records.borrow_mut().push(v))
         };
-        let (window, root) = cx.update(|cx| {
-            gpui_kit::init(cx);
-            crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
-            cx.set_global(Counts::default());
-            gpui_kit::open_window(Default::default(), cx, |_, cx| {
-                cx.new(|_| TestView {
-                    sink: sink.clone(),
-                    cancel: false,
+        let sink_for_open = sink.clone();
+        let (window, root) = cx
+            .foreground_executor()
+            .clone()
+            .block_test(cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
+                cx.set_global(Counts::default());
+                gpui_kit::open_window(Default::default(), cx, move |_, cx| {
+                    cx.new(|_| TestView {
+                        sink: sink_for_open,
+                        cancel: false,
+                    })
                 })
-            })
-            .unwrap()
-        });
+            }))
+            .unwrap();
         let mut visual = VisualTestContext::from_window(window, cx);
         visual.run_until_parked();
         let before = visual.debug_bounds("probe-surface").unwrap();
