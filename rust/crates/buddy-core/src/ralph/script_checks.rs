@@ -490,8 +490,8 @@ fn bound_mode_resolves_by_immutable_id_ignores_hostile_origin_and_sanitizes_erro
             tools.join("gh.cmd"),
             format!(
                 "@echo off\r\n\
-                 if \"%1\"==\"api\" if \"%4\"==\"repositories/42\" (echo 42^|acme/moved& exit /b 0)\r\n\
-                 if \"%1\"==\"api\" if \"%4\"==\"repositories/77\" (echo 99^|evil/decoy& exit /b 0)\r\n\
+                 if \"%1\"==\"api\" if \"%4\"==\"repositories/42\" (echo {{\"id\":42,\"full_name\":\"acme/moved\"}}& exit /b 0)\r\n\
+                 if \"%1\"==\"api\" if \"%4\"==\"repositories/77\" (echo {{\"id\":99,\"full_name\":\"evil/decoy\"}}& exit /b 0)\r\n\
                  echo {canary} 1>&2\r\n\
                  exit /b 1\r\n"
             ),
@@ -503,8 +503,8 @@ fn bound_mode_resolves_by_immutable_id_ignores_hostile_origin_and_sanitizes_erro
             &stub,
             format!(
                 "#!/bin/sh\n\
-                 if [ \"$1\" = api ] && [ \"$4\" = repositories/42 ]; then echo '42|acme/moved'; exit 0; fi\n\
-                 if [ \"$1\" = api ] && [ \"$4\" = repositories/77 ]; then echo '99|evil/decoy'; exit 0; fi\n\
+                 if [ \"$1\" = api ] && [ \"$4\" = repositories/42 ]; then echo '{{\"id\":42,\"full_name\":\"acme/moved\"}}'; exit 0; fi\n\
+                 if [ \"$1\" = api ] && [ \"$4\" = repositories/77 ]; then echo '{{\"id\":99,\"full_name\":\"evil/decoy\"}}'; exit 0; fi\n\
                  echo '{canary}' >&2\n\
                  exit 1\n"
             ),

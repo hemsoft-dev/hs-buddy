@@ -57,12 +57,10 @@ function Get-RalphBoundRepo {
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
     $psi.CreateNoWindow = $true
-    $apiArgs = @('api', '--hostname', 'github.com', "repositories/$expectedId", '--jq', '"\(.id)|\(.full_name)"')
+    $apiArgs = @('api', '--hostname', 'github.com', "repositories/$expectedId")
     if ($IsWindows -and ($gh.Source -match '\.(cmd|bat)$')) {
         $psi.FileName = 'cmd.exe'
-        $psi.ArgumentList.Add('/c')
-        $psi.ArgumentList.Add($gh.Source)
-        foreach ($arg in $apiArgs) { $psi.ArgumentList.Add($arg) }
+        $psi.Arguments = "/d /s /c `"`"$($gh.Source)`" api --hostname github.com repositories/$expectedId`""
     }
     else {
         $psi.FileName = $gh.Source
@@ -95,11 +93,18 @@ function Get-RalphBoundRepo {
     if ($exitCode -ne 0 -or -not "$raw".Trim()) {
         return @{ Error = "GitHub could not verify the bound repository for this loop." }
     }
-    $parts = "$raw".Trim() -split '\|', 2
-    if ($parts.Count -ne 2 -or $parts[0] -ne $expectedId -or -not (Test-RalphRepoSlug -Slug $parts[1])) {
+    try {
+        $parsed = $raw | ConvertFrom-Json -ErrorAction Stop
+    }
+    catch {
         return @{ Error = "GitHub returned an unexpected repository identity for this loop." }
     }
-    return @{ Slug = $parts[1]; Id = $expectedId; Bound = $true }
+    $resolvedId = if ($null -ne $parsed -and $null -ne $parsed.id) { "$($parsed.id)".Trim() } else { "" }
+    $resolvedSlug = if ($null -ne $parsed -and $null -ne $parsed.full_name) { "$($parsed.full_name)".Trim() } else { "" }
+    if ($resolvedId -ne $expectedId -or -not (Test-RalphRepoSlug -Slug $resolvedSlug)) {
+        return @{ Error = "GitHub returned an unexpected repository identity for this loop." }
+    }
+    return @{ Slug = $resolvedSlug; Id = $expectedId; Bound = $true }
 }
 
 # Keeps the Buddy-owned isolated clone's origin aligned with the canonical slug resolved
