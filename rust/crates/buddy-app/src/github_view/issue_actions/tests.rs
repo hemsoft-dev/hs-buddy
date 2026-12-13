@@ -58,11 +58,26 @@ impl github::Transport for IssueApi {
                 .push((account.username().to_owned(), request.path.clone()));
             let (status, body) = if self.fail {
                 (404, serde_json::json!({"message": "Not Found"}))
+            } else if request.path == "/graphql" {
+                (
+                    200,
+                    serde_json::json!({
+                        "data": {
+                            "repository": {
+                                "databaseId": 42,
+                                "nameWithOwner": "team/private",
+                                "issue": { "databaseId": 9012 }
+                            }
+                        }
+                    }),
+                )
             } else {
                 (
                     200,
                     serde_json::json!({
+                        "id": 9012,
                         "number": 12, "title": "Crash on save", "state": "open", "body": BODY,
+                        "repository_url": "https://api.github.com/repos/team/private",
                         "user": {"login": "fixture-author"},
                         "created_at": "2026-10-15T12:00:00Z", "updated_at": "2026-10-15T12:00:00Z",
                         "labels": [], "assignees": [], "comments": 0
@@ -155,6 +170,7 @@ fn subscribe(
 /// GitHub, which the user reviews in the form before Launch.
 fn expected() -> Handoff {
     Handoff::issue(
+        buddy_core::ralph::binding::GitHubBinding::new(42, "team/private").unwrap(),
         12,
         "Crash on save",
         BODY,
@@ -246,13 +262,16 @@ fn start_ralph_loop_reads_the_issue_and_hands_its_body_to_ralph(cx: &mut gpui_ki
             "Fix GitHub Issue #12: Crash on save\n\n{BODY}\n\nImplement the fix, run tests, commit, and push."
         )
     );
-    // Read once, as the list's account.
+    // Read the issue and its repository identity once, as the list's account.
     assert_eq!(
         calls(&api),
-        vec![(
-            "First".to_owned(),
-            "/repos/team/private/issues/12".to_owned()
-        )]
+        vec![
+            (
+                "First".to_owned(),
+                "/repos/team/private/issues/12".to_owned()
+            ),
+            ("First".to_owned(), "/graphql".to_owned()),
+        ]
     );
     cx.update(|cx| {
         view.update(cx, |view, _| {

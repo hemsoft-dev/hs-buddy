@@ -1,4 +1,4 @@
-# ralph.ps1 — Iterative autopilot work loop with PR creation and handoff.
+﻿# ralph.ps1 — Iterative autopilot work loop with PR creation and handoff.
 # Version: 1.5.2
 param(
     [int]$Max = 0,
@@ -326,12 +326,14 @@ $repoName = Split-Path $repoRoot -Leaf
 $repoParent = Split-Path $repoRoot -Parent
 $subPrefix = (git rev-parse --show-prefix 2>$null).Trim().TrimEnd('/')
 
-# --- GitHub origin: the pull request is opened there, so check it before any work ---
-if (-not $NoPR) {
+# --- GitHub origin: verify before any work (in bound mode, even with -NoPR) ---
+if (-not $NoPR -or (Test-RalphBoundMode)) {
     $originRepo = Get-RalphOriginRemote
     if ($originRepo.Error) {
         Write-Host $originRepo.Error -ForegroundColor Red
-        Write-Host "  Use -NoPR to run the loop without opening a pull request." -ForegroundColor DarkGray
+        if (-not (Test-RalphBoundMode)) {
+            Write-Host "  Use -NoPR to run the loop without opening a pull request." -ForegroundColor DarkGray
+        }
         exit 1
     }
 }
@@ -650,11 +652,16 @@ try {
         if ($i -eq 1) { Write-Host "Prompt source: $promptSource" }
 
         # Prepend worktree context so Copilot knows where it is
+        $pushInstruction = if ($NoPR) {
+            "Work directly in this directory. Make changes, test locally, and commit on the current branch. Do NOT push."
+        } else {
+            "Work directly in this directory. Make changes, test locally, commit on the current branch, and push when finished."
+        }
         $worktreeContext = @"
 WORKTREE CONTEXT: You are already inside the correct git worktree for branch ``$Branch``.
 Working directory: $(Get-Location)
 IMPORTANT: Do NOT run ``git switch``, ``git checkout``, or create another worktree.
-Work directly in this directory. Make changes, test locally, commit on the current branch, and push when finished.
+$pushInstruction
 COMPLETION SIGNAL: If you determine the task goal has been fully achieved and no further improvements can be made, include the exact marker RALPH_TASK_COMPLETE on its own line in your final output.
 
 "@
@@ -776,30 +783,45 @@ finally {
 # --- PR creation and handoff to ralph-pr ---
 $handedOff = $false
 if (-not $NoPR) {
-    # Ensure branch is pushed, tracking origin: ralph-pr.ps1 refuses a worktree without an upstream
-    Write-Host ""
-    Write-Host "Pushing branch '$Branch' to origin..." -ForegroundColor Cyan
-    git -C $worktreeDir push -u origin $Branch 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host "Push failed or nothing to push. Skipping PR creation." -ForegroundColor Yellow
+    # Match gh account to repo owner (same fix as ralph-pr.ps1)
+    $rsOwner = ($originRepo.Slug -split '/')[0]
+    # Buddy Native's chosen account (RALPH_GH_ACCOUNT, token in GH_TOKEN) and bound mode are kept.
+    $rsActiveUser = gh api user --jq '.login' 2>$null
+    if (-not $env:RALPH_GH_ACCOUNT -and -not (Test-RalphBoundMode) -and $rsActiveUser -and $rsActiveUser -ne $rsOwner) {
+        $rsToken = gh auth token --user $rsOwner 2>$null
+        if ($rsToken) {
+            $env:GH_TOKEN = $rsToken
+            Write-Host "  Using gh token for $rsOwner (repo owner)" -ForegroundColor DarkGray
+        }
+    }
+
+    # Verify the target GitHub repository before pushing any branch
+    $repoSlug = Confirm-RalphGitHubRepo -Slug $originRepo.Slug
+    if (-not $repoSlug) {
+        if (Test-RalphBoundMode) {
+            Write-Host "GitHub could not verify the bound repository before pushing. Skipping PR creation." -ForegroundColor Yellow
+        }
+        else {
+            Write-Host "gh repo view could not resolve origin as the GitHub repository $($originRepo.Slug). Skipping PR creation." -ForegroundColor Yellow
+        }
+    }
+    elseif ((Test-RalphBoundMode) -and -not (Sync-RalphBoundOrigin -Slug $repoSlug -RepoPath $worktreeDir)) {
+        Write-Host "Could not synchronize the bound repository remote before pushing. Skipping PR creation." -ForegroundColor Yellow
     }
     else {
-        # Match gh account to repo owner (same fix as ralph-pr.ps1)
-        $rsOwner = ($originRepo.Slug -split '/')[0]
-        # Buddy Native's chosen account (RALPH_GH_ACCOUNT, token in GH_TOKEN) is kept.
-        $rsActiveUser = gh api user --jq '.login' 2>$null
-        if (-not $env:RALPH_GH_ACCOUNT -and $rsActiveUser -and $rsActiveUser -ne $rsOwner) {
-            $rsToken = gh auth token --user $rsOwner 2>$null
-            if ($rsToken) {
-                $env:GH_TOKEN = $rsToken
-                Write-Host "  Using gh token for $rsOwner (repo owner)" -ForegroundColor DarkGray
-            }
+        # Ensure branch is pushed, tracking origin: ralph-pr.ps1 refuses a worktree without an upstream
+        Write-Host ""
+        Write-Host "Pushing branch '$Branch' to origin..." -ForegroundColor Cyan
+        if (-not (Test-RalphBoundMode)) {
+            git -C $worktreeDir push -u origin $Branch 2>&1
         }
-
-        # The repository origin names, as gh resolves it
-        $repoSlug = Confirm-RalphGitHubRepo -Slug $originRepo.Slug
-
-        if ($repoSlug) {
+        else {
+            git -C $worktreeDir push -u origin $Branch 2>$null | Out-Null
+        }
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "Push failed or nothing to push. Skipping PR creation." -ForegroundColor Yellow
+        }
+        else {
             # Check for existing PR on this branch
             $existingPRNum = gh pr view $Branch --repo $repoSlug --json number -q '.number' 2>$null
             $newPRNumber = $null
@@ -818,7 +840,12 @@ if (-not $NoPR) {
                     Write-Host "Created PR #$newPRNumber" -ForegroundColor Green
                 }
                 else {
-                    Write-Host "Failed to create PR: $prOutput" -ForegroundColor Yellow
+                    if (Test-RalphBoundMode) {
+                        Write-Host "Failed to create PR." -ForegroundColor Yellow
+                    }
+                    else {
+                        Write-Host "Failed to create PR: $prOutput" -ForegroundColor Yellow
+                    }
                 }
             }
 
@@ -859,9 +886,6 @@ if (-not $NoPR) {
                     Remove-Item $prStatsPath -Force -ErrorAction SilentlyContinue
                 }
             }
-        }
-        else {
-            Write-Host "gh repo view could not resolve origin as the GitHub repository $($originRepo.Slug). Skipping PR creation." -ForegroundColor Yellow
         }
     }
 }

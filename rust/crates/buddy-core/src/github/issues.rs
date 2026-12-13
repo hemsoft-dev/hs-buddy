@@ -22,6 +22,10 @@ pub struct IssueSummary {
 #[derive(Debug, Clone)]
 pub struct IssueDetail {
     pub issue: IssueSummary,
+    /// GitHub's immutable numeric repository ID for this issue's repository.
+    pub repository_id: Option<u64>,
+    /// Canonical `owner/repo` verified alongside `repository_id`.
+    pub repository_full_name: String,
     pub body: String,
     pub closed_at: Option<String>,
     pub state_reason: Option<String>,
@@ -134,14 +138,87 @@ impl GitHubClient {
         if issue.number != issue_number {
             return Err(GitHubError::InvalidData);
         }
+        let (repository_id, repository_full_name) = self
+            .resolve_issue_repository(repository, value, force)
+            .await?;
         Ok(IssueDetail {
             issue,
+            repository_id,
+            repository_full_name,
             body: value["body"].as_str().unwrap_or("").into(),
             closed_at: value["closed_at"].as_str().map(Into::into),
             state_reason: value["state_reason"].as_str().map(Into::into),
             milestone: value["milestone"]["title"].as_str().map(Into::into),
             due_on: value["milestone"]["due_on"].as_str().map(Into::into),
         })
+    }
+
+    /// Resolves the immutable numeric repository ID for an issue response.
+    /// Prefers an embedded `repository.id` when present; otherwise runs a single atomic
+    /// GraphQL query returning the repository's `databaseId`, canonical `nameWithOwner`,
+    /// and `issue(number).databaseId`, and requires the GraphQL issue `databaseId` to match
+    /// the REST issue's globally unique `id`. This defeats same-slug reuse races where
+    /// repository A moves and repository B acquires its slug between requests.
+    async fn resolve_issue_repository(
+        &self,
+        repository: &RepositoryRef,
+        issue_value: &Value,
+        force: bool,
+    ) -> Result<(Option<u64>, String), GitHubError> {
+        if let Some(embedded_id) = issue_value["repository"]["id"]
+            .as_u64()
+            .filter(|&id| id > 0)
+        {
+            let full_name = issue_value["repository"]["full_name"]
+                .as_str()
+                .filter(|slug| RepositoryRef::parse(slug).is_ok())
+                .map(str::to_owned)
+                .unwrap_or_else(|| repository.full_name());
+            return Ok((Some(embedded_id), full_name));
+        }
+        let rest_issue_id = issue_value["id"].as_u64().filter(|&id| id > 0);
+        let issue_number = number(issue_value, "number")?;
+        let query = "query NativeIssueRepository($owner:String!,$repo:String!,$number:Int!) {repository(owner:$owner,name:$repo) {databaseId nameWithOwner issue(number:$number) {databaseId}}}";
+        let response = self
+            .request(
+                ApiRequest::graphql(
+                    query,
+                    json!({
+                        "owner": repository.owner(),
+                        "repo": repository.name(),
+                        "number": issue_number,
+                    }),
+                    false,
+                ),
+                force,
+            )
+            .await?
+            .value;
+        let repo_node = &response.body["data"]["repository"];
+        if repo_node.is_null() {
+            return Err(GitHubError::NotFound);
+        }
+        let full_name = text(repo_node, "nameWithOwner")?;
+        RepositoryRef::parse(full_name)?;
+        if let Some(repo_url) = issue_value["repository_url"].as_str() {
+            let expected_suffix = format!("/repos/{full_name}");
+            let trimmed = repo_url.trim_end_matches('/');
+            if !trimmed
+                .get(trimmed.len().saturating_sub(expected_suffix.len())..)
+                .is_some_and(|tail| tail.eq_ignore_ascii_case(&expected_suffix))
+            {
+                return Err(GitHubError::InvalidData);
+            }
+        }
+        let gql_issue_id = repo_node["issue"]["databaseId"]
+            .as_u64()
+            .filter(|&id| id > 0);
+        match (rest_issue_id, gql_issue_id) {
+            (Some(a), Some(b)) if a == b => {}
+            _ => return Err(GitHubError::InvalidData),
+        }
+        let id = repo_node["databaseId"].as_u64().filter(|&id| id > 0);
+        Ok((id, full_name.to_owned()))
     }
 
     pub async fn issue_comments(

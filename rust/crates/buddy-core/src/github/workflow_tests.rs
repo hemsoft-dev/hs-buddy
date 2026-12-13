@@ -52,7 +52,7 @@ fn repository() -> RepositoryRef {
     RepositoryRef::parse("team/private").unwrap()
 }
 fn issue(number: u64) -> Value {
-    json!({"number":number,"title":"Fixture issue","state":"open","created_at":"2026-10-15T00:00:00Z","updated_at":"2026-10-15T00:00:00Z","user":{"login":"author"},"labels":[{"name":"bug"}],"assignees":[],"comments":0})
+    json!({"id":9000 + number,"number":number,"title":"Fixture issue","state":"open","created_at":"2026-10-15T00:00:00Z","updated_at":"2026-10-15T00:00:00Z","user":{"login":"author"},"labels":[{"name":"bug"}],"assignees":[],"comments":0})
 }
 
 #[tokio::test]
@@ -64,6 +64,10 @@ async fn issue_pages_and_details_accept_mixed_string_and_object_labels() {
     let (client, _) = fixture(vec![
         response(json!([mixed.clone()]), false),
         response(mixed, false),
+        response(
+            json!({"data":{"repository":{"databaseId":42,"nameWithOwner":"team/private","issue":{"databaseId":9013}}}}),
+            false,
+        ),
         response(malformed, false),
     ]);
     let page = client
@@ -73,8 +77,44 @@ async fn issue_pages_and_details_accept_mixed_string_and_object_labels() {
     assert_eq!(page.items[0].labels, ["legacy-label", "object-label"]);
     let detail = client.issue(&repository(), 13, true).await.unwrap();
     assert_eq!(detail.issue.labels, ["legacy-label", "object-label"]);
+    assert_eq!(detail.repository_id, Some(42));
+    assert_eq!(detail.repository_full_name, "team/private");
     assert!(matches!(
         client.issue(&repository(), 13, true).await,
+        Err(GitHubError::InvalidData)
+    ));
+}
+
+#[tokio::test]
+async fn issue_read_rejects_same_slug_reuse_and_mismatched_repository_url() {
+    // Even when both REST and GraphQL report the exact same owner/repo slug (because repo A
+    // moved and repo B reused the slug between requests), a different issue databaseId fails closed.
+    let mut same_slug = issue(19);
+    same_slug["repository_url"] = json!("https://api.github.com/repos/team/private");
+    let (client, _) = fixture(vec![
+        response(same_slug, false),
+        response(
+            json!({"data":{"repository":{"databaseId":999,"nameWithOwner":"team/private","issue":{"databaseId":88888}}}}),
+            false,
+        ),
+    ]);
+    assert!(matches!(
+        client.issue(&repository(), 19, true).await,
+        Err(GitHubError::InvalidData)
+    ));
+
+    // A mismatched repository_url also fails closed.
+    let mut item = issue(20);
+    item["repository_url"] = json!("https://api.github.com/repos/team/original");
+    let (client, _) = fixture(vec![
+        response(item, false),
+        response(
+            json!({"data":{"repository":{"databaseId":999,"nameWithOwner":"team/reused","issue":{"databaseId":9020}}}}),
+            false,
+        ),
+    ]);
+    assert!(matches!(
+        client.issue(&repository(), 20, true).await,
         Err(GitHubError::InvalidData)
     ));
 }

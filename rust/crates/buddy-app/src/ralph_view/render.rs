@@ -93,11 +93,19 @@ pub(super) fn stats(stats: &Stats) -> Vec<String> {
 /// `repo · Ralph PR #42`.
 pub(super) fn title(run: &Run, templates: &[buddy_core::ralph::scripts::Template]) -> String {
     let launch = &run.request.launch;
-    let repository = launch
-        .repository
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| launch.repository.display().to_string());
+    let repository = if launch.repository.as_os_str().is_empty() {
+        launch
+            .github_binding
+            .as_ref()
+            .map(|binding| binding.display_slug.clone())
+            .unwrap_or_default()
+    } else {
+        launch
+            .repository
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| launch.repository.display().to_string())
+    };
     let number = launch
         .pr_number
         .filter(|_| launch.script == Script::Pr)
@@ -536,6 +544,17 @@ impl RalphView {
                     ),
             )
             .child(muted(self.script_description(&script), cx))
+            .children(form.github_binding.as_ref().map(|binding| {
+                div()
+                    .debug_selector(|| "ralph-github-binding".into())
+                    .child(muted(
+                        format!(
+                            "Bound to GitHub repository: {} (runs in an isolated Buddy clone targeting only this repository).",
+                            binding.display_slug
+                        ),
+                        cx,
+                    ))
+            }))
             .child(labeled(
                 "Repository",
                 h_flex()
@@ -811,10 +830,17 @@ impl RalphView {
             .status
             .as_ref()
             .map_or(run.request.created_at, |status| status.started_at);
-        let place = match &launch.account {
-            Some(account) => format!("{} · GitHub: {account}", launch.repository.display()),
-            None => launch.repository.display().to_string(),
-        };
+        let mut place_parts = vec![];
+        if let Some(binding) = &launch.github_binding {
+            place_parts.push(format!("Bound: {}", binding.display_slug));
+        }
+        if !launch.repository.as_os_str().is_empty() {
+            place_parts.push(launch.repository.display().to_string());
+        }
+        if let Some(account) = &launch.account {
+            place_parts.push(format!("GitHub: {account}"));
+        }
+        let place = place_parts.join(" · ");
         body = body
             .child(muted(place, cx))
             .child(muted(

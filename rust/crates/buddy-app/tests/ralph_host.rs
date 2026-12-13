@@ -180,6 +180,7 @@ impl Fixture {
                     gh,
                     account,
                     base,
+                    bound: None,
                     script,
                     arguments,
                     directory,
@@ -754,5 +755,94 @@ fn a_checkout_switched_between_cycles_fails_the_run() {
     assert!(
         !output.contains(&"[Buddy] Cycle 2 of 2 started.".to_string()),
         "{output:?}"
+    );
+}
+
+#[test]
+fn ralph_git_credential_binary_only_answers_for_bound_https_github_repository() {
+    use std::io::Write as _;
+
+    let run_helper = |action: &str, stdin: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_buddy"))
+            .args(["--ralph-git-credential", action])
+            .env("RALPH_GITHUB_REPOSITORY", "HemSoft/hs-buddy")
+            .env("GH_TOKEN", "gho_binary_test_secret_12345")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    let ok = run_helper(
+        "get",
+        "protocol=https\nhost=github.com\npath=hemsoft/hs-buddy.git\n\n",
+    );
+    assert!(ok.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&ok.stdout),
+        "username=x-access-token\npassword=gho_binary_test_secret_12345\n\n"
+    );
+
+    let wrong_repo = run_helper(
+        "get",
+        "protocol=https\nhost=github.com\npath=evil/decoy.git\n\n",
+    );
+    assert!(!wrong_repo.status.success());
+    assert!(wrong_repo.stdout.is_empty());
+
+    let wrong_proto = run_helper(
+        "get",
+        "protocol=http\nhost=github.com\npath=HemSoft/hs-buddy.git\n\n",
+    );
+    assert!(!wrong_proto.status.success());
+    assert!(wrong_proto.stdout.is_empty());
+
+    let store_noop = run_helper(
+        "store",
+        "protocol=https\nhost=github.com\npath=HemSoft/hs-buddy.git\n\n",
+    );
+    assert!(store_noop.status.success());
+    assert!(store_noop.stdout.is_empty());
+}
+
+#[test]
+fn sign_in_succeeds_even_when_inherited_token_equals_account_token() {
+    // Regression: Sink::Capture must not redact the captured token when the host inherited
+    // the exact same GH_TOKEN value from its parent process.
+    let mut fixture = fixture();
+    let token = "stub-token-HemSoft";
+    fixture.account = Some("HemSoft".into());
+    let id = fixture.create(&["-Account", "HemSoft"]);
+    let status = Command::new(env!("CARGO_BIN_EXE_buddy"))
+        .arg("--ralph-host")
+        .arg(fixture.store.folder(&id))
+        .env("GH_TOKEN", token)
+        .env("GITHUB_TOKEN", token)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let run = fixture.store.run(&id).unwrap();
+    assert_eq!(run.state, RunState::Completed);
+    let (output, _) = fixture.store.output(&id);
+    // The loop received the exact token (not "[token redacted]") AND any echo was redacted in logs.
+    assert!(
+        output.contains(&"token True True".to_string()),
+        "captured token was corrupted by redaction: {output:?}"
+    );
+    assert!(
+        output.contains(&"leak [token redacted]".to_string()),
+        "token was not redacted in output log: {output:?}"
+    );
+    assert!(
+        !output.iter().any(|line| line.contains(token)),
+        "token leaked to log: {output:?}"
     );
 }

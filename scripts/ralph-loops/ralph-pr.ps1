@@ -1,4 +1,4 @@
-# ralph-pr.ps1 — PR comment resolver with fix loop and agent reviews.
+﻿# ralph-pr.ps1 — PR comment resolver with fix loop and agent reviews.
 # Version: 1.6.3
 param(
     [int]$PRNumber,
@@ -227,8 +227,10 @@ $owner, $repo = $originRepo.Slug -split '/'
 # Buddy Native runs a loop as the account its GitHub view showed: RALPH_GH_ACCOUNT names
 # it and GH_TOKEN holds its token. That account is kept, never traded for the owner's.
 $activeGhUser = gh api user --jq '.login' 2>$null
-if ($env:RALPH_GH_ACCOUNT) {
-    Write-Host "  gh account: $env:RALPH_GH_ACCOUNT (chosen in Buddy)" -ForegroundColor DarkGray
+if ($env:RALPH_GH_ACCOUNT -or (Test-RalphBoundMode)) {
+    if ($env:RALPH_GH_ACCOUNT) {
+        Write-Host "  gh account: $env:RALPH_GH_ACCOUNT (chosen in Buddy)" -ForegroundColor DarkGray
+    }
 }
 elseif ($activeGhUser -and $activeGhUser -ne $owner) {
     $ownerToken = gh auth token --user $owner 2>$null
@@ -252,8 +254,17 @@ elseif ($activeGhUser -and $activeGhUser -ne $owner) {
 
 $repoSlug = Confirm-RalphGitHubRepo -Slug $originRepo.Slug
 if (-not $repoSlug) {
-    Write-Host "gh repo view could not resolve origin as the GitHub repository $($originRepo.Slug)." -ForegroundColor Red
-    Write-Host "  Check that it exists and that your gh account can read it." -ForegroundColor DarkGray
+    if (Test-RalphBoundMode) {
+        Write-Host "GitHub could not verify the bound repository for this loop." -ForegroundColor Red
+    }
+    else {
+        Write-Host "gh repo view could not resolve origin as the GitHub repository $($originRepo.Slug)." -ForegroundColor Red
+        Write-Host "  Check that it exists and that your gh account can read it." -ForegroundColor DarkGray
+    }
+    exit 1
+}
+if ((Test-RalphBoundMode) -and -not (Sync-RalphBoundOrigin -Slug $repoSlug)) {
+    Write-Host "Could not synchronize the bound repository remote." -ForegroundColor Red
     exit 1
 }
 $owner, $repo = $repoSlug -split '/'
@@ -340,7 +351,9 @@ if ($prData.isCrossRepository) {
 $fetchOutput = git fetch origin $prBranch 2>&1
 if ($LASTEXITCODE -ne 0) {
     Write-Host "Failed to fetch branch '$prBranch' from origin." -ForegroundColor Red
-    Write-Host "  $fetchOutput" -ForegroundColor DarkGray
+    if (-not (Test-RalphBoundMode)) {
+        Write-Host "  $fetchOutput" -ForegroundColor DarkGray
+    }
     Write-Host "  Ensure you have access to the remote and the branch exists." -ForegroundColor Yellow
     exit 1
 }
@@ -802,10 +815,24 @@ function Resolve-MergeConflicts {
         Write-Status "REBASE OUTPUT:`n$rebaseError"
         return $false
     }
+    if (Test-RalphBoundMode) {
+        $verifiedSlug = Confirm-RalphGitHubRepo -Slug $repoSlug
+        if (-not $verifiedSlug -or -not (Sync-RalphBoundOrigin -Slug $verifiedSlug)) {
+            Write-Status "GitHub could not verify the bound repository before force-pushing."
+            return $false
+        }
+        $repoSlug = $verifiedSlug
+    }
     Write-Status "Rebase succeeded. Force-pushing..."
-    $pushOutput = git -c core.hooksPath=NUL push --force-with-lease 2>&1
+    $hooksPath = Get-RalphEmptyHooksPath
+    $pushOutput = git -c "core.hooksPath=$hooksPath" push --force-with-lease origin "HEAD:$prBranch" 2>&1
     if ($LASTEXITCODE -ne 0) {
-        Write-Status "Force-push failed: $($pushOutput | Out-String)"
+        if (Test-RalphBoundMode) {
+            Write-Status "Force-push to the bound repository failed."
+        }
+        else {
+            Write-Status "Force-push failed: $($pushOutput | Out-String)"
+        }
         return $false
     }
     Write-Status "Merge conflicts resolved and pushed. Waiting for CI and Copilot review."
@@ -1718,8 +1745,14 @@ if ($prClean -and $AutoApprove) {
         "[$logTag] PR #$PRNumber auto-approved." | Out-File $logFile -Append -Encoding UTF8
     }
     else {
-        Write-Host "Auto-approve failed: $approveOutput" -ForegroundColor Yellow
-        "[$logTag] Auto-approve failed: $approveOutput" | Out-File $logFile -Append -Encoding UTF8
+        if (Test-RalphBoundMode) {
+            Write-Host "Auto-approve failed for the bound repository." -ForegroundColor Yellow
+            "[$logTag] Auto-approve failed for the bound repository." | Out-File $logFile -Append -Encoding UTF8
+        }
+        else {
+            Write-Host "Auto-approve failed: $approveOutput" -ForegroundColor Yellow
+            "[$logTag] Auto-approve failed: $approveOutput" | Out-File $logFile -Append -Encoding UTF8
+        }
     }
 }
 
@@ -1768,8 +1801,13 @@ if ($prClean) {
         # base branch's rules are not met, and the run fails.
         $admin = if ($RequireMerge) { @() } else { @('--admin') }
         $mergeOutput = gh pr merge $PRNumber --repo $repoSlug --squash --delete-branch @admin @pin 2>&1
-        $mergeOutput | Out-File $logFile -Append -Encoding UTF8
         $mergeExit = $LASTEXITCODE
+        if (-not (Test-RalphBoundMode)) {
+            $mergeOutput | Out-File $logFile -Append -Encoding UTF8
+        }
+        elseif ($mergeExit -ne 0) {
+            "[$logTag] Merge failed for the bound repository (exit code $mergeExit)." | Out-File $logFile -Append -Encoding UTF8
+        }
         # With a merge queue, a successful gh pr merge may only have queued the PR, so the
         # merge counts once GitHub reports it MERGED.
         $mergedState = if ($mergeExit -eq 0) { Wait-PRMerged } else { $null }

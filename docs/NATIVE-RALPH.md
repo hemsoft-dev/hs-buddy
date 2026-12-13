@@ -40,6 +40,39 @@ use, and the run page shows it after the repository. A loop started from New
 loop uses `gh`'s active account, as in Electron Buddy. Git remotes reached
 over SSH use your SSH key, whatever the account.
 
+### Repository binding for GitHub handoffs
+
+Every GitHub handoff (the PR detail page, the issue detail page, and the issue
+list row menu) captures the repository's immutable numeric GitHub ID and stores
+it with the launch request. Before a bound run starts or retries, Buddy
+resolves that repository ID directly against `github.com` (`gh api
+repositories/<id>`) within a 15-second deadline and without holding the Ralph
+store lock. Refusal messages are fixed strings and never echo URLs,
+credentials, or local Git/SSH configuration values.
+
+Instead of pushing from the user's checkout configuration, the detached host
+creates a private Buddy-owned Git repository inside the run folder (`repo/`)
+with a cleared, allowlisted process environment, `GIT_CONFIG_NOSYSTEM=1`, an
+empty global Git config, an empty hooks directory, `http.followRedirects=false`,
+`protocol.ssh.allow=never`, `protocol.file.allow=never`, and Buddy's built-in
+`--ralph-git-credential` helper, which only supplies credentials over HTTPS for
+`github.com` and the exact canonical repository path resolved from the bound
+ID. Commit author and committer identity (`user.name` and `user.email`) are
+read separately, validated, and passed through Git identity environment
+variables without copying `.gitconfig` or signing configuration. Because the
+isolated clone starts from the canonical repository on GitHub, renamed or
+transferred repositories continue to launch and retry cleanly, and local
+`pushurl`, `insteadOf`, `pushInsteadOf`, `includeIf`, SSH aliases, or inherited
+`GIT_*` variables cannot redirect pushes or fetches.
+
+**Trust boundary:** This isolation defeats checkout-controlled Git, SSH,
+environment, rename, and retry redirects, and bound runs start from the
+canonical GitHub branch rather than unverified local unpublished commits. The
+AI agent subprocess still receives the selected account's `gh` token in memory
+for GitHub operations; server-enforced single-repository isolation against an
+adversarial agent would require a GitHub App installation token restricted to
+one repository ID as separate future work.
+
 Ralph PR works on the pull request's current head and pushes its fixes to that
 branch on `origin`. A pull request from a fork fails at once with a message
 saying so, and a local branch that has diverged from the pull request stops

@@ -257,9 +257,23 @@ impl GitHubView {
         }
         match result {
             Ok(detail) => {
+                let Some(binding) = detail.repository_id.and_then(|id| {
+                    buddy_core::ralph::binding::GitHubBinding::new(
+                        id,
+                        detail.repository_full_name.clone(),
+                    )
+                    .ok()
+                }) else {
+                    self.status = Some(format!(
+                        "Could not verify the repository identity for {name}. Nothing was opened."
+                    ));
+                    cx.notify();
+                    return;
+                };
                 // The issue page's handoff: the title and body the user
                 // reviews in the form before Launch.
                 let handoff = crate::ralph_view::Handoff::issue(
+                    binding,
                     *number,
                     &detail.issue.title,
                     &detail.body,

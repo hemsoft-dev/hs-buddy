@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use super::binding::{BoundPlan, GitHubBinding};
 use super::scripts::{Catalog, Scripts, declared_parameters};
 
 pub const MAX_ITERATIONS: u32 = 100;
@@ -108,6 +109,10 @@ pub struct Launch {
     /// `assets/ralph-loop/<repo>.mp3`, write it there with `edge-tts`, or exit. Off unless chosen.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub announce: bool,
+    /// Immutable GitHub repository binding for launches created from a GitHub handoff.
+    /// Persisted on `request.json` so retries stay bound across renames and restarts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_binding: Option<GitHubBinding>,
 }
 
 impl Default for Launch {
@@ -132,6 +137,7 @@ impl Default for Launch {
             skip_review: false,
             no_pr: false,
             announce: false,
+            github_binding: None,
         }
     }
 }
@@ -337,6 +343,10 @@ pub struct Plan {
     /// checks the checkout still has them.
     #[serde(default)]
     pub base: Option<CycleBase>,
+    /// Resolved GitHub repository binding. When `Some`, the detached host clones and runs
+    /// the loop inside a private Buddy-owned repository over controlled HTTPS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound: Option<BoundPlan>,
     pub script: PathBuf,
     /// Everything after `-File <script>`.
     pub arguments: Vec<String>,
@@ -599,7 +609,7 @@ fn plain_value(value: &str) -> bool {
 }
 
 /// A branch name `git check-ref-format --branch` accepts, and that PowerShell binds as data.
-fn valid_branch(branch: &str) -> bool {
+pub(super) fn valid_branch(branch: &str) -> bool {
     plain_value(branch)
         && branch != "@"
         && !branch.contains("..")
@@ -661,24 +671,37 @@ impl Launch {
         catalog: &Catalog,
         scripts: &Scripts,
     ) -> Result<(PathBuf, BTreeSet<String>), String> {
+        if let Some(binding) = &self.github_binding {
+            binding.validate().map_err(String::from)?;
+        }
         let repository = &self.repository;
-        if repository.as_os_str().is_empty() {
-            return Err("Choose a repository folder.".into());
-        }
-        if !repository.is_absolute() {
-            return Err("The repository path must be absolute.".into());
-        }
-        if !repository.is_dir() {
-            return Err(format!(
-                "The repository folder does not exist: {}",
-                repository.display()
-            ));
-        }
-        if !inside_git_repository(repository) {
-            return Err(format!(
-                "{} is not inside a Git repository.",
-                repository.display()
-            ));
+        if self.github_binding.is_some() {
+            // For bound runs, the local checkout path is optional metadata: a renamed
+            // repository's synthesized `<root>/<new-name>` path may not exist on disk
+            // while the user's clone still has the old folder name, and Buddy always runs
+            // inside its own isolated clone.
+            if !repository.as_os_str().is_empty() && !repository.is_absolute() {
+                return Err("The repository path must be absolute.".into());
+            }
+        } else {
+            if repository.as_os_str().is_empty() {
+                return Err("Choose a repository folder.".into());
+            }
+            if !repository.is_absolute() {
+                return Err("The repository path must be absolute.".into());
+            }
+            if !repository.is_dir() {
+                return Err(format!(
+                    "The repository folder does not exist: {}",
+                    repository.display()
+                ));
+            }
+            if !inside_git_repository(repository) {
+                return Err(format!(
+                    "{} is not inside a Git repository.",
+                    repository.display()
+                ));
+            }
         }
         if let Some(account) = &self.account
             && !crate::gh::is_valid_slug(account)
@@ -1306,6 +1329,7 @@ mod tests {
             gh: "gh".into(),
             account: None,
             base: None,
+            bound: None,
             script: PathBuf::from("D:/scripts/it's/ralph.ps1"),
             arguments: [
                 "-Autopilot",

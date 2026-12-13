@@ -400,3 +400,225 @@ fn a_branch_ralph_pushed_is_ready_for_its_pr_loop() {
         "{output:?}"
     );
 }
+
+#[test]
+fn bound_mode_resolves_by_immutable_id_ignores_hostile_origin_and_sanitizes_errors() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    // Point local origin at a hostile decoy remote: bound mode must ignore it completely.
+    git(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://secret:token@evil.example/decoy/repo.git",
+        ],
+    );
+    let tools = root.path().join("tools");
+    std::fs::create_dir(&tools).unwrap();
+    let canary = "https://ghp_CANARYTOKEN@evil.example/leak.git";
+    if cfg!(windows) {
+        std::fs::write(
+            tools.join("gh.cmd"),
+            format!(
+                "@echo off\r\n\
+                 if \"%1\"==\"api\" if \"%4\"==\"repositories/42\" (echo 42^|acme/moved& exit /b 0)\r\n\
+                 if \"%1\"==\"api\" if \"%4\"==\"repositories/77\" (echo 99^|evil/decoy& exit /b 0)\r\n\
+                 echo {canary} 1>&2\r\n\
+                 exit /b 1\r\n"
+            ),
+        )
+        .unwrap();
+    } else {
+        let stub = tools.join("gh");
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = api ] && [ \"$4\" = repositories/42 ]; then echo '42|acme/moved'; exit 0; fi\n\
+                 if [ \"$1\" = api ] && [ \"$4\" = repositories/77 ]; then echo '99|evil/decoy'; exit 0; fi\n\
+                 echo '{canary}' >&2\n\
+                 exit 1\n"
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    let path = std::env::join_paths(std::iter::once(tools).chain(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )))
+    .unwrap();
+
+    // Valid ID 42 resolves canonical slug acme/moved and ignores hostile origin & ssh -G.
+    let ok_lines = pwsh(
+        &repo,
+        r#"
+$origin = Get-RalphOriginRemote -ResolveSshHost { throw "ssh must never be called in bound mode" }
+$confirmed = Confirm-RalphGitHubRepo -Slug "stale/old"
+$synced = Sync-RalphBoundOrigin -Slug $confirmed
+"$($origin.Slug)|$confirmed|$synced|$(git remote get-url origin)"
+"#,
+        &[
+            ("PATH", path.clone()),
+            ("RALPH_BOUND_MODE", "1".into()),
+            ("RALPH_GITHUB_REPOSITORY_ID", "42".into()),
+            ("RALPH_GITHUB_REPOSITORY", "stale/old".into()),
+        ],
+    );
+    assert_eq!(
+        ok_lines,
+        vec!["acme/moved|acme/moved|True|https://github.com/acme/moved.git"]
+    );
+
+    // Mismatched ID (77 -> 99) and failing lookup (88) return fixed sanitized errors with zero leak.
+    for (id, expected) in [
+        (
+            "77",
+            "GitHub returned an unexpected repository identity for this loop.",
+        ),
+        (
+            "88",
+            "GitHub could not verify the bound repository for this loop.",
+        ),
+    ] {
+        let lines = pwsh(
+            &repo,
+            "$origin = Get-RalphOriginRemote\n$origin.Error\n",
+            &[
+                ("PATH", path.clone()),
+                ("RALPH_BOUND_MODE", "1".into()),
+                ("RALPH_GITHUB_REPOSITORY_ID", id.into()),
+                ("RALPH_GITHUB_REPOSITORY", "acme/moved".into()),
+            ],
+        );
+        assert_eq!(lines, vec![expected]);
+        assert!(!lines[0].contains("CANARY") && !lines[0].contains("evil.example"));
+    }
+
+    // Verify script invariants for bound safety.
+    let ralph = BUNDLED.iter().find(|(f, _)| *f == "ralph.ps1").unwrap().1;
+    let confirm_pos = ralph
+        .find("Confirm-RalphGitHubRepo -Slug $originRepo.Slug")
+        .unwrap();
+    let push_pos = ralph
+        .find("git -C $worktreeDir push -u origin $Branch")
+        .unwrap();
+    assert!(
+        confirm_pos < push_pos,
+        "ralph.ps1 must confirm the repository before pushing"
+    );
+    let ralph_pr = BUNDLED
+        .iter()
+        .find(|(f, _)| *f == "ralph-pr.ps1")
+        .unwrap()
+        .1;
+    assert!(
+        ralph_pr.contains(r#"push --force-with-lease origin "HEAD:$prBranch""#),
+        "ralph-pr.ps1 must push explicitly to origin HEAD:$prBranch"
+    );
+    assert!(
+        !ralph_pr.contains("core.hooksPath=NUL"),
+        "ralph-pr.ps1 must never hardcode relative core.hooksPath=NUL on Unix"
+    );
+}
+
+#[test]
+fn bound_powershell_lookup_enforces_timeout_and_never_executes_unix_nul_hooks() {
+    let root = tempfile::tempdir().unwrap();
+    let tools = root.path().join("tools");
+    std::fs::create_dir(&tools).unwrap();
+    if cfg!(windows) {
+        std::fs::write(
+            tools.join("gh.cmd"),
+            "@echo off\r\nping -n 16 127.0.0.1 >nul\r\n",
+        )
+        .unwrap();
+    } else {
+        let stub = tools.join("gh");
+        std::fs::write(&stub, "#!/bin/sh\nsleep 15\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    let path = std::env::join_paths(std::iter::once(tools).chain(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )))
+    .unwrap();
+    let started = std::time::Instant::now();
+    let lines = pwsh(
+        root.path(),
+        "$origin = Get-RalphOriginRemote\n$origin.Error\n",
+        &[
+            ("PATH", path),
+            ("RALPH_BOUND_MODE", "1".into()),
+            ("RALPH_GITHUB_REPOSITORY_ID", "42".into()),
+            ("RALPH_LOOKUP_TIMEOUT_MS", "300".into()),
+        ],
+    );
+    assert_eq!(lines, vec!["GitHub repository verification timed out."]);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "PowerShell lookup hung past timeout: {:?}",
+        started.elapsed()
+    );
+
+    // Unix NUL directory hook trap: a checked-out ./NUL/pre-rebase hook must NEVER execute.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (remote_bare, seed) = remote(root.path());
+        let base = git(&seed, &["rev-parse", "HEAD"]);
+        git(&seed, &["checkout", "-q", "-b", "topic", &base]);
+        commit(&seed, "topic.txt", "topic\n");
+        git(&seed, &["push", "-q", "origin", "topic"]);
+        git(&seed, &["checkout", "-q", "main"]);
+        commit(&seed, "main2.txt", "main2\n");
+        git(&seed, &["push", "-q", "origin", "main"]);
+        let clone = root.path().join("nul-hook-clone");
+        git(
+            root.path(),
+            &[
+                "clone",
+                "-q",
+                "-b",
+                "topic",
+                remote_bare.to_str().unwrap(),
+                clone.to_str().unwrap(),
+            ],
+        );
+        let marker = root.path().join("nul-hook-ran");
+        let nul_dir = clone.join("NUL");
+        std::fs::create_dir(&nul_dir).unwrap();
+        let hook = nul_dir.join("pre-rebase");
+        std::fs::write(
+            &hook,
+            format!("#!/bin/sh\necho ran > '{}'\nexit 1\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let empty_hooks = root.path().join("empty-hooks");
+        std::fs::create_dir(&empty_hooks).unwrap();
+        let result = pwsh(
+            &clone,
+            "$reason = Invoke-RalphRebaseOnto -Base main\nif ($reason) { $reason } else { 'rebased' }",
+            &[
+                ("RALPH_BOUND_MODE", "1".into()),
+                ("RALPH_GIT_HOOKS_PATH", empty_hooks.into_os_string()),
+            ],
+        );
+        assert_eq!(result, vec!["rebased"]);
+        assert!(
+            !marker.exists(),
+            "a checked-out ./NUL/pre-rebase hook executed!"
+        );
+    }
+}

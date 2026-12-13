@@ -9,7 +9,7 @@ const MAX_SEARCH_PAGES: usize = 50;
 pub(crate) const PULL_LIST_FRAGMENT: &str = r#"
 fragment NativePullList on PullRequest {
    number title state createdAt updatedAt mergedAt headRefName baseRefName headRefOid
-   changedFiles isDraft reviewDecision author {login} repository {nameWithOwner}
+   changedFiles isDraft reviewDecision author {login} repository {nameWithOwner databaseId}
    latestOpinion:reviews(last:1,author:$reviewer) {nodes {state}}
    reviewThreads(first:1) {totalCount}
 }
@@ -32,6 +32,8 @@ query NativePullRequests($query:String!,$reviewer:String!,$after:String) {
 #[derive(Debug, Clone)]
 pub struct PullSummary {
     pub target: PullRef,
+    /// GitHub's immutable numeric repository ID (`repository.databaseId`), when returned.
+    pub repository_id: Option<u64>,
     pub title: String,
     pub author: String,
     /// List queries omit the description; Some("") is a loaded empty body.
@@ -70,6 +72,9 @@ impl PullSummary {
 
     pub(crate) fn from_graphql(value: &Value) -> Result<Self, GitHubError> {
         let repository = RepositoryRef::parse(text(&value["repository"], "nameWithOwner")?)?;
+        let repository_id = value["repository"]["databaseId"]
+            .as_u64()
+            .filter(|&id| id > 0);
         let target = PullRef::new(
             repository,
             value["number"].as_u64().ok_or(GitHubError::InvalidData)?,
@@ -81,6 +86,7 @@ impl PullSummary {
         let approval_count = approval_count(value.get("recentReviews"))?;
         Ok(Self {
             target,
+            repository_id,
             title: text(value, "title")?.into(),
             author: value["author"]["login"]
                 .as_str()

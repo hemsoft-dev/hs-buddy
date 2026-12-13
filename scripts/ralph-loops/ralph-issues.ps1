@@ -1,4 +1,4 @@
-# ralph-issues.ps1 — Iterative codebase scanner that creates GitHub Issues.
+﻿# ralph-issues.ps1 — Iterative codebase scanner that creates GitHub Issues.
 # Version: 1.2.0
 param(
     [int]$Max = 0,
@@ -167,7 +167,7 @@ $rsOwner = ($originRepo.Slug -split '/')[0]
 # Buddy Native runs a loop as the account its GitHub view showed: RALPH_GH_ACCOUNT names
 # it and GH_TOKEN holds its token. That account is kept, never traded for the owner's.
 $rsActiveUser = gh api user --jq '.login' 2>$null
-if (-not $env:RALPH_GH_ACCOUNT -and $rsActiveUser -and $rsActiveUser -ne $rsOwner) {
+if (-not $env:RALPH_GH_ACCOUNT -and -not (Test-RalphBoundMode) -and $rsActiveUser -and $rsActiveUser -ne $rsOwner) {
     $rsToken = gh auth token --user $rsOwner 2>$null
     if ($rsToken) {
         $env:GH_TOKEN = $rsToken
@@ -176,8 +176,13 @@ if (-not $env:RALPH_GH_ACCOUNT -and $rsActiveUser -and $rsActiveUser -ne $rsOwne
 
 $repoSlug = Confirm-RalphGitHubRepo -Slug $originRepo.Slug
 if (-not $repoSlug) {
-    Write-Host "gh repo view could not resolve origin as the GitHub repository $($originRepo.Slug)." -ForegroundColor Red
-    Write-Host "  Check that it exists and that your gh account can read it." -ForegroundColor DarkGray
+    if (Test-RalphBoundMode) {
+        Write-Host "GitHub could not verify the bound repository for this loop." -ForegroundColor Red
+    }
+    else {
+        Write-Host "gh repo view could not resolve origin as the GitHub repository $($originRepo.Slug)." -ForegroundColor Red
+        Write-Host "  Check that it exists and that your gh account can read it." -ForegroundColor DarkGray
+    }
     exit 1
 }
 

@@ -37,6 +37,7 @@ fn write_run(root: &Path, id: &str, created: i64, status: Option<Status>, lines:
             gh: "gh".into(),
             account: None,
             base: None,
+            bound: None,
             script: folder.join("ralph-pr.ps1"),
             arguments: vec![],
             directory: root.to_path_buf(),
@@ -483,7 +484,14 @@ fn the_prompt_shows_an_issue_handoffs_body_before_launch(cx: &mut gpui_kit::Test
     visual.update(|window, cx| {
         view.update(cx, |view, cx| {
             view.open_handoff(
-                Handoff::issue(11, "Synthetic issue", "Synthetic issue body", None, None),
+                Handoff::issue(
+                    GitHubBinding::new(101, "fixture-org/native-demo").unwrap(),
+                    11,
+                    "Synthetic issue",
+                    "Synthetic issue body",
+                    None,
+                    None,
+                ),
                 window,
                 cx,
             )
@@ -558,13 +566,16 @@ fn the_detail_page_shows_logs_errors_and_confirms_stop(cx: &mut gpui_kit::TestAp
 
 #[test]
 fn github_handoffs_match_electrons_prefill() {
+    let binding = GitHubBinding::new(101, "hemsoft/hs-buddy").unwrap();
     let issue = Handoff::issue(
+        binding.clone(),
         12,
         "Crash on save",
         "",
         Some(PathBuf::from("repo")),
         Some("HemSoft".into()),
     );
+    assert_eq!(issue.binding, binding);
     assert_eq!(issue.account.as_deref(), Some("HemSoft"));
     assert_eq!(issue.script, Script::Ralph);
     assert_eq!(issue.branch, "fix/issue-12");
@@ -572,7 +583,8 @@ fn github_handoffs_match_electrons_prefill() {
         issue.prompt,
         "Fix GitHub Issue #12: Crash on save\n\n(no description provided)\n\nImplement the fix, run tests, commit, and push."
     );
-    let pull = Handoff::pull_request(7, None, None);
+    let pull = Handoff::pull_request(binding.clone(), 7, None, None);
+    assert_eq!(pull.binding, binding);
     assert_eq!((pull.script, pull.pr_number), (Script::Pr, Some(7)));
     let user = |username: &str, org: &str, root: Option<&str>| buddy_core::config::GitHubAccount {
         username: username.into(),
@@ -626,10 +638,16 @@ fn a_handoff_opens_a_filled_form_without_starting_anything(cx: &mut gpui_kit::Te
     let mut visual = VisualTestContext::from_window(window, cx);
     attach(&view, root.path(), &mut visual);
     let repository = root.path().join("clone");
+    let binding = GitHubBinding::new(101, "hemsoft/hs-buddy").unwrap();
     visual.update(|window, cx| {
         view.update(cx, |view, cx| {
             view.open_handoff(
-                Handoff::pull_request(7, Some(repository.clone()), Some("HemSoft".into())),
+                Handoff::pull_request(
+                    binding.clone(),
+                    7,
+                    Some(repository.clone()),
+                    Some("HemSoft".into()),
+                ),
                 window,
                 cx,
             );
@@ -638,6 +656,15 @@ fn a_handoff_opens_a_filled_form_without_starting_anything(cx: &mut gpui_kit::Te
             assert_eq!(launch.script, Script::Pr);
             assert_eq!(launch.pr_number, Some(7));
             assert_eq!(launch.repository, repository);
+            assert_eq!(launch.github_binding, Some(binding.clone()));
+            // Editing the repository path to another folder (e.g. a fork) preserves the binding.
+            let fork = root.path().join("fork-clone");
+            view.form.as_ref().unwrap().fields["repository"].update(cx, |input, cx| {
+                input.set_value(fork.display().to_string(), window, cx)
+            });
+            let edited = view.form.as_ref().unwrap().launch(cx).unwrap();
+            assert_eq!(edited.repository, fork);
+            assert_eq!(edited.github_binding, Some(binding.clone()));
             // The loop works as the account the GitHub view showed.
             assert_eq!(launch.account.as_deref(), Some("HemSoft"));
         })
@@ -670,14 +697,16 @@ fn a_handoff_without_a_local_clone_never_offers_the_last_runs_checkout(
     visual.update(|window, cx| {
         view.update(cx, |view, cx| {
             assert!(!view.last_repository().is_empty());
+            let binding = GitHubBinding::new(101, "fixture-org/native-demo").unwrap();
             for handoff in [
-                Handoff::issue(11, "Synthetic issue", "", None, None),
-                Handoff::pull_request(7, None, None),
+                Handoff::issue(binding.clone(), 11, "Synthetic issue", "", None, None),
+                Handoff::pull_request(binding.clone(), 7, None, None),
             ] {
                 view.open_handoff(handoff, window, cx);
                 assert_eq!(view.page, Page::Launch);
                 let launch = view.form.as_ref().unwrap().launch(cx).unwrap();
                 assert!(launch.repository.as_os_str().is_empty());
+                assert_eq!(launch.github_binding, Some(binding.clone()));
             }
         })
     });
@@ -754,7 +783,12 @@ fn a_github_handoff_waits_for_the_scripts_to_load(cx: &mut gpui_kit::TestAppCont
     visual.update(|window, cx| {
         view.update(cx, |view, cx| {
             assert!(view.catalog.is_none());
-            view.open_handoff(Handoff::pull_request(7, None, None), window, cx);
+            let binding = GitHubBinding::new(101, "fixture-org/native-demo").unwrap();
+            view.open_handoff(
+                Handoff::pull_request(binding.clone(), 7, None, None),
+                window,
+                cx,
+            );
             assert_eq!(view.page, Page::Dashboard);
             assert!(view.pending_handoff.is_some());
             view.catalog = Some(catalog());
@@ -766,9 +800,11 @@ fn a_github_handoff_waits_for_the_scripts_to_load(cx: &mut gpui_kit::TestAppCont
         view.update(cx, |view, cx| {
             assert_eq!(view.page, Page::Launch);
             assert!(view.pending_handoff.is_none());
+            let launch = view.form.as_ref().unwrap().launch(cx).unwrap();
+            assert_eq!(launch.pr_number, Some(7));
             assert_eq!(
-                view.form.as_ref().unwrap().launch(cx).unwrap().pr_number,
-                Some(7)
+                launch.github_binding,
+                Some(GitHubBinding::new(101, "fixture-org/native-demo").unwrap())
             );
         })
     });
@@ -783,7 +819,16 @@ fn a_failed_script_load_stays_visible_through_a_handoff(cx: &mut gpui_kit::TestA
             view.catalog_error =
                 Some("The bundled Ralph scripts could not be prepared: denied".into());
             view.error = None;
-            view.open_handoff(Handoff::pull_request(7, None, None), window, cx);
+            view.open_handoff(
+                Handoff::pull_request(
+                    GitHubBinding::new(101, "fixture-org/native-demo").unwrap(),
+                    7,
+                    None,
+                    None,
+                ),
+                window,
+                cx,
+            );
             assert!(view.pending_handoff.is_none());
             assert_eq!(
                 view.error.as_deref(),
