@@ -43,13 +43,20 @@ on:
       - 'public/icon.ico'
       - 'LICENSE'
   workflow_dispatch:
+    inputs:
+      run_performance:
+        description: Run paired Electron vs Native performance benchmarks
+        type: boolean
+        default: true
 
 permissions:
   contents: read
 
 # Pull requests get a fast Ubuntu and Windows check. The full four-OS
 # packaging, installed UI, and performance qualification runs after merge on
-# main, and on demand for a branch: gh workflow run rust.yml --ref <branch>.
+# main, and on demand for a branch: gh workflow run rust.yml --ref <branch>
+# (pass -f run_performance=false on non-performance PR dispatches to skip the
+# paired benchmark pass after installed UI qualification).
 # A newer pull request push cancels its stale run. On main, the running
 # qualification finishes and GitHub replaces only the pending one.
 concurrency:
@@ -425,7 +432,7 @@ jobs:
   matching-fixture-performance:
     name: Performance / ${{ matrix.os }}
     needs: check
-    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.run_performance != false) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     strategy:
