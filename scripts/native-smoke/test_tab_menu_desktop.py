@@ -386,6 +386,48 @@ class TabRow(unittest.TestCase):
         band = [w for w in fixture["band"] if w["text"] not in ("GitHub:", "Repositories")]
         self.assertEqual(self.require_two_reads(fixture["full"], band, ("Dashboard", "My PRs"), absent=("Repositories",)), 1)
 
+    def test_tab_row_uses_scaled_unix_band_when_1x_band_misreads_a_title(self):
+        misread_full = [word("Dashboard", 77, 44, "1"), word("My", 229, 44, "1"), word("PRs", 246, 44, "1"),
+            word("Repostories", 361, 44, "1")]
+        misread_band = [word("Dashboard", 77, 10, "1"), word("My", 229, 10, "1"), word("PRs", 246, 10, "1"),
+            word("Repostries", 359, 10, "1")]
+        scaled_band = [word("Dashboard", 231, 30, "1"), word("My", 687, 30, "1"), word("PRs", 738, 30, "1"),
+            word("Repositories", 1077, 30, "1")]
+        with tempfile.TemporaryDirectory(prefix="buddy-tab-band-scaled-") as root:
+            capture = Path(root) / "dismissed-dark.png"
+            band = capture.with_suffix(".tab-band.png")
+            band.write_bytes(b"cropped band")
+            with patch.object(scene.sys, "platform", "darwin"), \
+                    patch.object(scene.settings.ocr, "workspace_geometry", return_value=(34, 68)), \
+                    patch.object(scene, "crop_band", return_value=band), \
+                    patch.object(scene.subprocess, "run"), \
+                    patch.object(scene.settings.ocr, "recognize", side_effect=[misread_full, misread_band, scaled_band]) as recognize:
+                scene.require_tab_row(capture, scene.TABS)
+                self.assertEqual(recognize.call_count, 3)
+            self.assertTrue(band.with_suffix(".ocr-scale3.ocr.json").is_file())
+            # Absent tabs are still rejected when present in the winning scaled read.
+            missing_prs_full = [word("Dashboard", 77, 44, "1"), word("My", 229, 44, "1"), word("PR5", 246, 44, "1"),
+                word("Repostories", 361, 44, "1")]
+            missing_prs_band = [word("Dashboard", 77, 10, "1"), word("My", 229, 10, "1"), word("PR5", 246, 10, "1"),
+                word("Repostries", 359, 10, "1")]
+            with patch.object(scene.sys, "platform", "darwin"), \
+                    patch.object(scene.settings.ocr, "workspace_geometry", return_value=(34, 68)), \
+                    patch.object(scene, "crop_band", return_value=band), \
+                    patch.object(scene.subprocess, "run"), \
+                    patch.object(scene.settings.ocr, "recognize", side_effect=[missing_prs_full, missing_prs_band, scaled_band]):
+                with self.assertRaisesRegex(RuntimeError, "'Repositories' workspace tab is still open"):
+                    scene.require_tab_row(capture, ("Dashboard", "My PRs"), absent=("Repositories",))
+            # Ambiguity on the 1x band fails immediately without scaled retries.
+            ambiguous_band = [word("Dashboard", 77, 10, "1"), word("Dashboard", 220, 10, "1")]
+            with patch.object(scene.sys, "platform", "darwin"), \
+                    patch.object(scene.settings.ocr, "workspace_geometry", return_value=(34, 68)), \
+                    patch.object(scene, "crop_band", return_value=band), \
+                    patch.object(scene.subprocess, "run"), \
+                    patch.object(scene.settings.ocr, "recognize", side_effect=[misread_full, ambiguous_band]) as recognize:
+                with self.assertRaises(scene.settings.ocr.AmbiguousLabel):
+                    scene.require_tab_row(capture, scene.TABS)
+                self.assertEqual(recognize.call_count, 2)
+
     def test_two_tabs_with_one_title_are_never_resolved_by_order(self):
         words = [word("File", 96, 11, "1", 19), word("View", 160, 11, "1", 29), word("Help", 200, 11, "1", 26),
             word("Dashboard", 79, 44, "2", 82), word("x", 165, 44, "2", 8), word("Dashboard", 180, 44, "2", 82),

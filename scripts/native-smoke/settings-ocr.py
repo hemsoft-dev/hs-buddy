@@ -264,8 +264,10 @@ def workspace_target(image, labels):
 
         run_ffmpeg("ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", image,
             "-vf", f"crop=iw:{bottom-top}:0:{top}:exact=1", "-frames:v", "1", cropped)
+        candidates = ([cropped] if sys.platform == "win32" else
+            analysis_images(cropped, run_ffmpeg))
         failure = None
-        for candidate in analysis_images(cropped, run_ffmpeg):
+        for candidate in candidates:
             scale = 1 if candidate == cropped else 3
             raw = engine(candidate)
             candidate.with_suffix('.ocr.json').write_text(json.dumps(raw), encoding='utf-8')

@@ -649,6 +649,14 @@ class LabelGuards(unittest.TestCase):
                 with self.assertRaises(ocr.AmbiguousLabel):
                     ocr.workspace_target(image, "Repositories")
                 self.assertEqual(recognize.call_count, 2)
+            # Windows stays on the 1x band to avoid exceeding OcrEngine.MaxImageDimension.
+            with patch.object(ocr.sys, "platform", "win32"), \
+                    patch.object(ocr, "workspace_geometry", return_value=(34, 68)), \
+                    patch.object(ocr.subprocess, "run"), \
+                    patch.object(ocr, "recognize_windows", side_effect=[misread_full, misread_crop]) as native:
+                with self.assertRaises(RuntimeError):
+                    ocr.workspace_target(image, "Repositories")
+                self.assertEqual(native.call_count, 2)
 
 
 if __name__ == "__main__":
