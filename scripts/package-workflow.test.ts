@@ -155,7 +155,16 @@ it('keeps pull requests fast and qualifies installed packages after merge', () =
     expect(step(name), name).not.toContain(pr)
   }
   const performance = native.split('\n  matching-fixture-performance:\n')[1] ?? ''
-  expect(performance).toContain(`if: \${{ !cancelled() && ${pr} }}`)
+  expect(performance).toContain(
+    `if: \${{ !cancelled() && ${pr} && (github.event_name != 'workflow_dispatch' || inputs.run_performance != false) }}`
+  )
+  // Pushes to main always run paired benchmarks; workflow_dispatch defaults them on
+  // while allowing non-performance PR dispatches to pass -f run_performance=false.
+  const dispatch =
+    native.split('\n  workflow_dispatch:\n')[1]?.split('\npermissions:\n', 1)[0] ?? ''
+  expect(dispatch).toContain('run_performance:')
+  expect(dispatch).toContain('type: boolean')
+  expect(dispatch).toContain('default: true')
 })
 
 it('gives native jobs measured headroom with a bounded hang limit', () => {
