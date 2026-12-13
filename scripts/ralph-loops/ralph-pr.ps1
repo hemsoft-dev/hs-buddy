@@ -1196,13 +1196,19 @@ IMPORTANT: Make all fixes first, run the build and tests locally to verify, then
             }
 
             if ((Test-RalphBoundMode) -and -not $fixPhaseFailed -and $script:LastBoundPushPublished -and $preFixOpenThreadIds.Count -gt 0) {
-                $reportedIds = @{}
+                $reportedIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
                 foreach ($line in $captured) {
-                    if ($line -match 'RESOLVED_THREAD_ID:([A-Za-z0-9_=-]+)') {
-                        $reportedIds[$Matches[1]] = $true
+                    if ($line -cmatch '^\s*RESOLVED_THREAD_ID:([A-Za-z0-9_=-]+)\s*$') {
+                        [void]$reportedIds.Add($Matches[1])
                     }
                 }
-                $matchedIds = @($preFixOpenThreadIds | Where-Object { $reportedIds.ContainsKey($_) } | Select-Object -Unique)
+                $seenMatched = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+                $matchedIds = @()
+                foreach ($tid in $preFixOpenThreadIds) {
+                    if ($reportedIds.Contains($tid) -and $seenMatched.Add($tid)) {
+                        $matchedIds += $tid
+                    }
+                }
                 foreach ($tid in $matchedIds) {
                     gh api graphql -f query="mutation { resolveReviewThread(input: {threadId: `"$tid`"}) { thread { isResolved } } }" 2>&1 | Out-Null
                 }

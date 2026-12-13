@@ -865,7 +865,7 @@ if (-not $NoPR) {
                 }
             }
 
-            if (Test-RalphBoundMode -and -not $newPRNumber) {
+            if ((Test-RalphBoundMode) -and -not $newPRNumber) {
                 $boundPublishFailed = $true
             }
 
@@ -1052,6 +1052,9 @@ if ($script:SavedByokEnv -and $script:SavedByokEnv.Count -gt 0) {
 }
 
 # --- Exit with PR phase exit code if applicable, otherwise success ---
+if ($boundPublishFailed) {
+    Set-RalphUnpublishedMarker
+}
 if ($handedOff -and $prExitCode) {
     exit $prExitCode
 }
@@ -1060,7 +1063,6 @@ if ($copilotInvocations -gt 0 -and $agentFailures -eq $copilotInvocations) {
     exit 4
 }
 if ($boundPublishFailed) {
-    Set-RalphUnpublishedMarker
     Write-Host "Bound repository verification, push, or PR creation failed; the run did not complete." -ForegroundColor Red
     exit 1
 }

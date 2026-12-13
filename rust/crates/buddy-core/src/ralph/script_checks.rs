@@ -361,8 +361,9 @@ fn loop_scripts_use_the_shared_checks() {
         "bound push must confirm remote branch head matches local commit"
     );
     assert!(
-        pr.contains("RESOLVED_THREAD_ID:"),
-        "bound generic fix loop must resolve reported threads only after confirmed push"
+        pr.contains(r"^\s*RESOLVED_THREAD_ID:([A-Za-z0-9_=-]+)\s*$")
+            && pr.contains("[System.StringComparer]::Ordinal"),
+        "bound generic fix loop must require exact RESOLVED_THREAD_ID lines and case-sensitive IDs"
     );
     assert!(
         pr.contains("if ((Test-RalphBoundMode) -and -not $script:LastBoundPushPublished)"),
@@ -382,18 +383,25 @@ fn loop_scripts_use_the_shared_checks() {
     let sync_before_merge = pr
         .find("Bound repository check failed before merge")
         .unwrap();
-    assert!(sync_before_final < pr.find("$script:MergeHead = Get-VerifiedMergeHead").unwrap());
+    assert!(
+        sync_before_final
+            < pr.find("$script:MergeHead = Get-VerifiedMergeHead")
+                .unwrap()
+    );
     assert!(sync_before_approve < pr.find("gh pr review $PRNumber").unwrap());
     assert!(sync_before_merge < pr.find("gh pr merge $PRNumber").unwrap());
 
     let ralph = text("ralph.ps1");
     assert!(
-        ralph.contains("if (Test-RalphBoundMode -and -not $newPRNumber)"),
-        "failed bound PR creation must mark $boundPublishFailed"
+        ralph.contains("if ((Test-RalphBoundMode) -and -not $newPRNumber)"),
+        "failed bound PR creation must parenthesize Test-RalphBoundMode and mark $boundPublishFailed"
     );
     assert!(
-        ralph.contains("Set-RalphUnpublishedMarker"),
-        "failed bound publication in ralph.ps1 must write the recovery marker"
+        ralph.find("Set-RalphUnpublishedMarker").unwrap()
+            < ralph
+                .find("if ($copilotInvocations -gt 0 -and $agentFailures -eq $copilotInvocations)")
+                .unwrap(),
+        "failed bound publication in ralph.ps1 must write the recovery marker before early exit 4"
     );
     assert!(
         !ralph.contains("Improve test coverage. Make changes, run tests, commit, and push."),
