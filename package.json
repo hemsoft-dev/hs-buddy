@@ -146,7 +146,7 @@
     "dependency-cruiser": "^18.1.0",
     "electron": "^44.9.3",
     "electron-builder": "^26.15.3",
-    "es-module-lexer": "3.0.2",
+    "es-module-lexer": "3.0.5",
     "esbuild": "^0.28.1",
     "eslint": "^10.15.0",
     "eslint-plugin-jsx-a11y": "^6.10.2",
