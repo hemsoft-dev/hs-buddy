@@ -30,11 +30,8 @@ fn deserialize_valid_team_slug<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<String, D::Error> {
     let slug = String::deserialize(deserializer)?;
-    if crate::gh::is_valid_slug(&slug) {
-        Ok(slug)
-    } else {
-        Err(serde::de::Error::custom("invalid cached team slug"))
-    }
+    super::organization::valid_team(&slug).map_err(serde::de::Error::custom)?;
+    Ok(slug)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

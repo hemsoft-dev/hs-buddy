@@ -10,8 +10,9 @@
 //! weather locations.
 
 use std::collections::BTreeMap;
+use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::de::DeserializeOwned;
@@ -19,12 +20,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::cache_file;
-use crate::config::{config_path, strip_bom};
+use crate::config::{ConfigError, config_path, strip_bom};
+use crate::file_lock;
 use crate::finance;
 
 /// The native cache file in [`cache_file::cache_dir`].
 pub const FILE_NAME: &str = "native-data-cache.json";
 const STAGING_PREFIX: &str = ".native-data-cache.";
+const LOCK_FILE_NAME: &str = ".native-data-cache.lock";
 /// Envelope schema version.
 pub const SCHEMA_VERSION: u32 = 1;
 /// Maximum persisted entries (`DATA_CACHE_ENTRY_LIMIT`).
@@ -262,12 +265,102 @@ fn normalize_and_prune(
     (entries, changed)
 }
 
+fn acquire_cross_process_lock(
+    path: &Path,
+) -> Result<Option<std::fs::File>, cache_file::WriteError> {
+    let lock_path = path.with_file_name(LOCK_FILE_NAME);
+    if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|source| ConfigError::Write {
+            path: lock_path.clone(),
+            source,
+        })?;
+    }
+    if !cache_file::may_replace(&lock_path).map_err(|source| ConfigError::Write {
+        path: lock_path.clone(),
+        source,
+    })? {
+        return Err(cache_file::WriteError::NotRegular);
+    }
+    let mut options = OpenOptions::new();
+    options.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options
+        .open(&lock_path)
+        .map_err(|source| ConfigError::Write {
+            path: lock_path.clone(),
+            source,
+        })?;
+    let locked = file_lock::acquire(&file).map_err(|source| ConfigError::Write {
+        path: lock_path.clone(),
+        source,
+    })?;
+    Ok(locked.then_some(file))
+}
+
+fn read_raw_disk_entries(path: &Path) -> BTreeMap<String, StoredEntry> {
+    let Some(bytes) = cache_file::read_bounded(path, MAX_FILE_BYTES) else {
+        return BTreeMap::new();
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return BTreeMap::new();
+    };
+    let Ok(envelope) = serde_json::from_str::<StoredEnvelope>(strip_bom(text)) else {
+        return BTreeMap::new();
+    };
+    if envelope.version != SCHEMA_VERSION {
+        return BTreeMap::new();
+    }
+    envelope.entries
+}
+
+fn read_disk_entries(
+    path: &Path,
+    now_ms: i64,
+    entry_limit: usize,
+    byte_limit: usize,
+) -> (BTreeMap<String, StoredEntry>, bool) {
+    normalize_and_prune(read_raw_disk_entries(path), now_ms, entry_limit, byte_limit)
+}
+
+enum DiskMutation {
+    Upsert {
+        key: String,
+        entry: StoredEntry,
+        now_ms: i64,
+        entry_limit: usize,
+        byte_limit: usize,
+    },
+    Remove {
+        exact_keys: Vec<String>,
+        prefixes: Vec<String>,
+    },
+    Prune {
+        now_ms: i64,
+        entry_limit: usize,
+        byte_limit: usize,
+    },
+}
+
+#[derive(Default)]
+struct WriterOrder {
+    /// Highest ticket of any clear or invalidation; earlier upserts are dropped.
+    floor_ticket: u64,
+    /// Highest applied upsert ticket per key so older writes for the same key
+    /// cannot overwrite newer ones while distinct keys can commit in any order.
+    key_tickets: BTreeMap<String, u64>,
+}
+
 /// Ticket-ordered disk writer so slow earlier saves can never replace a newer
-/// snapshot or resurrect a cleared cache.
+/// snapshot or resurrect a cleared cache, including across Buddy processes.
 #[derive(Default)]
 struct DiskWriter {
     issued: AtomicU64,
-    applied: Mutex<u64>,
+    pending: AtomicUsize,
+    order: Mutex<WriterOrder>,
 }
 
 impl DiskWriter {
@@ -275,22 +368,132 @@ impl DiskWriter {
         self.issued.fetch_add(1, Ordering::SeqCst) + 1
     }
 
-    fn write(&self, ticket: u64, path: &Path, body: &[u8]) -> Result<(), cache_file::WriteError> {
-        let mut applied = self.applied.lock().unwrap_or_else(PoisonError::into_inner);
-        if ticket <= *applied {
+    fn has_pending(&self) -> bool {
+        self.pending.load(Ordering::SeqCst) > 0
+    }
+
+    fn apply_mutation(
+        &self,
+        ticket: u64,
+        path: &Path,
+        mutation: DiskMutation,
+    ) -> Result<(), cache_file::WriteError> {
+        let mut order = self.order.lock().unwrap_or_else(PoisonError::into_inner);
+        if ticket < order.floor_ticket {
             return Ok(());
         }
-        *applied = ticket;
-        cache_file::write_atomic(path, STAGING_PREFIX, body)
+        match &mutation {
+            DiskMutation::Upsert { key, .. } => {
+                if order
+                    .key_tickets
+                    .get(key)
+                    .is_some_and(|applied| ticket <= *applied)
+                {
+                    return Ok(());
+                }
+                order.key_tickets.insert(key.clone(), ticket);
+            }
+            DiskMutation::Remove { .. } => {
+                order.floor_ticket = order.floor_ticket.max(ticket);
+                order.key_tickets.clear();
+            }
+            DiskMutation::Prune { .. } => {}
+        }
+        let _lock = match acquire_cross_process_lock(path)? {
+            Some(file) => file,
+            None => {
+                return Err(ConfigError::Write {
+                    path: path.to_path_buf(),
+                    source: std::io::Error::other(
+                        "native data cache lock is held by another process",
+                    ),
+                }
+                .into());
+            }
+        };
+        let next = match mutation {
+            DiskMutation::Upsert {
+                key,
+                entry,
+                now_ms,
+                entry_limit,
+                byte_limit,
+            } => {
+                // Re-read the current on-disk file so entries cleared by another
+                // process are never resurrected by a single-key save here.
+                let (mut entries, _) = read_disk_entries(path, now_ms, entry_limit, byte_limit);
+                entries.insert(key, entry);
+                let (pruned, _) = normalize_and_prune(entries, now_ms, entry_limit, byte_limit);
+                pruned
+            }
+            DiskMutation::Remove {
+                exact_keys,
+                prefixes,
+            } => {
+                if std::fs::symlink_metadata(path).is_err() {
+                    return Ok(());
+                }
+                let mut entries = read_raw_disk_entries(path);
+                let before = entries.len();
+                entries.retain(|key, _| {
+                    !exact_keys.iter().any(|exact| exact == key)
+                        && !prefixes.iter().any(|prefix| key.starts_with(prefix))
+                });
+                if entries.len() == before {
+                    return Ok(());
+                }
+                entries
+            }
+            DiskMutation::Prune {
+                now_ms,
+                entry_limit,
+                byte_limit,
+            } => {
+                if std::fs::symlink_metadata(path).is_err() {
+                    return Ok(());
+                }
+                let (entries, changed) = read_disk_entries(path, now_ms, entry_limit, byte_limit);
+                if !changed {
+                    return Ok(());
+                }
+                entries
+            }
+        };
+        let body = serde_json::to_vec(&StoredEnvelope {
+            version: SCHEMA_VERSION,
+            entries: next,
+        })
+        .map_err(|source| ConfigError::Write {
+            path: path.to_path_buf(),
+            source: std::io::Error::other(source),
+        })?;
+        cache_file::write_atomic(path, STAGING_PREFIX, &body)
     }
 
     fn clear(&self, path: &Path) -> std::io::Result<()> {
         let ticket = self.ticket();
-        let mut applied = self.applied.lock().unwrap_or_else(PoisonError::into_inner);
-        if ticket <= *applied {
+        let mut order = self.order.lock().unwrap_or_else(PoisonError::into_inner);
+        if ticket < order.floor_ticket {
             return Ok(());
         }
-        *applied = ticket;
+        order.floor_ticket = ticket;
+        order.key_tickets.clear();
+        let _lock = match acquire_cross_process_lock(path) {
+            Ok(Some(file)) => Some(file),
+            Ok(None) => {
+                return Err(std::io::Error::other(
+                    "native data cache lock is held by another process",
+                ));
+            }
+            Err(cache_file::WriteError::NotRegular) => {
+                return Err(std::io::Error::other(
+                    "the cache lock path is not a regular file",
+                ));
+            }
+            Err(cache_file::WriteError::Write(err)) => {
+                return Err(std::io::Error::other(err.to_string()));
+            }
+        };
         cache_file::remove_regular(path)
     }
 }
@@ -300,13 +503,23 @@ pub struct DiskWrite {
     writer: Arc<DiskWriter>,
     ticket: u64,
     path: PathBuf,
-    body: Vec<u8>,
+    mutation: Option<DiskMutation>,
 }
 
 impl DiskWrite {
     /// Execute the write unless a newer save or clear has already run.
-    pub fn commit(self) -> Result<(), cache_file::WriteError> {
-        self.writer.write(self.ticket, &self.path, &self.body)
+    pub fn commit(mut self) -> Result<(), cache_file::WriteError> {
+        let Some(mutation) = self.mutation.take() else {
+            return Ok(());
+        };
+        self.writer
+            .apply_mutation(self.ticket, &self.path, mutation)
+    }
+}
+
+impl Drop for DiskWrite {
+    fn drop(&mut self) {
+        self.writer.pending.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -388,28 +601,18 @@ impl DataCache {
         byte_limit: usize,
         writer: &DiskWriter,
     ) -> BTreeMap<String, StoredEntry> {
-        let Some(bytes) = cache_file::read_bounded(path, MAX_FILE_BYTES) else {
-            return BTreeMap::new();
-        };
-        let Ok(text) = std::str::from_utf8(&bytes) else {
-            return BTreeMap::new();
-        };
-        let Ok(envelope) = serde_json::from_str::<StoredEnvelope>(strip_bom(text)) else {
-            return BTreeMap::new();
-        };
-        if envelope.version != SCHEMA_VERSION {
-            return BTreeMap::new();
-        }
-        let (entries, changed) =
-            normalize_and_prune(envelope.entries, now_ms, entry_limit, byte_limit);
-        if changed
-            && let Ok(body) = serde_json::to_vec(&StoredEnvelope {
-                version: SCHEMA_VERSION,
-                entries: entries.clone(),
-            })
-        {
+        let (entries, changed) = read_disk_entries(path, now_ms, entry_limit, byte_limit);
+        if changed {
             let ticket = writer.ticket();
-            if let Err(err) = writer.write(ticket, path, &body) {
+            if let Err(err) = writer.apply_mutation(
+                ticket,
+                path,
+                DiskMutation::Prune {
+                    now_ms,
+                    entry_limit,
+                    byte_limit,
+                },
+            ) {
                 log::warn!("native data cache pruning could not be persisted: {err}");
             }
         }
@@ -466,56 +669,68 @@ impl DataCache {
         if state.clear_generation != expected_generation || bytes > state.byte_limit {
             return None;
         }
-        state.entries.insert(
-            key,
-            StoredEntry {
-                data,
-                fetched_at: now_ms,
-                schema_version: SCHEMA_VERSION,
-                last_accessed_at: now_ms,
-                serialized_bytes: bytes,
-            },
-        );
+        let entry = StoredEntry {
+            data,
+            fetched_at: now_ms,
+            schema_version: SCHEMA_VERSION,
+            last_accessed_at: now_ms,
+            serialized_bytes: bytes,
+        };
+        state.entries.insert(key.clone(), entry.clone());
         let entry_limit = state.entry_limit;
         let byte_limit = state.byte_limit;
         let taken = std::mem::take(&mut state.entries);
         let (pruned, _) = normalize_and_prune(taken, now_ms, entry_limit, byte_limit);
         state.entries = pruned;
-        self.stage_write(&state)
+        let retained = state.entries.get(&key).cloned();
+        drop(state);
+        let entry = retained?;
+        self.stage_mutation(DiskMutation::Upsert {
+            key,
+            entry,
+            now_ms,
+            entry_limit,
+            byte_limit,
+        })
     }
 
-    /// Remove every entry whose key starts with one of `prefixes`, returning a
-    /// [`DiskWrite`] if anything was removed.
-    pub fn invalidate_prefixes(&self, prefixes: &[&str]) -> Option<DiskWrite> {
+    fn account_invalidation_targets(account_key: &str) -> (Vec<String>, Vec<String>) {
+        let exact_keys = vec![
+            format!("org-repos:{account_key}"),
+            format!("org-overview:{account_key}"),
+            format!("org-members:{account_key}"),
+            format!("org-teams:{account_key}"),
+        ];
+        let prefixes = vec![
+            format!("pr:{account_key}:"),
+            "dashboard:active-prs:".to_string(),
+        ];
+        (exact_keys, prefixes)
+    }
+
+    /// Remove every cached GitHub/dashboard entry tied to `account_key`, bump
+    /// [`clear_generation`](Self::clear_generation) so in-flight pre-write
+    /// reads cannot repopulate stale rows, and return a staged [`DiskWrite`].
+    pub fn invalidate_account(&self, account_key: &str) -> Option<DiskWrite> {
+        let (exact_keys, prefixes) = Self::account_invalidation_targets(account_key);
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let before = state.entries.len();
-        state
-            .entries
-            .retain(|key, _| !prefixes.iter().any(|prefix| key.starts_with(prefix)));
-        if state.entries.len() == before {
-            return None;
-        }
-        self.stage_write(&state)
+        state.clear_generation = state.clear_generation.wrapping_add(1);
+        state.entries.retain(|key, _| {
+            !exact_keys.iter().any(|exact| exact == key)
+                && !prefixes.iter().any(|prefix| key.starts_with(prefix))
+        });
+        drop(state);
+        self.stage_mutation(DiskMutation::Remove {
+            exact_keys,
+            prefixes,
+        })
     }
 
     /// Remove every cached GitHub/dashboard entry tied to `account_key` and
     /// persist the removal synchronously (used from background I/O threads on
     /// GitHub writes, including uncertain writes).
     pub fn invalidate_account_sync(&self, account_key: &str) {
-        let pr_prefix = format!("pr:{account_key}:");
-        let repos_prefix = format!("org-repos:{account_key}");
-        let overview_prefix = format!("org-overview:{account_key}");
-        let members_prefix = format!("org-members:{account_key}");
-        let teams_prefix = format!("org-teams:{account_key}");
-        let prefixes = [
-            pr_prefix.as_str(),
-            repos_prefix.as_str(),
-            overview_prefix.as_str(),
-            members_prefix.as_str(),
-            teams_prefix.as_str(),
-            "dashboard:active-prs:",
-        ];
-        if let Some(write) = self.invalidate_prefixes(&prefixes)
+        if let Some(write) = self.invalidate_account(account_key)
             && let Err(err) = write.commit()
         {
             log::warn!("native data cache invalidation could not be persisted: {err}");
@@ -540,12 +755,20 @@ impl DataCache {
     }
 
     /// Validated storage stats across `native-data-cache.json` and, when
-    /// provided and not cleared this session, `finance-quotes.json` (counted as
-    /// one snapshot).
+    /// provided and not suppressed by a failed clear, `finance-quotes.json`
+    /// (counted as one snapshot).
     pub fn stats(&self, finance_path: Option<&Path>, now_ms: i64) -> StorageStats {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let entry_limit = state.entry_limit;
         let byte_limit = state.byte_limit;
+        // If another process cleared the file on disk while we have no pending
+        // local write, drop our stale in-memory copy so the readout matches disk.
+        if let Some(path) = &self.path
+            && !self.writer.has_pending()
+            && std::fs::symlink_metadata(path).is_err()
+        {
+            state.entries.clear();
+        }
         let taken = std::mem::take(&mut state.entries);
         let (pruned, _) = normalize_and_prune(taken, now_ms, entry_limit, byte_limit);
         state.entries = pruned;
@@ -558,7 +781,7 @@ impl DataCache {
         drop(state);
 
         if let Some(finance_path) = finance_path
-            && !finance::cache::Writer::shared(finance_path).cleared()
+            && !finance::cache::Writer::shared(finance_path).stats_suppressed()
             && let Some(finance_bytes) = finance::cache::cached_bytes(finance_path, now_ms)
         {
             entry_count += 1;
@@ -571,19 +794,15 @@ impl DataCache {
         }
     }
 
-    fn stage_write(&self, state: &CacheState) -> Option<DiskWrite> {
+    fn stage_mutation(&self, mutation: DiskMutation) -> Option<DiskWrite> {
         let path = self.path.clone()?;
-        let body = serde_json::to_vec(&StoredEnvelope {
-            version: SCHEMA_VERSION,
-            entries: state.entries.clone(),
-        })
-        .ok()?;
         let ticket = self.writer.ticket();
+        self.writer.pending.fetch_add(1, Ordering::SeqCst);
         Some(DiskWrite {
             writer: self.writer.clone(),
             ticket,
             path,
-            body,
+            mutation: Some(mutation),
         })
     }
 }
@@ -768,50 +987,128 @@ mod tests {
     }
 
     #[test]
-    fn invalidate_account_removes_only_matching_account_and_active_prs() {
+    fn invalidate_account_is_delimiter_aware_and_blocks_inflight_pre_write_reads() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(FILE_NAME);
         let cache = DataCache::open(Some(path.clone()), NOW);
         let generation = cache.clear_generation();
-        cache
-            .put(generation, "pr:org/alice:my-prs:d7", &json!(1), NOW)
+        for (key, value) in [
+            ("pr:org/alice:my-prs:d7", json!(1)),
+            ("org-repos:org/alice", json!(2)),
+            ("org-overview:org/alice", json!(3)),
+            ("org-members:org/alice", json!(4)),
+            ("org-teams:org/alice", json!(5)),
+            ("pr:org/alice-work:my-prs:d7", json!(6)),
+            ("org-repos:org/alice-work", json!(7)),
+            ("org-overview:org/alice-work", json!(8)),
+            ("org-members:org/alice-work", json!(9)),
+            ("org-teams:org/alice-work", json!(10)),
+            ("pr:org/bob:my-prs:d7", json!(11)),
+            ("dashboard:active-prs:fp", json!(12)),
+        ] {
+            cache
+                .put(generation, key, &value, NOW)
+                .unwrap()
+                .commit()
+                .unwrap();
+        }
+
+        cache.invalidate_account_sync("org/alice");
+        assert!(cache.clear_generation() > generation);
+        // An in-flight read started before the write cannot repopulate post-invalidation.
+        assert!(
+            cache
+                .put(generation, "pr:org/alice:my-prs:d7", &json!(99), NOW + 5)
+                .is_none()
+        );
+
+        let reopened = DataCache::open(Some(path), NOW + 10);
+        for evicted in [
+            "pr:org/alice:my-prs:d7",
+            "org-repos:org/alice",
+            "org-overview:org/alice",
+            "org-members:org/alice",
+            "org-teams:org/alice",
+            "dashboard:active-prs:fp",
+        ] {
+            assert!(
+                reopened.get::<Value>(evicted, NOW + 10).is_none(),
+                "{evicted} should have been evicted"
+            );
+        }
+        for preserved in [
+            ("pr:org/alice-work:my-prs:d7", json!(6)),
+            ("org-repos:org/alice-work", json!(7)),
+            ("org-overview:org/alice-work", json!(8)),
+            ("org-members:org/alice-work", json!(9)),
+            ("org-teams:org/alice-work", json!(10)),
+            ("pr:org/bob:my-prs:d7", json!(11)),
+        ] {
+            assert_eq!(
+                reopened.get::<Value>(preserved.0, NOW + 10).unwrap().data,
+                preserved.1,
+                "{} must not be evicted by prefix match",
+                preserved.0
+            );
+        }
+    }
+
+    #[test]
+    fn cross_process_clear_is_not_resurrected_by_another_process_saving_one_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let cache_a = DataCache::open(Some(path.clone()), NOW);
+        let gen_a = cache_a.clear_generation();
+        cache_a
+            .put(gen_a, "pr:org/alice:my-prs:d7", &json!(1), NOW)
             .unwrap()
             .commit()
             .unwrap();
-        cache
-            .put(generation, "pr:org/bob:my-prs:d7", &json!(2), NOW)
-            .unwrap()
-            .commit()
-            .unwrap();
-        cache
-            .put(generation, "dashboard:active-prs:fp", &json!(3), NOW)
+        cache_a
+            .put(gen_a, "org-repos:org/alice", &json!(2), NOW)
             .unwrap()
             .commit()
             .unwrap();
 
-        cache.invalidate_account_sync("org/alice");
-        let reopened = DataCache::open(Some(path), NOW + 10);
+        // A second Buddy process loads the same disk cache into memory.
+        let cache_b = DataCache::open(Some(path.clone()), NOW + 1);
+        assert_eq!(cache_b.stats(None, NOW + 1).entry_count, 2);
+
+        // Process A clears cached data on disk.
+        cache_a.clear().unwrap();
+        assert!(!path.exists());
+        assert_eq!(cache_b.stats(None, NOW + 2).entry_count, 0);
+
+        // Process B later persists one fresh entry; it must not resurrect A's cleared entries.
+        let gen_b = cache_b.clear_generation();
+        cache_b
+            .put(gen_b, "org-teams:org/bob", &json!(["core"]), NOW + 10)
+            .unwrap()
+            .commit()
+            .unwrap();
+
+        let reopened = DataCache::open(Some(path), NOW + 20);
         assert!(
             reopened
-                .get::<Value>("pr:org/alice:my-prs:d7", NOW + 10)
+                .get::<Value>("pr:org/alice:my-prs:d7", NOW + 20)
                 .is_none()
         );
         assert!(
             reopened
-                .get::<Value>("dashboard:active-prs:fp", NOW + 10)
+                .get::<Value>("org-repos:org/alice", NOW + 20)
                 .is_none()
         );
         assert_eq!(
             reopened
-                .get::<Value>("pr:org/bob:my-prs:d7", NOW + 10)
+                .get::<Value>("org-teams:org/bob", NOW + 20)
                 .unwrap()
                 .data,
-            json!(2)
+            json!(["core"])
         );
     }
 
     #[test]
-    fn stats_include_valid_finance_snapshot_and_drop_it_when_cleared() {
+    fn stats_include_valid_finance_snapshot_and_reflect_clear_and_resave() {
         let dir = tempfile::tempdir().unwrap();
         let data_path = dir.path().join(FILE_NAME);
         let finance_path = dir.path().join(finance::cache::FILE_NAME);
@@ -827,21 +1124,26 @@ mod tests {
             .unwrap()
             .commit()
             .unwrap();
-        finance::cache::save(
-            &finance_path,
-            &["AAPL".into()],
-            &[QuoteData {
-                symbol: "AAPL".into(),
-                name: "Apple".into(),
-                price: 200.0,
-                change: 1.0,
-                change_percent: 0.5,
-                previous_close: 199.0,
-                market_open: true,
-            }],
-            NOW,
-        )
-        .unwrap();
+        let quote = QuoteData {
+            symbol: "AAPL".into(),
+            name: "Apple".into(),
+            price: 200.0,
+            change: 1.0,
+            change_percent: 0.5,
+            previous_close: 199.0,
+            market_open: true,
+        };
+        let writer = finance::cache::Writer::shared(&finance_path);
+        let ticket = writer.ticket();
+        writer
+            .save(
+                ticket,
+                &finance_path,
+                &["AAPL".into()],
+                std::slice::from_ref(&quote),
+                NOW,
+            )
+            .unwrap();
 
         let combined = cache.stats(Some(&finance_path), NOW + 1000);
         assert_eq!(combined.entry_count, 2);
@@ -849,12 +1151,25 @@ mod tests {
         assert_eq!(without_finance.entry_count, 1);
         assert!(combined.total_bytes > without_finance.total_bytes);
 
-        finance::cache::Writer::shared(&finance_path)
-            .clear(&finance_path)
-            .unwrap();
+        writer.clear(&finance_path).unwrap();
         let after_finance_clear = cache.stats(Some(&finance_path), NOW + 1000);
         assert_eq!(after_finance_clear.entry_count, 1);
         assert_eq!(after_finance_clear.total_bytes, without_finance.total_bytes);
+
+        // A fresh Finance fetch after Clear must appear in Advanced storage stats again.
+        let resave_ticket = writer.ticket();
+        writer
+            .save(
+                resave_ticket,
+                &finance_path,
+                &["AAPL".into()],
+                &[quote],
+                NOW + 2000,
+            )
+            .unwrap();
+        let after_resave = cache.stats(Some(&finance_path), NOW + 3000);
+        assert_eq!(after_resave.entry_count, 2);
+        assert!(after_resave.total_bytes > without_finance.total_bytes);
     }
 
     #[cfg(unix)]
@@ -908,19 +1223,6 @@ mod tests {
                 .get::<crate::github::Page<crate::github::UserSummary>>("org-members:org/user", NOW)
                 .is_none()
         );
-        cache.put(
-            generation,
-            "pr:org/user:my-prs:d7",
-            &json!({"target": {"repository": {"owner": "../bad", "name": "repo"}, "number": 1}}),
-            NOW,
-        );
-        assert!(
-            cache
-                .get::<crate::github::PullSummary>("pr:org/user:my-prs:d7", NOW)
-                .is_none()
-        );
-
-        // PullSummary.body must never be serialized to the disk cache.
         let pull = crate::github::PullSummary {
             target: crate::github::PullRef::new(
                 crate::github::RepositoryRef::new("org", "repo").unwrap(),
@@ -947,5 +1249,37 @@ mod tests {
         };
         let encoded = serde_json::to_string(&pull).unwrap();
         assert!(!encoded.contains("SECRET PRIVATE BODY"));
+
+        // A complete PullSummary payload passes validation, while tampering only owner fails.
+        let mut pull_json = serde_json::to_value(&pull).unwrap();
+        cache.put(generation, "pr:org/user:my-prs:d7", &pull_json, NOW);
+        assert!(
+            cache
+                .get::<crate::github::PullSummary>("pr:org/user:my-prs:d7", NOW)
+                .is_some()
+        );
+        pull_json["target"]["repository"]["owner"] = json!("../bad");
+        cache.put(generation, "pr:org/user:my-prs:d7", &pull_json, NOW);
+        assert!(
+            cache
+                .get::<crate::github::PullSummary>("pr:org/user:my-prs:d7", NOW)
+                .is_none()
+        );
+
+        // Team slugs match live GitHub team rules (up to 100 chars, double hyphens allowed).
+        let long_slug = "platform--core-engineering-team-with-more-than-thirty-nine-characters";
+        let team = crate::github::TeamSummary {
+            name: "Platform Core".into(),
+            slug: long_slug.into(),
+            description: None,
+            members: Some(12),
+            repositories: Some(4),
+            url: Some("https://github.com/orgs/org/teams/platform--core".into()),
+        };
+        cache.put(generation, "org-teams:org/user", &vec![team], NOW);
+        let round_trip = cache
+            .get::<Vec<crate::github::TeamSummary>>("org-teams:org/user", NOW)
+            .expect("long double-hyphen team slug must round-trip");
+        assert_eq!(round_trip.data[0].slug, long_slug);
     }
 }

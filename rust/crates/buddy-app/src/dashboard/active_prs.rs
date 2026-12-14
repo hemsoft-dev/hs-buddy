@@ -195,6 +195,9 @@ impl DashboardView {
             return;
         };
         let config = &Settings::global(cx).config;
+        if config.github.accounts.is_empty() {
+            return;
+        }
         let key = cache_key(&config.github, &config.pr);
         let now_ms = jiff::Timestamp::now().as_millisecond();
         let Some(cached) = cache.get::<CachedActivePrs>(&key, now_ms) else {
@@ -216,7 +219,9 @@ impl DashboardView {
         let Some(generation) = self.active_prs.begin(&github, &pr, force) else {
             return;
         };
-        let cache = crate::data_cache::cache(cx);
+        let cache = (!github.accounts.is_empty())
+            .then(|| crate::data_cache::cache(cx))
+            .flatten();
         let clear_gen = cache.as_ref().map(|c| c.clear_generation()).unwrap_or(0);
         let key = cache_key(&github, &pr);
         let clients = crate::data_cache::github_clients(cx);

@@ -226,8 +226,11 @@ struct WriterState {
     issued: AtomicU64,
     /// The newest ticket that ran; held while a request runs.
     applied: Mutex<u64>,
-    /// A clear was attempted this session.
+    /// A clear was attempted this session (prevents restoring pre-clear quotes).
     cleared: AtomicBool,
+    /// Set when a clear failed to remove the file on disk; reset once a newer
+    /// save succeeds so storage stats count fresh post-clear saves.
+    stale_on_disk: AtomicBool,
 }
 
 /// One writer per cache file for the whole process.
@@ -260,10 +263,16 @@ impl Writer {
         quotes: &[QuoteData],
         fetched_at_ms: i64,
     ) -> Result<Outcome, SaveError> {
-        self.apply(ticket, || save(path, symbols, quotes, fetched_at_ms))
-            .map_or(Ok(Outcome::Superseded), |saved| {
-                saved.map(|()| Outcome::Applied)
-            })
+        self.apply(ticket, || {
+            let res = save(path, symbols, quotes, fetched_at_ms);
+            if res.is_ok() {
+                self.state.stale_on_disk.store(false, Ordering::SeqCst);
+            }
+            res
+        })
+        .map_or(Ok(Outcome::Superseded), |saved| {
+            saved.map(|()| Outcome::Applied)
+        })
     }
 
     /// [`remove`] now, with a new ticket: after any request already running,
@@ -271,16 +280,28 @@ impl Writer {
     /// it does, the session counts the cache as cleared ([`cleared`](Self::cleared)).
     pub fn clear(&self, path: &Path) -> std::io::Result<Outcome> {
         self.state.cleared.store(true, Ordering::SeqCst);
-        self.apply(self.ticket(), || remove(path))
-            .map_or(Ok(Outcome::Superseded), |removed| {
-                removed.map(|()| Outcome::Applied)
-            })
+        self.apply(self.ticket(), || {
+            let res = remove(path);
+            self.state
+                .stale_on_disk
+                .store(res.is_err(), Ordering::SeqCst);
+            res
+        })
+        .map_or(Ok(Outcome::Superseded), |removed| {
+            removed.map(|()| Outcome::Applied)
+        })
     }
 
     /// Whether a clear was attempted this session, so the saved quotes are not
     /// restored again until Buddy restarts.
     pub fn cleared(&self) -> bool {
         self.state.cleared.load(Ordering::SeqCst)
+    }
+
+    /// Whether an undeleted pre-clear quote file should be omitted from storage
+    /// stats until a newer save replaces it.
+    pub fn stats_suppressed(&self) -> bool {
+        self.state.stale_on_disk.load(Ordering::SeqCst)
     }
 
     fn apply<T>(&self, ticket: u64, request: impl FnOnce() -> T) -> Option<T> {

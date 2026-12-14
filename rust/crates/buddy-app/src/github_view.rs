@@ -743,6 +743,7 @@ impl GitHubView {
         self.read_abort = Some(abort);
         self.loading = true;
         self.error = None;
+        let account_key = ticket.account.key();
         let rx = Runtime::global(cx).spawn(Abortable::new(
             data::load_with_cache(client, route, cursor, force, days),
             registration,
@@ -754,7 +755,15 @@ impl GitHubView {
                         Ok((data, cached)) => (Ok(data), cached),
                         Err(err) => (Err(err), None),
                     };
-                    let accepted = result.is_ok() && this.selection.accepts(&ticket);
+                    let accepted_ticket = this.selection.accepts(&ticket);
+                    let access_revoked = accepted_ticket
+                        && matches!(
+                            result,
+                            Err(GitHubError::Authentication
+                                | GitHubError::Denied
+                                | GitHubError::CliUnavailable)
+                        );
+                    let accepted = accepted_ticket && result.is_ok();
                     let shown = this.receive_load(
                         LoadContext {
                             ticket,
@@ -765,6 +774,10 @@ impl GitHubView {
                         },
                         result,
                     );
+                    if access_revoked && let Some(cache) = crate::data_cache::cache(cx) {
+                        let write = cache.invalidate_account(&account_key);
+                        crate::data_cache::persist(write, cx);
+                    }
                     if accepted
                         && let (Some(key), Some(cached)) = (cache_key, cached_route)
                         && let Some(cache) = crate::data_cache::cache(cx)
@@ -836,6 +849,15 @@ impl GitHubView {
             }
             Err(error) => {
                 self.invalidate_addressing();
+                if matches!(
+                    error,
+                    GitHubError::Authentication | GitHubError::Denied | GitHubError::CliUnavailable
+                ) {
+                    // Never keep cached private rows visible after access is revoked or denied.
+                    self.data = None;
+                    self.data_from_disk_cache = false;
+                    self.mode_badges.clear();
+                }
                 self.error = Some(error.to_string());
             }
         }
@@ -1127,12 +1149,14 @@ impl GitHubView {
                                 this.error = None;
                                 this.route = route;
                                 this.data = None;
+                                this.data_from_disk_cache = false;
                                 this.pending = None;
                                 this.invalidate_addressing();
                                 this.clear_inputs = true;
                                 this.selection
                                     .select(this.account.clone(), this.route.key());
                                 this.update_write_guard();
+                                this.hydrate_from_cache(cx);
                                 this.load(false, false, cx);
                             }
                         })),
