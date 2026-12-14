@@ -303,6 +303,8 @@ impl DashboardView {
             _subscriptions: subscriptions,
         };
 
+        this.restore_cached_active_prs(cx);
+        this.restore_cached_command_center(cx);
         this.refresh_active_prs(false, cx);
         if active {
             this.start_visible_work(cx);
@@ -831,8 +833,56 @@ impl DashboardView {
             .detach();
     }
 
+    fn command_center_cache_key(
+        github: &GitHubConfig,
+        enterprise_slug: &str,
+        period: (i32, u32),
+    ) -> String {
+        let mut accounts: Vec<String> = github
+            .accounts
+            .iter()
+            .map(|account| {
+                let provider = github.effective_usage_provider(account);
+                format!(
+                    "{}/{}:{provider:?}",
+                    account.org.to_ascii_lowercase(),
+                    account.username.to_ascii_lowercase()
+                )
+            })
+            .collect();
+        accounts.sort();
+        accounts.dedup();
+        format!(
+            "dashboard:command-center:{}:{}:{:04}-{:02}",
+            accounts.join(","),
+            enterprise_slug.to_ascii_lowercase(),
+            period.0,
+            period.1
+        )
+    }
+
+    fn restore_cached_command_center(&mut self, cx: &App) {
+        let Some(cache) = crate::data_cache::cache(cx) else {
+            return;
+        };
+        let config = &Settings::global(cx).config;
+        let now = jiff::Timestamp::now();
+        let period = copilot_usage::utc_year_month(now);
+        let key =
+            Self::command_center_cache_key(&config.github, &config.ui.enterprise_slug, period);
+        let Some(cached) = cache.get::<CommandCenterSummary>(&key, now.as_millisecond()) else {
+            return;
+        };
+        if cached.data.is_finite() {
+            self.command_center = cached.data;
+            self.command_center.loading = false;
+        }
+    }
+
     fn load_copilot(&mut self, cx: &mut Context<Self>) {
-        let github = Settings::global(cx).config.github.clone();
+        let config = &Settings::global(cx).config;
+        let github = config.github.clone();
+        let enterprise_slug = config.ui.enterprise_slug.clone();
         self.loaded_github = github.clone();
         self.command_center.loading = true;
         self.copilot_generation += 1;
@@ -841,16 +891,27 @@ impl DashboardView {
         // completes after a rollover; the ticker then refetches.
         let requested_at = jiff::Timestamp::now();
         let period = copilot_usage::utc_year_month(requested_at);
+        let cache = crate::data_cache::cache(cx);
+        let clear_gen = cache.as_ref().map(|c| c.clear_generation()).unwrap_or(0);
+        let cache_key = Self::command_center_cache_key(&github, &enterprise_slug, period);
         self.run(
             cx,
             async move { copilot_usage::fetch_report(&github, requested_at).await },
-            move |this, report, _| {
+            move |this, report, cx| {
                 if generation != this.copilot_generation {
                     return;
                 }
                 this.copilot_period = Some(period);
                 for (username, error) in &report.errors {
                     log::warn!("copilot usage for {username}: {error}");
+                }
+                if report.errors.is_empty()
+                    && report.summary.is_finite()
+                    && let Some(cache) = cache
+                {
+                    let now_ms = jiff::Timestamp::now().as_millisecond();
+                    let write = cache.put(clear_gen, cache_key, &report.summary, now_ms);
+                    crate::data_cache::persist(write, cx);
                 }
                 this.command_center = report.summary;
                 this.copilot_errors = report.errors;

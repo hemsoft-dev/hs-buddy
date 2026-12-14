@@ -184,6 +184,9 @@ pub struct GitHubView {
     selection: SelectionState,
     read_abort: Option<AbortHandle>,
     data: Option<PageData>,
+    /// True when `data` was hydrated synchronously from the native disk cache
+    /// and a live background refresh has not yet replaced it.
+    data_from_disk_cache: bool,
     loading: bool,
     active: bool,
     error: Option<String>,
@@ -317,7 +320,7 @@ impl GitHubView {
         })
         .detach();
         Self {
-            clients: GitHubClients::configured(),
+            clients: crate::data_cache::github_clients(cx),
             account: None,
             route: Route::Pulls(PrMode::MyPrs),
             history: Vec::new(),
@@ -326,6 +329,7 @@ impl GitHubView {
             selection: SelectionState::default(),
             read_abort: None,
             data: None,
+            data_from_disk_cache: false,
             loading: false,
             active: false,
             error: None,
@@ -372,12 +376,43 @@ impl GitHubView {
         }
     }
 
+    /// Synchronously hydrate `self.data` from the preloaded disk cache so
+    /// startup and route navigation show cached rows without a loading flash.
+    fn hydrate_from_cache(&mut self, cx: &App) {
+        if self.data.is_some() {
+            return;
+        }
+        let Some(account) = &self.account else {
+            return;
+        };
+        let Some(cache) = crate::data_cache::cache(cx) else {
+            return;
+        };
+        let Some(key) = data::route_cache_key(account, &self.route, self.merged_days) else {
+            return;
+        };
+        let now_ms = jiff::Timestamp::now().as_millisecond();
+        let Some(cached) = cache.get::<data::CachedRoute>(&key, now_ms) else {
+            return;
+        };
+        let age = Duration::from_millis(now_ms.saturating_sub(cached.fetched_at_ms).unsigned_abs());
+        let page = data::page_from_cached(account, cached.data);
+        if let Route::Pulls(mode) = self.route {
+            let timestamp = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
+            self.mode_badges
+                .insert(mode.key().into(), (page.rows.len(), timestamp));
+        }
+        self.data = Some(page);
+        self.data_from_disk_cache = true;
+    }
+
     pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
         let entering = active && !self.active;
         self.active = active;
         if active {
             self.reconcile(cx);
-            if self.data.is_none() && !self.loading {
+            self.hydrate_from_cache(cx);
+            if (self.data.is_none() || self.data_from_disk_cache) && !self.loading {
                 self.load(false, false, cx);
             }
             if entering {
@@ -399,6 +434,8 @@ impl GitHubView {
     pub fn clear_cache(&mut self, cx: &mut Context<Self>) {
         self.clients.clear();
         self.data = None;
+        self.data_from_disk_cache = false;
+        self.mode_badges.clear();
         self.invalidate_reviews();
         self.invalidate_addressing();
         self.pending = None;
@@ -489,9 +526,11 @@ impl GitHubView {
             self.cancel_read();
             self.pending = None;
             self.data = None;
+            self.data_from_disk_cache = false;
             self.error = None;
             self.invalidate_addressing();
             self.selection.invalidate();
+            self.hydrate_from_cache(cx);
             if self.active {
                 self.load(false, false, cx);
             }
@@ -507,6 +546,7 @@ impl GitHubView {
         self.mode_badges.clear();
         self.route = Route::Pulls(PrMode::MyPrs);
         self.data = None;
+        self.data_from_disk_cache = false;
         self.pending = None;
         self.status = None;
         self.error = None;
@@ -515,6 +555,7 @@ impl GitHubView {
         self.update_write_guard();
         self.selection
             .select(self.account.clone(), self.route.key());
+        self.hydrate_from_cache(cx);
         if self.active {
             self.load(false, false, cx);
         }
@@ -641,11 +682,13 @@ impl GitHubView {
         self.pending = None;
         self.status = None;
         self.data = None;
+        self.data_from_disk_cache = false;
         self.error = None;
         self.invalidate_addressing();
         self.update_write_guard();
         self.selection
             .select(self.account.clone(), self.route.key());
+        self.hydrate_from_cache(cx);
         self.load(false, false, cx);
     }
 
@@ -681,6 +724,13 @@ impl GitHubView {
             .pr
             .recently_merged_days
             .clamp(1.0, 3650.0) as u32;
+        let cache = crate::data_cache::cache(cx);
+        let clear_gen = cache.as_ref().map(|c| c.clear_generation()).unwrap_or(0);
+        let cache_key = if more {
+            None
+        } else {
+            data::route_cache_key(&ticket.account, &route, days)
+        };
         if route == Route::Organization {
             // The quota is read beside the overview, never as part of it.
             if !more {
@@ -694,12 +744,17 @@ impl GitHubView {
         self.loading = true;
         self.error = None;
         let rx = Runtime::global(cx).spawn(Abortable::new(
-            data::load(client, route, cursor, force, days),
+            data::load_with_cache(client, route, cursor, force, days),
             registration,
         ));
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(result)) = rx.await {
                 this.update(cx, |this, cx| {
+                    let (result, cached_route) = match result {
+                        Ok((data, cached)) => (Ok(data), cached),
+                        Err(err) => (Err(err), None),
+                    };
+                    let accepted = result.is_ok() && this.selection.accepts(&ticket);
                     let shown = this.receive_load(
                         LoadContext {
                             ticket,
@@ -710,6 +765,14 @@ impl GitHubView {
                         },
                         result,
                     );
+                    if accepted
+                        && let (Some(key), Some(cached)) = (cache_key, cached_route)
+                        && let Some(cache) = crate::data_cache::cache(cx)
+                    {
+                        let now_ms = jiff::Timestamp::now().as_millisecond();
+                        let write = cache.put(clear_gen, key, &cached, now_ms);
+                        crate::data_cache::persist(write, cx);
+                    }
                     // The workbench ranks activity against the shown list.
                     if let Some(repositories) = shown {
                         this.load_workbench(repositories, force, cx);
@@ -740,6 +803,7 @@ impl GitHubView {
         let mut shown = None;
         match result {
             Ok(mut data) => {
+                self.data_from_disk_cache = false;
                 // The list's rows are replaced or extended.
                 self.invalidate_addressing();
                 if self.route == Route::Organization && !request.more {

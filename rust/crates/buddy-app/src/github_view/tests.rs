@@ -1058,3 +1058,102 @@ fn bookmarked_only_toggle_persists_and_applies_only_to_the_repository_list(
         }))
         .unwrap();
 }
+
+#[gpui_kit::test]
+fn github_view_hydrates_cached_pulls_synchronously_and_write_invalidates_account(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let cache_path = dir.path().join(buddy_core::data_cache::FILE_NAME);
+    let now_ms = jiff::Timestamp::now().as_millisecond();
+    let scope = account("First");
+    let key = data::route_cache_key(&scope, &Route::Pulls(PrMode::MyPrs), 7).unwrap();
+    let other_scope = account("Second");
+    let other_key = data::route_cache_key(&other_scope, &Route::Pulls(PrMode::MyPrs), 7).unwrap();
+
+    let pull = github::PullSummary {
+        target: github::PullRef::new(github::RepositoryRef::new("team", "alpha").unwrap(), 12)
+            .unwrap(),
+        repository_id: Some(77),
+        title: "Cached pull request".into(),
+        author: "First".into(),
+        body: None,
+        state: "OPEN".into(),
+        created_at: "2026-12-01T00:00:00Z".into(),
+        updated_at: "2026-12-02T00:00:00Z".into(),
+        merged_at: None,
+        head_branch: "feat".into(),
+        base_branch: "main".into(),
+        head_sha: "a".repeat(40),
+        draft: false,
+        i_approved: false,
+        approval_count: Some(1),
+        review_decision: Some("APPROVED".into()),
+        thread_count: 0,
+        changed_files: 2,
+    };
+    let seeded = buddy_core::data_cache::CachedGitHubRoute::Pulls {
+        mode: PrMode::MyPrs,
+        items: vec![pull],
+        truncated: false,
+    };
+
+    let seed_cache = buddy_core::data_cache::DataCache::open(Some(cache_path.clone()), now_ms);
+    let generation = seed_cache.clear_generation();
+    seed_cache
+        .put(generation, &key, &seeded, now_ms - 30_000)
+        .unwrap()
+        .commit()
+        .unwrap();
+    seed_cache
+        .put(generation, &other_key, &seeded, now_ms - 30_000)
+        .unwrap()
+        .commit()
+        .unwrap();
+
+    // Reopen from disk as main.rs does before first render.
+    let cache = Arc::new(buddy_core::data_cache::DataCache::open(
+        Some(cache_path.clone()),
+        now_ms,
+    ));
+    let clients = GitHubClients::default();
+    let mut config = buddy_core::config::AppConfig::default();
+    config
+        .github
+        .accounts
+        .push(buddy_core::config::GitHubAccount {
+            username: "First".into(),
+            org: "team".into(),
+            repo_root: None,
+            usage_provider: None,
+            extra: Default::default(),
+        });
+    config.pr.recently_merged_days = 7.0;
+
+    cx.foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&config, cx);
+            cx.set_global(Settings::new(config));
+            crate::data_cache::install_for_test(cache.clone(), None, clients, cx);
+            gpui_kit::open_window(Default::default(), cx, move |window, cx| {
+                cx.new(move |cx| {
+                    let mut view = GitHubView::new(window, cx);
+                    view.change_account(Some(scope.clone()), cx);
+                    // Synchronously hydrated before any network read starts.
+                    let hydrated = view.data.as_ref().expect("cached PR list should hydrate");
+                    assert_eq!(hydrated.rows.len(), 1);
+                    assert_eq!(hydrated.rows[0].title, "#12 Cached pull request");
+                    assert!(view.data_from_disk_cache);
+
+                    // Write invalidation on First removes First's disk cache, preserving Second.
+                    view.clients.for_account(scope.clone()).invalidate();
+                    assert!(cache.get::<data::CachedRoute>(&key, now_ms).is_none());
+                    assert!(cache.get::<data::CachedRoute>(&other_key, now_ms).is_some());
+                    view
+                })
+            })
+        }))
+        .unwrap();
+}

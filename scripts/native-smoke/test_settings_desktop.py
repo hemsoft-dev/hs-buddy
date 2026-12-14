@@ -1685,6 +1685,19 @@ class DiagnosticsEnvironment(unittest.TestCase):
                 wait_visible.call_args.kwargs["scroll"]()
                 driver.reveal_scroll.assert_called_once_with(window, (100, 200))
 
+    def test_seed_native_data_cache_writes_valid_versioned_entry(self):
+        with tempfile.TemporaryDirectory(prefix="buddy-seed-cache-") as temporary:
+            cache_dir = Path(temporary) / "cache"
+            target = desktop.seed_native_data_cache(cache_dir)
+            self.assertEqual(target, cache_dir / "native-data-cache.json")
+            doc = json.loads(target.read_text(encoding="utf-8"))
+            self.assertEqual(doc["version"], 1)
+            self.assertEqual(len(doc["entries"]), 1)
+            entry = next(iter(doc["entries"].values()))
+            self.assertEqual(entry["schemaVersion"], 1)
+            self.assertEqual(entry["data"], {"total": 4})
+            self.assertEqual(entry["serializedBytes"], len(json.dumps({"total": 4}, separators=(",", ":"))))
+
 
 if __name__ == "__main__":
     unittest.main()

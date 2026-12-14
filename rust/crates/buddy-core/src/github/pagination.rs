@@ -1,16 +1,38 @@
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{ApiRequest, GitHubClient, GitHubError};
 
 pub const MAX_PAGES: u32 = 100;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum PageCursor {
     Rest(u32),
     GraphQl(String),
 }
 
-#[derive(Debug, Clone)]
+impl<'de> Deserialize<'de> for PageCursor {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        enum Raw {
+            Rest(u32),
+            GraphQl(String),
+        }
+        match Raw::deserialize(deserializer)? {
+            Raw::Rest(page) if (1..=MAX_PAGES).contains(&page) => Ok(Self::Rest(page)),
+            Raw::GraphQl(cursor)
+                if !cursor.is_empty()
+                    && cursor.len() <= 1024
+                    && !cursor.chars().any(char::is_control) =>
+            {
+                Ok(Self::GraphQl(cursor))
+            }
+            _ => Err(serde::de::Error::custom("invalid page cursor")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Page<T> {
     pub items: Vec<T>,
     pub next: Option<PageCursor>,

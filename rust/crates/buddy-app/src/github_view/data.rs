@@ -1,5 +1,87 @@
 //! Typed navigation and account-scoped loading; no GPUI work on the I/O thread.
+pub use buddy_core::data_cache::CachedGitHubRoute as CachedRoute;
 use buddy_core::github::*;
+
+/// Persistent cache key for approved read-only list and overview routes.
+/// Detail routes (diffs, threads, issue bodies, commits) are never cached.
+pub fn route_cache_key(account: &AccountScope, route: &Route, merged_days: u32) -> Option<String> {
+    let scope = account.key();
+    match route {
+        Route::Pulls(mode) => Some(format!("pr:{scope}:{}:d{merged_days}", mode.key())),
+        Route::Repositories => Some(format!("org-repos:{scope}")),
+        Route::Organization => Some(format!("org-overview:{scope}")),
+        Route::Members => Some(format!("org-members:{scope}")),
+        Route::Teams => Some(format!("org-teams:{scope}")),
+        _ => None,
+    }
+}
+
+/// Reconstruct a [`PageData`] view model from a validated [`CachedRoute`].
+pub fn page_from_cached(account: &AccountScope, cached: CachedRoute) -> PageData {
+    let mut data = PageData::default();
+    match cached {
+        CachedRoute::Pulls {
+            mode,
+            items,
+            truncated,
+        } => {
+            data.title = mode.label().into();
+            data.rows = items.into_iter().map(pull_row).collect();
+            if truncated {
+                data.warnings.push(
+                    "Search is limited to 1,000 results. Narrow the search on GitHub for older items."
+                        .into(),
+                );
+            }
+        }
+        CachedRoute::Repositories { page } => {
+            data.title = "Repositories".into();
+            data.paged(page, repository_row);
+        }
+        CachedRoute::Organization { overview } => {
+            data.title = account.organization().into();
+            data.description = Some(format!(
+                "{} repositories · {} private or internal · {} archived · {} stars · {} forks · {} open issues and PRs · last push {}",
+                overview.repositories.len(),
+                overview.private_repositories,
+                overview.archived_repositories,
+                overview.stars,
+                overview.forks,
+                overview.open_items,
+                overview.last_push.as_deref().unwrap_or("unknown")
+            ));
+            data.rows = overview
+                .repositories
+                .iter()
+                .cloned()
+                .map(repository_row)
+                .collect();
+            data.repositories = overview.repositories;
+            if overview.partial {
+                data.warnings.push(
+                    "Repository totals are partial. Open GitHub for the complete organization."
+                        .into(),
+                );
+            }
+        }
+        CachedRoute::Members { page } => {
+            data.title = "Organization members".into();
+            data.paged(page, user_row);
+        }
+        CachedRoute::Teams { page } => {
+            data.title = "Teams".into();
+            data.paged(page, team_row);
+        }
+    }
+    data
+}
+
+fn team_row(team: TeamSummary) -> Row {
+    let mut row = Row::text(team.name, team.description.unwrap_or_default());
+    row.url = team.url;
+    row.route = Some(Route::Team(team.slug));
+    row
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Route {
@@ -293,19 +375,36 @@ fn file_row(file: FileDiff) -> Row {
     row
 }
 
-pub async fn load(
+pub async fn load_with_cache(
     client: GitHubClient,
     route: Route,
     cursor: Option<PageCursor>,
     force: bool,
     merged_days: u32,
-) -> Result<PageData, GitHubError> {
+) -> Result<(PageData, Option<CachedRoute>), GitHubError> {
     let mut data = PageData::default();
+    let mut cached = None;
     let after = cursor.as_ref();
     match route {
         Route::Pulls(mode) => {
             data.title = mode.label().into();
             let result = client.pull_requests(mode, merged_days, force).await?;
+            if result.warnings.is_empty() {
+                let items = result
+                    .items
+                    .iter()
+                    .cloned()
+                    .map(|mut pull| {
+                        pull.body = None;
+                        pull
+                    })
+                    .collect();
+                cached = Some(CachedRoute::Pulls {
+                    mode,
+                    items,
+                    truncated: result.truncated,
+                });
+            }
             data.rows = result.items.into_iter().map(pull_row).collect();
             data.warnings = result
                 .warnings
@@ -318,11 +417,18 @@ pub async fn load(
         }
         Route::Repositories => {
             data.title = "Repositories".into();
-            data.paged(client.repositories(after, force).await?, repository_row);
+            let page = client.repositories(after, force).await?;
+            if after.is_none() {
+                cached = Some(CachedRoute::Repositories { page: page.clone() });
+            }
+            data.paged(page, repository_row);
         }
         Route::Organization => {
             data.title = client.account.organization().into();
             let org = client.organization_overview(force).await?;
+            cached = Some(CachedRoute::Organization {
+                overview: org.clone(),
+            });
             data.description = Some(format!(
                 "{} repositories · {} private or internal · {} archived · {} stars · {} forks · {} open issues and PRs · last push {}",
                 org.repositories.len(),
@@ -351,16 +457,19 @@ pub async fn load(
         }
         Route::Members => {
             data.title = "Organization members".into();
-            data.paged(client.organization_members(after, force).await?, user_row);
+            let page = client.organization_members(after, force).await?;
+            if after.is_none() {
+                cached = Some(CachedRoute::Members { page: page.clone() });
+            }
+            data.paged(page, user_row);
         }
         Route::Teams => {
             data.title = "Teams".into();
-            data.paged(client.organization_teams(after, force).await?, |team| {
-                let mut row = Row::text(team.name, team.description.unwrap_or_default());
-                row.url = team.url;
-                row.route = Some(Route::Team(team.slug));
-                row
-            });
+            let page = client.organization_teams(after, force).await?;
+            if after.is_none() {
+                cached = Some(CachedRoute::Teams { page: page.clone() });
+            }
+            data.paged(page, team_row);
         }
         Route::Team(slug) => {
             let team = client.team(&slug, force).await?;
@@ -686,7 +795,7 @@ pub async fn load(
             }
         }
     }
-    Ok(data)
+    Ok((data, cached))
 }
 
 #[cfg(test)]

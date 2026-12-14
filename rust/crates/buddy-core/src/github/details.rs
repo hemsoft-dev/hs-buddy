@@ -142,14 +142,18 @@ pub(crate) fn actor(value: &Value) -> String {
         .into()
 }
 
+pub(crate) fn is_safe_web_url(raw: &str) -> bool {
+    reqwest::Url::parse(raw).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.host_str().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+    })
+}
+
 pub(crate) fn web_url(value: &Value) -> Option<String> {
     let raw = value.as_str()?;
-    let url = reqwest::Url::parse(raw).ok()?;
-    (matches!(url.scheme(), "http" | "https")
-        && url.host_str().is_some()
-        && url.username().is_empty()
-        && url.password().is_none())
-    .then(|| raw.to_string())
+    is_safe_web_url(raw).then(|| raw.to_string())
 }
 
 impl GitHubClient {

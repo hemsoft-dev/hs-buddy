@@ -9,13 +9,18 @@ pub(super) struct State {
     attempts: BTreeMap<String, &'static str>,
     clients: GitHubClients,
 }
-impl Default for State {
-    fn default() -> Self {
+impl State {
+    pub(super) fn new(clients: GitHubClients) -> Self {
         Self {
             pending: None,
             attempts: BTreeMap::new(),
-            clients: GitHubClients::configured(),
+            clients,
         }
+    }
+}
+impl Default for State {
+    fn default() -> Self {
+        Self::new(GitHubClients::configured())
     }
 }
 impl ResultsView {

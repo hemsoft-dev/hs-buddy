@@ -84,6 +84,8 @@ pub struct SettingsView {
     models_generation: u64,
     /// The `gh` login the Copilot picker's first choice names, once read.
     active_cli_account: Option<String>,
+    /// Validated cached-data storage summary displayed in Settings > Advanced.
+    cache_stats: buddy_core::data_cache::StorageStats,
 }
 
 pub enum SettingsEvent {
@@ -124,6 +126,7 @@ impl SettingsView {
             models_loading: false,
             models_generation: 0,
             active_cli_account: None,
+            cache_stats: crate::data_cache::storage_stats(cx),
         };
         for (id, value) in [
             ("username", String::new()),
@@ -1166,6 +1169,9 @@ impl SettingsView {
     fn open_panel(&mut self, panel: Panel, cx: &mut Context<Self>) {
         (self.on_category_open)(cx);
         self.select_panel(panel);
+        if panel == Panel::Advanced {
+            self.refresh_cache_stats(cx);
+        }
         cx.notify();
     }
 

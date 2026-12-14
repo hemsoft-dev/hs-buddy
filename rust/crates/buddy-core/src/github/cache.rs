@@ -96,6 +96,7 @@ impl Cache {
 pub struct GitHubClients {
     transport: Arc<dyn Transport>,
     cache: Arc<Mutex<Cache>>,
+    data_cache: Option<Arc<crate::data_cache::DataCache>>,
 }
 
 impl Default for GitHubClients {
@@ -109,7 +110,15 @@ impl GitHubClients {
         Self {
             transport,
             cache: Arc::new(Mutex::new(Cache::default())),
+            data_cache: None,
         }
+    }
+
+    /// Attach the process-wide disk data cache so write invalidations clear
+    /// persisted read models for the written account as well.
+    pub fn with_data_cache(mut self, data_cache: Arc<crate::data_cache::DataCache>) -> Self {
+        self.data_cache = Some(data_cache);
+        self
     }
 
     pub fn for_account(&self, account: AccountScope) -> GitHubClient {
@@ -168,6 +177,10 @@ impl GitHubClient {
         let mut cache = self.shared.cache.lock().unwrap_or_else(|p| p.into_inner());
         cache.entries.retain(|key, _| key.account != self.account);
         cache.pending.retain(|key, _| key.account != self.account);
+        drop(cache);
+        if let Some(data_cache) = &self.shared.data_cache {
+            data_cache.invalidate_account_sync(&self.account.key());
+        }
     }
 
     pub async fn request(
