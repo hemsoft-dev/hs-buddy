@@ -307,10 +307,16 @@ fn combine_generation(local_gen: u64, disk_epoch: u64) -> u64 {
     ((disk_epoch & 0xFFFF_FFFF) << 32) | (local_gen & 0xFFFF_FFFF)
 }
 
-fn read_clear_epoch(path: &Path) -> Result<u64, cache_file::WriteError> {
+#[derive(Debug, Clone, Copy, Default)]
+struct EpochMeta {
+    clear_epoch: u64,
+    high_water_ms: i64,
+}
+
+fn read_epoch_meta(path: &Path) -> Result<EpochMeta, cache_file::WriteError> {
     let epoch_path = path.with_file_name(EPOCH_FILE_NAME);
     match std::fs::symlink_metadata(&epoch_path) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(EpochMeta::default()),
         Err(source) => {
             return Err(ConfigError::Write {
                 path: epoch_path,
@@ -323,23 +329,31 @@ fn read_clear_epoch(path: &Path) -> Result<u64, cache_file::WriteError> {
         }
         Ok(_) => {}
     }
-    let Some(bytes) = cache_file::read_bounded(&epoch_path, 64) else {
-        return Ok(0);
+    let Some(bytes) = cache_file::read_bounded(&epoch_path, 128) else {
+        return Ok(EpochMeta::default());
     };
-    let parsed = std::str::from_utf8(&bytes)
-        .ok()
-        .and_then(|text| text.trim().parse::<u64>().ok())
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Ok(EpochMeta::default());
+    };
+    let mut parts = text.split_whitespace();
+    let clear_epoch = parts
+        .next()
+        .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(0);
-    Ok(parsed)
+    let high_water_ms = parts
+        .next()
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(0);
+    Ok(EpochMeta {
+        clear_epoch,
+        high_water_ms,
+    })
 }
 
-fn write_clear_epoch(path: &Path, epoch: u64) -> Result<(), cache_file::WriteError> {
+fn write_epoch_meta(path: &Path, meta: EpochMeta) -> Result<(), cache_file::WriteError> {
     let epoch_path = path.with_file_name(EPOCH_FILE_NAME);
-    cache_file::write_atomic(
-        &epoch_path,
-        EPOCH_STAGING_PREFIX,
-        epoch.to_string().as_bytes(),
-    )
+    let body = format!("{} {}", meta.clear_epoch, meta.high_water_ms);
+    cache_file::write_atomic(&epoch_path, EPOCH_STAGING_PREFIX, body.as_bytes())
 }
 
 fn read_raw_disk_entries(path: &Path) -> BTreeMap<String, StoredEntry> {
@@ -468,7 +482,7 @@ impl DiskWriter {
                 .into());
             }
         };
-        let next = match mutation {
+        let (next, updated_meta) = match mutation {
             DiskMutation::Upsert {
                 key,
                 entry,
@@ -478,17 +492,16 @@ impl DiskWriter {
                 expected_disk_epoch,
                 access_times,
             } => {
-                // Drop stale saves staged before a clear in another process.
-                let current_disk_epoch = read_clear_epoch(path)?;
-                if current_disk_epoch != expected_disk_epoch {
+                // Drop stale saves staged before a clear or invalidation in another process.
+                let meta = read_epoch_meta(path)?;
+                if meta.clear_epoch != expected_disk_epoch {
                     return Ok(());
                 }
-                order.max_write_now_ms = order.max_write_now_ms.max(now_ms);
-                let effective_now = order.max_write_now_ms;
-                // Re-read the current on-disk file so entries cleared by another
-                // process are never resurrected by a single-key save here.
-                let (mut entries, _) =
-                    read_disk_entries(path, effective_now, entry_limit, byte_limit);
+                let effective_now = order.max_write_now_ms.max(now_ms).max(meta.high_water_ms);
+                order.max_write_now_ms = effective_now;
+                // Read raw on-disk entries first under the shared high-water clock so
+                // an older cross-process save never drops or overwrites a newer entry.
+                let mut entries = read_raw_disk_entries(path);
                 for (existing_key, disk_entry) in &mut entries {
                     if let Some(&mem_accessed) = access_times.get(existing_key)
                         && mem_accessed > disk_entry.last_accessed_at
@@ -506,25 +519,35 @@ impl DiskWriter {
                 order.key_tickets.insert(key, ticket);
                 let (pruned, _) =
                     normalize_and_prune(entries, effective_now, entry_limit, byte_limit);
-                pruned
+                let meta_update = (effective_now > meta.high_water_ms).then_some(EpochMeta {
+                    clear_epoch: meta.clear_epoch,
+                    high_water_ms: effective_now,
+                });
+                (Some(pruned), meta_update)
             }
             DiskMutation::Remove {
                 exact_keys,
                 prefixes,
             } => {
-                if std::fs::symlink_metadata(path).is_err() {
-                    return Ok(());
-                }
-                let mut entries = read_raw_disk_entries(path);
-                let before = entries.len();
-                entries.retain(|key, _| {
-                    !exact_keys.iter().any(|exact| exact == key)
-                        && !prefixes.iter().any(|prefix| key.starts_with(prefix))
-                });
-                if entries.len() == before {
-                    return Ok(());
-                }
-                entries
+                // Always bump the shared clear epoch so staged pre-invalidation upserts
+                // in other Buddy processes cannot restore removed private rows.
+                let meta = read_epoch_meta(path)?;
+                let next_meta = EpochMeta {
+                    clear_epoch: meta.clear_epoch.wrapping_add(1),
+                    high_water_ms: meta.high_water_ms,
+                };
+                let updated_entries = if std::fs::symlink_metadata(path).is_ok() {
+                    let mut entries = read_raw_disk_entries(path);
+                    let before = entries.len();
+                    entries.retain(|key, _| {
+                        !exact_keys.iter().any(|exact| exact == key)
+                            && !prefixes.iter().any(|prefix| key.starts_with(prefix))
+                    });
+                    (entries.len() != before).then_some(entries)
+                } else {
+                    None
+                };
+                (updated_entries, Some(next_meta))
             }
             DiskMutation::Prune {
                 now_ms,
@@ -535,35 +558,43 @@ impl DiskWriter {
                 if std::fs::symlink_metadata(path).is_err() {
                     return Ok(());
                 }
-                let current_disk_epoch = read_clear_epoch(path)?;
-                if current_disk_epoch != expected_disk_epoch {
+                let meta = read_epoch_meta(path)?;
+                if meta.clear_epoch != expected_disk_epoch {
                     return Ok(());
                 }
-                order.max_write_now_ms = order.max_write_now_ms.max(now_ms);
-                let effective_now = order.max_write_now_ms;
+                let effective_now = order.max_write_now_ms.max(now_ms).max(meta.high_water_ms);
+                order.max_write_now_ms = effective_now;
                 let (entries, changed) =
                     read_disk_entries(path, effective_now, entry_limit, byte_limit);
                 if !changed {
                     return Ok(());
                 }
-                entries
+                (Some(entries), None)
             }
         };
-        let body = serde_json::to_vec(&StoredEnvelope {
-            version: SCHEMA_VERSION,
-            entries: next,
-        })
-        .map_err(|source| ConfigError::Write {
-            path: path.to_path_buf(),
-            source: std::io::Error::other(source),
-        })?;
-        cache_file::write_atomic(path, STAGING_PREFIX, &body)
+        if let Some(entries) = next {
+            let body = serde_json::to_vec(&StoredEnvelope {
+                version: SCHEMA_VERSION,
+                entries,
+            })
+            .map_err(|source| ConfigError::Write {
+                path: path.to_path_buf(),
+                source: std::io::Error::other(source),
+            })?;
+            cache_file::write_atomic(path, STAGING_PREFIX, &body)?;
+        }
+        if let Some(meta) = updated_meta {
+            write_epoch_meta(path, meta)?;
+        }
+        Ok(())
     }
 
     fn clear_with_ticket(&self, ticket: u64, path: &Path) -> std::io::Result<u64> {
         let mut order = self.order.lock().unwrap_or_else(PoisonError::into_inner);
         if ticket < order.floor_ticket {
-            return Ok(read_clear_epoch(path).unwrap_or(0));
+            return Ok(read_epoch_meta(path)
+                .map(|meta| meta.clear_epoch)
+                .unwrap_or(0));
         }
         order.floor_ticket = ticket;
         order.key_tickets.clear();
@@ -584,10 +615,16 @@ impl DiskWriter {
             }
         };
         cache_file::remove_regular(path)?;
-        let current =
-            read_clear_epoch(path).map_err(|err| std::io::Error::other(err.to_string()))?;
-        let next = current.wrapping_add(1);
-        write_clear_epoch(path, next).map_err(|err| std::io::Error::other(err.to_string()))?;
+        let meta = read_epoch_meta(path).map_err(|err| std::io::Error::other(err.to_string()))?;
+        let next = meta.clear_epoch.wrapping_add(1);
+        write_epoch_meta(
+            path,
+            EpochMeta {
+                clear_epoch: next,
+                high_water_ms: meta.high_water_ms,
+            },
+        )
+        .map_err(|err| std::io::Error::other(err.to_string()))?;
         Ok(next)
     }
 }
@@ -670,7 +707,8 @@ impl DataCache {
         let writer = Arc::new(DiskWriter::new(now_ms));
         let seen_disk_epoch = path
             .as_deref()
-            .and_then(|path| read_clear_epoch(path).ok())
+            .and_then(|path| read_epoch_meta(path).ok())
+            .map(|meta| meta.clear_epoch)
             .unwrap_or(0);
         let entries = match &path {
             Some(path) => Self::load_from_disk(
@@ -729,13 +767,16 @@ impl DataCache {
     }
 
     fn sync_disk_epoch(&self, state: &mut CacheState) -> u64 {
-        let disk_epoch = self
-            .path
-            .as_deref()
-            .and_then(|path| read_clear_epoch(path).ok())
+        let Some(path) = self.path.as_deref() else {
+            return 0;
+        };
+        let disk_epoch = read_epoch_meta(path)
+            .map(|meta| meta.clear_epoch)
             .unwrap_or(0);
         if disk_epoch != state.seen_disk_epoch {
-            state.entries.clear();
+            // Reload from disk so another process's Clear drops everything while
+            // another process's account invalidation drops only the revoked account.
+            state.entries = read_raw_disk_entries(path);
             state.seen_disk_epoch = disk_epoch;
         }
         disk_epoch
@@ -1347,6 +1388,109 @@ mod tests {
             reopened
                 .get::<Value>("org-members:org/c", NOW + 90)
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn cross_process_invalidation_and_older_cross_process_saves_preserve_security_and_newer_values()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let cache_a = DataCache::open(Some(path.clone()), NOW);
+        let gen_a = cache_a.clear_generation();
+        cache_a
+            .put(gen_a, "org-repos:org/alice", &json!(["private"]), NOW)
+            .unwrap()
+            .commit()
+            .unwrap();
+        cache_a
+            .put(gen_a, "org-repos:org/bob", &json!(["bob-repo"]), NOW)
+            .unwrap()
+            .commit()
+            .unwrap();
+
+        // Process B loads both accounts and stages a pre-invalidation upsert for alice.
+        let cache_b = DataCache::open(Some(path.clone()), NOW + 1);
+        let gen_b = cache_b.clear_generation();
+        let staged_alice = cache_b
+            .put(gen_b, "pr:org/alice:my-prs:d7", &json!(["stale"]), NOW + 2)
+            .unwrap();
+
+        // Process A invalidates alice; Process B must drop alice both in memory and on commit,
+        // while keeping bob intact.
+        cache_a.invalidate_account_sync("org/alice");
+        assert!(
+            cache_b
+                .get::<Value>("org-repos:org/alice", NOW + 5)
+                .is_none()
+        );
+        assert_eq!(
+            cache_b
+                .get::<Value>("org-repos:org/bob", NOW + 5)
+                .unwrap()
+                .data,
+            json!(["bob-repo"])
+        );
+        staged_alice.commit().unwrap();
+        let after_invalidation = DataCache::open(Some(path.clone()), NOW + 6);
+        assert!(
+            after_invalidation
+                .get::<Value>("pr:org/alice:my-prs:d7", NOW + 6)
+                .is_none()
+        );
+        assert_eq!(
+            after_invalidation
+                .get::<Value>("org-repos:org/bob", NOW + 6)
+                .unwrap()
+                .data,
+            json!(["bob-repo"])
+        );
+
+        // Process A stages older saves at NOW + 10 while Process B commits newer saves at NOW + 50.
+        let gen_a2 = cache_a.clear_generation();
+        let gen_b2 = cache_b.clear_generation();
+        let older_unrelated = cache_a
+            .put(gen_a2, "org-members:org/a", &json!(["a"]), NOW + 10)
+            .unwrap();
+        let older_shared = cache_a
+            .put(gen_a2, "org-teams:org/shared", &json!(["old"]), NOW + 10)
+            .unwrap();
+
+        cache_b
+            .put(gen_b2, "org-members:org/b", &json!(["b"]), NOW + 50)
+            .unwrap()
+            .commit()
+            .unwrap();
+        cache_b
+            .put(gen_b2, "org-teams:org/shared", &json!(["new"]), NOW + 50)
+            .unwrap()
+            .commit()
+            .unwrap();
+
+        older_unrelated.commit().unwrap();
+        older_shared.commit().unwrap();
+
+        let final_disk = DataCache::open(Some(path), NOW + 60);
+        assert_eq!(
+            final_disk
+                .get::<Value>("org-members:org/a", NOW + 60)
+                .unwrap()
+                .data,
+            json!(["a"])
+        );
+        assert_eq!(
+            final_disk
+                .get::<Value>("org-members:org/b", NOW + 60)
+                .unwrap()
+                .data,
+            json!(["b"])
+        );
+        assert_eq!(
+            final_disk
+                .get::<Value>("org-teams:org/shared", NOW + 60)
+                .unwrap()
+                .data,
+            json!(["new"])
         );
     }
 

@@ -1145,6 +1145,10 @@ fn github_view_hydrates_cached_pulls_synchronously_and_write_invalidates_account
                     let hydrated = view.data.as_ref().expect("cached PR list should hydrate");
                     assert_eq!(hydrated.rows.len(), 1);
                     assert_eq!(hydrated.rows[0].title, "#12 Cached pull request");
+                    assert!(
+                        hydrated.next.is_none(),
+                        "cached first page must not expose a stale Load more cursor"
+                    );
                     assert!(view.data_from_disk_cache);
 
                     // Write invalidation on First removes First's disk cache, preserving Second.
@@ -1152,29 +1156,31 @@ fn github_view_hydrates_cached_pulls_synchronously_and_write_invalidates_account
                     assert!(cache.get::<data::CachedRoute>(&key, now_ms).is_none());
                     assert!(cache.get::<data::CachedRoute>(&other_key, now_ms).is_some());
 
-                    // Re-seed First and verify Authentication/Denied clears hydrated rows immediately.
-                    let fresh_gen = cache.clear_generation();
-                    let _ = cache.put(fresh_gen, &key, &seeded, now_ms);
-                    view.data = None;
-                    view.hydrate_from_cache(cx);
-                    assert!(view.data.is_some());
-                    let ticket = view.selection.begin().unwrap();
-                    view.receive_load(
-                        LoadContext {
-                            ticket,
-                            force: false,
-                            more: false,
-                            write_key: None,
-                            can_unlock: true,
-                        },
-                        Err(GitHubError::Denied),
-                    );
-                    assert!(
-                        view.data.is_none(),
-                        "cached private rows must be hidden when access is denied"
-                    );
-                    assert!(!view.data_from_disk_cache);
-                    assert!(view.mode_badges.is_empty());
+                    // Re-seed First and verify Denied and NotFound (404) both hide hydrated rows.
+                    for error in [GitHubError::Denied, GitHubError::NotFound] {
+                        let fresh_gen = cache.clear_generation();
+                        let _ = cache.put(fresh_gen, &key, &seeded, now_ms);
+                        view.data = None;
+                        view.hydrate_from_cache(cx);
+                        assert!(view.data.is_some());
+                        let ticket = view.selection.begin().unwrap();
+                        view.receive_load(
+                            LoadContext {
+                                ticket,
+                                force: false,
+                                more: false,
+                                write_key: None,
+                                can_unlock: true,
+                            },
+                            Err(error),
+                        );
+                        assert!(
+                            view.data.is_none(),
+                            "cached private rows must be hidden when access is revoked or 404"
+                        );
+                        assert!(!view.data_from_disk_cache);
+                        assert!(view.mode_badges.is_empty());
+                    }
                     view
                 })
             })

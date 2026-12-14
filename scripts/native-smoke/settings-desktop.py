@@ -998,10 +998,13 @@ def seed_native_data_cache(cache_dir):
     now_ms = int(time.time() * 1000)
     payload = {"total": 4}
     serialized_bytes = len(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+    # Use a startup-priority entry not owned by the fixture GitHub accounts so
+    # background PR auth failures in the unauthenticated smoke profile cannot
+    # evict the seed before Settings > Advanced reads its storage count.
     doc = {
         "version": 1,
         "entries": {
-            "dashboard:active-prs:fixture-native-team/fixture-native-one:d7": {
+            "dashboard:command-center:settings-fixture": {
                 "data": payload,
                 "fetchedAt": now_ms,
                 "schemaVersion": 1,

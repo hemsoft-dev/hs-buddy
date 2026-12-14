@@ -1693,6 +1693,8 @@ class DiagnosticsEnvironment(unittest.TestCase):
             doc = json.loads(target.read_text(encoding="utf-8"))
             self.assertEqual(doc["version"], 1)
             self.assertEqual(len(doc["entries"]), 1)
+            key = next(iter(doc["entries"].keys()))
+            self.assertFalse(key.startswith("dashboard:active-prs:"))
             entry = next(iter(doc["entries"].values()))
             self.assertEqual(entry["schemaVersion"], 1)
             self.assertEqual(entry["data"], {"total": 4})

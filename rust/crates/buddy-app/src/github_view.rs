@@ -396,7 +396,10 @@ impl GitHubView {
             return;
         };
         let age = Duration::from_millis(now_ms.saturating_sub(cached.fetched_at_ms).unsigned_abs());
-        let page = data::page_from_cached(account, cached.data);
+        let mut page = data::page_from_cached(account, cached.data);
+        // Never expose a stale pagination cursor on an unverified cached first
+        // page; a live first-page refresh restores Load more.
+        page.next = None;
         if let Route::Pulls(mode) = self.route {
             let timestamp = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
             self.mode_badges
@@ -706,6 +709,9 @@ impl GitHubView {
             return;
         };
         let cursor: Option<PageCursor> = if more {
+            if self.data_from_disk_cache {
+                return;
+            }
             self.data.as_ref().and_then(|data| data.next.clone())
         } else {
             // A new page read replaces the banner; Load more keeps it.
@@ -761,7 +767,8 @@ impl GitHubView {
                             result,
                             Err(GitHubError::Authentication
                                 | GitHubError::Denied
-                                | GitHubError::CliUnavailable)
+                                | GitHubError::CliUnavailable
+                                | GitHubError::NotFound)
                         );
                     let accepted = accepted_ticket && result.is_ok();
                     let shown = this.receive_load(
@@ -816,7 +823,9 @@ impl GitHubView {
         let mut shown = None;
         match result {
             Ok(mut data) => {
-                self.data_from_disk_cache = false;
+                if !request.more {
+                    self.data_from_disk_cache = false;
+                }
                 // The list's rows are replaced or extended.
                 self.invalidate_addressing();
                 if self.route == Route::Organization && !request.more {
@@ -851,7 +860,10 @@ impl GitHubView {
                 self.invalidate_addressing();
                 if matches!(
                     error,
-                    GitHubError::Authentication | GitHubError::Denied | GitHubError::CliUnavailable
+                    GitHubError::Authentication
+                        | GitHubError::Denied
+                        | GitHubError::CliUnavailable
+                        | GitHubError::NotFound
                 ) {
                     // Never keep cached private rows visible after access is revoked or denied.
                     self.data = None;
