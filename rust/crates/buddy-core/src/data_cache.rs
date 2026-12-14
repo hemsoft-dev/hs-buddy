@@ -14,6 +14,7 @@ use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -277,8 +278,17 @@ fn normalize_and_prune(
     (entries, changed)
 }
 
+const REMOVE_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+
 fn acquire_cross_process_lock(
     path: &Path,
+) -> Result<Option<std::fs::File>, cache_file::WriteError> {
+    acquire_cross_process_lock_for(path, None)
+}
+
+fn acquire_cross_process_lock_for(
+    path: &Path,
+    timeout: Option<Duration>,
 ) -> Result<Option<std::fs::File>, cache_file::WriteError> {
     let lock_path = path.with_file_name(LOCK_FILE_NAME);
     if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -306,7 +316,11 @@ fn acquire_cross_process_lock(
             path: lock_path.clone(),
             source,
         })?;
-    let locked = file_lock::acquire(&file).map_err(|source| ConfigError::Write {
+    let locked = match timeout {
+        Some(dur) => file_lock::acquire_for(&file, dur),
+        None => file_lock::acquire(&file),
+    }
+    .map_err(|source| ConfigError::Write {
         path: lock_path.clone(),
         source,
     })?;
@@ -497,7 +511,9 @@ impl DiskWriter {
                 order.key_tickets.clear();
             }
         }
-        let _lock = match acquire_cross_process_lock(path)? {
+        let lock_timeout =
+            matches!(mutation, DiskMutation::Remove { .. }).then_some(REMOVE_LOCK_TIMEOUT);
+        let _lock = match acquire_cross_process_lock_for(path, lock_timeout)? {
             Some(file) => file,
             None => {
                 return Err(ConfigError::Write {
@@ -1587,6 +1603,57 @@ mod tests {
                 .get::<Value>("org-teams:org/tampered", NOW + 75)
                 .is_none(),
             "epoch reload must normalize entries and reject incompatible schema versions"
+        );
+    }
+
+    #[test]
+    fn account_invalidation_waits_out_brief_cross_process_lock_contention() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let cache = DataCache::open(Some(path.clone()), NOW);
+        let generation = cache.clear_generation();
+        cache
+            .put(generation, "org-repos:org/alice", &json!(["private"]), NOW)
+            .unwrap()
+            .commit()
+            .unwrap();
+        cache
+            .put(generation, "org-repos:org/bob", &json!(["bob-repo"]), NOW)
+            .unwrap()
+            .commit()
+            .unwrap();
+
+        // Hold the cross-process lock for 300ms (past the default 200ms write timeout).
+        let lock_path = path.with_file_name(LOCK_FILE_NAME);
+        let holder = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        assert!(file_lock::acquire(&holder).unwrap());
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(holder);
+        });
+
+        cache.invalidate_account_sync("org/alice");
+        releaser.join().unwrap();
+
+        let reopened = DataCache::open(Some(path), NOW + 10);
+        assert!(
+            reopened
+                .get::<Value>("org-repos:org/alice", NOW + 10)
+                .is_none(),
+            "revoked account entries must be removed after brief lock contention"
+        );
+        assert_eq!(
+            reopened
+                .get::<Value>("org-repos:org/bob", NOW + 10)
+                .unwrap()
+                .data,
+            json!(["bob-repo"])
         );
     }
 
