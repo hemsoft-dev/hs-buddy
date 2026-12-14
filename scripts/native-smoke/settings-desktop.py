@@ -8,6 +8,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import struct
@@ -992,25 +993,45 @@ def verify_feedback_scope(path):
         raise RuntimeError("Notifications validation feedback leaked into another panel")
 
 
+def verify_cache_cleared(path):
+    """Verify Settings > Advanced cleared its seeded cache readout.
+
+    Tesseract reliably reads '2 entries · 2.0 KiB' on the seeded state, while
+    it reads '0 entries · 0 B' as either '0 entries' or 'Oentries' across OS
+    fonts. Require the cleared banner, a zero-entries readout, and the absence
+    of the prior seeded markers.
+    """
+    verify_text(path, "Cached Data", "Native cached data cleared")
+    text = path.with_suffix(".ocr.txt").read_text(encoding="utf-8")
+    compact = "".join(text.split())
+    if "2entries" in compact or "kib" in compact:
+        raise MissingVisibleText("Cleared Settings screenshot still shows seeded cache stats")
+    if not re.search(r"(?<![a-z0-9])[0o]\s*entries\b", text):
+        raise MissingVisibleText("Cleared Settings screenshot is missing the zero-entries readout")
+
+
 def seed_native_data_cache(cache_dir):
-    """Write one valid native-data-cache.json entry for Settings > Advanced qualification."""
+    """Write two valid native-data-cache.json entries (~2 KiB) for Settings > Advanced qualification."""
     cache_dir.mkdir(parents=True, exist_ok=True)
     now_ms = int(time.time() * 1000)
-    payload = {"total": 4}
+    payload = {"padding": "x" * 1024}
     serialized_bytes = len(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
-    # Use a startup-priority entry not owned by the fixture GitHub accounts so
+    # Use startup-priority entries not owned by the fixture GitHub accounts so
     # background PR auth failures in the unauthenticated smoke profile cannot
-    # evict the seed before Settings > Advanced reads its storage count.
+    # evict the seed, and seed 2 entries (~2.0 KiB) so Tesseract never confuses
+    # '1 entries · 11 B' with 'lentries-118'.
+    entry = {
+        "data": payload,
+        "fetchedAt": now_ms,
+        "schemaVersion": 1,
+        "lastAccessedAt": now_ms,
+        "serializedBytes": serialized_bytes,
+    }
     doc = {
         "version": 1,
         "entries": {
-            "dashboard:command-center:settings-fixture": {
-                "data": payload,
-                "fetchedAt": now_ms,
-                "schemaVersion": 1,
-                "lastAccessedAt": now_ms,
-                "serializedBytes": serialized_bytes,
-            }
+            "dashboard:command-center:settings-fixture-1": entry,
+            "dashboard:command-center:settings-fixture-2": dict(entry),
         },
     }
     target = cache_dir / "native-data-cache.json"
@@ -1106,8 +1127,8 @@ def qualify(executable, output, session, checkout, backend, *, placement=None):
             ("content", "Clear cached data"), ("wait_text", "Native cached data cleared"),
             ("capture", "advanced-cleared-light")])
     verify_text(preferences / "invalid-audio-light.png", "absolute")
-    verify_text(preferences / "advanced-light.png", "Cached Data", "1 entries")
-    verify_text(preferences / "advanced-cleared-light.png", "Cached Data", "0 entries", "0 B")
+    verify_text(preferences / "advanced-light.png", "Cached Data", "2 entries", "KiB")
+    verify_cache_cleared(preferences / "advanced-cleared-light.png")
     if cache_file.exists():
         raise RuntimeError("Clear cached data did not remove native-data-cache.json (light)")
     # Tesseract split "Account: fixture-native-one" into "account" and
@@ -1133,8 +1154,8 @@ def qualify(executable, output, session, checkout, backend, *, placement=None):
             ("capture", "advanced-cleared-dark")])
     verify_color(restarted / "persisted-light.png", "#8246af", session)
     verify_text(restarted / "accounts-after-restart-dark.png", "fixture-native-one", "fixture-native-two")
-    verify_text(restarted / "advanced-dark.png", "Cached Data", "1 entries")
-    verify_text(restarted / "advanced-cleared-dark.png", "Cached Data", "0 entries", "0 B")
+    verify_text(restarted / "advanced-dark.png", "Cached Data", "2 entries", "KiB")
+    verify_cache_cleared(restarted / "advanced-cleared-dark.png")
     if cache_file.exists():
         raise RuntimeError("Clear cached data did not remove native-data-cache.json (dark)")
     font = "DejaVu Sans" if session == "x11" else "Arial"
