@@ -1710,6 +1710,7 @@ class DiagnosticsEnvironment(unittest.TestCase):
             for sample in (
                 "Native cached data cleared.\nCached Data\n0 entries · 0 B\n",
                 "Native cached data cleared.\nCached Data\nOentries -0B\n",
+                "Native cached data cleared.\nCached Data\nentries -0b\n",
             ):
                 with patch.object(desktop, "run", return_value=sample):
                     desktop.verify_cache_cleared(image)

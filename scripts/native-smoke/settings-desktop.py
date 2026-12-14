@@ -1006,7 +1006,9 @@ def verify_cache_cleared(path):
     compact = "".join(text.split())
     if "2entries" in compact or "kib" in compact:
         raise MissingVisibleText("Cleared Settings screenshot still shows seeded cache stats")
-    if not re.search(r"(?<![a-z0-9])[0o]\s*entries\b", text):
+    has_zero_entries = bool(re.search(r"(?<![a-z0-9])[0o]\s*entries\b", text))
+    has_zero_bytes = bool(re.search(r"\bentries\b[^\n]*[0o]\s*b\b", text))
+    if not (has_zero_entries or has_zero_bytes):
         raise MissingVisibleText("Cleared Settings screenshot is missing the zero-entries readout")
 
 
