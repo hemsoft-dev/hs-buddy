@@ -173,11 +173,16 @@ pub struct Loaded<T> {
 }
 
 impl GitHubClient {
-    pub fn invalidate(&self) {
+    /// Clear only the in-memory 60-second response cache and pending entries
+    /// for this account without performing synchronous disk I/O.
+    pub fn invalidate_memory(&self) {
         let mut cache = self.shared.cache.lock().unwrap_or_else(|p| p.into_inner());
         cache.entries.retain(|key, _| key.account != self.account);
         cache.pending.retain(|key, _| key.account != self.account);
-        drop(cache);
+    }
+
+    pub fn invalidate(&self) {
+        self.invalidate_memory();
         if let Some(data_cache) = &self.shared.data_cache {
             data_cache.invalidate_account_sync(&self.account.key());
         }
@@ -227,8 +232,13 @@ impl GitHubClient {
             None
         };
         let result = self.send(request).await;
-        if is_write {
-            // Reads begun during the write may also predate its commit.
+        let access_revoked = matches!(
+            result,
+            Err(GitHubError::Authentication | GitHubError::Denied | GitHubError::CliUnavailable)
+        );
+        if is_write || access_revoked {
+            // Reads begun during a write or before credentials were revoked
+            // must not stay cached in memory or on disk.
             self.invalidate();
         } else if let Some(sequence) = sequence {
             self.shared
@@ -476,6 +486,130 @@ mod tests {
                 .await
                 .unwrap()
                 .from_cache
+        );
+    }
+
+    #[tokio::test]
+    async fn authentication_failure_invalidates_memory_and_disk_caches_for_that_account() {
+        struct AuthRevokingTransport {
+            fail_teams: std::sync::atomic::AtomicBool,
+        }
+        impl Transport for AuthRevokingTransport {
+            fn request<'a>(
+                &'a self,
+                account: &'a AccountScope,
+                request: ApiRequest,
+            ) -> super::super::transport::ApiFuture<'a> {
+                Box::pin(async move {
+                    if request.path.ends_with("/teams")
+                        && self.fail_teams.load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        return Err(GitHubError::Authentication);
+                    }
+                    Ok(ApiResponse {
+                        status: 200,
+                        headers: Default::default(),
+                        body: json!({"account": account.key(), "path": request.path}),
+                    })
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let disk_path = dir.path().join(crate::data_cache::FILE_NAME);
+        let now_ms = 1_760_000_000_000;
+        let disk = Arc::new(crate::data_cache::DataCache::open(
+            Some(disk_path.clone()),
+            now_ms,
+        ));
+        let generation = disk.clear_generation();
+        disk.put(
+            generation,
+            "org-repos:team/first",
+            &json!(["secret"]),
+            now_ms,
+        )
+        .unwrap()
+        .commit()
+        .unwrap();
+        disk.put(
+            generation,
+            "org-repos:team/second",
+            &json!(["other"]),
+            now_ms,
+        )
+        .unwrap()
+        .commit()
+        .unwrap();
+
+        let transport = Arc::new(AuthRevokingTransport {
+            fail_teams: std::sync::atomic::AtomicBool::new(true),
+        });
+        let clients = GitHubClients::with_transport(transport).with_data_cache(disk);
+        let first = clients.for_account(AccountScope::new("first", "team").unwrap());
+        let second = clients.for_account(AccountScope::new("second", "team").unwrap());
+        let repos_req = ApiRequest::get("/orgs/team/repos");
+
+        // Warm 60-second in-memory cache for both accounts.
+        assert!(
+            !first
+                .request(repos_req.clone(), false)
+                .await
+                .unwrap()
+                .from_cache
+        );
+        assert!(
+            first
+                .request(repos_req.clone(), false)
+                .await
+                .unwrap()
+                .from_cache
+        );
+        assert!(
+            !second
+                .request(repos_req.clone(), false)
+                .await
+                .unwrap()
+                .from_cache
+        );
+        assert!(
+            second
+                .request(repos_req.clone(), false)
+                .await
+                .unwrap()
+                .from_cache
+        );
+
+        // Authentication failure on Teams must purge first's in-memory and disk caches,
+        // without touching second's caches.
+        assert!(matches!(
+            first
+                .request(ApiRequest::get("/orgs/team/teams"), false)
+                .await,
+            Err(GitHubError::Authentication)
+        ));
+        assert!(
+            !first
+                .request(repos_req.clone(), false)
+                .await
+                .unwrap()
+                .from_cache,
+            "returning to Repositories must not reuse pre-revocation 60s cached responses"
+        );
+        assert!(
+            second.request(repos_req, false).await.unwrap().from_cache,
+            "another account's 60s cache must remain intact"
+        );
+        let reopened = crate::data_cache::DataCache::open(Some(disk_path), now_ms + 10);
+        assert!(
+            reopened
+                .get::<serde_json::Value>("org-repos:team/first", now_ms + 10)
+                .is_none()
+        );
+        assert!(
+            reopened
+                .get::<serde_json::Value>("org-repos:team/second", now_ms + 10)
+                .is_some()
         );
     }
 }

@@ -857,6 +857,9 @@ impl GitHubView {
                     self.data = None;
                     self.data_from_disk_cache = false;
                     self.mode_badges.clear();
+                    self.clients
+                        .for_account(request.ticket.account.clone())
+                        .invalidate_memory();
                 }
                 self.error = Some(error.to_string());
             }

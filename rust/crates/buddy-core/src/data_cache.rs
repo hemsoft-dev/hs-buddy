@@ -28,6 +28,8 @@ use crate::finance;
 pub const FILE_NAME: &str = "native-data-cache.json";
 const STAGING_PREFIX: &str = ".native-data-cache.";
 const LOCK_FILE_NAME: &str = ".native-data-cache.lock";
+const EPOCH_FILE_NAME: &str = ".native-data-cache.epoch";
+const EPOCH_STAGING_PREFIX: &str = ".native-data-cache-epoch.";
 /// Envelope schema version.
 pub const SCHEMA_VERSION: u32 = 1;
 /// Maximum persisted entries (`DATA_CACHE_ENTRY_LIMIT`).
@@ -301,6 +303,45 @@ fn acquire_cross_process_lock(
     Ok(locked.then_some(file))
 }
 
+fn combine_generation(local_gen: u64, disk_epoch: u64) -> u64 {
+    ((disk_epoch & 0xFFFF_FFFF) << 32) | (local_gen & 0xFFFF_FFFF)
+}
+
+fn read_clear_epoch(path: &Path) -> Result<u64, cache_file::WriteError> {
+    let epoch_path = path.with_file_name(EPOCH_FILE_NAME);
+    match std::fs::symlink_metadata(&epoch_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(source) => {
+            return Err(ConfigError::Write {
+                path: epoch_path,
+                source,
+            }
+            .into());
+        }
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(cache_file::WriteError::NotRegular);
+        }
+        Ok(_) => {}
+    }
+    let Some(bytes) = cache_file::read_bounded(&epoch_path, 64) else {
+        return Ok(0);
+    };
+    let parsed = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    Ok(parsed)
+}
+
+fn write_clear_epoch(path: &Path, epoch: u64) -> Result<(), cache_file::WriteError> {
+    let epoch_path = path.with_file_name(EPOCH_FILE_NAME);
+    cache_file::write_atomic(
+        &epoch_path,
+        EPOCH_STAGING_PREFIX,
+        epoch.to_string().as_bytes(),
+    )
+}
+
 fn read_raw_disk_entries(path: &Path) -> BTreeMap<String, StoredEntry> {
     let Some(bytes) = cache_file::read_bounded(path, MAX_FILE_BYTES) else {
         return BTreeMap::new();
@@ -333,6 +374,8 @@ enum DiskMutation {
         now_ms: i64,
         entry_limit: usize,
         byte_limit: usize,
+        expected_disk_epoch: u64,
+        access_times: BTreeMap<String, i64>,
     },
     Remove {
         exact_keys: Vec<String>,
@@ -342,6 +385,7 @@ enum DiskMutation {
         now_ms: i64,
         entry_limit: usize,
         byte_limit: usize,
+        expected_disk_epoch: u64,
     },
 }
 
@@ -352,11 +396,13 @@ struct WriterOrder {
     /// Highest applied upsert ticket per key so older writes for the same key
     /// cannot overwrite newer ones while distinct keys can commit in any order.
     key_tickets: BTreeMap<String, u64>,
+    /// Monotonic high-water timestamp across writes committed by this writer so
+    /// an older staged write committing out of order never drops a newer entry.
+    max_write_now_ms: i64,
 }
 
 /// Ticket-ordered disk writer so slow earlier saves can never replace a newer
 /// snapshot or resurrect a cleared cache, including across Buddy processes.
-#[derive(Default)]
 struct DiskWriter {
     issued: AtomicU64,
     pending: AtomicUsize,
@@ -364,6 +410,18 @@ struct DiskWriter {
 }
 
 impl DiskWriter {
+    fn new(initial_now_ms: i64) -> Self {
+        Self {
+            issued: AtomicU64::new(0),
+            pending: AtomicUsize::new(0),
+            order: Mutex::new(WriterOrder {
+                floor_ticket: 0,
+                key_tickets: BTreeMap::new(),
+                max_write_now_ms: initial_now_ms,
+            }),
+        }
+    }
+
     fn ticket(&self) -> u64 {
         self.issued.fetch_add(1, Ordering::SeqCst) + 1
     }
@@ -391,7 +449,6 @@ impl DiskWriter {
                 {
                     return Ok(());
                 }
-                order.key_tickets.insert(key.clone(), ticket);
             }
             DiskMutation::Remove { .. } => {
                 order.floor_ticket = order.floor_ticket.max(ticket);
@@ -418,12 +475,37 @@ impl DiskWriter {
                 now_ms,
                 entry_limit,
                 byte_limit,
+                expected_disk_epoch,
+                access_times,
             } => {
+                // Drop stale saves staged before a clear in another process.
+                let current_disk_epoch = read_clear_epoch(path)?;
+                if current_disk_epoch != expected_disk_epoch {
+                    return Ok(());
+                }
+                order.max_write_now_ms = order.max_write_now_ms.max(now_ms);
+                let effective_now = order.max_write_now_ms;
                 // Re-read the current on-disk file so entries cleared by another
                 // process are never resurrected by a single-key save here.
-                let (mut entries, _) = read_disk_entries(path, now_ms, entry_limit, byte_limit);
-                entries.insert(key, entry);
-                let (pruned, _) = normalize_and_prune(entries, now_ms, entry_limit, byte_limit);
+                let (mut entries, _) =
+                    read_disk_entries(path, effective_now, entry_limit, byte_limit);
+                for (existing_key, disk_entry) in &mut entries {
+                    if let Some(&mem_accessed) = access_times.get(existing_key)
+                        && mem_accessed > disk_entry.last_accessed_at
+                        && mem_accessed <= effective_now
+                    {
+                        disk_entry.last_accessed_at = mem_accessed;
+                    }
+                }
+                if !entries
+                    .get(&key)
+                    .is_some_and(|existing| existing.fetched_at > entry.fetched_at)
+                {
+                    entries.insert(key.clone(), entry);
+                }
+                order.key_tickets.insert(key, ticket);
+                let (pruned, _) =
+                    normalize_and_prune(entries, effective_now, entry_limit, byte_limit);
                 pruned
             }
             DiskMutation::Remove {
@@ -448,11 +530,19 @@ impl DiskWriter {
                 now_ms,
                 entry_limit,
                 byte_limit,
+                expected_disk_epoch,
             } => {
                 if std::fs::symlink_metadata(path).is_err() {
                     return Ok(());
                 }
-                let (entries, changed) = read_disk_entries(path, now_ms, entry_limit, byte_limit);
+                let current_disk_epoch = read_clear_epoch(path)?;
+                if current_disk_epoch != expected_disk_epoch {
+                    return Ok(());
+                }
+                order.max_write_now_ms = order.max_write_now_ms.max(now_ms);
+                let effective_now = order.max_write_now_ms;
+                let (entries, changed) =
+                    read_disk_entries(path, effective_now, entry_limit, byte_limit);
                 if !changed {
                     return Ok(());
                 }
@@ -470,11 +560,10 @@ impl DiskWriter {
         cache_file::write_atomic(path, STAGING_PREFIX, &body)
     }
 
-    fn clear(&self, path: &Path) -> std::io::Result<()> {
-        let ticket = self.ticket();
+    fn clear_with_ticket(&self, ticket: u64, path: &Path) -> std::io::Result<u64> {
         let mut order = self.order.lock().unwrap_or_else(PoisonError::into_inner);
         if ticket < order.floor_ticket {
-            return Ok(());
+            return Ok(read_clear_epoch(path).unwrap_or(0));
         }
         order.floor_ticket = ticket;
         order.key_tickets.clear();
@@ -494,7 +583,12 @@ impl DiskWriter {
                 return Err(std::io::Error::other(err.to_string()));
             }
         };
-        cache_file::remove_regular(path)
+        cache_file::remove_regular(path)?;
+        let current =
+            read_clear_epoch(path).map_err(|err| std::io::Error::other(err.to_string()))?;
+        let next = current.wrapping_add(1);
+        write_clear_epoch(path, next).map_err(|err| std::io::Error::other(err.to_string()))?;
+        Ok(next)
     }
 }
 
@@ -526,6 +620,7 @@ impl Drop for DiskWrite {
 struct CacheState {
     entries: BTreeMap<String, StoredEntry>,
     clear_generation: u64,
+    seen_disk_epoch: u64,
     entry_limit: usize,
     byte_limit: usize,
 }
@@ -572,9 +667,20 @@ impl DataCache {
         entry_limit: usize,
         byte_limit: usize,
     ) -> Self {
-        let writer = Arc::new(DiskWriter::default());
+        let writer = Arc::new(DiskWriter::new(now_ms));
+        let seen_disk_epoch = path
+            .as_deref()
+            .and_then(|path| read_clear_epoch(path).ok())
+            .unwrap_or(0);
         let entries = match &path {
-            Some(path) => Self::load_from_disk(path, now_ms, entry_limit, byte_limit, &writer),
+            Some(path) => Self::load_from_disk(
+                path,
+                now_ms,
+                entry_limit,
+                byte_limit,
+                seen_disk_epoch,
+                &writer,
+            ),
             None => BTreeMap::new(),
         };
         Self {
@@ -582,6 +688,7 @@ impl DataCache {
             state: Mutex::new(CacheState {
                 entries,
                 clear_generation: 0,
+                seen_disk_epoch,
                 entry_limit,
                 byte_limit,
             }),
@@ -599,6 +706,7 @@ impl DataCache {
         now_ms: i64,
         entry_limit: usize,
         byte_limit: usize,
+        expected_disk_epoch: u64,
         writer: &DiskWriter,
     ) -> BTreeMap<String, StoredEntry> {
         let (entries, changed) = read_disk_entries(path, now_ms, entry_limit, byte_limit);
@@ -611,6 +719,7 @@ impl DataCache {
                     now_ms,
                     entry_limit,
                     byte_limit,
+                    expected_disk_epoch,
                 },
             ) {
                 log::warn!("native data cache pruning could not be persisted: {err}");
@@ -619,19 +728,33 @@ impl DataCache {
         entries
     }
 
-    /// Monotonic generation bumped on every [`clear`](Self::clear). Callers
-    /// capture this before starting async fetches so pre-clear responses cannot
-    /// repopulate the cache after a clear.
+    fn sync_disk_epoch(&self, state: &mut CacheState) -> u64 {
+        let disk_epoch = self
+            .path
+            .as_deref()
+            .and_then(|path| read_clear_epoch(path).ok())
+            .unwrap_or(0);
+        if disk_epoch != state.seen_disk_epoch {
+            state.entries.clear();
+            state.seen_disk_epoch = disk_epoch;
+        }
+        disk_epoch
+    }
+
+    /// Monotonic generation bumped on every [`clear`](Self::clear) or
+    /// [`invalidate_account`](Self::invalidate_account) and combined with the
+    /// cross-process clear epoch on disk. Callers capture this before starting
+    /// async fetches so pre-clear responses cannot repopulate the cache.
     pub fn clear_generation(&self) -> u64 {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear_generation
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let disk_epoch = self.sync_disk_epoch(&mut state);
+        combine_generation(state.clear_generation, disk_epoch)
     }
 
     /// Read a fresh, validated entry for `key` and update its access time.
     pub fn get<T: DeserializeOwned>(&self, key: &str, now_ms: i64) -> Option<CachedValue<T>> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        self.sync_disk_epoch(&mut state);
         let entry = state.entries.get_mut(key)?;
         let age = now_ms.checked_sub(entry.fetched_at)?;
         if !(0..ttl_ms(key)).contains(&age) {
@@ -666,7 +789,10 @@ impl DataCache {
         let data = serde_json::to_value(value).ok()?;
         let bytes = serialized_len(&data)?;
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.clear_generation != expected_generation || bytes > state.byte_limit {
+        let disk_epoch = self.sync_disk_epoch(&mut state);
+        if combine_generation(state.clear_generation, disk_epoch) != expected_generation
+            || bytes > state.byte_limit
+        {
             return None;
         }
         let entry = StoredEntry {
@@ -676,21 +802,29 @@ impl DataCache {
             last_accessed_at: now_ms,
             serialized_bytes: bytes,
         };
-        state.entries.insert(key.clone(), entry.clone());
+        state.entries.insert(key.clone(), entry);
         let entry_limit = state.entry_limit;
         let byte_limit = state.byte_limit;
         let taken = std::mem::take(&mut state.entries);
         let (pruned, _) = normalize_and_prune(taken, now_ms, entry_limit, byte_limit);
         state.entries = pruned;
-        let retained = state.entries.get(&key).cloned();
-        drop(state);
-        let entry = retained?;
+        let entry = state.entries.get(&key).cloned()?;
+        let access_times: BTreeMap<String, i64> = state
+            .entries
+            .iter()
+            .map(|(k, v)| (k.clone(), v.last_accessed_at))
+            .collect();
+        // Stage and acquire the disk ticket while still holding `state` so no
+        // concurrent invalidation or clear can interleave between generation
+        // validation and ticket issuance.
         self.stage_mutation(DiskMutation::Upsert {
             key,
             entry,
             now_ms,
             entry_limit,
             byte_limit,
+            expected_disk_epoch: disk_epoch,
+            access_times,
         })
     }
 
@@ -719,7 +853,8 @@ impl DataCache {
             !exact_keys.iter().any(|exact| exact == key)
                 && !prefixes.iter().any(|prefix| key.starts_with(prefix))
         });
-        drop(state);
+        // Acquire the disk ticket while holding `state` so its ticket is
+        // strictly ordered with respect to any concurrent `put`.
         self.stage_mutation(DiskMutation::Remove {
             exact_keys,
             prefixes,
@@ -740,16 +875,24 @@ impl DataCache {
     /// Drop all in-memory entries, bump [`clear_generation`](Self::clear_generation),
     /// supersede any pending disk writes, and delete `native-data-cache.json`.
     pub fn clear(&self) -> Result<(), String> {
-        {
+        let ticket = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.clear_generation = state.clear_generation.wrapping_add(1);
             state.entries.clear();
-        }
+            self.writer.ticket()
+        };
         match &self.path {
-            Some(path) => self.writer.clear(path).map_err(|err| {
-                log::warn!("native data cache was not cleared: {err}");
-                format!("The saved native data cache could not be deleted ({err}).")
-            }),
+            Some(path) => {
+                let new_epoch = self.writer.clear_with_ticket(ticket, path).map_err(|err| {
+                    log::warn!("native data cache was not cleared: {err}");
+                    format!("The saved native data cache could not be deleted ({err}).")
+                })?;
+                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                if new_epoch > state.seen_disk_epoch {
+                    state.seen_disk_epoch = new_epoch;
+                }
+                Ok(())
+            }
             None => Ok(()),
         }
     }
@@ -759,6 +902,7 @@ impl DataCache {
     /// (counted as one snapshot).
     pub fn stats(&self, finance_path: Option<&Path>, now_ms: i64) -> StorageStats {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        self.sync_disk_epoch(&mut state);
         let entry_limit = state.entry_limit;
         let byte_limit = state.byte_limit;
         // If another process cleared the file on disk while we have no pending
@@ -1070,14 +1214,44 @@ mod tests {
             .commit()
             .unwrap();
 
-        // A second Buddy process loads the same disk cache into memory.
+        // A second Buddy process loads the same disk cache into memory and stages
+        // an upsert BEFORE Process A clears the cache.
         let cache_b = DataCache::open(Some(path.clone()), NOW + 1);
         assert_eq!(cache_b.stats(None, NOW + 1).entry_count, 2);
+        let pre_clear_gen_b = cache_b.clear_generation();
+        let pending_pre_clear = cache_b
+            .put(
+                pre_clear_gen_b,
+                "pr:org/alice:reviews:d7",
+                &json!(99),
+                NOW + 1,
+            )
+            .unwrap();
 
         // Process A clears cached data on disk.
         cache_a.clear().unwrap();
         assert!(!path.exists());
         assert_eq!(cache_b.stats(None, NOW + 2).entry_count, 0);
+        assert!(
+            cache_b
+                .get::<Value>("pr:org/alice:my-prs:d7", NOW + 2)
+                .is_none()
+        );
+
+        // Process B's staged pre-clear upsert must NOT recreate the cleared file.
+        pending_pre_clear.commit().unwrap();
+        assert!(!path.exists());
+        // A fetch that started in Process B before A's clear is also rejected.
+        assert!(
+            cache_b
+                .put(
+                    pre_clear_gen_b,
+                    "pr:org/alice:reviews:d7",
+                    &json!(100),
+                    NOW + 5,
+                )
+                .is_none()
+        );
 
         // Process B later persists one fresh entry; it must not resurrect A's cleared entries.
         let gen_b = cache_b.clear_generation();
@@ -1098,12 +1272,81 @@ mod tests {
                 .get::<Value>("org-repos:org/alice", NOW + 20)
                 .is_none()
         );
+        assert!(
+            reopened
+                .get::<Value>("pr:org/alice:reviews:d7", NOW + 20)
+                .is_none()
+        );
         assert_eq!(
             reopened
                 .get::<Value>("org-teams:org/bob", NOW + 20)
                 .unwrap()
                 .data,
             json!(["core"])
+        );
+    }
+
+    #[test]
+    fn out_of_order_commits_keep_newer_distinct_keys_and_respect_recent_reads_on_eviction() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let cache = DataCache::open_with_limits(Some(path.clone()), NOW, 2, BYTE_LIMIT);
+        let generation = cache.clear_generation();
+
+        // Stage an older write first and a newer write for a different key second,
+        // then commit the newer write BEFORE the older one.
+        let older = cache
+            .put(generation, "org-members:org/a", &json!(["a"]), NOW + 10)
+            .unwrap();
+        let newer = cache
+            .put(generation, "org-members:org/b", &json!(["b"]), NOW + 50)
+            .unwrap();
+        newer.commit().unwrap();
+        older.commit().unwrap();
+
+        let after_out_of_order =
+            DataCache::open_with_limits(Some(path.clone()), NOW + 60, 2, BYTE_LIMIT);
+        assert_eq!(
+            after_out_of_order
+                .get::<Value>("org-members:org/a", NOW + 60)
+                .unwrap()
+                .data,
+            json!(["a"])
+        );
+        assert_eq!(
+            after_out_of_order
+                .get::<Value>("org-members:org/b", NOW + 60)
+                .unwrap()
+                .data,
+            json!(["b"])
+        );
+
+        // Read `org/a` at NOW + 70 so it becomes more recently used than `org/b` (NOW + 50),
+        // then insert a third same-priority entry pushing over the 2-entry budget.
+        assert!(cache.get::<Value>("org-members:org/a", NOW + 70).is_some());
+        cache
+            .put(generation, "org-members:org/c", &json!(["c"]), NOW + 80)
+            .unwrap()
+            .commit()
+            .unwrap();
+
+        let reopened = DataCache::open_with_limits(Some(path), NOW + 90, 2, BYTE_LIMIT);
+        assert!(
+            reopened
+                .get::<Value>("org-members:org/a", NOW + 90)
+                .is_some(),
+            "recently read entry must survive disk eviction"
+        );
+        assert!(
+            reopened
+                .get::<Value>("org-members:org/b", NOW + 90)
+                .is_none(),
+            "less recently used same-priority entry should be evicted"
+        );
+        assert!(
+            reopened
+                .get::<Value>("org-members:org/c", NOW + 90)
+                .is_some()
         );
     }
 
