@@ -39,7 +39,7 @@ rodio = { version = "=0.23.0", default-features = false, features = ["playback",
 [target.'cfg(windows)'.dependencies]
 # Child-frame navigation checks wry doesn't wire on WebView2 (`browser_view/wry_host.rs`).
 webview2-com = "0.39"
-windows = "0.62"
+windows = "0.101"
 windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
