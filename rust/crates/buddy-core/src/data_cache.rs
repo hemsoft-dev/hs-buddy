@@ -629,7 +629,6 @@ impl DiskWriter {
                 .map(|meta| meta.clear_epoch)
                 .unwrap_or(0));
         }
-        order.clear_floor_ticket = ticket;
         order.upsert_floor_ticket = order.upsert_floor_ticket.max(ticket);
         order.key_tickets.clear();
         let _lock = match acquire_cross_process_lock(path) {
@@ -649,6 +648,9 @@ impl DiskWriter {
             }
         };
         cache_file::remove_regular(path)?;
+        // Advance clear_floor_ticket only after deletion succeeds so a failed
+        // clear never suppresses earlier account removals.
+        order.clear_floor_ticket = ticket;
         let meta = read_epoch_meta(path).map_err(|err| std::io::Error::other(err.to_string()))?;
         let next = meta.clear_epoch.wrapping_add(1);
         write_epoch_meta(
