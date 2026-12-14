@@ -63,9 +63,9 @@ function findExplicitProviderOwner(
   return [...accountByKey].find(([key, account]) => {
     const override = overrides[key]
     const explicitProvider =
-      override !== undefined && defaultOverrides[key] !== override
-        ? override
-        : account.usageProvider
+      override === undefined || defaultOverrides[key] === override
+        ? account.usageProvider
+        : override
     return explicitProvider === provider
   })?.[0]
 }

@@ -222,9 +222,9 @@ function ThreadPathGroup({ thread }: { thread: PRReviewThread }) {
       <span className="review-thread-path">{thread.path || 'General review comment'}</span>
       {thread.line != null && (
         <span className="review-thread-line-label">
-          {thread.startLine != null && thread.startLine !== thread.line
-            ? `Comment on lines ${thread.startLine} to ${thread.line}`
-            : `Comment on line ${thread.line}`}
+          {thread.startLine == null || thread.startLine === thread.line
+            ? `Comment on line ${thread.line}`
+            : `Comment on lines ${thread.startLine} to ${thread.line}`}
         </span>
       )}
     </span>
