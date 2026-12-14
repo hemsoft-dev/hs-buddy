@@ -178,27 +178,37 @@ fn serialized_len(data: &Value) -> Option<usize> {
     serde_json::to_string(data).ok().map(|s| s.len())
 }
 
-fn normalize_entry(key: &str, entry: StoredEntry, now_ms: i64) -> Option<StoredEntry> {
+fn normalize_entry(
+    key: &str,
+    entry: StoredEntry,
+    now_ms: Option<i64>,
+    byte_limit: usize,
+) -> Option<StoredEntry> {
     if key.is_empty() || key.len() > 512 || key.chars().any(char::is_control) {
         return None;
     }
     if entry.schema_version != SCHEMA_VERSION {
         return None;
     }
-    let age = now_ms.checked_sub(entry.fetched_at)?;
-    if !(0..ttl_ms(key)).contains(&age) {
-        return None;
-    }
-    let bytes = serialized_len(&entry.data)?;
-    if bytes > BYTE_LIMIT {
-        return None;
-    }
-    let last_accessed_at =
+    let last_accessed_at = if let Some(now_ms) = now_ms {
+        let age = now_ms.checked_sub(entry.fetched_at)?;
+        if !(0..ttl_ms(key)).contains(&age) {
+            return None;
+        }
         if entry.last_accessed_at >= entry.fetched_at && entry.last_accessed_at <= now_ms {
             entry.last_accessed_at
         } else {
             entry.fetched_at
-        };
+        }
+    } else if entry.last_accessed_at >= entry.fetched_at {
+        entry.last_accessed_at
+    } else {
+        entry.fetched_at
+    };
+    let bytes = serialized_len(&entry.data)?;
+    if bytes > byte_limit {
+        return None;
+    }
     Some(StoredEntry {
         data: entry.data,
         fetched_at: entry.fetched_at,
@@ -210,7 +220,7 @@ fn normalize_entry(key: &str, entry: StoredEntry, now_ms: i64) -> Option<StoredE
 
 fn normalize_and_prune(
     raw: BTreeMap<String, StoredEntry>,
-    now_ms: i64,
+    now_ms: Option<i64>,
     entry_limit: usize,
     byte_limit: usize,
 ) -> (BTreeMap<String, StoredEntry>, bool) {
@@ -220,7 +230,7 @@ fn normalize_and_prune(
     for (key, entry) in raw {
         let orig_bytes = entry.serialized_bytes;
         let orig_accessed = entry.last_accessed_at;
-        if let Some(normalized) = normalize_entry(&key, entry, now_ms) {
+        if let Some(normalized) = normalize_entry(&key, entry, now_ms, byte_limit) {
             if normalized.serialized_bytes != orig_bytes
                 || normalized.last_accessed_at != orig_accessed
             {
@@ -378,7 +388,12 @@ fn read_disk_entries(
     entry_limit: usize,
     byte_limit: usize,
 ) -> (BTreeMap<String, StoredEntry>, bool) {
-    normalize_and_prune(read_raw_disk_entries(path), now_ms, entry_limit, byte_limit)
+    normalize_and_prune(
+        read_raw_disk_entries(path),
+        Some(now_ms),
+        entry_limit,
+        byte_limit,
+    )
 }
 
 enum DiskMutation {
@@ -405,8 +420,12 @@ enum DiskMutation {
 
 #[derive(Default)]
 struct WriterOrder {
-    /// Highest ticket of any clear or invalidation; earlier upserts are dropped.
-    floor_ticket: u64,
+    /// Highest ticket of any full `clear`; supersedes all earlier mutations
+    /// including account removals because the entire file was deleted.
+    clear_floor_ticket: u64,
+    /// Highest ticket of any `clear` or account `Remove`; supersedes earlier
+    /// `Upsert` and `Prune` mutations without ever dropping another `Remove`.
+    upsert_floor_ticket: u64,
     /// Highest applied upsert ticket per key so older writes for the same key
     /// cannot overwrite newer ones while distinct keys can commit in any order.
     key_tickets: BTreeMap<String, u64>,
@@ -429,7 +448,8 @@ impl DiskWriter {
             issued: AtomicU64::new(0),
             pending: AtomicUsize::new(0),
             order: Mutex::new(WriterOrder {
-                floor_ticket: 0,
+                clear_floor_ticket: 0,
+                upsert_floor_ticket: 0,
                 key_tickets: BTreeMap::new(),
                 max_write_now_ms: initial_now_ms,
             }),
@@ -451,24 +471,31 @@ impl DiskWriter {
         mutation: DiskMutation,
     ) -> Result<(), cache_file::WriteError> {
         let mut order = self.order.lock().unwrap_or_else(PoisonError::into_inner);
-        if ticket < order.floor_ticket {
-            return Ok(());
-        }
         match &mutation {
             DiskMutation::Upsert { key, .. } => {
-                if order
-                    .key_tickets
-                    .get(key)
-                    .is_some_and(|applied| ticket <= *applied)
+                if ticket < order.upsert_floor_ticket
+                    || order
+                        .key_tickets
+                        .get(key)
+                        .is_some_and(|applied| ticket <= *applied)
                 {
                     return Ok(());
                 }
             }
+            DiskMutation::Prune { .. } => {
+                if ticket < order.upsert_floor_ticket {
+                    return Ok(());
+                }
+            }
             DiskMutation::Remove { .. } => {
-                order.floor_ticket = order.floor_ticket.max(ticket);
+                // Only a full clear supersedes an earlier account removal; two
+                // distinct account removals committing out of order must both run.
+                if ticket < order.clear_floor_ticket {
+                    return Ok(());
+                }
+                order.upsert_floor_ticket = order.upsert_floor_ticket.max(ticket);
                 order.key_tickets.clear();
             }
-            DiskMutation::Prune { .. } => {}
         }
         let _lock = match acquire_cross_process_lock(path)? {
             Some(file) => file,
@@ -482,7 +509,7 @@ impl DiskWriter {
                 .into());
             }
         };
-        let (next, updated_meta) = match mutation {
+        let (next, meta_before, meta_after) = match mutation {
             DiskMutation::Upsert {
                 key,
                 entry,
@@ -518,19 +545,22 @@ impl DiskWriter {
                 }
                 order.key_tickets.insert(key, ticket);
                 let (pruned, _) =
-                    normalize_and_prune(entries, effective_now, entry_limit, byte_limit);
-                let meta_update = (effective_now > meta.high_water_ms).then_some(EpochMeta {
+                    normalize_and_prune(entries, Some(effective_now), entry_limit, byte_limit);
+                // Persist an advancing high-water timestamp BEFORE writing the newer
+                // entries so an interrupted write can never leave disk entries ahead
+                // of the persisted high-water mark.
+                let meta_before = (effective_now > meta.high_water_ms).then_some(EpochMeta {
                     clear_epoch: meta.clear_epoch,
                     high_water_ms: effective_now,
                 });
-                (Some(pruned), meta_update)
+                (Some(pruned), meta_before, None)
             }
             DiskMutation::Remove {
                 exact_keys,
                 prefixes,
             } => {
-                // Always bump the shared clear epoch so staged pre-invalidation upserts
-                // in other Buddy processes cannot restore removed private rows.
+                // Persist stripped entries BEFORE bumping clear_epoch so another
+                // process reloading on the new epoch always observes the removal.
                 let meta = read_epoch_meta(path)?;
                 let next_meta = EpochMeta {
                     clear_epoch: meta.clear_epoch.wrapping_add(1),
@@ -547,7 +577,7 @@ impl DiskWriter {
                 } else {
                     None
                 };
-                (updated_entries, Some(next_meta))
+                (updated_entries, None, Some(next_meta))
             }
             DiskMutation::Prune {
                 now_ms,
@@ -569,9 +599,12 @@ impl DiskWriter {
                 if !changed {
                     return Ok(());
                 }
-                (Some(entries), None)
+                (Some(entries), None, None)
             }
         };
+        if let Some(meta) = meta_before {
+            write_epoch_meta(path, meta)?;
+        }
         if let Some(entries) = next {
             let body = serde_json::to_vec(&StoredEnvelope {
                 version: SCHEMA_VERSION,
@@ -583,7 +616,7 @@ impl DiskWriter {
             })?;
             cache_file::write_atomic(path, STAGING_PREFIX, &body)?;
         }
-        if let Some(meta) = updated_meta {
+        if let Some(meta) = meta_after {
             write_epoch_meta(path, meta)?;
         }
         Ok(())
@@ -591,12 +624,13 @@ impl DiskWriter {
 
     fn clear_with_ticket(&self, ticket: u64, path: &Path) -> std::io::Result<u64> {
         let mut order = self.order.lock().unwrap_or_else(PoisonError::into_inner);
-        if ticket < order.floor_ticket {
+        if ticket < order.clear_floor_ticket {
             return Ok(read_epoch_meta(path)
                 .map(|meta| meta.clear_epoch)
                 .unwrap_or(0));
         }
-        order.floor_ticket = ticket;
+        order.clear_floor_ticket = ticket;
+        order.upsert_floor_ticket = order.upsert_floor_ticket.max(ticket);
         order.key_tickets.clear();
         let _lock = match acquire_cross_process_lock(path) {
             Ok(Some(file)) => Some(file),
@@ -766,7 +800,7 @@ impl DataCache {
         entries
     }
 
-    fn sync_disk_epoch(&self, state: &mut CacheState) -> u64 {
+    fn sync_disk_epoch(&self, state: &mut CacheState, now_ms: Option<i64>) -> u64 {
         let Some(path) = self.path.as_deref() else {
             return 0;
         };
@@ -774,9 +808,16 @@ impl DataCache {
             .map(|meta| meta.clear_epoch)
             .unwrap_or(0);
         if disk_epoch != state.seen_disk_epoch {
-            // Reload from disk so another process's Clear drops everything while
-            // another process's account invalidation drops only the revoked account.
-            state.entries = read_raw_disk_entries(path);
+            // Reload and validate from disk so another process's Clear drops
+            // everything, account invalidation drops only the revoked account,
+            // and tampered schema versions or oversized payloads are rejected.
+            let (validated, _) = normalize_and_prune(
+                read_raw_disk_entries(path),
+                now_ms,
+                state.entry_limit,
+                state.byte_limit,
+            );
+            state.entries = validated;
             state.seen_disk_epoch = disk_epoch;
         }
         disk_epoch
@@ -788,14 +829,14 @@ impl DataCache {
     /// async fetches so pre-clear responses cannot repopulate the cache.
     pub fn clear_generation(&self) -> u64 {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let disk_epoch = self.sync_disk_epoch(&mut state);
+        let disk_epoch = self.sync_disk_epoch(&mut state, None);
         combine_generation(state.clear_generation, disk_epoch)
     }
 
     /// Read a fresh, validated entry for `key` and update its access time.
     pub fn get<T: DeserializeOwned>(&self, key: &str, now_ms: i64) -> Option<CachedValue<T>> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        self.sync_disk_epoch(&mut state);
+        self.sync_disk_epoch(&mut state, Some(now_ms));
         let entry = state.entries.get_mut(key)?;
         let age = now_ms.checked_sub(entry.fetched_at)?;
         if !(0..ttl_ms(key)).contains(&age) {
@@ -830,7 +871,7 @@ impl DataCache {
         let data = serde_json::to_value(value).ok()?;
         let bytes = serialized_len(&data)?;
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let disk_epoch = self.sync_disk_epoch(&mut state);
+        let disk_epoch = self.sync_disk_epoch(&mut state, Some(now_ms));
         if combine_generation(state.clear_generation, disk_epoch) != expected_generation
             || bytes > state.byte_limit
         {
@@ -847,7 +888,7 @@ impl DataCache {
         let entry_limit = state.entry_limit;
         let byte_limit = state.byte_limit;
         let taken = std::mem::take(&mut state.entries);
-        let (pruned, _) = normalize_and_prune(taken, now_ms, entry_limit, byte_limit);
+        let (pruned, _) = normalize_and_prune(taken, Some(now_ms), entry_limit, byte_limit);
         state.entries = pruned;
         let entry = state.entries.get(&key).cloned()?;
         let access_times: BTreeMap<String, i64> = state
@@ -943,7 +984,7 @@ impl DataCache {
     /// (counted as one snapshot).
     pub fn stats(&self, finance_path: Option<&Path>, now_ms: i64) -> StorageStats {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        self.sync_disk_epoch(&mut state);
+        self.sync_disk_epoch(&mut state, Some(now_ms));
         let entry_limit = state.entry_limit;
         let byte_limit = state.byte_limit;
         // If another process cleared the file on disk while we have no pending
@@ -955,7 +996,7 @@ impl DataCache {
             state.entries.clear();
         }
         let taken = std::mem::take(&mut state.entries);
-        let (pruned, _) = normalize_and_prune(taken, now_ms, entry_limit, byte_limit);
+        let (pruned, _) = normalize_and_prune(taken, Some(now_ms), entry_limit, byte_limit);
         state.entries = pruned;
         let mut entry_count = state.entries.len();
         let mut total_bytes: u64 = state
@@ -1470,7 +1511,7 @@ mod tests {
         older_unrelated.commit().unwrap();
         older_shared.commit().unwrap();
 
-        let final_disk = DataCache::open(Some(path), NOW + 60);
+        let final_disk = DataCache::open(Some(path.clone()), NOW + 60);
         assert_eq!(
             final_disk
                 .get::<Value>("org-members:org/a", NOW + 60)
@@ -1491,6 +1532,59 @@ mod tests {
                 .unwrap()
                 .data,
             json!(["new"])
+        );
+
+        // Two distinct account removals committing out of order must both apply on disk.
+        let remove_a = final_disk.invalidate_account("org/a").unwrap();
+        let remove_b = final_disk.invalidate_account("org/b").unwrap();
+        remove_b.commit().unwrap();
+        remove_a.commit().unwrap();
+        let after_both = DataCache::open(Some(path.clone()), NOW + 70);
+        assert!(
+            after_both
+                .get::<Value>("org-members:org/a", NOW + 70)
+                .is_none()
+        );
+        assert!(
+            after_both
+                .get::<Value>("org-members:org/b", NOW + 70)
+                .is_none()
+        );
+        assert_eq!(
+            after_both
+                .get::<Value>("org-teams:org/shared", NOW + 70)
+                .unwrap()
+                .data,
+            json!(["new"])
+        );
+
+        // Epoch reload must still reject entries with wrong schema version.
+        let tampered = json!({
+            "version": SCHEMA_VERSION,
+            "entries": {
+                "org-teams:org/tampered": {
+                    "data": ["bad"],
+                    "fetchedAt": NOW + 70,
+                    "schemaVersion": SCHEMA_VERSION + 1,
+                    "lastAccessedAt": NOW + 70,
+                    "serializedBytes": 7
+                }
+            }
+        });
+        std::fs::write(&path, serde_json::to_vec(&tampered).unwrap()).unwrap();
+        write_epoch_meta(
+            &path,
+            EpochMeta {
+                clear_epoch: 99,
+                high_water_ms: NOW + 70,
+            },
+        )
+        .unwrap();
+        assert!(
+            after_both
+                .get::<Value>("org-teams:org/tampered", NOW + 75)
+                .is_none(),
+            "epoch reload must normalize entries and reject incompatible schema versions"
         );
     }
 
