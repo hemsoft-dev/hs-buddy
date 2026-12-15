@@ -177,8 +177,9 @@ impl GitHubView {
 pub struct GitHubView {
     clients: GitHubClients,
     account: Option<AccountScope>,
+    configured_accounts: Vec<AccountScope>,
     route: Route,
-    history: Vec<Route>,
+    history: Vec<(Option<AccountScope>, Route)>,
     pub(crate) shell_navigation: bool,
     mode_badges: BTreeMap<String, (usize, Instant)>,
     selection: SelectionState,
@@ -215,6 +216,7 @@ pub struct GitHubView {
     must_reload: bool,
     view_mode: ViewMode,
     sync_generation: u64,
+    seen_revocation_generation: u64,
     backend_warning: Option<String>,
     write_locks: BTreeMap<String, Route>,
     bookmarks: Option<Vec<github::backend::Bookmark>>,
@@ -319,9 +321,11 @@ impl GitHubView {
             }
         })
         .detach();
+        let configured_accounts = Self::configured_accounts_from_settings(cx);
         Self {
             clients: crate::data_cache::github_clients(cx),
             account: None,
+            configured_accounts,
             route: Route::Pulls(PrMode::MyPrs),
             history: Vec::new(),
             shell_navigation: false,
@@ -350,6 +354,7 @@ impl GitHubView {
             must_reload: false,
             view_mode: ViewMode::Card,
             sync_generation: 0,
+            seen_revocation_generation: 0,
             backend_warning: None,
             write_locks: BTreeMap::new(),
             bookmarks: None,
@@ -382,21 +387,41 @@ impl GitHubView {
         if self.data.is_some() {
             return;
         }
-        let Some(account) = &self.account else {
-            return;
-        };
+        let accounts = self.pull_list_accounts();
         let Some(cache) = crate::data_cache::cache(cx) else {
             return;
         };
-        let Some(key) = data::route_cache_key(account, &self.route, self.merged_days) else {
+        let Some(key) = data::route_cache_key_for_accounts(
+            self.account.as_ref(),
+            &accounts,
+            &self.route,
+            self.merged_days,
+        ) else {
             return;
         };
         let now_ms = jiff::Timestamp::now().as_millisecond();
-        let Some(cached) = cache.get::<data::CachedRoute>(&key, now_ms) else {
+        let cached = cache.get::<data::CachedRoute>(&key, now_ms).or_else(|| {
+            // Preserve offline first-launch hydration across single-account upgrades
+            // from the pre-merged `pr:<account>:<mode>:d<days>` cache key.
+            if let Route::Pulls(mode) = self.route
+                && accounts.len() == 1
+            {
+                let legacy_key = format!(
+                    "pr:{}:{}:d{}",
+                    accounts[0].key(),
+                    mode.key(),
+                    self.merged_days
+                );
+                cache.get::<data::CachedRoute>(&legacy_key, now_ms)
+            } else {
+                None
+            }
+        });
+        let Some(cached) = cached else {
             return;
         };
         let age = Duration::from_millis(now_ms.saturating_sub(cached.fetched_at_ms).unsigned_abs());
-        let mut page = data::page_from_cached(account, cached.data);
+        let mut page = data::page_from_cached(self.account.as_ref(), cached.data);
         // Never expose a stale pagination cursor on an unverified cached first
         // page; a live first-page refresh restores Load more.
         page.next = None;
@@ -409,14 +434,54 @@ impl GitHubView {
         self.data_from_disk_cache = true;
     }
 
+    fn configured_accounts_from_settings(cx: &App) -> Vec<AccountScope> {
+        let mut seen = HashSet::new();
+        Settings::global(cx)
+            .config
+            .github
+            .accounts
+            .iter()
+            .filter_map(|account| AccountScope::from_account(account).ok())
+            .filter(|scope| seen.insert(scope.key()))
+            .collect()
+    }
+
+    fn pull_list_accounts(&self) -> Vec<AccountScope> {
+        if !self.configured_accounts.is_empty() {
+            self.configured_accounts.clone()
+        } else {
+            self.account.clone().into_iter().collect()
+        }
+    }
+
+    pub(super) fn pull_account_available(&self, account: &AccountScope) -> bool {
+        if !self.configured_accounts.is_empty() {
+            self.configured_accounts.contains(account)
+        } else {
+            self.account.as_ref() == Some(account)
+        }
+    }
+
     pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
         let entering = active && !self.active;
         self.active = active;
         if active {
+            let revocation_generation = self.clients.revocation_generation();
+            let revoked_while_away = revocation_generation != self.seen_revocation_generation;
+            if revoked_while_away {
+                self.seen_revocation_generation = revocation_generation;
+                self.cancel_read();
+                self.data = None;
+                self.data_from_disk_cache = false;
+                self.mode_badges.clear();
+                self.selection.invalidate();
+            }
             self.reconcile(cx);
-            self.hydrate_from_cache(cx);
+            if !revoked_while_away {
+                self.hydrate_from_cache(cx);
+            }
             if (self.data.is_none() || self.data_from_disk_cache) && !self.loading {
-                self.load(false, false, cx);
+                self.load(revoked_while_away, false, cx);
             }
             if entering {
                 self.sync_preferences(cx);
@@ -431,6 +496,7 @@ impl GitHubView {
             self.cancel_read();
             self.selection.invalidate();
             self.pending = None;
+            self.pending_list = None;
         }
     }
 
@@ -442,6 +508,7 @@ impl GitHubView {
         self.invalidate_reviews();
         self.invalidate_addressing();
         self.pending = None;
+        self.pending_list = None;
         self.selection.invalidate();
         if self.active {
             self.load(true, false, cx);
@@ -502,32 +569,61 @@ impl GitHubView {
             .clamp(1.0, 3650.0) as u32;
         let window_changed = self.merged_days != merged_days;
         self.merged_days = merged_days;
-        let accounts = &Settings::global(cx).config.github.accounts;
+        let configured = Self::configured_accounts_from_settings(cx);
+        let accounts_changed = self.configured_accounts.len() != configured.len()
+            || self
+                .configured_accounts
+                .iter()
+                .zip(&configured)
+                .any(|(left, right)| {
+                    left.username() != right.username()
+                        || left.organization() != right.organization()
+                });
+        self.configured_accounts = configured;
         let next = self
             .account
             .as_ref()
             .and_then(|current| {
-                accounts
+                self.configured_accounts
                     .iter()
-                    .filter_map(|account| AccountScope::from_account(account).ok())
-                    .find(|account| account == current)
+                    .find(|account| *account == current)
+                    .cloned()
             })
-            .or_else(|| {
-                accounts
-                    .first()
-                    .and_then(|account| AccountScope::from_account(account).ok())
-            });
-        if self
+            .or_else(|| self.configured_accounts.first().cloned());
+        let account_changed = self
             .account
             .as_ref()
             .map(|a| (a.username(), a.organization()))
-            != next.as_ref().map(|a| (a.username(), a.organization()))
-        {
+            != next.as_ref().map(|a| (a.username(), a.organization()));
+        if accounts_changed {
+            self.mode_badges.clear();
+            self.history.retain(|(acct, route)| {
+                matches!(route, Route::Pulls(_))
+                    || acct
+                        .as_ref()
+                        .is_none_or(|a| self.configured_accounts.contains(a))
+            });
+        }
+        if account_changed {
             self.change_account(next, cx);
+        } else if accounts_changed && matches!(self.route, Route::Pulls(_)) {
+            self.cancel_read();
+            self.pending = None;
+            self.pending_list = None;
+            self.data = None;
+            self.data_from_disk_cache = false;
+            self.error = None;
+            self.invalidate_addressing();
+            self.selection.invalidate();
+            self.hydrate_from_cache(cx);
+            if self.active {
+                self.load(false, false, cx);
+            }
         }
         if window_changed && self.route == Route::Pulls(PrMode::RecentlyMerged) {
             self.cancel_read();
             self.pending = None;
+            self.pending_list = None;
             self.data = None;
             self.data_from_disk_cache = false;
             self.error = None;
@@ -546,11 +642,11 @@ impl GitHubView {
         self.invalidate_reviews();
         self.account = account;
         self.history.clear();
-        self.mode_badges.clear();
         self.route = Route::Pulls(PrMode::MyPrs);
         self.data = None;
         self.data_from_disk_cache = false;
         self.pending = None;
+        self.pending_list = None;
         self.status = None;
         self.error = None;
         self.invalidate_addressing();
@@ -674,15 +770,109 @@ impl GitHubView {
         cx.notify();
     }
 
+    /// A user request for another GitHub view, optionally bound to the specific
+    /// configured account that produced the clicked row in a merged list.
+    fn open_in_account(
+        &mut self,
+        account: Option<AccountScope>,
+        route: Route,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_in_account_with(account, route, cx, Self::record_open);
+    }
+
+    fn open_in_account_with(
+        &mut self,
+        account: Option<AccountScope>,
+        route: Route,
+        cx: &mut Context<Self>,
+        record: impl FnOnce(GitHubOpen, &App),
+    ) {
+        if let Some(target_account) = account
+            && self.account.as_ref() != Some(&target_account)
+        {
+            if !self.pull_account_available(&target_account) {
+                self.status = Some("That GitHub account is no longer configured.".into());
+                cx.notify();
+                return;
+            }
+            if let Route::Pulls(mode) = route {
+                self.open_pr_list(mode, cx);
+                return;
+            }
+            if let Some(open) = open_activity(&self.route, &route) {
+                record(open, cx);
+            }
+            self.history
+                .push((self.account.clone(), self.route.clone()));
+            self.account = Some(target_account);
+            self.route = route;
+            self.invalidate_reviews();
+            self.clear_inputs = true;
+            self.pending = None;
+            self.pending_list = None;
+            self.status = None;
+            self.data = None;
+            self.data_from_disk_cache = false;
+            self.error = None;
+            self.invalidate_addressing();
+            self.update_write_guard();
+            self.selection
+                .select(self.account.clone(), self.route.key());
+            self.hydrate_from_cache(cx);
+            self.load(false, false, cx);
+            return;
+        }
+        self.open_with(route, cx, record);
+    }
+
+    fn go_back(&mut self, cx: &mut Context<Self>) {
+        while let Some((prev_account, route)) = self.history.pop() {
+            let route_account_ok = matches!(route, Route::Pulls(_))
+                || prev_account
+                    .as_ref()
+                    .is_none_or(|account| self.pull_account_available(account));
+            if !route_account_ok {
+                continue;
+            }
+            self.cancel_read();
+            self.invalidate_reviews();
+            self.status = None;
+            self.error = None;
+            if let Some(account) = prev_account
+                && self.pull_account_available(&account)
+            {
+                self.account = Some(account);
+            }
+            self.route = route;
+            self.data = None;
+            self.data_from_disk_cache = false;
+            self.pending = None;
+            self.pending_list = None;
+            self.invalidate_addressing();
+            self.clear_inputs = true;
+            self.selection
+                .select(self.account.clone(), self.route.key());
+            self.update_write_guard();
+            self.hydrate_from_cache(cx);
+            self.load(false, false, cx);
+            cx.notify();
+            return;
+        }
+        cx.notify();
+    }
+
     fn navigate(&mut self, route: Route, cx: &mut Context<Self>) {
         if self.route == route {
             return;
         }
-        self.history.push(self.route.clone());
+        self.history
+            .push((self.account.clone(), self.route.clone()));
         self.route = route;
         self.invalidate_reviews();
         self.clear_inputs = true;
         self.pending = None;
+        self.pending_list = None;
         self.status = None;
         self.data = None;
         self.data_from_disk_cache = false;
@@ -703,6 +893,7 @@ impl GitHubView {
         self.invalidate_addressing();
         self.cancel_read();
         self.pending = None;
+        self.pending_list = None;
         self.selection
             .select(self.account.clone(), self.route.key());
         let Some(ticket) = self.selection.begin() else {
@@ -721,7 +912,6 @@ impl GitHubView {
         if more && cursor.is_none() {
             return;
         }
-        let client = self.clients.for_account(ticket.account.clone());
         let route = self.route.clone();
         let write_key = self.current_write_key();
         let can_unlock = !self.write_busy;
@@ -732,10 +922,11 @@ impl GitHubView {
             .clamp(1.0, 3650.0) as u32;
         let cache = crate::data_cache::cache(cx);
         let clear_gen = cache.as_ref().map(|c| c.clear_generation()).unwrap_or(0);
+        let accounts = self.pull_list_accounts();
         let cache_key = if more {
             None
         } else {
-            data::route_cache_key(&ticket.account, &route, days)
+            data::route_cache_key_for_accounts(Some(&ticket.account), &accounts, &route, days)
         };
         if route == Route::Organization {
             // The quota is read beside the overview, never as part of it.
@@ -750,18 +941,63 @@ impl GitHubView {
         self.loading = true;
         self.error = None;
         let account_key = ticket.account.key();
+        let is_pulls = matches!(route, Route::Pulls(_));
+        let start_revocation_gen = self.clients.revocation_generation();
+        let load_accounts = if is_pulls {
+            accounts.clone()
+        } else {
+            vec![ticket.account.clone()]
+        };
+        let clients = self.clients.clone();
+        let client = self.clients.for_account(ticket.account.clone());
         let rx = Runtime::global(cx).spawn(Abortable::new(
-            data::load_with_cache(client, route, cursor, force, days),
+            async move {
+                match route {
+                    Route::Pulls(mode) => {
+                        data::load_pulls_with_cache(clients, accounts, mode, force, days).await
+                    }
+                    other => data::load_with_cache(client, other, cursor, force, days)
+                        .await
+                        .map(|(data, cached)| (data, cached, Vec::new()))
+                        .map_err(|error| github::MultiAccountPullError {
+                            error,
+                            revoked_accounts: Vec::new(),
+                        }),
+                }
+            },
             registration,
         ));
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(result)) = rx.await {
                 this.update(cx, |this, cx| {
-                    let (result, cached_route) = match result {
-                        Ok((data, cached)) => (Ok(data), cached),
-                        Err(err) => (Err(err), None),
+                    let (result, cached_route, revoked_accounts) = match result {
+                        Ok((data, cached, revoked)) => (Ok(data), cached, revoked),
+                        Err(err) => (Err(err.error), None, err.revoked_accounts),
                     };
+                    let post_load_revocation_generation = this.clients.revocation_generation();
                     let accepted_ticket = this.selection.accepts(&ticket);
+                    let concurrent_revocation = accepted_ticket
+                        && result.is_ok()
+                        && load_accounts.iter().any(|acct| {
+                            !revoked_accounts.contains(acct)
+                                && this.clients.is_revoked_since(acct, start_revocation_gen)
+                        });
+                    if concurrent_revocation {
+                        this.seen_revocation_generation = post_load_revocation_generation;
+                        this.cancel_read();
+                        this.data = None;
+                        this.data_from_disk_cache = false;
+                        this.mode_badges.clear();
+                        this.selection.invalidate();
+                        if this.active {
+                            this.load(true, false, cx);
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    if accepted_ticket {
+                        this.seen_revocation_generation = post_load_revocation_generation;
+                    }
                     let access_revoked = accepted_ticket
                         && matches!(
                             result,
@@ -771,6 +1007,7 @@ impl GitHubView {
                                 | GitHubError::NotFound)
                         );
                     let accepted = accepted_ticket && result.is_ok();
+                    let is_not_found = matches!(result, Err(GitHubError::NotFound));
                     let shown = this.receive_load(
                         LoadContext {
                             ticket,
@@ -781,9 +1018,22 @@ impl GitHubView {
                         },
                         result,
                     );
-                    if access_revoked && let Some(cache) = crate::data_cache::cache(cx) {
-                        let write = cache.invalidate_account(&account_key);
-                        crate::data_cache::persist(write, cx);
+                    if let Some(cache) = crate::data_cache::cache(cx) {
+                        if !this.clients.has_data_cache() {
+                            for revoked in &revoked_accounts {
+                                let write = cache.invalidate_account(&revoked.key());
+                                crate::data_cache::persist(write, cx);
+                            }
+                            if access_revoked && !is_pulls {
+                                let write = cache.invalidate_account(&account_key);
+                                crate::data_cache::persist(write, cx);
+                            }
+                        } else if access_revoked && !is_pulls && is_not_found {
+                            // `cache.rs` already evicted Authentication/Denied/CliUnavailable
+                            // synchronously; single-account NotFound needs disk eviction here.
+                            let write = cache.invalidate_account(&account_key);
+                            crate::data_cache::persist(write, cx);
+                        }
                     }
                     if accepted
                         && let (Some(key), Some(cached)) = (cache_key, cached_route)
@@ -869,9 +1119,11 @@ impl GitHubView {
                     self.data = None;
                     self.data_from_disk_cache = false;
                     self.mode_badges.clear();
-                    self.clients
-                        .for_account(request.ticket.account.clone())
-                        .invalidate_memory();
+                    if !matches!(self.route, Route::Pulls(_)) {
+                        self.clients
+                            .for_account(request.ticket.account.clone())
+                            .invalidate_memory();
+                    }
                 }
                 self.error = Some(error.to_string());
             }
@@ -960,7 +1212,10 @@ impl GitHubView {
         };
         let action = pending.action().clone();
         let confirmed = match origin {
-            Some(origin) => origin.confirm(&self.selection, pending),
+            Some(origin) => {
+                let available = self.pull_account_available(origin.account());
+                origin.confirm(&self.selection, pending, available)
+            }
             None => pending.confirm(&self.selection),
         };
         let confirmed = match confirmed {
@@ -1007,8 +1262,8 @@ impl GitHubView {
                 this.update_write_guard();
                 let shown = this.account.as_ref() == Some(&account);
                 if listed {
-                    // The row shows the outcome, under its own account only.
-                    this.finish_row_write(&write_key, approval, &result, shown);
+                    // Mark only rows owned by the approving account.
+                    this.finish_row_write(&write_key, &account, approval, &result);
                     cx.notify();
                     return;
                 }
@@ -1056,12 +1311,20 @@ impl GitHubView {
         Some(write_lock_key(self.account.as_ref()?, pull))
     }
 
+    /// Whether a write to `pull` for `account` succeeded or ended uncertainly
+    /// and waits for a forced reload of its recovery route.
+    pub(super) fn write_locked_for(&self, account: &AccountScope, pull: &PullRef) -> bool {
+        self.write_locks
+            .contains_key(&write_lock_key(account, pull))
+    }
+
     /// Whether a write to `pull` for the shown account succeeded or ended
     /// uncertainly and waits for a forced reload of its recovery route. The
     /// PR page and the PR list rows both refuse writes to it until then.
     fn write_locked(&self, pull: &PullRef) -> bool {
-        self.write_key(pull)
-            .is_some_and(|key| self.write_locks.contains_key(&key))
+        self.account
+            .as_ref()
+            .is_some_and(|account| self.write_locked_for(account, pull))
     }
 
     fn update_write_guard(&mut self) {
@@ -1156,25 +1419,7 @@ impl GitHubView {
                     Button::new("github-back")
                         .label("Back")
                         .disabled(self.history.is_empty())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(route) = this.history.pop() {
-                                this.cancel_read();
-                                this.invalidate_reviews();
-                                this.status = None;
-                                this.error = None;
-                                this.route = route;
-                                this.data = None;
-                                this.data_from_disk_cache = false;
-                                this.pending = None;
-                                this.invalidate_addressing();
-                                this.clear_inputs = true;
-                                this.selection
-                                    .select(this.account.clone(), this.route.key());
-                                this.update_write_guard();
-                                this.hydrate_from_cache(cx);
-                                this.load(false, false, cx);
-                            }
-                        })),
+                        .on_click(cx.listener(|this, _, _, cx| this.go_back(cx))),
                 )
                 .child(
                     Button::new("github-refresh")
@@ -1298,6 +1543,7 @@ impl Render for GitHubView {
                             .child(Button::new("github-cancel").label("Cancel").on_click(
                                 cx.listener(|this, _, _, cx| {
                                     this.pending = None;
+                                    this.pending_list = None;
                                     cx.notify();
                                 }),
                             )),
@@ -1316,7 +1562,8 @@ impl Render for GitHubView {
                     .disabled(self.write_busy || self.loading)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if this.route != route {
-                            this.history.push(this.route.clone());
+                            this.history
+                                .push((this.account.clone(), this.route.clone()));
                             this.route = route.clone();
                             this.data = None;
                             this.clear_inputs = true;
@@ -1444,36 +1691,59 @@ impl GitHubView {
             Route::Pulls(mode) => ("pr-list", format!("Pull Requests: {mode:?}")),
             route => ("other", format!("GitHub: {route:?}")),
         };
+        let mut distinct_scopes: Vec<&AccountScope> = Vec::new();
+        if matches!(self.route, Route::Pulls(_))
+            && let Some(page) = &self.data
+        {
+            for row in &page.rows {
+                if let Some(account) = &row.account
+                    && !distinct_scopes.contains(&account)
+                {
+                    distinct_scopes.push(account);
+                }
+            }
+        }
+        let multi_account = distinct_scopes.len() > 1;
         // Stream into a bounded snapshot rather than copying a whole large diff.
-        let details = self
-            .data
-            .as_ref()
-            .map(|page| {
-                std::iter::once(page.title.as_str())
-                    .chain(page.description.as_deref())
-                    .chain(page.rows.iter().flat_map(|row| {
-                        [
-                            Some(row.title.as_str()),
-                            Some(row.detail.as_str()),
-                            row.body.as_deref(),
-                        ]
-                        .into_iter()
-                        .flatten()
-                    }))
-                    .flat_map(|text| text.chars().chain(std::iter::once('\n')))
-                    .take(32_000)
-                    .collect::<String>()
-            })
-            .unwrap_or_default();
+        // Never include rows from a multi-scope merged PR list in assistant context.
+        let details = if multi_account {
+            String::new()
+        } else {
+            self.data
+                .as_ref()
+                .map(|page| {
+                    std::iter::once(page.title.as_str())
+                        .chain(page.description.as_deref())
+                        .chain(page.rows.iter().flat_map(|row| {
+                            [
+                                Some(row.title.as_str()),
+                                Some(row.detail.as_str()),
+                                row.body.as_deref(),
+                            ]
+                            .into_iter()
+                            .flatten()
+                        }))
+                        .flat_map(|text| text.chars().chain(std::iter::once('\n')))
+                        .take(32_000)
+                        .collect::<String>()
+                })
+                .unwrap_or_default()
+        };
+        let account = if multi_account {
+            None
+        } else if distinct_scopes.len() == 1 {
+            Some(distinct_scopes[0].username().to_string())
+        } else {
+            self.account
+                .as_ref()
+                .map(|account| account.username().to_string())
+        };
         AssistantContext {
             kind,
             summary,
             details,
-            // Every route's data, its summary included, is this account's.
-            account: self
-                .account
-                .as_ref()
-                .map(|account| account.username().to_string()),
+            account,
+            multi_account,
         }
     }
 }
@@ -1486,8 +1756,30 @@ impl GitHubView {
     ) -> crate::shell::navigation::Destination {
         let route = self.route.clone();
         let account = self.account.clone();
-        let available_account = account.clone();
         let _ = cx;
+        if let Route::Pulls(mode) = route {
+            let had_accounts = !Self::configured_accounts_from_settings(cx).is_empty();
+            return crate::shell::navigation::Destination {
+                key: format!("github:pulls:{}", mode.key()),
+                label: mode.label().into(),
+                section: Some(crate::app::Section::GitHub),
+                badge: None,
+                available: std::rc::Rc::new(move |cx| {
+                    !had_accounts || !Self::configured_accounts_from_settings(cx).is_empty()
+                }),
+                close: std::rc::Rc::new(|_| {}),
+                restore: std::rc::Rc::new(move |window, cx| {
+                    let _ = window;
+                    entity.update(cx, |view, cx| {
+                        view.reconcile(cx);
+                        if !had_accounts || !view.pull_list_accounts().is_empty() {
+                            view.navigate(Route::Pulls(mode), cx);
+                        }
+                    });
+                }),
+            };
+        }
+        let available_account = account.clone();
         crate::shell::navigation::Destination {
             key: format!("github:{account:?}:{}", route.key()),
             label: format!(
@@ -1524,19 +1816,19 @@ impl GitHubView {
         entity: Entity<Self>,
         cx: &App,
     ) -> Vec<crate::shell::navigation::SidebarLink> {
+        let had_accounts = !Self::configured_accounts_from_settings(cx).is_empty();
         PrMode::ALL
             .into_iter()
             .map(|mode| {
-                let account = self.account.clone();
                 let entity = entity.clone();
                 let mut d = crate::shell::navigation::Destination::section(Some(
                     crate::app::Section::GitHub,
                 ));
-                d.key = format!("github:{account:?}:{}", Route::Pulls(mode).key());
+                d.key = format!("github:pulls:{}", mode.key());
                 d.label = mode.label().into();
-                let available_account = account.clone();
-                d.available =
-                    std::rc::Rc::new(move |cx| Self::account_available(&available_account, cx));
+                d.available = std::rc::Rc::new(move |cx| {
+                    !had_accounts || !Self::configured_accounts_from_settings(cx).is_empty()
+                });
                 d.badge = self.mode_badges.get(mode.key()).map(|(count, at)| {
                     let interval = Settings::global(cx)
                         .config
@@ -1557,14 +1849,10 @@ impl GitHubView {
                 });
                 d.restore = std::rc::Rc::new(move |_, cx| {
                     entity.update(cx, |view, cx| {
-                        if !Self::account_available(&account, cx) {
-                            view.reconcile(cx);
-                            return;
+                        view.reconcile(cx);
+                        if !had_accounts || !view.pull_list_accounts().is_empty() {
+                            view.navigate(Route::Pulls(mode), cx);
                         }
-                        if view.account != account {
-                            view.change_account(account.clone(), cx);
-                        }
-                        view.navigate(Route::Pulls(mode), cx);
                     })
                 });
                 crate::shell::navigation::SidebarLink {

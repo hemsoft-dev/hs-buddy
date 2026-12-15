@@ -542,6 +542,7 @@ fn page(n: usize) -> crate::assistant_context::AssistantContext {
         kind: "pr-detail",
         details: format!("{PAGE}{account} {n}"),
         account: Some(account.into()),
+        multi_account: false,
     }
 }
 

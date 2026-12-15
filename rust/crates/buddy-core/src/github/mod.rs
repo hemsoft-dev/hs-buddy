@@ -36,7 +36,9 @@ pub use models::{AccountScope, PrMode, PullRef, RepositoryRef, ViewMode};
 pub use overview::{Contributor, OrganizationOverview, RepositoryDetail, WorkflowSummary};
 pub use pagination::{Page, PageCursor};
 pub use profiles::{ContributionDay, UserContributions, UserEvent, UserProfile};
-pub use pulls::{PullSearchResult, PullSummary};
+pub use pulls::{
+    AccountPull, MultiAccountPullError, MultiAccountPullResult, PullSearchResult, PullSummary,
+};
 pub use rate_limit::RateLimit;
 pub use review_monitor::{ReviewKind, ReviewProgress, ReviewWatch};
 pub use session::{RequestTicket, SelectionState};

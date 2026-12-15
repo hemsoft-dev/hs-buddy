@@ -719,11 +719,22 @@ fn global_tabs_restore_account_and_route_and_badges_never_cross_accounts(
                 view.update(cx, |view, cx| {
                     view.change_account(Some(account("Second")), cx);
                     view.navigate(Route::Repositories, cx);
-                    assert!(view.mode_badges.is_empty());
+                    // Merged PR list badges belong to all configured accounts, so
+                    // switching the org-browsing account pill preserves them.
+                    assert_eq!(
+                        view.mode_badges.get(PrMode::MyPrs.key()).map(|(c, _)| *c),
+                        Some(3)
+                    );
                 });
                 (destination.restore)(window, cx);
                 assert_eq!(view.read(cx).account, Some(account("First")));
                 assert_eq!(view.read(cx).route, Route::Pull(pull(), PullTab::Files));
+                // Changing configured accounts clears merged PR badges.
+                Settings::update(cx, |config| config.github.accounts.truncate(1));
+                view.update(cx, |view, cx| {
+                    view.reconcile(cx);
+                    assert!(view.mode_badges.is_empty());
+                });
                 view
             })
         }))
@@ -768,16 +779,24 @@ fn removing_an_account_invalidates_tabs_history_and_retained_sidebar_callbacks(
                 assert!(tabs.items.iter().all(|tab| tab.key != stale.key));
                 let ticket = view.update(cx, |view, _| view.selection.begin().unwrap());
                 (stale.restore)(window, cx);
-                for link in sidebar {
-                    assert!(link.open(cx).is_none());
-                    (link.destination.restore)(window, cx);
-                }
                 assert_eq!(view.read(cx).account, Some(account("Second")));
                 assert_eq!(view.read(cx).route, Route::Repositories);
                 assert!(
                     view.read(cx).selection.accepts(&ticket),
                     "stale callbacks must not start a new selection/read"
                 );
+                // Sidebar PR links stay available while at least one account remains configured,
+                // then become unavailable once every account is removed.
+                assert!(sidebar.iter().all(|link| (link.destination.available)(cx)));
+                let mut empty_config = Settings::global(cx).config.clone();
+                empty_config.github.accounts.clear();
+                Settings::replace(cx, empty_config);
+                for link in sidebar {
+                    assert!(link.open(cx).is_none());
+                    (link.destination.restore)(window, cx);
+                }
+                assert_eq!(view.read(cx).account, None);
+                assert_eq!(view.read(cx).route, Route::Pulls(PrMode::MyPrs));
                 tabs.travel(false);
                 assert_eq!(tabs.active.as_deref(), Some("dashboard"));
                 tabs.travel(true);
@@ -786,6 +805,257 @@ fn removing_an_account_invalidates_tabs_history_and_retained_sidebar_callbacks(
             })
         }))
         .unwrap();
+}
+
+#[gpui_kit::test]
+fn back_discards_removed_accounts_routes_instead_of_reopening_under_another_account(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    cx.foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            setup(cx);
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    let mut view = GitHubView::new(window, cx);
+                    view.change_account(Some(account("First")), cx);
+                    // Simulate navigating from MyPrs -> Second's PR -> First's Repositories.
+                    view.history
+                        .push((Some(account("First")), Route::Pulls(PrMode::MyPrs)));
+                    view.history.push((
+                        Some(account("Second")),
+                        Route::Pull(pull(), PullTab::Conversation),
+                    ));
+                    view.route = Route::Repositories;
+                    // Remove Second from configured_accounts before clicking Back.
+                    view.configured_accounts.retain(|a| a.username() == "First");
+                    view.go_back(cx);
+                    assert_eq!(
+                        view.route,
+                        Route::Pulls(PrMode::MyPrs),
+                        "Back must skip Second's removed-account PR route and land on MyPrs"
+                    );
+                    assert_eq!(view.account, Some(account("First")));
+                    view
+                })
+            })
+        }))
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn same_username_across_two_orgs_withholds_merged_assistant_context(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    cx.foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            setup(cx);
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    let mut view = GitHubView::new(window, cx);
+                    let org_a = AccountScope::new("alice", "org-a").unwrap();
+                    let org_b = AccountScope::new("alice", "org-b").unwrap();
+                    view.route = Route::Pulls(PrMode::MyPrs);
+                    let mut row_a = data::Row::text("#1 Org A private", "org-a/repo");
+                    row_a.account = Some(org_a);
+                    let mut row_b = data::Row::text("#2 Org B private", "org-b/repo");
+                    row_b.account = Some(org_b);
+                    view.data = Some(PageData {
+                        title: "My PRs".into(),
+                        rows: vec![row_a, row_b],
+                        ..Default::default()
+                    });
+                    let ctx = view.assistant_context();
+                    assert!(
+                        ctx.multi_account,
+                        "same username across two orgs must still trigger multi-scope withholding"
+                    );
+                    assert!(ctx.details.is_empty());
+                    assert!(ctx.preamble_for("alice").is_err());
+                    view
+                })
+            })
+        }))
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn single_account_hydrates_legacy_pr_cache_key_and_mixed_failure_preserves_timed_out_cache(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let cache_path = dir.path().join(buddy_core::data_cache::FILE_NAME);
+    let now_ms = jiff::Timestamp::now().as_millisecond();
+    let first = account("First");
+    let second = account("Second");
+
+    let pull_summary = github::PullSummary {
+        target: github::PullRef::new(github::RepositoryRef::new("team", "alpha").unwrap(), 15)
+            .unwrap(),
+        repository_id: Some(77),
+        title: "Legacy cached pull".into(),
+        author: "First".into(),
+        body: None,
+        state: "OPEN".into(),
+        created_at: "2026-12-01T00:00:00Z".into(),
+        updated_at: "2026-12-02T00:00:00Z".into(),
+        merged_at: None,
+        head_branch: "feat".into(),
+        base_branch: "main".into(),
+        head_sha: "a".repeat(40),
+        draft: false,
+        i_approved: false,
+        approval_count: Some(0),
+        review_decision: None,
+        thread_count: 0,
+        changed_files: 1,
+    };
+
+    // 1. Legacy single-account key (`pr:<account>:<mode>:d<days>`) hydrates on upgrade.
+    let seed = buddy_core::data_cache::DataCache::open(Some(cache_path.clone()), now_ms);
+    let generation = seed.clear_generation();
+    let legacy_key = format!("pr:{}:my-prs:d7", first.key());
+    seed.put(
+        generation,
+        &legacy_key,
+        &buddy_core::data_cache::CachedGitHubRoute::Pulls {
+            mode: PrMode::MyPrs,
+            items: vec![pull_summary],
+            truncated: false,
+        },
+        now_ms - 10_000,
+    )
+    .unwrap()
+    .commit()
+    .unwrap();
+    // Seed unrelated org-repos entries for both accounts for the mixed-failure check below.
+    let first_repos_key = format!("org-repos:{}", first.key());
+    let second_repos_key = format!("org-repos:{}", second.key());
+    let empty_repos = buddy_core::data_cache::CachedGitHubRoute::Repositories {
+        page: github::Page {
+            items: Vec::new(),
+            next: None,
+            truncated: false,
+        },
+    };
+    seed.put(generation, &first_repos_key, &empty_repos, now_ms - 10_000)
+        .unwrap()
+        .commit()
+        .unwrap();
+    seed.put(generation, &second_repos_key, &empty_repos, now_ms - 10_000)
+        .unwrap()
+        .commit()
+        .unwrap();
+
+    let cache = Arc::new(buddy_core::data_cache::DataCache::open(
+        Some(cache_path),
+        now_ms,
+    ));
+
+    // Single-account hydration hits legacy key.
+    let mut single_config = buddy_core::config::AppConfig::default();
+    single_config
+        .github
+        .accounts
+        .push(buddy_core::config::GitHubAccount {
+            username: "First".into(),
+            org: "team".into(),
+            repo_root: None,
+            usage_provider: None,
+            extra: Default::default(),
+        });
+    single_config.pr.recently_merged_days = 7.0;
+
+    struct MixedFailureTransport;
+    impl github::Transport for MixedFailureTransport {
+        fn request<'a>(
+            &'a self,
+            account: &'a AccountScope,
+            _: github::ApiRequest,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<github::ApiResponse, GitHubError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                if account.username().eq_ignore_ascii_case("First") {
+                    Err(GitHubError::Timeout)
+                } else {
+                    Err(GitHubError::Authentication)
+                }
+            })
+        }
+    }
+
+    let clients = GitHubClients::with_transport(Arc::new(MixedFailureTransport));
+    let (_, view) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&single_config, cx);
+            cx.set_global(Settings::new(single_config));
+            cx.set_global(Runtime::for_test(cx.background_executor().clone()));
+            crate::data_cache::install_for_test(cache.clone(), None, clients, cx);
+            let first_scope = first.clone();
+            gpui_kit::open_window(Default::default(), cx, move |window, cx| {
+                cx.new(move |cx| {
+                    let mut view = GitHubView::new(window, cx);
+                    view.skip_preference_sync = true;
+                    view.change_account(Some(first_scope), cx);
+                    let hydrated = view
+                        .data
+                        .as_ref()
+                        .expect("legacy single-account key should hydrate");
+                    assert_eq!(hydrated.rows.len(), 1);
+                    assert_eq!(hydrated.rows[0].title, "#15 Legacy cached pull");
+                    view
+                })
+            })
+        }))
+        .unwrap();
+
+    // 2. Add Second, trigger mixed failure (First=Timeout, Second=Authentication):
+    //    Second's org-repos cache must be evicted while First's org-repos cache stays intact.
+    cx.update(|cx| {
+        let mut config = Settings::global(cx).config.clone();
+        config
+            .github
+            .accounts
+            .push(buddy_core::config::GitHubAccount {
+                username: "Second".into(),
+                org: "team".into(),
+                repo_root: None,
+                usage_provider: None,
+                extra: Default::default(),
+            });
+        Settings::replace(cx, config);
+        view.update(cx, |view, cx| {
+            view.set_active(true, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cache
+            .get::<data::CachedRoute>(&second_repos_key, now_ms)
+            .is_none(),
+        "revoked Second account's cache must be evicted"
+    );
+    assert!(
+        cache
+            .get::<data::CachedRoute>(&first_repos_key, now_ms)
+            .is_some(),
+        "timed-out First account's unrelated org-repos cache must survive"
+    );
+    cx.update(|cx| {
+        assert!(
+            view.read(cx).data.is_none(),
+            "merged PR list must still clear visible rows on mixed revocation failure"
+        );
+    });
 }
 
 // Test-only state access for the root shell's real status-bar mouse tests.
@@ -1092,9 +1362,12 @@ fn github_view_hydrates_cached_pulls_synchronously_and_write_invalidates_account
         thread_count: 0,
         changed_files: 2,
     };
-    let seeded = buddy_core::data_cache::CachedGitHubRoute::Pulls {
+    let seeded = buddy_core::data_cache::CachedGitHubRoute::MergedPulls {
         mode: PrMode::MyPrs,
-        items: vec![pull],
+        items: vec![github::AccountPull {
+            account: scope.clone(),
+            pull,
+        }],
         truncated: false,
     };
 
@@ -1186,4 +1459,376 @@ fn github_view_hydrates_cached_pulls_synchronously_and_write_invalidates_account
             })
         }))
         .unwrap();
+}
+
+#[gpui_kit::test]
+fn leaving_github_mid_refresh_after_auth_failure_clears_retained_rows_on_return(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct MidRefreshAuthFixture {
+        fail_first: AtomicBool,
+        second_gate: Mutex<Option<futures::channel::oneshot::Receiver<()>>>,
+        first_failed_tx: Mutex<Option<futures::channel::oneshot::Sender<()>>>,
+    }
+
+    impl github::Transport for MidRefreshAuthFixture {
+        fn request<'a>(
+            &'a self,
+            account: &'a AccountScope,
+            request: github::ApiRequest,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<github::ApiResponse, GitHubError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                if account.username() == "First" && self.fail_first.load(Ordering::SeqCst) {
+                    if let Some(tx) = self.first_failed_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    return Err(GitHubError::Authentication);
+                }
+                if account.username() == "Second" && self.fail_first.load(Ordering::SeqCst) {
+                    let rx = self.second_gate.lock().unwrap().take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                }
+                if request.path.starts_with("/users/") {
+                    return Ok(github::ApiResponse {
+                        status: 200,
+                        headers: std::collections::BTreeMap::new(),
+                        body: serde_json::json!({"type": "Organization"}),
+                    });
+                }
+                let (repo, number, title) = if account.username() == "First" {
+                    ("team/first-private", 1, "First private PR")
+                } else {
+                    ("team/second-public", 2, "Second PR")
+                };
+                Ok(github::ApiResponse {
+                    status: 200,
+                    headers: std::collections::BTreeMap::new(),
+                    body: serde_json::json!({
+                        "data": {
+                            "search": {
+                                "issueCount": 1,
+                                "pageInfo": {"hasNextPage": false, "endCursor": null},
+                                "nodes": [{
+                                    "number": number,
+                                    "title": title,
+                                    "state": "OPEN",
+                                    "createdAt": "2026-10-15T12:00:00Z",
+                                    "updatedAt": format!("2026-10-15T12:0{number}:00Z"),
+                                    "mergedAt": null,
+                                    "headRefName": "feature",
+                                    "baseRefName": "main",
+                                    "headRefOid": "1111111111111111111111111111111111111111",
+                                    "changedFiles": 1,
+                                    "isDraft": false,
+                                    "reviewDecision": null,
+                                    "author": {"login": "fixture-author"},
+                                    "repository": {"nameWithOwner": repo, "databaseId": 100 + number},
+                                    "latestOpinion": {"nodes": []},
+                                    "reviewThreads": {"totalCount": 0}
+                                }]
+                            }
+                        }
+                    }),
+                })
+            })
+        }
+    }
+
+    let (second_tx, second_rx) = futures::channel::oneshot::channel();
+    let (first_failed_tx, first_failed_rx) = futures::channel::oneshot::channel();
+    let transport = Arc::new(MidRefreshAuthFixture {
+        fail_first: AtomicBool::new(false),
+        second_gate: Mutex::new(Some(second_rx)),
+        first_failed_tx: Mutex::new(Some(first_failed_tx)),
+    });
+    let fixture = transport.clone();
+
+    let (_, view) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            setup(cx);
+            let mut config = Settings::global(cx).config.clone();
+            config.pr.auto_refresh = false;
+            Settings::replace(cx, config);
+            cx.set_global(crate::runtime::Runtime::for_test(
+                cx.background_executor().clone(),
+            ));
+            gpui_kit::open_window(Default::default(), cx, move |window, cx| {
+                cx.new(|cx| {
+                    let mut view = GitHubView::new(window, cx);
+                    view.skip_preference_sync = true;
+                    view.clients = GitHubClients::with_transport(fixture);
+                    view.set_active(true, cx);
+                    view
+                })
+            })
+        }))
+        .unwrap();
+
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let rows = &view.read(cx).data.as_ref().unwrap().rows;
+        assert_eq!(rows.len(), 2, "initial load shows both accounts");
+    });
+
+    // Now First loses auth while Second stalls during refresh, and the user leaves GitHub.
+    transport.fail_first.store(true, Ordering::SeqCst);
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.load(true, false, cx);
+        });
+    });
+    cx.foreground_executor()
+        .clone()
+        .block_test(first_failed_rx)
+        .unwrap();
+    cx.run_until_parked();
+
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            // Abort the in-flight batch before Second responds.
+            view.set_active(false, cx);
+            assert!(
+                view.clients.revocation_generation() > view.seen_revocation_generation,
+                "client must have recorded First's mid-refresh revocation"
+            );
+        });
+    });
+    drop(second_tx);
+
+    // Returning to GitHub must immediately drop stale rows and force a clean reload.
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.set_active(true, cx);
+            assert!(
+                view.data.is_none(),
+                "stale rows must be cleared immediately when returning after a mid-refresh revocation"
+            );
+            assert!(view.loading);
+        });
+    });
+    cx.run_until_parked();
+
+    cx.update(|cx| {
+        let data = view.read(cx).data.as_ref().expect("reloaded list shown");
+        assert_eq!(data.rows.len(), 1);
+        assert_eq!(data.rows[0].title, "#2 Second PR");
+        assert!(!view.read(cx).loading);
+    });
+
+    // Also verify reopening via set_active(true) while already active and loading
+    // after a mid-refresh revocation cancels the old read and never sticks loading.
+    let (second_tx2, second_rx2) = futures::channel::oneshot::channel();
+    let (first_failed_tx2, first_failed_rx2) = futures::channel::oneshot::channel();
+    *transport.second_gate.lock().unwrap() = Some(second_rx2);
+    *transport.first_failed_tx.lock().unwrap() = Some(first_failed_tx2);
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.load(true, false, cx);
+        });
+    });
+    cx.foreground_executor()
+        .clone()
+        .block_test(first_failed_rx2)
+        .unwrap();
+    cx.run_until_parked();
+    drop(second_tx2);
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            assert!(view.active && view.loading);
+            view.set_active(true, cx);
+            assert!(view.loading, "replacement load should start cleanly");
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let view_ref = view.read(cx);
+        assert!(
+            !view_ref.loading,
+            "reopening active list during revocation must never stick loading=true"
+        );
+        let data = view_ref.data.as_ref().expect("replacement load completed");
+        assert_eq!(data.rows.len(), 1);
+        assert_eq!(data.rows[0].title, "#2 Second PR");
+    });
+}
+
+#[gpui_kit::test]
+fn concurrent_revocation_during_merged_refresh_discards_pre_revocation_rows_and_reloads(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct ConcurrentRevocationFixture {
+        fail_first: AtomicBool,
+        gate_second: AtomicBool,
+        second_gate: Mutex<Option<futures::channel::oneshot::Receiver<()>>>,
+        first_succeeded_tx: Mutex<Option<futures::channel::oneshot::Sender<()>>>,
+    }
+
+    impl github::Transport for ConcurrentRevocationFixture {
+        fn request<'a>(
+            &'a self,
+            account: &'a AccountScope,
+            request: github::ApiRequest,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<github::ApiResponse, GitHubError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                if account.username() == "First" && self.fail_first.load(Ordering::SeqCst) {
+                    return Err(GitHubError::Authentication);
+                }
+                if account.username() == "Second" && self.gate_second.load(Ordering::SeqCst) {
+                    let rx = self.second_gate.lock().unwrap().take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                }
+                if request.path.starts_with("/users/") {
+                    return Ok(github::ApiResponse {
+                        status: 200,
+                        headers: std::collections::BTreeMap::new(),
+                        body: serde_json::json!({"type": "Organization"}),
+                    });
+                }
+                let (repo, number, title) = if account.username() == "First" {
+                    if self.gate_second.load(Ordering::SeqCst)
+                        && let Some(tx) = self.first_succeeded_tx.lock().unwrap().take()
+                    {
+                        let _ = tx.send(());
+                    }
+                    ("team/first-private", 1, "First private PR")
+                } else {
+                    ("team/second-public", 2, "Second PR")
+                };
+                Ok(github::ApiResponse {
+                    status: 200,
+                    headers: std::collections::BTreeMap::new(),
+                    body: serde_json::json!({
+                        "data": {
+                            "search": {
+                                "issueCount": 1,
+                                "pageInfo": {"hasNextPage": false, "endCursor": null},
+                                "nodes": [{
+                                    "number": number,
+                                    "title": title,
+                                    "state": "OPEN",
+                                    "createdAt": "2026-10-15T12:00:00Z",
+                                    "updatedAt": format!("2026-10-15T12:0{number}:00Z"),
+                                    "mergedAt": null,
+                                    "headRefName": "feature",
+                                    "baseRefName": "main",
+                                    "headRefOid": "1111111111111111111111111111111111111111",
+                                    "changedFiles": 1,
+                                    "isDraft": false,
+                                    "reviewDecision": null,
+                                    "author": {"login": "fixture-author"},
+                                    "repository": {"nameWithOwner": repo, "databaseId": 100 + number},
+                                    "latestOpinion": {"nodes": []},
+                                    "reviewThreads": {"totalCount": 0}
+                                }]
+                            }
+                        }
+                    }),
+                })
+            })
+        }
+    }
+
+    let (second_tx, second_rx) = futures::channel::oneshot::channel();
+    let (first_done_tx, first_done_rx) = futures::channel::oneshot::channel();
+    let transport = Arc::new(ConcurrentRevocationFixture {
+        fail_first: AtomicBool::new(false),
+        gate_second: AtomicBool::new(false),
+        second_gate: Mutex::new(Some(second_rx)),
+        first_succeeded_tx: Mutex::new(Some(first_done_tx)),
+    });
+    let fixture = transport.clone();
+
+    let (_, view) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            setup(cx);
+            cx.set_global(crate::runtime::Runtime::for_test(
+                cx.background_executor().clone(),
+            ));
+            gpui_kit::open_window(Default::default(), cx, move |window, cx| {
+                cx.new(|cx| {
+                    let mut view = GitHubView::new(window, cx);
+                    view.skip_preference_sync = true;
+                    view.clients = GitHubClients::with_transport(fixture);
+                    view.set_active(true, cx);
+                    view
+                })
+            })
+        }))
+        .unwrap();
+
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(view.read(cx).data.as_ref().unwrap().rows.len(), 2);
+    });
+
+    // Start a refresh where First succeeds before Second is released.
+    transport.gate_second.store(true, Ordering::SeqCst);
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.load(true, false, cx);
+        });
+    });
+    cx.foreground_executor()
+        .clone()
+        .block_test(first_done_rx)
+        .unwrap();
+
+    // While Second is still in flight, a separate action (e.g. Address Comments)
+    // hits 401 on First, recording a revocation after First already succeeded in the refresh.
+    transport.fail_first.store(true, Ordering::SeqCst);
+    let first_client = cx.update(|cx| view.read(cx).clients.for_account(account("First")));
+    let auth_err = cx
+        .foreground_executor()
+        .clone()
+        .block_test(
+            first_client.request(github::ApiRequest::get("/repos/team/first-private"), true),
+        )
+        .err();
+    assert_eq!(auth_err, Some(GitHubError::Authentication));
+
+    // Now release Second so the pre-revocation batch completes.
+    transport.gate_second.store(false, Ordering::SeqCst);
+    let _ = second_tx.send(());
+    cx.run_until_parked();
+
+    cx.update(|cx| {
+        let view_ref = view.read(cx);
+        assert!(!view_ref.loading);
+        let data = view_ref
+            .data
+            .as_ref()
+            .expect("post-revocation reload shown");
+        assert_eq!(
+            data.rows.len(),
+            1,
+            "pre-revocation First rows must never be installed after concurrent 401"
+        );
+        assert_eq!(data.rows[0].title, "#2 Second PR");
+    });
 }

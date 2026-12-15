@@ -76,9 +76,10 @@ pub(super) fn list_view(
 }
 
 pub(super) fn show(view: &mut GitHubView, threads: u64) {
+    let scope = view.account.clone().unwrap_or_else(|| account("First"));
     view.data = Some(PageData {
         title: "Needs Review".into(),
-        rows: vec![data::pull_row(summary(threads))],
+        rows: vec![data::pull_row(scope, summary(threads))],
         ..Default::default()
     });
 }
@@ -440,7 +441,9 @@ fn refresh_or_a_failed_list_read_during_a_thread_read_ends_the_click(
         })
     });
     cx.run_until_parked();
-    // The list read was asked for first, so it fails first.
+    // The multi-account list read was asked for first across both configured
+    // accounts, so releasing both accounts' list gates fails the list read first.
+    assert!(gates.release());
     assert!(gates.release());
     cx.run_until_parked();
     cx.update(|cx| {

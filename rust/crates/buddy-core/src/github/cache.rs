@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -97,6 +98,8 @@ pub struct GitHubClients {
     transport: Arc<dyn Transport>,
     cache: Arc<Mutex<Cache>>,
     data_cache: Option<Arc<crate::data_cache::DataCache>>,
+    revocation_generation: Arc<AtomicU64>,
+    revoked_at: Arc<Mutex<HashMap<String, u64>>>,
 }
 
 impl Default for GitHubClients {
@@ -111,6 +114,44 @@ impl GitHubClients {
             transport,
             cache: Arc::new(Mutex::new(Cache::default())),
             data_cache: None,
+            revocation_generation: Arc::new(AtomicU64::new(0)),
+            revoked_at: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn has_data_cache(&self) -> bool {
+        self.data_cache.is_some()
+    }
+
+    /// Monotonic counter incremented whenever any client observes credential or
+    /// access revocation, even if the originating UI task is later cancelled.
+    pub fn revocation_generation(&self) -> u64 {
+        self.revocation_generation.load(Ordering::Acquire)
+    }
+
+    /// Whether `account` (or its shared `gh` login) has recorded a revocation
+    /// strictly after `since_generation`.
+    pub fn is_revoked_since(&self, account: &AccountScope, since_generation: u64) -> bool {
+        let map = self.revoked_at.lock().unwrap_or_else(|p| p.into_inner());
+        map.get(&account.key())
+            .is_some_and(|&generation| generation > since_generation)
+            || map
+                .get(&format!(
+                    "login:{}",
+                    account.username().to_ascii_lowercase()
+                ))
+                .is_some_and(|&generation| generation > since_generation)
+    }
+
+    pub(crate) fn record_account_revocation(&self, account: &AccountScope, login_wide: bool) {
+        let generation = self.revocation_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut map = self.revoked_at.lock().unwrap_or_else(|p| p.into_inner());
+        map.insert(account.key(), generation);
+        if login_wide {
+            map.insert(
+                format!("login:{}", account.username().to_ascii_lowercase()),
+                generation,
+            );
         }
     }
 
@@ -188,6 +229,28 @@ impl GitHubClient {
         }
     }
 
+    /// Evict in-memory and disk cache entries for every organization sharing
+    /// this client's GitHub username (including disk-only sibling organizations
+    /// never loaded in memory during this process).
+    pub(crate) fn invalidate_login(&self) {
+        {
+            let mut cache = self.shared.cache.lock().unwrap_or_else(|p| p.into_inner());
+            cache.entries.retain(|key, _| {
+                !key.account
+                    .username()
+                    .eq_ignore_ascii_case(self.account.username())
+            });
+            cache.pending.retain(|key, _| {
+                !key.account
+                    .username()
+                    .eq_ignore_ascii_case(self.account.username())
+            });
+        }
+        if let Some(data_cache) = &self.shared.data_cache {
+            data_cache.invalidate_login_sync(self.account.username());
+        }
+    }
+
     pub async fn request(
         &self,
         request: ApiRequest,
@@ -232,11 +295,18 @@ impl GitHubClient {
             None
         };
         let result = self.send(request).await;
-        let access_revoked = matches!(
+        let login_revoked = matches!(
             result,
-            Err(GitHubError::Authentication | GitHubError::Denied | GitHubError::CliUnavailable)
+            Err(GitHubError::Authentication | GitHubError::CliUnavailable)
         );
-        if is_write || access_revoked {
+        let access_revoked = login_revoked || matches!(result, Err(GitHubError::Denied));
+        if access_revoked {
+            self.shared
+                .record_account_revocation(&self.account, login_revoked);
+        }
+        if login_revoked {
+            self.invalidate_login();
+        } else if is_write || access_revoked {
             // Reads begun during a write or before credentials were revoked
             // must not stay cached in memory or on disk.
             self.invalidate();

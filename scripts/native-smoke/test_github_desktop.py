@@ -1470,6 +1470,22 @@ class AIReviews(unittest.TestCase):
             dict(query=query, variables=dict(owner='fixture-org', repo='workbench-demo', number=8, after=None)))
         self.assertEqual((status, value['data']['repository']), (200, None))
 
+    def test_second_account_detail_reads_match_recorded_operation_name_only(self):
+        # github-backend.py strips everything from '(' onward when recording queries.
+        desktop.require_second_account_detail_reads([
+            dict(account="fixture-two", query="query NativePull", variables=dict(number=9)),
+            dict(account="fixture-one", query="query NativePullRequests", variables=dict(number=9)),
+        ])
+        with self.assertRaisesRegex(RuntimeError, "did not load it as fixture-two"):
+            desktop.require_second_account_detail_reads([
+                dict(account="fixture-two", query="query NativePullRequests", variables=dict(number=9)),
+            ])
+        with self.assertRaisesRegex(RuntimeError, "leaked a request to fixture-one"):
+            desktop.require_second_account_detail_reads([
+                dict(account="fixture-two", query="query NativePull", variables=dict(number=9)),
+                dict(account="fixture-one", query="query NativePull", variables=dict(number=9)),
+            ])
+
 
 if __name__ == "__main__":
     unittest.main()
