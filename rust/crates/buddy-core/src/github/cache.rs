@@ -26,6 +26,7 @@ struct Cache {
     entries: HashMap<CacheKey, Entry>,
     pending: HashMap<CacheKey, u64>,
     sequence: u64,
+    seen_disk_epoch: u64,
 }
 
 impl Cache {
@@ -158,6 +159,11 @@ impl GitHubClients {
     /// Attach the process-wide disk data cache so write invalidations clear
     /// persisted read models for the written account as well.
     pub fn with_data_cache(mut self, data_cache: Arc<crate::data_cache::DataCache>) -> Self {
+        let disk_epoch = data_cache.disk_epoch();
+        self.cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .seen_disk_epoch = disk_epoch;
         self.data_cache = Some(data_cache);
         self
     }
@@ -170,9 +176,40 @@ impl GitHubClients {
     }
 
     pub fn clear(&self) {
+        let disk_epoch = self.data_cache.as_ref().map(|dc| dc.disk_epoch());
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
         cache.entries.clear();
         cache.pending.clear();
+        if let Some(epoch) = disk_epoch {
+            cache.seen_disk_epoch = epoch;
+        }
+    }
+
+    fn sync_cross_process_epoch(&self) -> u64 {
+        let Some(data_cache) = &self.data_cache else {
+            return 0;
+        };
+        let disk_epoch = data_cache.disk_epoch();
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        if disk_epoch != cache.seen_disk_epoch {
+            cache.entries.clear();
+            cache.pending.clear();
+            cache.seen_disk_epoch = disk_epoch;
+        }
+        disk_epoch
+    }
+
+    /// Acknowledge a local disk-epoch increment only when `after` is at most
+    /// one step ahead of `before` (our own write/remove). If another process
+    /// also advanced the epoch in the meantime, purge the 60s HTTP cache too.
+    fn acknowledge_local_disk_epoch(&self, before: u64, after: u64) {
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        if after > before.saturating_add(1) || (after != before && cache.seen_disk_epoch != before)
+        {
+            cache.entries.clear();
+            cache.pending.clear();
+        }
+        cache.seen_disk_epoch = after;
     }
 
     /// Every cached and in-flight request, as `cached account path` and
@@ -225,7 +262,22 @@ impl GitHubClient {
     pub fn invalidate(&self) {
         self.invalidate_memory();
         if let Some(data_cache) = &self.shared.data_cache {
+            let before = self.shared.sync_cross_process_epoch();
             data_cache.invalidate_account_sync(&self.account.key());
+            self.shared
+                .acknowledge_local_disk_epoch(before, data_cache.disk_epoch());
+        }
+    }
+
+    /// Evict in-memory and cached GitHub data entries for an ordinary write
+    /// while preserving persisted `seen-prs:` unread tracking across restarts.
+    fn invalidate_for_write(&self) {
+        self.invalidate_memory();
+        if let Some(data_cache) = &self.shared.data_cache {
+            let before = self.shared.sync_cross_process_epoch();
+            data_cache.invalidate_account_data_sync(&self.account.key());
+            self.shared
+                .acknowledge_local_disk_epoch(before, data_cache.disk_epoch());
         }
     }
 
@@ -247,7 +299,10 @@ impl GitHubClient {
             });
         }
         if let Some(data_cache) = &self.shared.data_cache {
+            let before = self.shared.sync_cross_process_epoch();
             data_cache.invalidate_login_sync(self.account.username());
+            self.shared
+                .acknowledge_local_disk_epoch(before, data_cache.disk_epoch());
         }
     }
 
@@ -262,9 +317,11 @@ impl GitHubClient {
         };
         if request.is_write {
             // Also invalidate on uncertain/failed writes. A prior cached GET
-            // must not be mistaken for post-write verification.
-            self.invalidate();
+            // must not be mistaken for post-write verification, while seen-PR
+            // unread indicators remain intact across ordinary writes.
+            self.invalidate_for_write();
         } else if !force {
+            self.shared.sync_cross_process_epoch();
             let cached = self
                 .shared
                 .cache
@@ -306,10 +363,14 @@ impl GitHubClient {
         }
         if login_revoked {
             self.invalidate_login();
-        } else if is_write || access_revoked {
-            // Reads begun during a write or before credentials were revoked
-            // must not stay cached in memory or on disk.
+        } else if access_revoked {
+            // Reads begun before credentials were revoked must not stay cached
+            // in memory or on disk, and seen-PR snapshots are evicted too.
             self.invalidate();
+        } else if is_write {
+            // Reads begun during an ordinary write must not stay cached in
+            // memory or on disk, while preserving persisted seen-PR tracking.
+            self.invalidate_for_write();
         } else if let Some(sequence) = sequence {
             self.shared
                 .cache
@@ -681,5 +742,70 @@ mod tests {
                 .get::<serde_json::Value>("org-repos:team/second", now_ms + 10)
                 .is_some()
         );
+    }
+
+    #[tokio::test]
+    async fn cross_process_disk_eviction_clears_other_process_http_cache() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingTransport {
+            calls: AtomicUsize,
+        }
+        impl Transport for CountingTransport {
+            fn request<'a>(
+                &'a self,
+                account: &'a AccountScope,
+                request: ApiRequest,
+            ) -> super::super::transport::ApiFuture<'a> {
+                Box::pin(async move {
+                    self.calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(ApiResponse {
+                        status: 200,
+                        headers: Default::default(),
+                        body: json!({"account": account.key(), "path": request.path}),
+                    })
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let disk_path = dir.path().join(crate::data_cache::FILE_NAME);
+        let now_ms = 1_760_000_000_000i64;
+        let cache_b = Arc::new(crate::data_cache::DataCache::open(
+            Some(disk_path.clone()),
+            now_ms,
+        ));
+        let transport = Arc::new(CountingTransport {
+            calls: AtomicUsize::new(0),
+        });
+        let clients_b = GitHubClients::with_transport(transport.clone()).with_data_cache(cache_b);
+        let client_b = clients_b.for_account(AccountScope::new("first", "team").unwrap());
+        let req = ApiRequest::get("/orgs/team/repos");
+
+        assert!(
+            !client_b
+                .request(req.clone(), false)
+                .await
+                .unwrap()
+                .from_cache
+        );
+        assert!(
+            client_b
+                .request(req.clone(), false)
+                .await
+                .unwrap()
+                .from_cache
+        );
+
+        // Process A revokes first on the shared disk cache.
+        let cache_a = crate::data_cache::DataCache::open(Some(disk_path), now_ms + 5);
+        cache_a.invalidate_account_sync("team/first");
+
+        // Process B's next non-forced request must bypass the pre-revocation 60s HTTP cache.
+        assert!(
+            !client_b.request(req, false).await.unwrap().from_cache,
+            "cross-process revocation must invalidate another process's 60s HTTP cache"
+        );
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 2);
     }
 }

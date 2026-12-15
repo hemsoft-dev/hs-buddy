@@ -500,6 +500,7 @@ impl AutomationView {
             if self.snapshot.loaded && count > 0 {
                 d.badge = Some(crate::shell::navigation::Badge {
                     count,
+                    unseen: 0,
                     progress: None,
                     tooltip: format!("{count} loaded {label}"),
                 });

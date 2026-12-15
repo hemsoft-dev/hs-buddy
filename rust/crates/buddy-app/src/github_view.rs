@@ -4,7 +4,7 @@ mod address_comments;
 mod address_fixture;
 mod ai_reviews;
 mod controls;
-mod data;
+pub(crate) mod data;
 mod issue_actions;
 mod list_actions;
 mod nudges;
@@ -181,6 +181,11 @@ pub struct GitHubView {
     route: Route,
     history: Vec<(Option<AccountScope>, Route)>,
     pub(crate) shell_navigation: bool,
+    prefetch: Option<Entity<crate::github_prefetch::GitHubPrefetch>>,
+    coalesced_route: Option<Route>,
+    coalesced_repo_commit_seq: Option<u64>,
+    foreground_sync: Option<ForegroundSync>,
+    active_unseen: Option<(PrMode, HashSet<String>)>,
     mode_badges: BTreeMap<String, (usize, Instant)>,
     selection: SelectionState,
     read_abort: Option<AbortHandle>,
@@ -260,6 +265,12 @@ struct LoadContext {
     can_unlock: bool,
 }
 
+#[derive(Clone)]
+enum ForegroundSync {
+    Pulls(PrMode),
+    Repos(AccountScope),
+}
+
 impl GitHubView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let merged_days = Settings::global(cx)
@@ -329,6 +340,11 @@ impl GitHubView {
             route: Route::Pulls(PrMode::MyPrs),
             history: Vec::new(),
             shell_navigation: false,
+            prefetch: None,
+            coalesced_route: None,
+            coalesced_repo_commit_seq: None,
+            foreground_sync: None,
+            active_unseen: None,
             mode_badges: BTreeMap::new(),
             selection: SelectionState::default(),
             read_abort: None,
@@ -381,9 +397,141 @@ impl GitHubView {
         }
     }
 
+    pub(crate) fn set_prefetch(
+        &mut self,
+        prefetch: Entity<crate::github_prefetch::GitHubPrefetch>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.subscribe(
+            &prefetch,
+            |this, _, event: &crate::github_prefetch::GitHubPrefetchEvent, cx| {
+                let revocation_generation = this.clients.revocation_generation();
+                if matches!(event, crate::github_prefetch::GitHubPrefetchEvent::Revoked)
+                    || revocation_generation != this.seen_revocation_generation
+                {
+                    this.seen_revocation_generation = revocation_generation;
+                    this.cancel_read(cx);
+                    this.data = None;
+                    this.data_from_disk_cache = false;
+                    this.mode_badges.clear();
+                    this.active_unseen = None;
+                    this.selection.invalidate();
+                    if this.active {
+                        this.load(true, false, cx);
+                    }
+                    cx.notify();
+                    return;
+                }
+                this.try_finish_coalesced_load(cx);
+                cx.notify();
+            },
+        )
+        .detach();
+        self.prefetch = Some(prefetch);
+    }
+
+    fn try_finish_coalesced_load(&mut self, cx: &mut Context<Self>) {
+        let Some(coalesced) = self.coalesced_route.clone() else {
+            return;
+        };
+        if !self.active || coalesced != self.route {
+            self.coalesced_route = None;
+            return;
+        }
+        let Some(prefetch) = self.prefetch.clone() else {
+            self.coalesced_route = None;
+            return;
+        };
+        match coalesced {
+            Route::Pulls(mode) => {
+                if prefetch.read(cx).is_background_mode_in_flight(mode) {
+                    return;
+                }
+                self.coalesced_route = None;
+                if let Some(err) = prefetch.read(cx).mode_error(mode).map(str::to_string) {
+                    self.loading = false;
+                    self.error = Some(err);
+                    return;
+                }
+                self.data = None;
+                self.hydrate_from_cache(cx);
+                if self.data.is_some() && prefetch.read(cx).mode_is_complete(mode) {
+                    self.data_from_disk_cache = false;
+                    self.loading = false;
+                } else {
+                    self.loading = false;
+                    self.load(false, false, cx);
+                }
+            }
+            Route::Repositories => {
+                let Some(account) = self.account.clone() else {
+                    self.coalesced_route = None;
+                    self.coalesced_repo_commit_seq = None;
+                    self.loading = false;
+                    return;
+                };
+                if prefetch.read(cx).is_background_repo_in_flight(&account) {
+                    return;
+                }
+                self.coalesced_route = None;
+                let prev_seq = self.coalesced_repo_commit_seq.take();
+                if let Some(err) = prefetch.read(cx).repo_error(&account).map(str::to_string) {
+                    self.loading = false;
+                    self.error = Some(err);
+                    return;
+                }
+                let committed_fresh = prev_seq
+                    .is_some_and(|prev| prefetch.read(cx).org_repos_commit_seq(&account) != prev);
+                if committed_fresh {
+                    self.data = None;
+                    self.hydrate_from_cache_inner(true, cx);
+                    if self.data.is_some() {
+                        self.data_from_disk_cache = false;
+                        self.loading = false;
+                        return;
+                    }
+                }
+                self.loading = false;
+                self.load(false, false, cx);
+            }
+            _ => {
+                self.coalesced_route = None;
+            }
+        }
+    }
+
+    pub(crate) fn mark_pr_mode_seen(&mut self, mode: PrMode, cx: &mut Context<Self>) {
+        if let Some(prefetch) = self.prefetch.clone() {
+            let unseen = prefetch.update(cx, |prefetch, cx| prefetch.mark_as_seen(mode, cx));
+            self.active_unseen = (!unseen.is_empty()).then_some((mode, unseen));
+        } else {
+            self.active_unseen = None;
+        }
+    }
+
+    pub(super) fn is_pull_unseen(&self, url: &str, cx: &App) -> bool {
+        let Route::Pulls(mode) = self.route else {
+            return false;
+        };
+        if self
+            .active_unseen
+            .as_ref()
+            .is_some_and(|(active_mode, urls)| *active_mode == mode && urls.contains(url))
+        {
+            return true;
+        }
+        self.prefetch
+            .as_ref()
+            .is_some_and(|prefetch| prefetch.read(cx).is_unseen(mode, url))
+    }
+
     /// Synchronously hydrate `self.data` from the preloaded disk cache so
     /// startup and route navigation show cached rows without a loading flash.
     fn hydrate_from_cache(&mut self, cx: &App) {
+        self.hydrate_from_cache_inner(false, cx);
+    }
+
+    fn hydrate_from_cache_inner(&mut self, preserve_live_cursor: bool, cx: &App) {
         if self.data.is_some() {
             return;
         }
@@ -391,6 +539,41 @@ impl GitHubView {
         let Some(cache) = crate::data_cache::cache(cx) else {
             return;
         };
+        let now_ms = jiff::Timestamp::now().as_millisecond();
+        if let Route::Repository(repo, RepoTab::Overview) = &self.route
+            && let Some(account) = &self.account
+        {
+            let counts_key =
+                buddy_core::data_cache::repo_counts_cache_key(&account.key(), &repo.full_name());
+            if let Some(cached) =
+                cache.get::<buddy_core::data_cache::CachedRepoCounts>(&counts_key, now_ms)
+            {
+                let mut page = PageData {
+                    title: repo.full_name(),
+                    repo_counts: Some((repo.clone(), cached.data)),
+                    ..Default::default()
+                };
+                page.rows.push(data::Row::text(
+                    "Repository",
+                    format!(
+                        "{} open issues · {} open PRs",
+                        cached
+                            .data
+                            .open_issues
+                            .map(|n| n.to_string())
+                            .unwrap_or_else(|| "unavailable".into()),
+                        cached
+                            .data
+                            .open_prs
+                            .map(|n| n.to_string())
+                            .unwrap_or_else(|| "unavailable".into()),
+                    ),
+                ));
+                self.data = Some(page);
+                self.data_from_disk_cache = true;
+            }
+            return;
+        }
         let Some(key) = data::route_cache_key_for_accounts(
             self.account.as_ref(),
             &accounts,
@@ -399,7 +582,6 @@ impl GitHubView {
         ) else {
             return;
         };
-        let now_ms = jiff::Timestamp::now().as_millisecond();
         let cached = cache.get::<data::CachedRoute>(&key, now_ms).or_else(|| {
             // Preserve offline first-launch hydration across single-account upgrades
             // from the pre-merged `pr:<account>:<mode>:d<days>` cache key.
@@ -423,8 +605,10 @@ impl GitHubView {
         let age = Duration::from_millis(now_ms.saturating_sub(cached.fetched_at_ms).unsigned_abs());
         let mut page = data::page_from_cached(self.account.as_ref(), cached.data);
         // Never expose a stale pagination cursor on an unverified cached first
-        // page; a live first-page refresh restores Load more.
-        page.next = None;
+        // page; a live first-page refresh or coalesced live prefetch restores Load more.
+        if !preserve_live_cursor {
+            page.next = None;
+        }
         if let Route::Pulls(mode) = self.route {
             let timestamp = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
             self.mode_badges
@@ -470,10 +654,11 @@ impl GitHubView {
             let revoked_while_away = revocation_generation != self.seen_revocation_generation;
             if revoked_while_away {
                 self.seen_revocation_generation = revocation_generation;
-                self.cancel_read();
+                self.cancel_read(cx);
                 self.data = None;
                 self.data_from_disk_cache = false;
                 self.mode_badges.clear();
+                self.active_unseen = None;
                 self.selection.invalidate();
             }
             self.reconcile(cx);
@@ -493,7 +678,7 @@ impl GitHubView {
             self.invalidate_addressing();
             self.invalidate_reviews();
             self.sync_generation = self.sync_generation.wrapping_add(1);
-            self.cancel_read();
+            self.cancel_read(cx);
             self.selection.invalidate();
             self.pending = None;
             self.pending_list = None;
@@ -505,6 +690,7 @@ impl GitHubView {
         self.data = None;
         self.data_from_disk_cache = false;
         self.mode_badges.clear();
+        self.active_unseen = None;
         self.invalidate_reviews();
         self.invalidate_addressing();
         self.pending = None;
@@ -597,6 +783,7 @@ impl GitHubView {
             != next.as_ref().map(|a| (a.username(), a.organization()));
         if accounts_changed {
             self.mode_badges.clear();
+            self.active_unseen = None;
             self.history.retain(|(acct, route)| {
                 matches!(route, Route::Pulls(_))
                     || acct
@@ -607,7 +794,7 @@ impl GitHubView {
         if account_changed {
             self.change_account(next, cx);
         } else if accounts_changed && matches!(self.route, Route::Pulls(_)) {
-            self.cancel_read();
+            self.cancel_read(cx);
             self.pending = None;
             self.pending_list = None;
             self.data = None;
@@ -621,7 +808,7 @@ impl GitHubView {
             }
         }
         if window_changed && self.route == Route::Pulls(PrMode::RecentlyMerged) {
-            self.cancel_read();
+            self.cancel_read(cx);
             self.pending = None;
             self.pending_list = None;
             self.data = None;
@@ -638,11 +825,12 @@ impl GitHubView {
     }
 
     fn change_account(&mut self, account: Option<AccountScope>, cx: &mut Context<Self>) {
-        self.cancel_read();
+        self.cancel_read(cx);
         self.invalidate_reviews();
         self.account = account;
         self.history.clear();
         self.route = Route::Pulls(PrMode::MyPrs);
+        self.active_unseen = None;
         self.data = None;
         self.data_from_disk_cache = false;
         self.pending = None;
@@ -661,7 +849,7 @@ impl GitHubView {
         cx.notify();
     }
 
-    fn cancel_read(&mut self) {
+    fn cancel_read(&mut self, cx: &mut Context<Self>) {
         self.nudge_editing = false;
         if let Some(abort) = self.review_abort.take() {
             abort.abort();
@@ -670,6 +858,16 @@ impl GitHubView {
         self.pending_nudge = None;
         if let Some(abort) = self.read_abort.take() {
             abort.abort();
+        }
+        self.coalesced_route = None;
+        self.coalesced_repo_commit_seq = None;
+        if let Some(sync) = self.foreground_sync.take()
+            && let Some(prefetch) = self.prefetch.clone()
+        {
+            prefetch.update(cx, |prefetch, cx| match sync {
+                ForegroundSync::Pulls(mode) => prefetch.cancel_foreground_pulls(mode, cx),
+                ForegroundSync::Repos(account) => prefetch.end_foreground_repos(&account),
+            });
         }
         self.loading = false;
     }
@@ -699,6 +897,7 @@ impl GitHubView {
         record: impl FnOnce(PrMode, &App),
     ) {
         record(mode, cx);
+        self.mark_pr_mode_seen(mode, cx);
         self.navigate(Route::Pulls(mode), cx);
     }
 
@@ -807,6 +1006,7 @@ impl GitHubView {
                 .push((self.account.clone(), self.route.clone()));
             self.account = Some(target_account);
             self.route = route;
+            self.active_unseen = None;
             self.invalidate_reviews();
             self.clear_inputs = true;
             self.pending = None;
@@ -835,7 +1035,7 @@ impl GitHubView {
             if !route_account_ok {
                 continue;
             }
-            self.cancel_read();
+            self.cancel_read(cx);
             self.invalidate_reviews();
             self.status = None;
             self.error = None;
@@ -845,6 +1045,13 @@ impl GitHubView {
                 self.account = Some(account);
             }
             self.route = route;
+            if self
+                .active_unseen
+                .as_ref()
+                .is_some_and(|(mode, _)| self.route != Route::Pulls(*mode))
+            {
+                self.active_unseen = None;
+            }
             self.data = None;
             self.data_from_disk_cache = false;
             self.pending = None;
@@ -869,6 +1076,13 @@ impl GitHubView {
         self.history
             .push((self.account.clone(), self.route.clone()));
         self.route = route;
+        if self
+            .active_unseen
+            .as_ref()
+            .is_some_and(|(mode, _)| self.route != Route::Pulls(*mode))
+        {
+            self.active_unseen = None;
+        }
         self.invalidate_reviews();
         self.clear_inputs = true;
         self.pending = None;
@@ -891,7 +1105,7 @@ impl GitHubView {
         }
         // J4: any list read, Refresh included, ends the current click.
         self.invalidate_addressing();
-        self.cancel_read();
+        self.cancel_read(cx);
         self.pending = None;
         self.pending_list = None;
         self.selection
@@ -913,6 +1127,51 @@ impl GitHubView {
             return;
         }
         let route = self.route.clone();
+        let load_route = route.clone();
+        if !force
+            && !more
+            && let Some(prefetch) = self.prefetch.clone()
+        {
+            match &route {
+                Route::Pulls(mode) if prefetch.read(cx).is_background_mode_in_flight(*mode) => {
+                    self.coalesced_route = Some(Route::Pulls(*mode));
+                    self.loading = true;
+                    self.error = None;
+                    cx.notify();
+                    return;
+                }
+                Route::Repositories
+                    if prefetch
+                        .read(cx)
+                        .is_background_repo_in_flight(&ticket.account) =>
+                {
+                    self.coalesced_route = Some(Route::Repositories);
+                    self.coalesced_repo_commit_seq =
+                        Some(prefetch.read(cx).org_repos_commit_seq(&ticket.account));
+                    self.loading = true;
+                    self.error = None;
+                    cx.notify();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if !more && let Some(prefetch) = self.prefetch.clone() {
+            match &route {
+                Route::Pulls(mode) => {
+                    prefetch.update(cx, |prefetch, _| prefetch.begin_foreground_pulls(*mode));
+                    self.foreground_sync = Some(ForegroundSync::Pulls(*mode));
+                }
+                Route::Repositories => {
+                    let repo_acct = ticket.account.clone();
+                    prefetch.update(cx, |prefetch, _| {
+                        prefetch.begin_foreground_repos(&repo_acct)
+                    });
+                    self.foreground_sync = Some(ForegroundSync::Repos(repo_acct));
+                }
+                _ => {}
+            }
+        }
         let write_key = self.current_write_key();
         let can_unlock = !self.write_busy;
         let days = Settings::global(cx)
@@ -968,91 +1227,210 @@ impl GitHubView {
             registration,
         ));
         cx.spawn(async move |this, cx| {
-            if let Ok(Ok(result)) = rx.await {
-                this.update(cx, |this, cx| {
-                    let (result, cached_route, revoked_accounts) = match result {
-                        Ok((data, cached, revoked)) => (Ok(data), cached, revoked),
-                        Err(err) => (Err(err.error), None, err.revoked_accounts),
-                    };
-                    let post_load_revocation_generation = this.clients.revocation_generation();
-                    let accepted_ticket = this.selection.accepts(&ticket);
-                    let concurrent_revocation = accepted_ticket
-                        && result.is_ok()
-                        && load_accounts.iter().any(|acct| {
-                            !revoked_accounts.contains(acct)
-                                && this.clients.is_revoked_since(acct, start_revocation_gen)
-                        });
-                    if concurrent_revocation {
-                        this.seen_revocation_generation = post_load_revocation_generation;
-                        this.cancel_read();
-                        this.data = None;
-                        this.data_from_disk_cache = false;
-                        this.mode_badges.clear();
-                        this.selection.invalidate();
-                        if this.active {
-                            this.load(true, false, cx);
+            let outcome = rx.await;
+            let _ = this.update(cx, |this, cx| {
+                let Ok(Ok(result)) = outcome else {
+                    if this.selection.accepts(&ticket) {
+                        this.loading = false;
+                        this.read_abort = None;
+                        if let Some(sync) = this.foreground_sync.take()
+                            && let Some(prefetch) = this.prefetch.clone()
+                        {
+                            prefetch.update(cx, |prefetch, cx| match sync {
+                                ForegroundSync::Pulls(mode) => {
+                                    prefetch.cancel_foreground_pulls(mode, cx)
+                                }
+                                ForegroundSync::Repos(account) => {
+                                    prefetch.end_foreground_repos(&account)
+                                }
+                            });
                         }
                         cx.notify();
-                        return;
                     }
-                    if accepted_ticket {
-                        this.seen_revocation_generation = post_load_revocation_generation;
+                    return;
+                };
+                if this.selection.accepts(&ticket)
+                    && let Some(sync) = this.foreground_sync.take()
+                    && let Some(prefetch) = this.prefetch.clone()
+                {
+                    prefetch.update(cx, |prefetch, _| match sync {
+                        ForegroundSync::Pulls(mode) => prefetch.end_foreground_pulls(mode),
+                        ForegroundSync::Repos(account) => prefetch.end_foreground_repos(&account),
+                    });
+                }
+                let (result, cached_route, revoked_accounts) = match result {
+                    Ok((data, cached, revoked)) => (Ok(data), cached, revoked),
+                    Err(err) => (Err(err.error), None, err.revoked_accounts),
+                };
+                let post_load_revocation_generation = this.clients.revocation_generation();
+                let accepted_ticket = this.selection.accepts(&ticket);
+                let concurrent_revocation = accepted_ticket
+                    && result.is_ok()
+                    && load_accounts.iter().any(|acct| {
+                        !revoked_accounts.contains(acct)
+                            && this.clients.is_revoked_since(acct, start_revocation_gen)
+                    });
+                if concurrent_revocation {
+                    this.seen_revocation_generation = post_load_revocation_generation;
+                    this.cancel_read(cx);
+                    this.data = None;
+                    this.data_from_disk_cache = false;
+                    this.mode_badges.clear();
+                    this.active_unseen = None;
+                    this.selection.invalidate();
+                    if let Some(prefetch) = this.prefetch.clone() {
+                        prefetch.update(cx, |prefetch, cx| prefetch.record_revocation(cx));
                     }
-                    let access_revoked = accepted_ticket
-                        && matches!(
-                            result,
-                            Err(GitHubError::Authentication
-                                | GitHubError::Denied
-                                | GitHubError::CliUnavailable
-                                | GitHubError::NotFound)
-                        );
-                    let accepted = accepted_ticket && result.is_ok();
-                    let is_not_found = matches!(result, Err(GitHubError::NotFound));
-                    let shown = this.receive_load(
-                        LoadContext {
-                            ticket,
-                            force,
-                            more,
-                            write_key,
-                            can_unlock,
-                        },
+                    if this.active {
+                        this.load(true, false, cx);
+                    }
+                    cx.notify();
+                    return;
+                }
+                if accepted_ticket {
+                    this.seen_revocation_generation = post_load_revocation_generation;
+                }
+                let access_revoked = accepted_ticket
+                    && matches!(
                         result,
+                        Err(GitHubError::Authentication
+                            | GitHubError::Denied
+                            | GitHubError::CliUnavailable
+                            | GitHubError::NotFound)
                     );
-                    if let Some(cache) = crate::data_cache::cache(cx) {
-                        if !this.clients.has_data_cache() {
-                            for revoked in &revoked_accounts {
-                                let write = cache.invalidate_account(&revoked.key());
-                                crate::data_cache::persist(write, cx);
-                            }
-                            if access_revoked && !is_pulls {
-                                let write = cache.invalidate_account(&account_key);
-                                crate::data_cache::persist(write, cx);
-                            }
-                        } else if access_revoked && !is_pulls && is_not_found {
-                            // `cache.rs` already evicted Authentication/Denied/CliUnavailable
-                            // synchronously; single-account NotFound needs disk eviction here.
+                let accepted = accepted_ticket && result.is_ok();
+                let is_not_found = matches!(result, Err(GitHubError::NotFound));
+                let repo_counts = if accepted {
+                    result.as_ref().ok().and_then(|d| d.repo_counts.clone())
+                } else {
+                    None
+                };
+                let pull_sync = if accepted {
+                    match (&load_route, &result) {
+                        (Route::Pulls(mode), Ok(page_data)) => {
+                            let complete = matches!(
+                                cached_route,
+                                Some(data::CachedRoute::MergedPulls {
+                                    truncated: false,
+                                    ..
+                                })
+                            );
+                            let urls = page_data
+                                .rows
+                                .iter()
+                                .filter_map(|row| {
+                                    row.listed.as_ref().map(|listed| listed.target.web_url())
+                                })
+                                .collect::<Vec<_>>();
+                            Some((*mode, page_data.rows.len(), urls, complete))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let pull_error =
+                    if accepted_ticket && !access_revoked && revoked_accounts.is_empty() {
+                        match (&load_route, &result) {
+                            (Route::Pulls(mode), Err(err)) => Some((*mode, err.to_string())),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                let repo_sync = (accepted && !more && load_route == Route::Repositories)
+                    .then(|| ticket.account.clone());
+                let shown = this.receive_load(
+                    LoadContext {
+                        ticket,
+                        force,
+                        more,
+                        write_key,
+                        can_unlock,
+                    },
+                    result,
+                );
+                if (access_revoked || !revoked_accounts.is_empty())
+                    && let Some(prefetch) = this.prefetch.clone()
+                {
+                    prefetch.update(cx, |prefetch, cx| prefetch.record_revocation(cx));
+                }
+                if let Some(cache) = crate::data_cache::cache(cx) {
+                    if !this.clients.has_data_cache() {
+                        for revoked in &revoked_accounts {
+                            let write = cache.invalidate_account(&revoked.key());
+                            crate::data_cache::persist(write, cx);
+                        }
+                        if access_revoked && !is_pulls {
                             let write = cache.invalidate_account(&account_key);
                             crate::data_cache::persist(write, cx);
                         }
-                    }
-                    if accepted
-                        && let (Some(key), Some(cached)) = (cache_key, cached_route)
-                        && let Some(cache) = crate::data_cache::cache(cx)
-                    {
-                        let now_ms = jiff::Timestamp::now().as_millisecond();
-                        let write = cache.put(clear_gen, key, &cached, now_ms);
+                    } else if access_revoked && !is_pulls && is_not_found {
+                        // `cache.rs` already evicted Authentication/Denied/CliUnavailable
+                        // synchronously; single-account NotFound needs disk eviction here.
+                        let write = cache.invalidate_account(&account_key);
                         crate::data_cache::persist(write, cx);
                     }
-                    // The workbench ranks activity against the shown list.
-                    if let Some(repositories) = shown {
-                        this.load_workbench(repositories, force, cx);
-                    }
-                    // B1: the banner is read after the page is shown, on its own.
-                    this.ensure_reviews(cx);
-                    cx.notify();
-                })
-                .ok();
-            }
+                }
+                if accepted
+                    && let (Some(key), Some(cached)) = (cache_key, cached_route)
+                    && let Some(cache) = crate::data_cache::cache(cx)
+                {
+                    let now_ms = jiff::Timestamp::now().as_millisecond();
+                    let write = cache.put(clear_gen, key, &cached, now_ms);
+                    crate::data_cache::persist(write, cx);
+                }
+                if let Some((repo, counts)) = repo_counts
+                    && let Some(cache) = crate::data_cache::cache(cx)
+                {
+                    let counts_key = buddy_core::data_cache::repo_counts_cache_key(
+                        &account_key,
+                        &repo.full_name(),
+                    );
+                    let now_ms = jiff::Timestamp::now().as_millisecond();
+                    let write = cache.put(clear_gen, counts_key, &counts, now_ms);
+                    crate::data_cache::persist(write, cx);
+                }
+                if let Some((mode, count, urls, complete)) = pull_sync
+                    && let Some(prefetch) = this.prefetch.clone()
+                {
+                    prefetch.update(cx, |prefetch, cx| {
+                        prefetch.record_foreground_pulls(
+                            crate::github_prefetch::ForegroundPullLoad {
+                                accounts: &load_accounts,
+                                days,
+                                mode,
+                                count,
+                                urls,
+                                complete,
+                                clear_gen,
+                            },
+                            cx,
+                        );
+                    });
+                }
+                if let Some((mode, err_text)) = pull_error
+                    && let Some(prefetch) = this.prefetch.clone()
+                {
+                    prefetch.update(cx, |prefetch, cx| {
+                        prefetch.record_foreground_pull_error(mode, err_text, cx);
+                    });
+                }
+                if let Some(repo_account) = repo_sync
+                    && let Some(prefetch) = this.prefetch.clone()
+                {
+                    prefetch.update(cx, |prefetch, cx| {
+                        prefetch.record_foreground_repos(&repo_account, clear_gen, cx);
+                    });
+                }
+                // The workbench ranks activity against the shown list.
+                if let Some(repositories) = shown {
+                    this.load_workbench(repositories, force, cx);
+                }
+                // B1: the banner is read after the page is shown, on its own.
+                this.ensure_reviews(cx);
+                cx.notify();
+            });
         })
         .detach();
         cx.notify();
@@ -1119,6 +1497,7 @@ impl GitHubView {
                     self.data = None;
                     self.data_from_disk_cache = false;
                     self.mode_badges.clear();
+                    self.active_unseen = None;
                     if !matches!(self.route, Route::Pulls(_)) {
                         self.clients
                             .for_account(request.ticket.account.clone())
@@ -1225,7 +1604,7 @@ impl GitHubView {
                 return;
             }
         };
-        self.cancel_read();
+        self.cancel_read(cx);
         self.write_busy = true;
         let write_key = write_lock_key(&account, &resource);
         self.write_locks.insert(write_key.clone(), recovery);
@@ -1368,27 +1747,21 @@ impl GitHubView {
                 .flex_wrap()
                 .gap_2()
                 .children(
-                    PrMode::ALL
+                    crate::github_prefetch::SIDEBAR_PR_MODES
                         .into_iter()
                         .filter(|_| !self.shell_navigation)
                         .map(|mode| {
+                            let badge = self.mode_badge_summary(mode, cx);
                             Button::new(format!("github-mode-{}", mode.key()))
                                 .label(
-                                    self.mode_badges
-                                        .get(mode.key())
-                                        .map(|(count, _)| format!("{} ({count})", mode.label()))
+                                    badge
+                                        .as_ref()
+                                        .map(|b| format!("{} ({})", mode.label(), b.count))
                                         .unwrap_or_else(|| mode.label().into()),
                                 )
                                 .tooltip(
-                                    self.mode_badges
-                                        .get(mode.key())
-                                        .map(|(_, at)| {
-                                            format!(
-                                                "Loaded {}m ago; refresh interval {}m",
-                                                at.elapsed().as_secs() / 60,
-                                                Settings::global(cx).config.pr.refresh_interval
-                                            )
-                                        })
+                                    badge
+                                        .map(|b| b.tooltip)
                                         .unwrap_or_else(|| "Not loaded".into()),
                                 )
                                 .selected(self.route == Route::Pulls(mode))
@@ -1811,16 +2184,67 @@ impl GitHubView {
 }
 
 impl GitHubView {
+    fn mode_badge_summary(
+        &self,
+        mode: PrMode,
+        cx: &App,
+    ) -> Option<crate::shell::navigation::Badge> {
+        let interval = Settings::global(cx)
+            .config
+            .pr
+            .refresh_interval
+            .clamp(1.0, 1440.0)
+            * 60.0;
+        if let Some(info) = self
+            .prefetch
+            .as_ref()
+            .and_then(|prefetch| prefetch.read(cx).mode_badge(mode))
+        {
+            let now_ms = jiff::Timestamp::now().as_millisecond();
+            let elapsed = (now_ms.saturating_sub(info.fetched_at_ms).max(0) as f64) / 1000.0;
+            let elapsed_mins = (elapsed / 60.0).floor() as u64;
+            let remaining_mins = ((interval - elapsed).max(0.0) / 60.0).ceil() as u64;
+            let updated = if elapsed_mins == 0 {
+                "Updated just now".to_string()
+            } else {
+                format!("Updated {elapsed_mins}m ago")
+            };
+            return Some(crate::shell::navigation::Badge {
+                count: info.count,
+                unseen: info.unseen,
+                progress: Some((elapsed / interval * 100.0).clamp(0.0, 100.0) as f32),
+                tooltip: format!("{updated} · Next in {remaining_mins}m"),
+            });
+        }
+        self.mode_badges.get(mode.key()).map(|(count, at)| {
+            let elapsed = at.elapsed().as_secs_f64();
+            let elapsed_mins = (elapsed / 60.0).floor() as u64;
+            let remaining_mins = ((interval - elapsed).max(0.0) / 60.0).ceil() as u64;
+            let updated = if elapsed_mins == 0 {
+                "Updated just now".to_string()
+            } else {
+                format!("Updated {elapsed_mins}m ago")
+            };
+            crate::shell::navigation::Badge {
+                count: *count,
+                unseen: 0,
+                progress: Some((elapsed / interval * 100.0).clamp(0.0, 100.0) as f32),
+                tooltip: format!("{updated} · Next in {remaining_mins}m"),
+            }
+        })
+    }
+
     pub(crate) fn sidebar(
         &self,
         entity: Entity<Self>,
         cx: &App,
     ) -> Vec<crate::shell::navigation::SidebarLink> {
         let had_accounts = !Self::configured_accounts_from_settings(cx).is_empty();
-        PrMode::ALL
+        crate::github_prefetch::SIDEBAR_PR_MODES
             .into_iter()
             .map(|mode| {
-                let entity = entity.clone();
+                let restore_entity = entity.clone();
+                let open_entity = entity.clone();
                 let mut d = crate::shell::navigation::Destination::section(Some(
                     crate::app::Section::GitHub,
                 ));
@@ -1829,26 +2253,9 @@ impl GitHubView {
                 d.available = std::rc::Rc::new(move |cx| {
                     !had_accounts || !Self::configured_accounts_from_settings(cx).is_empty()
                 });
-                d.badge = self.mode_badges.get(mode.key()).map(|(count, at)| {
-                    let interval = Settings::global(cx)
-                        .config
-                        .pr
-                        .refresh_interval
-                        .clamp(1.0, 1440.0)
-                        * 60.0;
-                    let elapsed = at.elapsed().as_secs_f64();
-                    crate::shell::navigation::Badge {
-                        count: *count,
-                        progress: Some((elapsed / interval * 100.0).clamp(0.0, 100.0) as f32),
-                        tooltip: format!(
-                            "Updated {}m ago · Next in {}m",
-                            (elapsed / 60.0).floor(),
-                            ((interval - elapsed).max(0.0) / 60.0).ceil()
-                        ),
-                    }
-                });
+                d.badge = self.mode_badge_summary(mode, cx);
                 d.restore = std::rc::Rc::new(move |_, cx| {
-                    entity.update(cx, |view, cx| {
+                    restore_entity.update(cx, |view, cx| {
                         view.reconcile(cx);
                         if !had_accounts || !view.pull_list_accounts().is_empty() {
                             view.navigate(Route::Pulls(mode), cx);
@@ -1857,7 +2264,10 @@ impl GitHubView {
                 });
                 crate::shell::navigation::SidebarLink {
                     destination: d,
-                    on_open: std::rc::Rc::new(move |cx| Self::record_pr_list_open(mode, cx)),
+                    on_open: std::rc::Rc::new(move |cx| {
+                        Self::record_pr_list_open(mode, cx);
+                        open_entity.update(cx, |view, cx| view.mark_pr_mode_seen(mode, cx));
+                    }),
                 }
             })
             .collect()

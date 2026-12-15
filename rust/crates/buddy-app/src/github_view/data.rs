@@ -38,6 +38,9 @@ pub fn route_cache_key_for_accounts(
         Route::Organization => Some(format!("org-overview:{}", account?.key())),
         Route::Members => Some(format!("org-members:{}", account?.key())),
         Route::Teams => Some(format!("org-teams:{}", account?.key())),
+        Route::User(login, UserTab::Activity) => Some(
+            buddy_core::data_cache::user_activity_cache_key(&account?.key(), login),
+        ),
         _ => None,
     }
 }
@@ -120,8 +123,22 @@ pub fn page_from_cached(account: Option<&AccountScope>, cached: CachedRoute) -> 
             data.title = "Teams".into();
             data.paged(page, team_row);
         }
+        CachedRoute::UserActivity { page } => {
+            data.title = "Activity".into();
+            data.paged(page, user_event_row);
+        }
     }
     data
+}
+
+fn user_event_row(event: UserEvent) -> Row {
+    let mut row = Row::text(
+        format!("{} {}", event.kind, event.action.unwrap_or_default()),
+        format!("{} · {}", event.repository.full_name(), event.created_at),
+    );
+    row.body = Some(event.title);
+    row.url = event.url;
+    row
 }
 
 fn team_row(team: TeamSummary) -> Row {
@@ -282,6 +299,8 @@ pub struct PageData {
     /// The organization overview's repositories, which its workbench ranks
     /// recent activity against once the list is shown.
     pub repositories: Vec<RepositorySummary>,
+    /// Verified open issue/PR counts for a loaded repository overview (`repo-counts:`).
+    pub repo_counts: Option<(RepositoryRef, buddy_core::data_cache::CachedRepoCounts)>,
 }
 impl PageData {
     fn paged<T>(&mut self, page: Page<T>, map: impl Fn(T) -> Row) {
@@ -595,6 +614,15 @@ pub async fn load_with_cache(
             match tab {
                 RepoTab::Overview => {
                     let detail = client.repository_detail(&repo, force).await?;
+                    if detail.open_issues.is_some() || detail.open_prs.is_some() {
+                        data.repo_counts = Some((
+                            repo.clone(),
+                            buddy_core::data_cache::CachedRepoCounts {
+                                open_issues: detail.open_issues,
+                                open_prs: detail.open_prs,
+                            },
+                        ));
+                    }
                     let summary = detail.repository;
                     data.description = summary.description;
                     data.warnings = detail.warnings;
@@ -908,15 +936,11 @@ pub async fn load_with_cache(
                     })
                 }
                 UserTab::Activity => {
-                    data.paged(client.user_events(&login, after, force).await?, |event| {
-                        let mut row = Row::text(
-                            format!("{} {}", event.kind, event.action.unwrap_or_default()),
-                            format!("{} · {}", event.repository.full_name(), event.created_at),
-                        );
-                        row.body = Some(event.title);
-                        row.url = event.url;
-                        row
-                    })
+                    let page = client.user_events(&login, after, force).await?;
+                    if after.is_none() {
+                        cached = Some(CachedRoute::UserActivity { page: page.clone() });
+                    }
+                    data.paged(page, user_event_row);
                 }
             }
         }

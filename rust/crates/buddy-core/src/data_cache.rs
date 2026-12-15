@@ -115,6 +115,14 @@ pub struct CachedActivePrs {
     pub total: u64,
 }
 
+/// Persisted repository open issue/PR counts (`repo-counts:<account>:<repo>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CachedRepoCounts {
+    pub open_issues: Option<u64>,
+    pub open_prs: Option<u64>,
+}
+
 /// Explicitly approved, non-secret GitHub read models persisted to the native
 /// disk data cache so startup and navigation render without a loading flash.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,6 +149,9 @@ pub enum CachedGitHubRoute {
     },
     Teams {
         page: crate::github::Page<crate::github::TeamSummary>,
+    },
+    UserActivity {
+        page: crate::github::Page<crate::github::UserEvent>,
     },
 }
 
@@ -208,6 +219,47 @@ pub fn merged_pulls_cache_key(account_keys: &[String], mode_key: &str, merged_da
     format!("pr:all-h:{hex}:{mode_key}:d{merged_days}")
 }
 
+/// Build a bounded, account-set-scoped cache key for seen PR URL snapshots
+/// (`seen-prs:<mode>:all-h:<sha256>`).
+///
+/// Sorts and deduplicates `account_keys` with length framing and excludes
+/// `recently_merged_days` so seen-PR state stays bound to the configured
+/// account set without leaking across configurations or exceeding [`MAX_KEY_LEN`].
+pub fn seen_prs_cache_key(account_keys: &[String], mode_key: &str) -> String {
+    let mut normalized: Vec<String> = account_keys
+        .iter()
+        .map(|key| key.to_ascii_lowercase())
+        .collect();
+    normalized.sort();
+    normalized.dedup();
+    use sha2::{Digest as _, Sha256};
+    let mut hasher = Sha256::new();
+    for key in &normalized {
+        hasher.update((key.len() as u64).to_be_bytes());
+        hasher.update(key.as_bytes());
+    }
+    let hex = crate::sha256::hex(&hasher.finalize());
+    format!("seen-prs:{mode_key}:all-h:{hex}")
+}
+
+/// Persisted repository open issue/PR counts cache key (`repo-counts:<account>:<owner>/<repo>`).
+pub fn repo_counts_cache_key(account_key: &str, repo_full_name: &str) -> String {
+    format!(
+        "repo-counts:{}:{}",
+        account_key.to_ascii_lowercase(),
+        repo_full_name.to_ascii_lowercase()
+    )
+}
+
+/// Persisted user activity cache key (`user-activity:<account>:<login>`).
+pub fn user_activity_cache_key(account_key: &str, login: &str) -> String {
+    format!(
+        "user-activity:{}:{}",
+        account_key.to_ascii_lowercase(),
+        login.to_ascii_lowercase()
+    )
+}
+
 fn scope_matches_login(scope: &str, login_lower: &str) -> bool {
     scope
         .rsplit_once('/')
@@ -215,12 +267,23 @@ fn scope_matches_login(scope: &str, login_lower: &str) -> bool {
 }
 
 fn matches_login_invalidation(key: &str, login_lower: &str) -> bool {
-    if key.starts_with("pr:all-h:") || key.starts_with("dashboard:active-prs:") {
+    if key.starts_with("pr:all-h:")
+        || key.starts_with("seen-prs:")
+        || key.starts_with("dashboard:active-prs:")
+    {
         return true;
     }
     for prefix in ["org-repos:", "org-overview:", "org-members:", "org-teams:"] {
         if let Some(scope) = key.strip_prefix(prefix) {
             return scope_matches_login(scope, login_lower);
+        }
+    }
+    for prefix in ["repo-counts:", "user-activity:"] {
+        if let Some(rest) = key.strip_prefix(prefix) {
+            return rest
+                .split(':')
+                .next()
+                .is_some_and(|scope| scope_matches_login(scope, login_lower));
         }
     }
     if let Some(rest) = key.strip_prefix("pr:all:") {
@@ -545,6 +608,10 @@ struct WriterOrder {
     /// Monotonic high-water timestamp across writes committed by this writer so
     /// an older staged write committing out of order never drops a newer entry.
     max_write_now_ms: i64,
+    /// Last disk `clear_epoch` observed or written by this process under the
+    /// cross-process lock; seeing a higher epoch on disk before a local write
+    /// proves another process modified the cache epoch.
+    last_known_disk_epoch: u64,
 }
 
 /// Ticket-ordered disk writer so slow earlier saves can never replace a newer
@@ -552,19 +619,24 @@ struct WriterOrder {
 struct DiskWriter {
     issued: AtomicU64,
     pending: AtomicUsize,
+    last_local_epoch: AtomicU64,
+    foreign_epoch_seen: AtomicU64,
     order: Mutex<WriterOrder>,
 }
 
 impl DiskWriter {
-    fn new(initial_now_ms: i64) -> Self {
+    fn new(initial_now_ms: i64, initial_disk_epoch: u64) -> Self {
         Self {
             issued: AtomicU64::new(0),
             pending: AtomicUsize::new(0),
+            last_local_epoch: AtomicU64::new(initial_disk_epoch),
+            foreign_epoch_seen: AtomicU64::new(0),
             order: Mutex::new(WriterOrder {
                 clear_floor_ticket: 0,
                 upsert_floor_ticket: 0,
                 key_tickets: BTreeMap::new(),
                 max_write_now_ms: initial_now_ms,
+                last_known_disk_epoch: initial_disk_epoch,
             }),
         }
     }
@@ -637,6 +709,11 @@ impl DiskWriter {
                 // Drop stale saves staged before a clear or invalidation in another process.
                 let meta = read_epoch_meta(path)?;
                 if meta.clear_epoch != expected_disk_epoch {
+                    if meta.clear_epoch > order.last_known_disk_epoch {
+                        self.foreign_epoch_seen
+                            .fetch_max(meta.clear_epoch, Ordering::AcqRel);
+                        order.last_known_disk_epoch = meta.clear_epoch;
+                    }
                     return Ok(());
                 }
                 let effective_now = order.max_write_now_ms.max(now_ms).max(meta.high_water_ms);
@@ -674,6 +751,10 @@ impl DiskWriter {
                 // Persist stripped entries BEFORE bumping clear_epoch so another
                 // process reloading on the new epoch always observes the removal.
                 let meta = read_epoch_meta(path)?;
+                if meta.clear_epoch > order.last_known_disk_epoch {
+                    self.foreign_epoch_seen
+                        .fetch_max(meta.clear_epoch, Ordering::AcqRel);
+                }
                 let next_meta = EpochMeta {
                     clear_epoch: meta.clear_epoch.wrapping_add(1),
                     high_water_ms: meta.high_water_ms,
@@ -699,6 +780,11 @@ impl DiskWriter {
                 }
                 let meta = read_epoch_meta(path)?;
                 if meta.clear_epoch != expected_disk_epoch {
+                    if meta.clear_epoch > order.last_known_disk_epoch {
+                        self.foreign_epoch_seen
+                            .fetch_max(meta.clear_epoch, Ordering::AcqRel);
+                        order.last_known_disk_epoch = meta.clear_epoch;
+                    }
                     return Ok(());
                 }
                 let effective_now = order.max_write_now_ms.max(now_ms).max(meta.high_water_ms);
@@ -727,6 +813,9 @@ impl DiskWriter {
         }
         if let Some(meta) = meta_after {
             write_epoch_meta(path, meta)?;
+            order.last_known_disk_epoch = order.last_known_disk_epoch.max(meta.clear_epoch);
+            self.last_local_epoch
+                .fetch_max(meta.clear_epoch, Ordering::AcqRel);
         }
         Ok(())
     }
@@ -770,6 +859,8 @@ impl DiskWriter {
             },
         )
         .map_err(|err| std::io::Error::other(err.to_string()))?;
+        order.last_known_disk_epoch = order.last_known_disk_epoch.max(next);
+        self.last_local_epoch.fetch_max(next, Ordering::AcqRel);
         Ok(next)
     }
 }
@@ -802,7 +893,11 @@ impl Drop for DiskWrite {
 struct CacheState {
     entries: BTreeMap<String, StoredEntry>,
     clear_generation: u64,
+    full_clear_generation: u64,
+    account_generations: BTreeMap<String, u64>,
+    login_generations: BTreeMap<String, u64>,
     seen_disk_epoch: u64,
+    seen_foreign_epoch: u64,
     entry_limit: usize,
     byte_limit: usize,
 }
@@ -812,6 +907,16 @@ pub struct DataCache {
     path: Option<PathBuf>,
     state: Mutex<CacheState>,
     writer: Arc<DiskWriter>,
+}
+
+/// Outcome of an account-scoped [`DataCache::put_for_account`] write.
+pub enum PutOutcome {
+    /// Entry was accepted into memory (with an optional staged [`DiskWrite`]
+    /// when the cache is disk-backed).
+    Stored(Option<Box<DiskWrite>>),
+    /// Entry was rejected because the account or cache generation advanced,
+    /// or the key/payload failed validation.
+    Rejected,
 }
 
 impl DataCache {
@@ -849,12 +954,12 @@ impl DataCache {
         entry_limit: usize,
         byte_limit: usize,
     ) -> Self {
-        let writer = Arc::new(DiskWriter::new(now_ms));
         let seen_disk_epoch = path
             .as_deref()
             .and_then(|path| read_epoch_meta(path).ok())
             .map(|meta| meta.clear_epoch)
             .unwrap_or(0);
+        let writer = Arc::new(DiskWriter::new(now_ms, seen_disk_epoch));
         let entries = match &path {
             Some(path) => Self::load_from_disk(
                 path,
@@ -871,7 +976,11 @@ impl DataCache {
             state: Mutex::new(CacheState {
                 entries,
                 clear_generation: 0,
+                full_clear_generation: 0,
+                account_generations: BTreeMap::new(),
+                login_generations: BTreeMap::new(),
                 seen_disk_epoch,
+                seen_foreign_epoch: 0,
                 entry_limit,
                 byte_limit,
             }),
@@ -918,20 +1027,81 @@ impl DataCache {
         let disk_epoch = read_epoch_meta(path)
             .map(|meta| meta.clear_epoch)
             .unwrap_or(0);
-        if disk_epoch != state.seen_disk_epoch {
+        let foreign_epoch = self.writer.foreign_epoch_seen.load(Ordering::Acquire);
+        let disk_changed = disk_epoch != state.seen_disk_epoch;
+        let foreign_detected = foreign_epoch > state.seen_foreign_epoch;
+        if disk_changed || foreign_detected {
             // Reload and validate from disk so another process's Clear drops
             // everything, account invalidation drops only the revoked account,
             // and tampered schema versions or oversized payloads are rejected.
-            let (validated, _) = normalize_and_prune(
-                read_raw_disk_entries(path),
-                now_ms,
-                state.entry_limit,
-                state.byte_limit,
-            );
-            state.entries = validated;
+            if disk_changed {
+                let (validated, _) = normalize_and_prune(
+                    read_raw_disk_entries(path),
+                    now_ms,
+                    state.entry_limit,
+                    state.byte_limit,
+                );
+                state.entries = validated;
+            }
+            if foreign_detected || disk_epoch > self.writer.last_local_epoch.load(Ordering::Acquire)
+            {
+                state.full_clear_generation = state.full_clear_generation.wrapping_add(1);
+            }
+            state.seen_foreign_epoch = state.seen_foreign_epoch.max(foreign_epoch);
             state.seen_disk_epoch = disk_epoch;
         }
         disk_epoch
+    }
+
+    /// Whether this cache is backed by a file on disk (`false` for memory-only
+    /// caches such as fixture runs without `BUDDY_CACHE_DIR`).
+    pub fn is_persistent(&self) -> bool {
+        self.path.is_some()
+    }
+
+    /// Current cross-process disk epoch observed from `.native-data-cache.epoch`
+    /// (`0` for memory-only caches).
+    pub fn disk_epoch(&self) -> u64 {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        self.sync_disk_epoch(&mut state, None)
+    }
+
+    /// Monotonic generation bumped on local [`clear`](Self::clear) or any
+    /// cross-process disk epoch advance (such as revocation or clear in another
+    /// Buddy process). Ordinary local account write invalidations do not bump
+    /// this counter.
+    pub fn full_clear_generation(&self) -> u64 {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        self.sync_disk_epoch(&mut state, None);
+        state.full_clear_generation
+    }
+
+    fn account_generation_locked(
+        state: &CacheState,
+        account_key: &str,
+        username: &str,
+    ) -> (u64, u64, u64) {
+        let acct_gen = state
+            .account_generations
+            .get(account_key)
+            .copied()
+            .unwrap_or(0);
+        let login_gen = state
+            .login_generations
+            .get(&username.to_ascii_lowercase())
+            .copied()
+            .unwrap_or(0);
+        (state.full_clear_generation, acct_gen, login_gen)
+    }
+
+    /// Account-scoped invalidation tuple combining full clears (including
+    /// cross-process clears/evictions), per-account invalidations, and
+    /// per-login invalidations. Revoking or writing a different account does
+    /// not advance this tuple for an unaffected account.
+    pub fn account_generation(&self, account_key: &str, username: &str) -> (u64, u64, u64) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        self.sync_disk_epoch(&mut state, None);
+        Self::account_generation_locked(&state, account_key, username)
     }
 
     /// Monotonic generation bumped on every [`clear`](Self::clear) or
@@ -1021,28 +1191,101 @@ impl DataCache {
         })
     }
 
-    fn account_invalidation_targets(account_key: &str) -> (Vec<String>, Vec<String>) {
+    /// Atomically verify `expected_account_gen` (under the state lock after
+    /// syncing cross-process disk epoch) and store `value` under `key`.
+    pub fn put_for_account<T: Serialize>(
+        &self,
+        account_key: &str,
+        username: &str,
+        expected_account_gen: (u64, u64, u64),
+        key: impl Into<String>,
+        value: &T,
+        now_ms: i64,
+    ) -> PutOutcome {
+        let key = key.into();
+        if key.is_empty() || key.len() > 512 || key.chars().any(char::is_control) {
+            return PutOutcome::Rejected;
+        }
+        let Ok(data) = serde_json::to_value(value) else {
+            return PutOutcome::Rejected;
+        };
+        let Some(bytes) = serialized_len(&data) else {
+            return PutOutcome::Rejected;
+        };
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let disk_epoch = self.sync_disk_epoch(&mut state, Some(now_ms));
+        if Self::account_generation_locked(&state, account_key, username) != expected_account_gen
+            || bytes > state.byte_limit
+        {
+            return PutOutcome::Rejected;
+        }
+        let entry = StoredEntry {
+            data,
+            fetched_at: now_ms,
+            schema_version: SCHEMA_VERSION,
+            last_accessed_at: now_ms,
+            serialized_bytes: bytes,
+        };
+        state.entries.insert(key.clone(), entry);
+        let entry_limit = state.entry_limit;
+        let byte_limit = state.byte_limit;
+        let taken = std::mem::take(&mut state.entries);
+        let (pruned, _) = normalize_and_prune(taken, Some(now_ms), entry_limit, byte_limit);
+        state.entries = pruned;
+        let Some(entry) = state.entries.get(&key).cloned() else {
+            return PutOutcome::Rejected;
+        };
+        let access_times: BTreeMap<String, i64> = state
+            .entries
+            .iter()
+            .map(|(k, v)| (k.clone(), v.last_accessed_at))
+            .collect();
+        PutOutcome::Stored(
+            self.stage_mutation(DiskMutation::Upsert {
+                key,
+                entry,
+                now_ms,
+                entry_limit,
+                byte_limit,
+                expected_disk_epoch: disk_epoch,
+                access_times,
+            })
+            .map(Box::new),
+        )
+    }
+
+    fn account_invalidation_targets(
+        account_key: &str,
+        include_seen: bool,
+    ) -> (Vec<String>, Vec<String>) {
         let exact_keys = vec![
             format!("org-repos:{account_key}"),
             format!("org-overview:{account_key}"),
             format!("org-members:{account_key}"),
             format!("org-teams:{account_key}"),
         ];
-        let prefixes = vec![
+        let mut prefixes = vec![
             format!("pr:{account_key}:"),
+            format!("repo-counts:{account_key}:"),
+            format!("user-activity:{account_key}:"),
             "pr:all-h:".to_string(),
             "dashboard:active-prs:".to_string(),
         ];
+        if include_seen {
+            prefixes.push("seen-prs:".to_string());
+        }
         (exact_keys, prefixes)
     }
 
-    /// Remove every cached GitHub/dashboard entry tied to `account_key`, bump
-    /// [`clear_generation`](Self::clear_generation) so in-flight pre-write
-    /// reads cannot repopulate stale rows, and return a staged [`DiskWrite`].
-    pub fn invalidate_account(&self, account_key: &str) -> Option<DiskWrite> {
-        let (exact_keys, prefixes) = Self::account_invalidation_targets(account_key);
+    fn invalidate_account_inner(&self, account_key: &str, include_seen: bool) -> Option<DiskWrite> {
+        let (exact_keys, prefixes) = Self::account_invalidation_targets(account_key, include_seen);
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.clear_generation = state.clear_generation.wrapping_add(1);
+        let acct_entry = state
+            .account_generations
+            .entry(account_key.to_string())
+            .or_insert(0);
+        *acct_entry = acct_entry.wrapping_add(1);
         state.entries.retain(|key, _| {
             !matches_account_invalidation(key, account_key, &exact_keys, &prefixes)
         });
@@ -1057,6 +1300,20 @@ impl DataCache {
         })
     }
 
+    /// Remove every cached GitHub/dashboard entry tied to `account_key` (including
+    /// `seen-prs:` snapshots), bump [`clear_generation`](Self::clear_generation)
+    /// so in-flight reads cannot repopulate stale rows, and return a staged
+    /// [`DiskWrite`]. Use for account removal or access revocation.
+    pub fn invalidate_account(&self, account_key: &str) -> Option<DiskWrite> {
+        self.invalidate_account_inner(account_key, true)
+    }
+
+    /// Remove cached GitHub data entries tied to `account_key` after an ordinary
+    /// write while preserving persisted `seen-prs:` unread tracking across restarts.
+    pub fn invalidate_account_data(&self, account_key: &str) -> Option<DiskWrite> {
+        self.invalidate_account_inner(account_key, false)
+    }
+
     /// Remove every cached GitHub/dashboard entry tied to any organization
     /// using `username` (both in memory and on disk, including disk-only
     /// sibling organizations never queried in this process).
@@ -1064,6 +1321,11 @@ impl DataCache {
         let login_lower = username.to_ascii_lowercase();
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.clear_generation = state.clear_generation.wrapping_add(1);
+        let login_entry = state
+            .login_generations
+            .entry(login_lower.clone())
+            .or_insert(0);
+        *login_entry = login_entry.wrapping_add(1);
         state
             .entries
             .retain(|key, _| !matches_login_invalidation(key, &login_lower));
@@ -1080,14 +1342,23 @@ impl DataCache {
         }
     }
 
-    /// Remove every cached GitHub/dashboard entry tied to `account_key` and
-    /// persist the removal synchronously (used from background I/O threads on
-    /// GitHub writes, including uncertain writes).
+    /// Remove every cached GitHub/dashboard entry tied to `account_key` (including
+    /// `seen-prs:` snapshots) and persist synchronously (used on access revocation).
     pub fn invalidate_account_sync(&self, account_key: &str) {
         if let Some(write) = self.invalidate_account(account_key)
             && let Err(err) = write.commit()
         {
             log::warn!("native data cache invalidation could not be persisted: {err}");
+        }
+    }
+
+    /// Remove cached GitHub data entries tied to `account_key` and persist
+    /// synchronously after ordinary GitHub writes, preserving `seen-prs:` state.
+    pub fn invalidate_account_data_sync(&self, account_key: &str) {
+        if let Some(write) = self.invalidate_account_data(account_key)
+            && let Err(err) = write.commit()
+        {
+            log::warn!("native data cache write invalidation could not be persisted: {err}");
         }
     }
 
@@ -1097,6 +1368,7 @@ impl DataCache {
         let ticket = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.clear_generation = state.clear_generation.wrapping_add(1);
+            state.full_clear_generation = state.full_clear_generation.wrapping_add(1);
             state.entries.clear();
             self.writer.ticket()
         };
@@ -2092,5 +2364,216 @@ mod tests {
                 .is_none()
         );
         assert!(reopened.get::<Value>("org-repos:org-c/bob", NOW).is_some());
+    }
+
+    #[test]
+    fn seen_prs_repo_counts_and_user_activity_persist_and_evict_on_account_and_login_revocation() {
+        let accounts_ab = vec!["org-a/alice".to_string(), "org-b/bob".to_string()];
+        let accounts_ba = vec![
+            "org-b/bob".to_string(),
+            "ORG-A/ALICE".to_string(),
+            "org-a/alice".to_string(),
+        ];
+        let seen_key = seen_prs_cache_key(&accounts_ab, "my-prs");
+        assert_eq!(seen_key, seen_prs_cache_key(&accounts_ba, "my-prs"));
+        assert!(seen_key.starts_with("seen-prs:my-prs:all-h:"));
+        assert!(seen_key.len() <= MAX_KEY_LEN);
+        assert!(is_startup_critical(&seen_key));
+        assert_eq!(ttl_ms(&seen_key), 30 * DAY_MS);
+
+        let counts_key = repo_counts_cache_key("org-a/alice", "org-a/demo");
+        let bob_counts_key = repo_counts_cache_key("org-b/bob", "org-b/demo");
+        let activity_key = user_activity_cache_key("org-a/alice", "octocat");
+        let bob_activity_key = user_activity_cache_key("org-b/bob", "octocat");
+        assert!(is_startup_critical(&counts_key));
+        assert_eq!(ttl_ms(&activity_key), DAY_MS);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let cache = DataCache::open(Some(path.clone()), NOW);
+        let generation = cache.clear_generation();
+        cache
+            .put(
+                generation,
+                &seen_key,
+                &vec!["https://github.com/org-a/demo/pull/1".to_string()],
+                NOW,
+            )
+            .unwrap()
+            .commit()
+            .unwrap();
+        cache
+            .put(
+                generation,
+                &counts_key,
+                &CachedRepoCounts {
+                    open_issues: Some(4),
+                    open_prs: Some(2),
+                },
+                NOW,
+            )
+            .unwrap()
+            .commit()
+            .unwrap();
+        cache
+            .put(
+                generation,
+                &bob_counts_key,
+                &CachedRepoCounts {
+                    open_issues: Some(1),
+                    open_prs: Some(1),
+                },
+                NOW,
+            )
+            .unwrap()
+            .commit()
+            .unwrap();
+        let activity = CachedGitHubRoute::UserActivity {
+            page: crate::github::Page {
+                items: vec![crate::github::UserEvent {
+                    id: "ev-1".into(),
+                    kind: "PushEvent".into(),
+                    action: None,
+                    repository: crate::github::RepositoryRef::new("org-a", "demo").unwrap(),
+                    created_at: "2026-10-15T12:00:00Z".into(),
+                    title: "Pushed to main".into(),
+                    url: Some("https://github.com/org-a/demo".into()),
+                }],
+                next: None,
+                truncated: false,
+            },
+        };
+        cache
+            .put(generation, &activity_key, &activity, NOW)
+            .unwrap()
+            .commit()
+            .unwrap();
+        cache
+            .put(generation, &bob_activity_key, &activity, NOW)
+            .unwrap()
+            .commit()
+            .unwrap();
+
+        // Reopen from disk and confirm all entries survive restart.
+        let reopened = DataCache::open(Some(path.clone()), NOW);
+        assert_eq!(
+            reopened.get::<Vec<String>>(&seen_key, NOW).unwrap().data,
+            vec!["https://github.com/org-a/demo/pull/1".to_string()]
+        );
+        assert_eq!(
+            reopened
+                .get::<CachedRepoCounts>(&counts_key, NOW)
+                .unwrap()
+                .data,
+            CachedRepoCounts {
+                open_issues: Some(4),
+                open_prs: Some(2),
+            }
+        );
+        assert!(
+            reopened
+                .get::<CachedGitHubRoute>(&activity_key, NOW)
+                .is_some()
+        );
+
+        // Ordinary GitHub write invalidation evicts alice's data routes while
+        // preserving persisted seen-prs tracking across restarts.
+        reopened.invalidate_account_data_sync("org-a/alice");
+        assert!(
+            reopened.get::<Vec<String>>(&seen_key, NOW).is_some(),
+            "ordinary GitHub writes must preserve persisted seen-prs snapshots"
+        );
+        assert!(reopened.get::<CachedRepoCounts>(&counts_key, NOW).is_none());
+        assert!(
+            reopened
+                .get::<CachedGitHubRoute>(&activity_key, NOW)
+                .is_none()
+        );
+        assert!(
+            reopened
+                .get::<CachedRepoCounts>(&bob_counts_key, NOW)
+                .is_some()
+        );
+
+        // Repopulate alice's counts/activity, then verify login revocation evicts
+        // seen-prs AND alice's entries while preserving bob's.
+        let gen_after_write = reopened.clear_generation();
+        reopened
+            .put(
+                gen_after_write,
+                &counts_key,
+                &CachedRepoCounts {
+                    open_issues: Some(4),
+                    open_prs: Some(2),
+                },
+                NOW,
+            )
+            .unwrap()
+            .commit()
+            .unwrap();
+        reopened
+            .put(gen_after_write, &activity_key, &activity, NOW)
+            .unwrap()
+            .commit()
+            .unwrap();
+
+        reopened.invalidate_login_sync("alice");
+        assert!(reopened.get::<Vec<String>>(&seen_key, NOW).is_none());
+        assert!(reopened.get::<CachedRepoCounts>(&counts_key, NOW).is_none());
+        assert!(
+            reopened
+                .get::<CachedGitHubRoute>(&activity_key, NOW)
+                .is_none()
+        );
+        assert!(
+            reopened
+                .get::<CachedRepoCounts>(&bob_counts_key, NOW)
+                .is_some()
+        );
+        assert!(
+            reopened
+                .get::<CachedGitHubRoute>(&bob_activity_key, NOW)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn local_invalidation_does_not_mask_earlier_cross_process_revocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let process_a = DataCache::open(Some(path.clone()), NOW);
+        let process_b = DataCache::open(Some(path), NOW);
+
+        let alice_gen_before = process_a.account_generation("alice@org-a", "alice");
+        let full_gen_before = process_a.full_clear_generation();
+
+        // Process B revokes alice@org-a on disk (epoch 0 -> 1).
+        process_b.invalidate_account_sync("alice@org-a");
+
+        // Before Process A observes epoch 1, Process A commits an ordinary local
+        // invalidation for bob@org-b (epoch 1 -> 2).
+        process_a.invalidate_account_data_sync("bob@org-b");
+
+        assert!(
+            process_a.full_clear_generation() > full_gen_before,
+            "local invalidation must not mask the earlier cross-process revocation"
+        );
+        assert!(
+            matches!(
+                process_a.put_for_account(
+                    "alice@org-a",
+                    "alice",
+                    alice_gen_before,
+                    "org-repos:alice@org-a",
+                    &CachedRepoCounts {
+                        open_issues: Some(1),
+                        open_prs: Some(1),
+                    },
+                    NOW + 1_000,
+                ),
+                PutOutcome::Rejected
+            ),
+            "in-flight write for the cross-process revoked account must be rejected"
+        );
     }
 }

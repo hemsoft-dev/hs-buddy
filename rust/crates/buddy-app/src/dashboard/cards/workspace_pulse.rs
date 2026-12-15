@@ -23,7 +23,9 @@ fn member_since(first_launch_ms: u64) -> String {
 }
 
 pub fn render(view: &DashboardView, cx: &mut Context<DashboardView>) -> AnyElement {
-    let pulse = view.pulse();
+    let pulse = view.pulse(cx);
+    let prs_loading = view.active_prs_loading(cx);
+    let prs_error = view.active_prs_error(cx);
     let palette = *BuddyPalette::global(cx);
     let status = view
         .convex_error()
@@ -93,13 +95,13 @@ pub fn render(view: &DashboardView, cx: &mut Context<DashboardView>) -> AnyEleme
         .child(
             Pill::new("pulse-refresh-prs", "Refresh PR totals")
                 .icon(IconName::RefreshCw)
-                .disabled(view.active_prs.loading)
+                .disabled(prs_loading)
                 .build(
                     cx.listener(|this, _, _, cx| this.refresh_active_prs(true, cx)),
                     cx,
                 ),
         )
-        .when_some(view.active_prs.error.clone(), |this, error| {
+        .when_some(prs_error, |this, error| {
             this.child(
                 div()
                     .text_size(zpx(11.0))
@@ -107,7 +109,7 @@ pub fn render(view: &DashboardView, cx: &mut Context<DashboardView>) -> AnyEleme
                     .child(format!("PR totals: {error}")),
             )
         })
-        .when(view.active_prs.loading, |this| {
+        .when(prs_loading, |this| {
             this.child(
                 div()
                     .text_size(zpx(11.0))

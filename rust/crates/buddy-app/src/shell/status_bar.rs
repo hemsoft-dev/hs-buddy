@@ -84,7 +84,7 @@ pub fn render(app: &BuddyApp, cx: &mut Context<BuddyApp>) -> impl IntoElement + 
     let save_error = settings.save_error.clone();
     let assistant_open = settings.config.ui.assistant_open;
     let dashboard = app.dashboard.read(cx);
-    let (prs, pr_stale) = dashboard.status_prs();
+    let (prs, pr_stale) = dashboard.status_prs(cx);
     let sync = dashboard.sync_status(cx);
     let (jobs, schedules, automation_stale) = app.automation_view.read(cx).status_totals();
 
