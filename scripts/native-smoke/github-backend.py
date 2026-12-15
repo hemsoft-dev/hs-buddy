@@ -61,9 +61,11 @@ def pull(account, number=7, approved=False, merged=False):
         createdAt=NOW, updatedAt=NOW, mergedAt=NOW if merged else None, headRefName="feature/navigation",
         baseRefName="main", headRefOid=SHA, changedFiles=2, isDraft=False, reviewDecision="APPROVED" if approved else "REVIEW_REQUIRED",
         author=dict(login="fixture-author"), repository=dict(nameWithOwner=REPO, databaseId=101),
+        assignees=dict(totalCount=2),
+        labels=dict(nodes=[dict(name="enhancement", color="a2eeef")]),
         latestOpinion=dict(nodes=[dict(state="APPROVED")] if approved else []),
         recentReviews=dict(nodes=[dict(state="APPROVED", author=dict(login=account))] if approved else [], pageInfo=dict(hasPreviousPage=False)),
-        reviewThreads=dict(totalCount=1))
+        reviewThreads=dict(totalCount=1, nodes=[dict(isResolved=False)], pageInfo=dict(hasNextPage=False)))
 
 
 def comment(identifier="IC_fixture", body="Please keep keyboard navigation available.", author="fixture-author"):
@@ -76,7 +78,8 @@ def issue(number=11):
     return dict(id=9000 + number, number=number, title="Fixture keyboard follow-up", state="open", body="Synthetic issue body",
         repository_url="https://api.github.com/repos/" + REPO,
         user=dict(login="fixture-author"), created_at=NOW, updated_at=NOW, closed_at=None, state_reason=None,
-        milestone=None, labels=[dict(name="enhancement")], assignees=[], comments=1)
+        milestone=dict(title="v1.0", due_on=NOW), labels=[dict(name="enhancement", color="a2eeef")],
+        assignees=[dict(login="fixture-author")], comments=1)
 
 
 def file_diff(name="src/navigation.rs", patch="@@ -1 +1 @@\n-old navigation\n+native navigation"):
@@ -87,7 +90,7 @@ def file_diff(name="src/navigation.rs", patch="@@ -1 +1 @@\n-old navigation\n+na
 def commit():
     return dict(sha=SHA, commit=dict(message="Improve native navigation", author=dict(name="Fixture Author", date=NOW), committer=dict(date=NOW)),
         author=dict(login="fixture-author"), html_url="https://github.com/" + REPO + "/commit/" + SHA,
-        parents=[], stats=dict(additions=1, deletions=1, total=2), files=[file_diff()])
+        parents=[dict(sha="b" * 40)], stats=dict(additions=1, deletions=1, total=2), files=[file_diff()])
 
 
 class GitHubBackend:

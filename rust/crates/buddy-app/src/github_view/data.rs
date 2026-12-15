@@ -232,6 +232,79 @@ pub struct Row {
     pub listed: Option<ListedPull>,
     /// The issue an issue-list row's menu acts on.
     pub issue: Option<ListedIssue>,
+    /// Optional colored GitHub labels for PR and issue rows.
+    pub labels: Vec<buddy_core::github::GitHubLabel>,
+    /// Optional assignee logins for issue rows.
+    pub assignees: Vec<String>,
+    /// Optional repository target and exact-case `owner/repo` for bookmarking from repo rows.
+    pub repo_bookmark: Option<(RepositoryRef, String)>,
+    /// Structured PR list metadata for card badges and table columns.
+    pub pull_meta: Option<PullRowMeta>,
+    /// Structured issue list metadata for card badges and table columns.
+    pub issue_meta: Option<IssueRowMeta>,
+}
+
+/// Structured PR metadata carried by list rows for card badges and table columns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullRowMeta {
+    pub repo_display: String,
+    pub state: String,
+    pub draft: bool,
+    pub updated_at: String,
+    pub merged_at: Option<String>,
+    pub head_branch: String,
+    pub base_branch: String,
+    pub approval_count: Option<usize>,
+    pub assignee_count: Option<u64>,
+    pub i_approved: bool,
+    pub threads_resolved: Option<u64>,
+    pub threads_unresolved: Option<u64>,
+    pub thread_count: u64,
+}
+
+/// Structured issue metadata carried by list rows for card badges and table columns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssueRowMeta {
+    pub state: String,
+    pub updated_at: String,
+    pub comment_count: u64,
+}
+
+/// Structured repository overview metadata (topics, license, size, dates, flags).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoOverviewMeta {
+    pub visibility: String,
+    pub fork: bool,
+    pub archived: bool,
+    pub license: Option<String>,
+    pub size_kb: u64,
+    pub updated_at: String,
+    pub pushed_at: Option<String>,
+    pub topics: Vec<String>,
+}
+
+/// Structured commit detail metadata (parent links and change totals).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitMeta {
+    pub parents: Vec<(RepositoryRef, String)>,
+    pub additions: u64,
+    pub deletions: u64,
+    pub total_changes: u64,
+}
+
+/// Structured issue detail metadata (colored labels, assignees, milestone, dates).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssueDetailMeta {
+    pub state: String,
+    pub state_reason: Option<String>,
+    pub author: String,
+    pub labels: Vec<buddy_core::github::GitHubLabel>,
+    pub assignees: Vec<String>,
+    pub milestone: Option<String>,
+    pub due_on: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub closed_at: Option<String>,
 }
 
 /// What an issue list row needs for Electron's issue menu (IssueContextMenu.tsx).
@@ -250,6 +323,8 @@ pub struct ListedPull {
     /// The configured GitHub account whose search returned this PR row.
     pub account: AccountScope,
     pub target: PullRef,
+    /// Validated original-case `owner/repo` when available, for Electron bookmark interop.
+    pub repo_full_name: Option<String>,
     /// The head the list showed; an approval pins it, as the PR page's does.
     pub head_sha: String,
     pub open: bool,
@@ -272,6 +347,11 @@ impl Row {
             resolved: false,
             listed: None,
             issue: None,
+            labels: Vec::new(),
+            assignees: Vec::new(),
+            repo_bookmark: None,
+            pull_meta: None,
+            issue_meta: None,
         }
     }
 }
@@ -301,6 +381,14 @@ pub struct PageData {
     pub repositories: Vec<RepositorySummary>,
     /// Verified open issue/PR counts for a loaded repository overview (`repo-counts:`).
     pub repo_counts: Option<(RepositoryRef, buddy_core::data_cache::CachedRepoCounts)>,
+    /// Original-case `owner/repo` for the loaded repository route, for bookmarks and view-mode keys.
+    pub repo_display_name: Option<String>,
+    /// Compact repository overview metadata (badges, topics, license, size, dates).
+    pub repo_facts: Option<RepoOverviewMeta>,
+    /// Commit parent links and change totals for `Route::Commit`.
+    pub commit_meta: Option<CommitMeta>,
+    /// Issue detail metadata (colored labels, assignees, milestone, dates) for `Route::Issue`.
+    pub issue_meta: Option<IssueDetailMeta>,
 }
 impl PageData {
     fn paged<T>(&mut self, page: Page<T>, map: impl Fn(T) -> Row) {
@@ -320,24 +408,40 @@ pub(super) fn pull_row(account: AccountScope, pull: PullSummary) -> Row {
         .as_deref()
         .map(|date| format!("merged {date}"))
         .unwrap_or_else(|| format!("updated {}", pull.updated_at));
+    let repo_display = pull
+        .repo_full_name
+        .clone()
+        .unwrap_or_else(|| pull.target.repository.full_name());
     let mut row = Row::text(
         format!("#{} {}", pull.target.number, pull.title),
         format!(
             "{} · {} · @{} · {} → {} · {}",
-            pull.target.repository.full_name(),
-            pull.state,
-            pull.author,
-            pull.head_branch,
-            pull.base_branch,
-            timestamp
+            repo_display, pull.state, pull.author, pull.head_branch, pull.base_branch, timestamp
         ),
     );
     row.account = Some(account.clone());
     row.author = Some(pull.author);
     row.url = Some(pull.target.web_url());
+    row.labels = pull.labels;
+    row.pull_meta = Some(PullRowMeta {
+        repo_display: repo_display.clone(),
+        state: pull.state.clone(),
+        draft: pull.draft,
+        updated_at: pull.updated_at,
+        merged_at: pull.merged_at,
+        head_branch: pull.head_branch,
+        base_branch: pull.base_branch,
+        approval_count: pull.approval_count,
+        assignee_count: pull.assignee_count,
+        i_approved: pull.i_approved,
+        threads_resolved: pull.threads_resolved,
+        threads_unresolved: pull.threads_unresolved,
+        thread_count: pull.thread_count,
+    });
     row.listed = Some(ListedPull {
         account,
         target: pull.target.clone(),
+        repo_full_name: pull.repo_full_name,
         head_sha: pull.head_sha,
         open: pull.state == "OPEN",
         i_approved: pull.i_approved,
@@ -352,13 +456,17 @@ pub(super) fn issue_row(repo: &RepositoryRef, issue: IssueSummary) -> Row {
     let mut row = Row::text(
         format!("#{} {}", issue.number, issue.title),
         format!(
-            "{} · {} · {} comments · {}",
-            issue.state,
-            issue.author,
-            issue.comment_count,
-            issue.labels.join(", ")
+            "{} · @{} · {} comments · updated {}",
+            issue.state, issue.author, issue.comment_count, issue.updated_at
         ),
     );
+    row.labels = issue.label_details;
+    row.assignees = issue.assignees;
+    row.issue_meta = Some(IssueRowMeta {
+        state: issue.state.clone(),
+        updated_at: issue.updated_at,
+        comment_count: issue.comment_count,
+    });
     row.issue = Some(ListedIssue {
         id: issue.id,
         repository: repo.clone(),
@@ -373,6 +481,7 @@ pub(super) fn issue_row(repo: &RepositoryRef, issue: IssueSummary) -> Row {
 }
 
 fn repository_row(repo: RepositorySummary) -> Row {
+    let display = repo.full_name.clone();
     let mut row = Row::text(
         repo.full_name,
         format!(
@@ -385,6 +494,7 @@ fn repository_row(repo: RepositorySummary) -> Row {
     );
     row.body = repo.description;
     row.url = Some(repo.target.web_url());
+    row.repo_bookmark = Some((repo.target.clone(), display));
     row.route = Some(Route::Repository(repo.target, RepoTab::Overview));
     row
 }
@@ -624,17 +734,23 @@ pub async fn load_with_cache(
                         ));
                     }
                     let summary = detail.repository;
+                    data.repo_display_name = Some(summary.full_name.clone());
+                    data.repo_facts = Some(RepoOverviewMeta {
+                        visibility: summary.visibility.clone(),
+                        fork: summary.fork,
+                        archived: summary.archived,
+                        license: summary.license.clone(),
+                        size_kb: summary.size_kb,
+                        updated_at: summary.updated_at.clone(),
+                        pushed_at: summary.pushed_at.clone(),
+                        topics: summary.topics.clone(),
+                    });
                     data.description = summary.description;
                     data.warnings = detail.warnings;
                     data.rows.push(Row::text("Repository",format!("{} · branch {} · {} stars · {} forks · {} watchers · {} open issues · {} open PRs",summary.visibility,summary.default_branch.as_deref().unwrap_or("none"),summary.stars,summary.forks,summary.watchers.map(|n|n.to_string()).unwrap_or("unavailable".into()),detail.open_issues.map(|n|n.to_string()).unwrap_or("unavailable".into()),detail.open_prs.map(|n|n.to_string()).unwrap_or("unavailable".into()))));
                     data.rows.push(Row::text(
                         "Languages",
-                        detail
-                            .languages
-                            .into_iter()
-                            .map(|(name, bytes)| format!("{name}: {bytes} bytes"))
-                            .collect::<Vec<_>>()
-                            .join(" · "),
+                        format_language_percentages(&detail.languages),
                     ));
                     if let Some(workflow) = detail.latest_workflow {
                         let mut row = Row::text(
@@ -664,17 +780,17 @@ pub async fn load_with_cache(
                 }
                 RepoTab::Pulls | RepoTab::ClosedPulls => {
                     let account = client.account.clone();
-                    data.paged(
-                        client
-                            .repository_pull_requests(
-                                &repo,
-                                tab == RepoTab::ClosedPulls,
-                                after,
-                                force,
-                            )
-                            .await?,
-                        |pull| pull_row(account.clone(), pull),
-                    )
+                    let page = client
+                        .repository_pull_requests(&repo, tab == RepoTab::ClosedPulls, after, force)
+                        .await?;
+                    if let Some(full_name) = page
+                        .items
+                        .first()
+                        .and_then(|pull| pull.repo_full_name.clone())
+                    {
+                        data.repo_display_name = Some(full_name);
+                    }
+                    data.paged(page, |pull| pull_row(account.clone(), pull));
                 }
                 RepoTab::Issues | RepoTab::ClosedIssues => data.paged(
                     client
@@ -825,12 +941,21 @@ pub async fn load_with_cache(
                 body: detail.body.clone(),
                 binding,
             });
+            data.issue_meta = Some(IssueDetailMeta {
+                state: detail.issue.state.clone(),
+                state_reason: detail.state_reason.clone(),
+                author: detail.issue.author.clone(),
+                labels: detail.issue.label_details.clone(),
+                assignees: detail.issue.assignees.clone(),
+                milestone: detail.milestone.clone(),
+                due_on: detail.due_on.clone(),
+                created_at: detail.issue.created_at.clone(),
+                updated_at: detail.issue.updated_at.clone(),
+                closed_at: detail.closed_at.clone(),
+            });
             data.description = Some(format!(
-                "{} · {} · {}\n\n{}",
-                detail.issue.state,
-                detail.issue.author,
-                detail.issue.labels.join(", "),
-                detail.body
+                "{} · @{}\n\n{}",
+                detail.issue.state, detail.issue.author, detail.body
             ));
             data.paged(
                 client.issue_comments(&repo, number, after, force).await?,
@@ -855,6 +980,16 @@ pub async fn load_with_cache(
                 .next()
                 .unwrap_or("Commit")
                 .into();
+            data.commit_meta = Some(CommitMeta {
+                parents: detail
+                    .parents
+                    .into_iter()
+                    .map(|parent_sha| (repo.clone(), parent_sha))
+                    .collect(),
+                additions: detail.additions,
+                deletions: detail.deletions,
+                total_changes: detail.total,
+            });
             data.description = Some(format!(
                 "{}\n{} · {} · +{} −{}\n\n{}",
                 sha,
@@ -948,6 +1083,42 @@ pub async fn load_with_cache(
     Ok((data, cached))
 }
 
+pub(super) fn format_language_percentages(
+    languages: &std::collections::BTreeMap<String, u64>,
+) -> String {
+    let mut sorted: Vec<(&str, u64)> = languages
+        .iter()
+        .filter(|(_, bytes)| **bytes > 0)
+        .map(|(name, bytes)| (name.as_str(), *bytes))
+        .collect();
+    if sorted.is_empty() {
+        return "None reported".into();
+    }
+    sorted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let total: u128 = sorted.iter().map(|(_, bytes)| u128::from(*bytes)).sum();
+    if total == 0 {
+        return "None reported".into();
+    }
+    sorted
+        .into_iter()
+        .map(|(name, bytes)| {
+            let pct = (bytes as f64 / total as f64) * 100.0;
+            format!("{name} {pct:.1}%")
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+pub(super) fn format_size_kb(size_kb: u64) -> String {
+    if size_kb >= 1024 * 1024 {
+        format!("{:.1} GB", size_kb as f64 / (1024.0 * 1024.0))
+    } else if size_kb >= 1024 {
+        format!("{:.1} MB", size_kb as f64 / 1024.0)
+    } else {
+        format!("{size_kb} KB")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -982,5 +1153,24 @@ mod tests {
                 Some("https://github.com/fixture-org/native-demo/commit/example")
             );
         }
+    }
+
+    #[test]
+    fn language_percentages_sort_descending_and_handle_empty() {
+        assert_eq!(
+            format_language_percentages(&std::collections::BTreeMap::new()),
+            "None reported"
+        );
+        let languages = std::collections::BTreeMap::from([
+            ("TypeScript".into(), 100),
+            ("Rust".into(), 600),
+            ("Empty".into(), 0),
+        ]);
+        assert_eq!(
+            format_language_percentages(&languages),
+            "Rust 85.7% · TypeScript 14.3%"
+        );
+        assert_eq!(format_size_kb(128), "128 KB");
+        assert_eq!(format_size_kb(2048), "2.0 MB");
     }
 }

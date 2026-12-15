@@ -5,8 +5,8 @@ use jiff::{ToSpan, civil::Date};
 use serde_json::{Value, json};
 
 use super::{
-    AccountScope, ApiRequest, GitHubClient, GitHubClients, GitHubError, PrMode, PullRef,
-    RepositoryRef,
+    AccountScope, ApiRequest, GitHubClient, GitHubClients, GitHubError, GitHubLabel, PrMode,
+    PullRef, RepositoryRef,
 };
 
 const MAX_SEARCH_PAGES: usize = 50;
@@ -15,14 +15,16 @@ pub(crate) const PULL_LIST_FRAGMENT: &str = r#"
 fragment NativePullList on PullRequest {
    number title state createdAt updatedAt mergedAt headRefName baseRefName headRefOid
    changedFiles isDraft reviewDecision author {login} repository {nameWithOwner databaseId}
+   assignees {totalCount}
+   labels(first:20) {nodes {name color}}
    latestOpinion:reviews(last:1,author:$reviewer) {nodes {state}}
-   reviewThreads(first:1) {totalCount}
+   recentReviews:reviews(last:100) {nodes {state author {login}} pageInfo {hasPreviousPage}}
+   reviewThreads(first:100) {totalCount nodes {isResolved} pageInfo {hasNextPage}}
 }
 "#;
 pub(crate) const PULL_FRAGMENT: &str = r#"
 fragment NativePullSummary on PullRequest {
  ...NativePullList body
- recentReviews:reviews(last:100) {nodes {state author {login}} pageInfo {hasPreviousPage}}
 }
 "#;
 const SEARCH_QUERY: &str = r#"
@@ -37,6 +39,9 @@ query NativePullRequests($query:String!,$reviewer:String!,$after:String) {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PullSummary {
     pub target: PullRef,
+    /// Original-case `owner/repo` from GitHub `repository.nameWithOwner` when returned.
+    #[serde(default)]
+    pub repo_full_name: Option<String>,
     /// GitHub's immutable numeric repository ID (`repository.databaseId`), when returned.
     pub repository_id: Option<u64>,
     pub title: String,
@@ -56,8 +61,19 @@ pub struct PullSummary {
     pub i_approved: bool,
     /// None means historical reviews exceed the fully retrieved window.
     pub approval_count: Option<usize>,
+    /// Assignee count used as Electron's `approvals / assignees` denominator (`?` when 0).
+    #[serde(default)]
+    pub assignee_count: Option<u64>,
+    #[serde(default)]
+    pub labels: Vec<GitHubLabel>,
     pub review_decision: Option<String>,
     pub thread_count: u64,
+    /// Complete resolved review thread count; `None` when thread list was paginated/omitted.
+    #[serde(default)]
+    pub threads_resolved: Option<u64>,
+    /// Complete unresolved review thread count; `None` when thread list was paginated/omitted.
+    #[serde(default)]
+    pub threads_unresolved: Option<u64>,
     pub changed_files: u64,
 }
 
@@ -78,7 +94,8 @@ impl PullSummary {
     }
 
     pub(crate) fn from_graphql(value: &Value) -> Result<Self, GitHubError> {
-        let repository = RepositoryRef::parse(text(&value["repository"], "nameWithOwner")?)?;
+        let raw_full_name = text(&value["repository"], "nameWithOwner")?;
+        let repository = RepositoryRef::parse(raw_full_name)?;
         let repository_id = value["repository"]["databaseId"]
             .as_u64()
             .filter(|&id| id > 0);
@@ -91,8 +108,19 @@ impl PullSummary {
             .ok_or(GitHubError::InvalidData)?;
         let i_approved = opinions.last().is_some_and(|v| v["state"] == "APPROVED");
         let approval_count = approval_count(value.get("recentReviews"))?;
+        let assignee_count = value
+            .get("assignees")
+            .and_then(|v| v.get("totalCount"))
+            .and_then(Value::as_u64);
+        let labels = parse_graphql_labels(value.get("labels"))?;
+        let thread_count = value["reviewThreads"]["totalCount"]
+            .as_u64()
+            .ok_or(GitHubError::InvalidData)?;
+        let (threads_resolved, threads_unresolved) =
+            parse_thread_counts(value.get("reviewThreads"))?;
         Ok(Self {
             target,
+            repo_full_name: Some(raw_full_name.to_string()),
             repository_id,
             title: text(value, "title")?.into(),
             author: value["author"]["login"]
@@ -117,15 +145,68 @@ impl PullSummary {
             draft: value["isDraft"].as_bool().ok_or(GitHubError::InvalidData)?,
             i_approved,
             approval_count,
+            assignee_count,
+            labels,
             review_decision: value["reviewDecision"].as_str().map(Into::into),
-            thread_count: value["reviewThreads"]["totalCount"]
-                .as_u64()
-                .ok_or(GitHubError::InvalidData)?,
+            thread_count,
+            threads_resolved,
+            threads_unresolved,
             changed_files: value["changedFiles"]
                 .as_u64()
                 .ok_or(GitHubError::InvalidData)?,
         })
     }
+}
+
+fn parse_graphql_labels(connection: Option<&Value>) -> Result<Vec<GitHubLabel>, GitHubError> {
+    let Some(connection) = connection else {
+        return Ok(Vec::new());
+    };
+    let Some(nodes) = connection.get("nodes").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut labels = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        if node.is_null() {
+            continue;
+        }
+        let name = text(node, "name")?;
+        labels.push(GitHubLabel::new(name, node["color"].as_str()));
+    }
+    Ok(labels)
+}
+
+fn parse_thread_counts(
+    connection: Option<&Value>,
+) -> Result<(Option<u64>, Option<u64>), GitHubError> {
+    let Some(connection) = connection else {
+        return Ok((None, None));
+    };
+    let Some(nodes) = connection.get("nodes").and_then(Value::as_array) else {
+        return Ok((None, None));
+    };
+    let has_next = connection
+        .get("pageInfo")
+        .and_then(|pi| pi.get("hasNextPage"))
+        .and_then(Value::as_bool);
+    // Only report exact resolved/unresolved counts when the entire thread
+    // connection fit in the single bounded page.
+    if has_next != Some(false) {
+        return Ok((None, None));
+    }
+    let mut resolved = 0u64;
+    let mut unresolved = 0u64;
+    for node in nodes {
+        if node.is_null() {
+            continue;
+        }
+        match node.get("isResolved").and_then(Value::as_bool) {
+            Some(true) => resolved += 1,
+            Some(false) => unresolved += 1,
+            None => return Err(GitHubError::InvalidData),
+        }
+    }
+    Ok((Some(resolved), Some(unresolved)))
 }
 
 fn approval_count(connection: Option<&Value>) -> Result<Option<usize>, GitHubError> {
@@ -787,6 +868,37 @@ mod tests {
             "a later changes-requested review replaces the old approval"
         );
         assert_eq!(metadata.body.as_deref(), Some("The PR body"));
+    }
+
+    #[test]
+    fn list_fragment_selects_rich_metadata_and_truncated_threads_stay_unknown() {
+        assert!(PULL_LIST_FRAGMENT.contains("assignees {totalCount}"));
+        assert!(PULL_LIST_FRAGMENT.contains("labels(first:20)"));
+        assert!(PULL_LIST_FRAGMENT.contains("recentReviews:reviews(last:100)"));
+        assert!(PULL_LIST_FRAGMENT.contains("reviewThreads(first:100)"));
+        assert!(!PULL_LIST_FRAGMENT.contains("body"));
+
+        let mut complete = node(7, "APPROVED");
+        complete["assignees"] = json!({"totalCount": 3});
+        complete["labels"] = json!({"nodes": [{"name": "bug", "color": "d73a4a"}, {"name": "bad", "color": "nope"}]});
+        complete["reviewThreads"] = json!({
+            "totalCount": 2,
+            "nodes": [{"isResolved": true}, {"isResolved": false}],
+            "pageInfo": {"hasNextPage": false}
+        });
+        let summary = PullSummary::from_graphql(&complete).unwrap();
+        assert_eq!(summary.assignee_count, Some(3));
+        assert_eq!(summary.labels.len(), 2);
+        assert_eq!(summary.labels[0].color.as_deref(), Some("d73a4a"));
+        assert_eq!(summary.labels[1].color, None);
+        assert_eq!(summary.threads_resolved, Some(1));
+        assert_eq!(summary.threads_unresolved, Some(1));
+
+        let mut truncated = complete.clone();
+        truncated["reviewThreads"]["pageInfo"]["hasNextPage"] = json!(true);
+        let summary = PullSummary::from_graphql(&truncated).unwrap();
+        assert_eq!(summary.threads_resolved, None);
+        assert_eq!(summary.threads_unresolved, None);
     }
 
     impl Transport for SearchFixture {

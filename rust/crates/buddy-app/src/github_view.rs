@@ -741,7 +741,19 @@ impl GitHubView {
                 }
                 Err(_)=>this.backend_warning=Some("Convex is unavailable. Showing this device's cached accounts and PR preferences; retry by reopening GitHub.".into()),
             }
-            if let Ok(modes)=modes {Settings::update(cx,|config| {for mode in PrMode::ALL {if github::backend::view_mode(config,mode).is_none() && let Some(view)=modes.get(&github::backend::page_key(mode)) {github::backend::set_view_mode(config,mode,*view);}}});}
+            if let Ok(modes) = modes {
+                Settings::update(cx, |config| {
+                    for (key, view) in &modes {
+                        if (key.starts_with("pr-list-")
+                            || key.starts_with("repo-prs-")
+                            || key.starts_with("repo-issues-"))
+                            && github::backend::view_mode_for_key(config, key).is_none()
+                        {
+                            github::backend::set_view_mode_for_key(config, key, *view);
+                        }
+                    }
+                });
+            }
             this.bookmarks=bookmarks.ok();
             cx.notify();
         }).ok();}}).detach();
@@ -1510,19 +1522,69 @@ impl GitHubView {
         shown
     }
 
+    pub(super) fn supports_view_mode(&self) -> bool {
+        matches!(
+            self.route,
+            Route::Pulls(_)
+                | Route::Repository(
+                    _,
+                    RepoTab::Pulls | RepoTab::ClosedPulls | RepoTab::Issues | RepoTab::ClosedIssues
+                )
+        )
+    }
+
+    pub(super) fn current_repo_display_name(&self) -> Option<&str> {
+        self.data
+            .as_ref()
+            .and_then(|d| d.repo_display_name.as_deref())
+    }
+
+    fn current_view_mode_key(&self) -> Option<String> {
+        match &self.route {
+            Route::Pulls(mode) => Some(github::backend::page_key(*mode)),
+            Route::Repository(repo, RepoTab::Pulls | RepoTab::ClosedPulls) => {
+                let target = github::BookmarkTarget::from_validated(
+                    repo,
+                    self.current_repo_display_name(),
+                    self.account.as_ref().map(AccountScope::organization),
+                );
+                Some(github::backend::repo_pulls_page_key(
+                    &target.owner,
+                    &target.repo,
+                ))
+            }
+            Route::Repository(repo, RepoTab::Issues | RepoTab::ClosedIssues) => {
+                let target = github::BookmarkTarget::from_validated(
+                    repo,
+                    self.current_repo_display_name(),
+                    self.account.as_ref().map(AccountScope::organization),
+                );
+                Some(github::backend::repo_issues_page_key(
+                    &target.owner,
+                    &target.repo,
+                ))
+            }
+            _ => None,
+        }
+    }
+
     fn choose_view(&mut self, view: ViewMode, cx: &mut Context<Self>) {
-        let Route::Pulls(mode) = self.route else {
+        let Some(page_key) = self.current_view_mode_key() else {
             return;
         };
         if !Settings::update(cx, |config| {
-            github::backend::set_view_mode(config, mode, view)
+            github::backend::set_view_mode_for_key(config, &page_key, view)
         }) {
             return;
         }
         self.view_mode = view;
+        if !cx.has_global::<Runtime>() {
+            return;
+        }
         let url = buddy_core::convex_data::convex_url();
-        let rx = Runtime::global(cx)
-            .spawn(async move { github::backend::save_view_mode(&url, mode, view).await });
+        let rx = Runtime::global(cx).spawn(async move {
+            github::backend::save_view_mode_for_key(&url, &page_key, view).await
+        });
         cx.spawn(async move |this, cx| {
             if let Ok(result) = rx.await {
                 this.update(cx, |this, cx| {
@@ -1833,8 +1895,16 @@ impl Render for GitHubView {
             self.draft
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
-        if let Route::Pulls(mode) = self.route {
-            self.view_mode = github::backend::view_mode(&Settings::global(cx).config, mode)
+        if let Some(page_key) = self.current_view_mode_key() {
+            let config = &Settings::global(cx).config;
+            self.view_mode = github::backend::view_mode_for_key(config, &page_key)
+                .or_else(|| {
+                    // Fallback to lowercased key if a repo route was previously saved before display casing loaded.
+                    let lower = page_key.to_ascii_lowercase();
+                    (lower != page_key)
+                        .then(|| github::backend::view_mode_for_key(config, &lower))
+                        .flatten()
+                })
                 .unwrap_or(ViewMode::Card);
         }
         let mut content = v_flex()
@@ -1987,8 +2057,15 @@ impl Render for GitHubView {
                     data.rows.len()
                 ));
             }
-            for &index in &visible {
-                body = body.child(self.row(index, &data.rows[index], cx));
+            if self.shows_table() && !visible.is_empty() {
+                body = body.child(self.table_header(cx));
+                for &index in &visible {
+                    body = body.child(self.table_row(index, &data.rows[index], cx));
+                }
+            } else {
+                for &index in &visible {
+                    body = body.child(self.row(index, &data.rows[index], cx));
+                }
             }
             if !self.loading && visible.is_empty() && self.lists_rows() {
                 body = body.child(match repository_filter {
@@ -2153,15 +2230,10 @@ impl GitHubView {
             };
         }
         let available_account = account.clone();
+        let label = route_tab_label(&route, account.as_ref());
         crate::shell::navigation::Destination {
             key: format!("github:{account:?}:{}", route.key()),
-            label: format!(
-                "GitHub: {}",
-                self.data
-                    .as_ref()
-                    .map(|d| d.title.as_str())
-                    .unwrap_or("View")
-            ),
+            label,
             section: Some(crate::app::Section::GitHub),
             badge: None,
             available: std::rc::Rc::new(move |cx| Self::account_available(&available_account, cx)),
@@ -2271,5 +2343,53 @@ impl GitHubView {
                 }
             })
             .collect()
+    }
+}
+
+/// Deterministic per-route tab label matching Electron's `appContentViewLabels.ts`
+/// so global tabs render meaningful titles before remote data finishes loading.
+pub(crate) fn route_tab_label(route: &Route, account: Option<&AccountScope>) -> String {
+    let org = account.map(AccountScope::organization).unwrap_or("GitHub");
+    match route {
+        Route::Pulls(mode) => mode.label().into(),
+        Route::Repositories => format!("{org} Repositories"),
+        Route::Organization => format!("{org} Overview"),
+        Route::Members => format!("{org} Members"),
+        Route::Teams => format!("{org} Teams"),
+        Route::Team(slug) => format!("{org} · {slug}"),
+        Route::User(login, _) => format!("{org} · {login}"),
+        Route::Repository(repo, tab) => {
+            let name = repo.name();
+            match tab {
+                RepoTab::Overview => name.to_string(),
+                RepoTab::Commits => format!("{name} Commits"),
+                RepoTab::Issues => format!("{name} Issues"),
+                RepoTab::ClosedIssues => format!("{name} Closed Issues"),
+                RepoTab::Pulls => format!("{name} PRs"),
+                RepoTab::ClosedPulls => format!("{name} Closed PRs"),
+            }
+        }
+        Route::Commit(repo, sha) => {
+            let short = sha.get(..7).unwrap_or(sha);
+            format!("{} · {short}", repo.name())
+        }
+        Route::Issue(repo, number) => format!("{} · #{number}", repo.name()),
+        Route::Pull(pull, tab) => {
+            let base = format!("#{} {}", pull.number, pull.repository.name());
+            match tab {
+                PullTab::Conversation => base,
+                PullTab::Commits => format!("{base} · Commits"),
+                PullTab::Checks => format!("{base} · Checks"),
+                PullTab::Files => format!("{base} · Files"),
+                PullTab::AiReviews => format!("{base} · AI Reviews"),
+                PullTab::Reviews => format!("{base} · Reviews"),
+                PullTab::Threads => format!("{base} · Threads"),
+                PullTab::History => format!("{base} · History"),
+            }
+        }
+        Route::Thread(thread) => {
+            let pull = thread.0.pull();
+            format!("#{} {} · Thread", pull.number, pull.repository.name())
+        }
     }
 }

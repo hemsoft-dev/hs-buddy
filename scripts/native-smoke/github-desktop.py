@@ -715,10 +715,13 @@ def qualify(executable, output, session, version, backend, api):
     # opens are organization expansions, which count reposBrowsed only.
     require_activity(backend, navigation_before, dict(tabsOpened=12, reposBrowsed=2,
         prsViewed=0, prsReviewed=0, prsMergedWatched=0), launches=1)
-    if not backend.query("repoBookmarks:list"):
+    bookmarks = backend.query("repoBookmarks:list")
+    if not bookmarks:
         raise RuntimeError("The installed bookmark action did not reach Convex")
-    if "fixture-author" not in json.loads(config.read_text(encoding="utf-8-sig"))["ui"]["favoriteUsers"]:
-        raise RuntimeError("The installed favorite action was not persisted")
+    if not any(b.get("owner") == "fixture-org" and b.get("repo") == "native-demo" and b.get("folder") == "fixture-org" for b in bookmarks):
+        raise RuntimeError(f"Unexpected bookmark payload in Convex: {bookmarks!r}")
+    if "fixture-org/fixture-author" not in json.loads(config.read_text(encoding="utf-8-sig"))["ui"]["favoriteUsers"]:
+        raise RuntimeError("The installed favorite action was not persisted in Electron org/login format")
     qualify_workbench(driver, config, backend)
     qualify_list_actions(driver, config, api)
     qualify_address_comments(driver, config, api)

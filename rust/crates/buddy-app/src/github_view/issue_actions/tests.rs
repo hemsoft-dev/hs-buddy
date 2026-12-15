@@ -20,6 +20,7 @@ fn summary(state: &str) -> IssueSummary {
         created_at: "2026-10-15T12:00:00Z".into(),
         updated_at: "2026-10-15T12:00:00Z".into(),
         labels: Vec::new(),
+        label_details: Vec::new(),
         assignees: Vec::new(),
         comment_count: 0,
     }

@@ -2170,6 +2170,7 @@ mod tests {
                 42,
             )
             .unwrap(),
+            repo_full_name: Some("Org/Repo".into()),
             repository_id: Some(99),
             title: "Safe title".into(),
             author: "octo".into(),
@@ -2184,8 +2185,12 @@ mod tests {
             draft: false,
             i_approved: false,
             approval_count: Some(0),
+            assignee_count: Some(2),
+            labels: Vec::new(),
             review_decision: None,
             thread_count: 0,
+            threads_resolved: Some(0),
+            threads_unresolved: Some(0),
             changed_files: 1,
         };
         let encoded = serde_json::to_string(&pull).unwrap();

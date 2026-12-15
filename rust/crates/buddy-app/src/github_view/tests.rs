@@ -893,6 +893,7 @@ fn single_account_hydrates_legacy_pr_cache_key_and_mixed_failure_preserves_timed
     let pull_summary = github::PullSummary {
         target: github::PullRef::new(github::RepositoryRef::new("team", "alpha").unwrap(), 15)
             .unwrap(),
+        repo_full_name: Some("team/alpha".into()),
         repository_id: Some(77),
         title: "Legacy cached pull".into(),
         author: "First".into(),
@@ -907,8 +908,12 @@ fn single_account_hydrates_legacy_pr_cache_key_and_mixed_failure_preserves_timed
         draft: false,
         i_approved: false,
         approval_count: Some(0),
+        assignee_count: Some(0),
+        labels: Vec::new(),
         review_decision: None,
         thread_count: 0,
+        threads_resolved: Some(0),
+        threads_unresolved: Some(0),
         changed_files: 1,
     };
 
@@ -1344,6 +1349,7 @@ fn github_view_hydrates_cached_pulls_synchronously_and_write_invalidates_account
     let pull = github::PullSummary {
         target: github::PullRef::new(github::RepositoryRef::new("team", "alpha").unwrap(), 12)
             .unwrap(),
+        repo_full_name: Some("team/alpha".into()),
         repository_id: Some(77),
         title: "Cached pull request".into(),
         author: "First".into(),
@@ -1358,8 +1364,12 @@ fn github_view_hydrates_cached_pulls_synchronously_and_write_invalidates_account
         draft: false,
         i_approved: false,
         approval_count: Some(1),
+        assignee_count: Some(2),
+        labels: Vec::new(),
         review_decision: Some("APPROVED".into()),
         thread_count: 0,
+        threads_resolved: Some(0),
+        threads_unresolved: Some(0),
         changed_files: 2,
     };
     let seeded = buddy_core::data_cache::CachedGitHubRoute::MergedPulls {
@@ -1857,6 +1867,7 @@ fn sidebar_order_prefetched_badges_and_explicit_open_vs_restore_mark_seen(
             repository: RepositoryRef::new("team", "demo").unwrap(),
             number,
         },
+        repo_full_name: Some("team/demo".into()),
         repository_id: Some(100 + number),
         title: title.into(),
         body: None,
@@ -1869,8 +1880,12 @@ fn sidebar_order_prefetched_badges_and_explicit_open_vs_restore_mark_seen(
         review_decision: None,
         i_approved: false,
         approval_count: None,
+        assignee_count: None,
+        labels: Vec::new(),
         changed_files: 1,
         thread_count: 0,
+        threads_resolved: None,
+        threads_unresolved: None,
         created_at: "2026-10-15T12:00:00Z".into(),
         updated_at: "2026-10-15T12:05:00Z".into(),
         merged_at: None,
@@ -2467,5 +2482,171 @@ fn foreground_load_coalesces_with_inflight_background_prefetch(cx: &mut gpui_kit
         assert_eq!(data.rows.len(), 1);
         assert_eq!(data.rows[0].title, "#7 Coalesced PR");
         assert_eq!(fixture.my_prs_calls.load(Ordering::SeqCst), 1);
+    });
+}
+
+#[test]
+fn route_tab_labels_match_electron_before_data_loads() {
+    let scope = AccountScope::new("HemSoft", "HemSoft-Dev").unwrap();
+    let repo = RepositoryRef::parse("hemsoft-dev/hs-buddy").unwrap();
+    let pull = PullRef::new(repo.clone(), 42).unwrap();
+
+    assert_eq!(
+        route_tab_label(&Route::Pulls(PrMode::MyPrs), Some(&scope)),
+        "My PRs"
+    );
+    assert_eq!(
+        route_tab_label(&Route::Organization, Some(&scope)),
+        "HemSoft-Dev Overview"
+    );
+    assert_eq!(
+        route_tab_label(
+            &Route::User("octocat".into(), UserTab::Overview),
+            Some(&scope)
+        ),
+        "HemSoft-Dev · octocat"
+    );
+    assert_eq!(
+        route_tab_label(
+            &Route::Repository(repo.clone(), RepoTab::Overview),
+            Some(&scope)
+        ),
+        "hs-buddy"
+    );
+    assert_eq!(
+        route_tab_label(
+            &Route::Repository(repo.clone(), RepoTab::Commits),
+            Some(&scope)
+        ),
+        "hs-buddy Commits"
+    );
+    assert_eq!(
+        route_tab_label(
+            &Route::Repository(repo.clone(), RepoTab::Issues),
+            Some(&scope)
+        ),
+        "hs-buddy Issues"
+    );
+    assert_eq!(
+        route_tab_label(
+            &Route::Repository(repo.clone(), RepoTab::ClosedIssues),
+            Some(&scope)
+        ),
+        "hs-buddy Closed Issues"
+    );
+    assert_eq!(
+        route_tab_label(
+            &Route::Repository(repo.clone(), RepoTab::Pulls),
+            Some(&scope)
+        ),
+        "hs-buddy PRs"
+    );
+    assert_eq!(
+        route_tab_label(
+            &Route::Repository(repo.clone(), RepoTab::ClosedPulls),
+            Some(&scope)
+        ),
+        "hs-buddy Closed PRs"
+    );
+    assert_eq!(
+        route_tab_label(
+            &Route::Commit(repo.clone(), "abcdef1234567890".into()),
+            Some(&scope)
+        ),
+        "hs-buddy · abcdef1"
+    );
+    assert_eq!(
+        route_tab_label(&Route::Issue(repo, 11), Some(&scope)),
+        "hs-buddy · #11"
+    );
+    assert_eq!(
+        route_tab_label(
+            &Route::Pull(pull.clone(), PullTab::Conversation),
+            Some(&scope)
+        ),
+        "#42 hs-buddy"
+    );
+    assert_eq!(
+        route_tab_label(&Route::Pull(pull.clone(), PullTab::Checks), Some(&scope)),
+        "#42 hs-buddy · Checks"
+    );
+    assert_eq!(
+        route_tab_label(&Route::Pull(pull.clone(), PullTab::Files), Some(&scope)),
+        "#42 hs-buddy · Files"
+    );
+    assert_eq!(
+        route_tab_label(&Route::Pull(pull, PullTab::AiReviews), Some(&scope)),
+        "#42 hs-buddy · AI Reviews"
+    );
+}
+
+#[gpui_kit::test]
+fn repo_pull_and_issue_lists_share_per_repo_view_modes(cx: &mut gpui_kit::TestAppContext) {
+    let repo = RepositoryRef::parse("HemSoft-Dev/HS-Buddy").unwrap();
+    let (_, view) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            setup(cx);
+            let mut config = buddy_core::config::AppConfig::default();
+            config
+                .github
+                .accounts
+                .push(buddy_core::config::GitHubAccount {
+                    username: "HemSoft".into(),
+                    org: "HemSoft-Dev".into(),
+                    repo_root: None,
+                    usage_provider: None,
+                    extra: Default::default(),
+                });
+            cx.set_global(Settings::new(config));
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| GitHubView::new(window, cx))
+            })
+        }))
+        .unwrap();
+
+    cx.update(|cx| {
+        view.update(cx, |this, cx| {
+            this.route = Route::Repository(repo.clone(), RepoTab::Pulls);
+            this.data = Some(PageData {
+                repo_display_name: Some("HemSoft-Dev/HS-Buddy".into()),
+                ..Default::default()
+            });
+            assert!(this.supports_view_mode());
+            this.choose_view(ViewMode::List, cx);
+            assert_eq!(this.view_mode, ViewMode::List);
+            assert!(this.shows_table());
+
+            // Closed PRs share the exact-case `repo-prs-HemSoft-Dev-HS-Buddy` key.
+            this.route = Route::Repository(repo.clone(), RepoTab::ClosedPulls);
+            assert_eq!(
+                this.current_view_mode_key().as_deref(),
+                Some("repo-prs-HemSoft-Dev-HS-Buddy")
+            );
+            assert_eq!(
+                github::backend::view_mode_for_key(
+                    &Settings::global(cx).config,
+                    "repo-prs-HemSoft-Dev-HS-Buddy"
+                ),
+                Some(ViewMode::List)
+            );
+
+            // Issues use their own shared `repo-issues-HemSoft-Dev-HS-Buddy` key.
+            this.route = Route::Repository(repo.clone(), RepoTab::Issues);
+            this.choose_view(ViewMode::List, cx);
+            this.route = Route::Repository(repo, RepoTab::ClosedIssues);
+            assert_eq!(
+                this.current_view_mode_key().as_deref(),
+                Some("repo-issues-HemSoft-Dev-HS-Buddy")
+            );
+            assert_eq!(
+                github::backend::view_mode_for_key(
+                    &Settings::global(cx).config,
+                    "repo-issues-HemSoft-Dev-HS-Buddy"
+                ),
+                Some(ViewMode::List)
+            );
+        });
     });
 }
