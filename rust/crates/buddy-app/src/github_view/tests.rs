@@ -843,6 +843,221 @@ fn back_discards_removed_accounts_routes_instead_of_reopening_under_another_acco
         .unwrap();
 }
 
+#[gpui_kit::test]
+fn same_username_across_two_orgs_withholds_merged_assistant_context(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    cx.foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            setup(cx);
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    let mut view = GitHubView::new(window, cx);
+                    let org_a = AccountScope::new("alice", "org-a").unwrap();
+                    let org_b = AccountScope::new("alice", "org-b").unwrap();
+                    view.route = Route::Pulls(PrMode::MyPrs);
+                    let mut row_a = data::Row::text("#1 Org A private", "org-a/repo");
+                    row_a.account = Some(org_a);
+                    let mut row_b = data::Row::text("#2 Org B private", "org-b/repo");
+                    row_b.account = Some(org_b);
+                    view.data = Some(PageData {
+                        title: "My PRs".into(),
+                        rows: vec![row_a, row_b],
+                        ..Default::default()
+                    });
+                    let ctx = view.assistant_context();
+                    assert!(
+                        ctx.multi_account,
+                        "same username across two orgs must still trigger multi-scope withholding"
+                    );
+                    assert!(ctx.details.is_empty());
+                    assert!(ctx.preamble_for("alice").is_err());
+                    view
+                })
+            })
+        }))
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn single_account_hydrates_legacy_pr_cache_key_and_mixed_failure_preserves_timed_out_cache(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let cache_path = dir.path().join(buddy_core::data_cache::FILE_NAME);
+    let now_ms = jiff::Timestamp::now().as_millisecond();
+    let first = account("First");
+    let second = account("Second");
+
+    let pull_summary = github::PullSummary {
+        target: github::PullRef::new(github::RepositoryRef::new("team", "alpha").unwrap(), 15)
+            .unwrap(),
+        repository_id: Some(77),
+        title: "Legacy cached pull".into(),
+        author: "First".into(),
+        body: None,
+        state: "OPEN".into(),
+        created_at: "2026-12-01T00:00:00Z".into(),
+        updated_at: "2026-12-02T00:00:00Z".into(),
+        merged_at: None,
+        head_branch: "feat".into(),
+        base_branch: "main".into(),
+        head_sha: "a".repeat(40),
+        draft: false,
+        i_approved: false,
+        approval_count: Some(0),
+        review_decision: None,
+        thread_count: 0,
+        changed_files: 1,
+    };
+
+    // 1. Legacy single-account key (`pr:<account>:<mode>:d<days>`) hydrates on upgrade.
+    let seed = buddy_core::data_cache::DataCache::open(Some(cache_path.clone()), now_ms);
+    let generation = seed.clear_generation();
+    let legacy_key = format!("pr:{}:my-prs:d7", first.key());
+    seed.put(
+        generation,
+        &legacy_key,
+        &buddy_core::data_cache::CachedGitHubRoute::Pulls {
+            mode: PrMode::MyPrs,
+            items: vec![pull_summary],
+            truncated: false,
+        },
+        now_ms - 10_000,
+    )
+    .unwrap()
+    .commit()
+    .unwrap();
+    // Seed unrelated org-repos entries for both accounts for the mixed-failure check below.
+    let first_repos_key = format!("org-repos:{}", first.key());
+    let second_repos_key = format!("org-repos:{}", second.key());
+    let empty_repos = buddy_core::data_cache::CachedGitHubRoute::Repositories {
+        page: github::Page {
+            items: Vec::new(),
+            next: None,
+            truncated: false,
+        },
+    };
+    seed.put(generation, &first_repos_key, &empty_repos, now_ms - 10_000)
+        .unwrap()
+        .commit()
+        .unwrap();
+    seed.put(generation, &second_repos_key, &empty_repos, now_ms - 10_000)
+        .unwrap()
+        .commit()
+        .unwrap();
+
+    let cache = Arc::new(buddy_core::data_cache::DataCache::open(
+        Some(cache_path),
+        now_ms,
+    ));
+
+    // Single-account hydration hits legacy key.
+    let mut single_config = buddy_core::config::AppConfig::default();
+    single_config
+        .github
+        .accounts
+        .push(buddy_core::config::GitHubAccount {
+            username: "First".into(),
+            org: "team".into(),
+            repo_root: None,
+            usage_provider: None,
+            extra: Default::default(),
+        });
+    single_config.pr.recently_merged_days = 7.0;
+
+    struct MixedFailureTransport;
+    impl github::Transport for MixedFailureTransport {
+        fn request<'a>(
+            &'a self,
+            account: &'a AccountScope,
+            _: github::ApiRequest,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<github::ApiResponse, GitHubError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                if account.username().eq_ignore_ascii_case("First") {
+                    Err(GitHubError::Timeout)
+                } else {
+                    Err(GitHubError::Authentication)
+                }
+            })
+        }
+    }
+
+    let clients = GitHubClients::with_transport(Arc::new(MixedFailureTransport));
+    let (_, view) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&single_config, cx);
+            cx.set_global(Settings::new(single_config));
+            cx.set_global(Runtime::for_test(cx.background_executor().clone()));
+            crate::data_cache::install_for_test(cache.clone(), None, clients, cx);
+            let first_scope = first.clone();
+            gpui_kit::open_window(Default::default(), cx, move |window, cx| {
+                cx.new(move |cx| {
+                    let mut view = GitHubView::new(window, cx);
+                    view.skip_preference_sync = true;
+                    view.change_account(Some(first_scope), cx);
+                    let hydrated = view
+                        .data
+                        .as_ref()
+                        .expect("legacy single-account key should hydrate");
+                    assert_eq!(hydrated.rows.len(), 1);
+                    assert_eq!(hydrated.rows[0].title, "#15 Legacy cached pull");
+                    view
+                })
+            })
+        }))
+        .unwrap();
+
+    // 2. Add Second, trigger mixed failure (First=Timeout, Second=Authentication):
+    //    Second's org-repos cache must be evicted while First's org-repos cache stays intact.
+    cx.update(|cx| {
+        let mut config = Settings::global(cx).config.clone();
+        config
+            .github
+            .accounts
+            .push(buddy_core::config::GitHubAccount {
+                username: "Second".into(),
+                org: "team".into(),
+                repo_root: None,
+                usage_provider: None,
+                extra: Default::default(),
+            });
+        Settings::replace(cx, config);
+        view.update(cx, |view, cx| {
+            view.set_active(true, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cache
+            .get::<data::CachedRoute>(&second_repos_key, now_ms)
+            .is_none(),
+        "revoked Second account's cache must be evicted"
+    );
+    assert!(
+        cache
+            .get::<data::CachedRoute>(&first_repos_key, now_ms)
+            .is_some(),
+        "timed-out First account's unrelated org-repos cache must survive"
+    );
+    cx.update(|cx| {
+        assert!(
+            view.read(cx).data.is_none(),
+            "merged PR list must still clear visible rows on mixed revocation failure"
+        );
+    });
+}
+
 // Test-only state access for the root shell's real status-bar mouse tests.
 impl GitHubView {
     pub(crate) fn seed_status_click_page(&mut self, cx: &mut Context<Self>) {

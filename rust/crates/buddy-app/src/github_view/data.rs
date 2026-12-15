@@ -442,7 +442,7 @@ pub async fn load_pulls_with_cache(
     mode: PrMode,
     force: bool,
     merged_days: u32,
-) -> Result<(PageData, Option<CachedRoute>, Vec<AccountScope>), GitHubError> {
+) -> Result<(PageData, Option<CachedRoute>, Vec<AccountScope>), MultiAccountPullError> {
     let mut data = PageData {
         title: mode.label().into(),
         ..Default::default()

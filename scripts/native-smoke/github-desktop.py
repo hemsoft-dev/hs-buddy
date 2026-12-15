@@ -754,8 +754,11 @@ def qualify(executable, output, session, version, backend, api):
     light = driver.drive("accounts-light", [
         ("resize", 900, 650), ("input", "Filter loaded items", "First private"),
         ("key", "Tab"), ("key", "Return"), ("sleep", 1), ("capture", "compact-keyboard-light"),
-        ("resize", 1200, 820), ("content", "fixture-org / fixture-two"), ("sleep", 1), ("capture", "second-account-light"),
+        # Keep fixture-one selected while clearing the filter so opening #9 proves
+        # the rendered title button routes via row.account (fixture-two), not self.account.
+        ("resize", 1200, 820), ("content", "fixture-org / fixture-one"), ("sleep", 1), ("capture", "second-account-light"),
         ("content", "#9 Second private navigation review"), ("wait_content", "Open on GitHub"), ("capture", "second-pr-detail-light"),
+        ("content", "fixture-org / fixture-two"),
         ("content", "Repositories"), ("content", "fixture-org/limited"), ("capture", "rate-limit-light"),
         ("content", "Repositories"), ("content", "fixture-org/denied"), ("capture", "denied-light"),
     ])

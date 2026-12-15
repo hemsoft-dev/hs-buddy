@@ -398,7 +398,24 @@ impl GitHubView {
             return;
         };
         let now_ms = jiff::Timestamp::now().as_millisecond();
-        let Some(cached) = cache.get::<data::CachedRoute>(&key, now_ms) else {
+        let cached = cache.get::<data::CachedRoute>(&key, now_ms).or_else(|| {
+            // Preserve offline first-launch hydration across single-account upgrades
+            // from the pre-merged `pr:<account>:<mode>:d<days>` cache key.
+            if let Route::Pulls(mode) = self.route
+                && accounts.len() == 1
+            {
+                let legacy_key = format!(
+                    "pr:{}:{}:d{}",
+                    accounts[0].key(),
+                    mode.key(),
+                    self.merged_days
+                );
+                cache.get::<data::CachedRoute>(&legacy_key, now_ms)
+            } else {
+                None
+            }
+        });
+        let Some(cached) = cached else {
             return;
         };
         let age = Duration::from_millis(now_ms.saturating_sub(cached.fetched_at_ms).unsigned_abs());
@@ -913,16 +930,19 @@ impl GitHubView {
         let is_pulls = matches!(route, Route::Pulls(_));
         let clients = self.clients.clone();
         let client = self.clients.for_account(ticket.account.clone());
-        let pull_accounts = accounts.clone();
         let rx = Runtime::global(cx).spawn(Abortable::new(
             async move {
                 match route {
                     Route::Pulls(mode) => {
-                        data::load_pulls_with_cache(clients, pull_accounts, mode, force, days).await
+                        data::load_pulls_with_cache(clients, accounts, mode, force, days).await
                     }
                     other => data::load_with_cache(client, other, cursor, force, days)
                         .await
-                        .map(|(data, cached)| (data, cached, Vec::new())),
+                        .map(|(data, cached)| (data, cached, Vec::new()))
+                        .map_err(|error| github::MultiAccountPullError {
+                            error,
+                            revoked_accounts: Vec::new(),
+                        }),
                 }
             },
             registration,
@@ -932,7 +952,7 @@ impl GitHubView {
                 this.update(cx, |this, cx| {
                     let (result, cached_route, revoked_accounts) = match result {
                         Ok((data, cached, revoked)) => (Ok(data), cached, revoked),
-                        Err(err) => (Err(err), None, Vec::new()),
+                        Err(err) => (Err(err.error), None, err.revoked_accounts),
                     };
                     let accepted_ticket = this.selection.accepts(&ticket);
                     let access_revoked = accepted_ticket
@@ -959,17 +979,9 @@ impl GitHubView {
                             let write = cache.invalidate_account(&revoked.key());
                             crate::data_cache::persist(write, cx);
                         }
-                        if access_revoked {
-                            if is_pulls {
-                                for scoped in &accounts {
-                                    this.clients.for_account(scoped.clone()).invalidate_memory();
-                                    let write = cache.invalidate_account(&scoped.key());
-                                    crate::data_cache::persist(write, cx);
-                                }
-                            } else {
-                                let write = cache.invalidate_account(&account_key);
-                                crate::data_cache::persist(write, cx);
-                            }
+                        if access_revoked && !is_pulls {
+                            let write = cache.invalidate_account(&account_key);
+                            crate::data_cache::persist(write, cx);
                         }
                     }
                     if accepted
@@ -1056,9 +1068,11 @@ impl GitHubView {
                     self.data = None;
                     self.data_from_disk_cache = false;
                     self.mode_badges.clear();
-                    self.clients
-                        .for_account(request.ticket.account.clone())
-                        .invalidate_memory();
+                    if !matches!(self.route, Route::Pulls(_)) {
+                        self.clients
+                            .for_account(request.ticket.account.clone())
+                            .invalidate_memory();
+                    }
                 }
                 self.error = Some(error.to_string());
             }
@@ -1626,25 +1640,21 @@ impl GitHubView {
             Route::Pulls(mode) => ("pr-list", format!("Pull Requests: {mode:?}")),
             route => ("other", format!("GitHub: {route:?}")),
         };
-        let mut distinct_usernames: Vec<&str> = Vec::new();
+        let mut distinct_scopes: Vec<&AccountScope> = Vec::new();
         if matches!(self.route, Route::Pulls(_))
             && let Some(page) = &self.data
         {
             for row in &page.rows {
-                if let Some(account) = &row.account {
-                    let username = account.username();
-                    if !distinct_usernames
-                        .iter()
-                        .any(|seen| seen.eq_ignore_ascii_case(username))
-                    {
-                        distinct_usernames.push(username);
-                    }
+                if let Some(account) = &row.account
+                    && !distinct_scopes.contains(&account)
+                {
+                    distinct_scopes.push(account);
                 }
             }
         }
-        let multi_account = distinct_usernames.len() > 1;
+        let multi_account = distinct_scopes.len() > 1;
         // Stream into a bounded snapshot rather than copying a whole large diff.
-        // Never include rows from a multi-account merged PR list in assistant context.
+        // Never include rows from a multi-scope merged PR list in assistant context.
         let details = if multi_account {
             String::new()
         } else {
@@ -1670,8 +1680,8 @@ impl GitHubView {
         };
         let account = if multi_account {
             None
-        } else if distinct_usernames.len() == 1 {
-            Some(distinct_usernames[0].to_string())
+        } else if distinct_scopes.len() == 1 {
+            Some(distinct_scopes[0].username().to_string())
         } else {
             self.account
                 .as_ref()

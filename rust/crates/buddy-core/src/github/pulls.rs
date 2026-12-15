@@ -188,6 +188,22 @@ pub struct MultiAccountPullResult {
     pub revoked_accounts: Vec<AccountScope>,
 }
 
+/// Failure from [`GitHubClients::pull_requests_all`] carrying the exact subset
+/// of accounts whose credentials or access were revoked, so callers never evict
+/// caches belonging to accounts that merely timed out or hit a network error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MultiAccountPullError {
+    pub error: GitHubError,
+    pub revoked_accounts: Vec<AccountScope>,
+}
+
+fn is_credential_revoked(error: &GitHubError) -> bool {
+    matches!(
+        error,
+        GitHubError::Authentication | GitHubError::CliUnavailable
+    )
+}
+
 fn is_access_revoked(error: &GitHubError) -> bool {
     matches!(
         error,
@@ -208,7 +224,7 @@ impl GitHubClients {
         mode: PrMode,
         merged_days: u32,
         force: bool,
-    ) -> Result<MultiAccountPullResult, GitHubError> {
+    ) -> Result<MultiAccountPullResult, MultiAccountPullError> {
         self.pull_requests_all_at(
             accounts,
             mode,
@@ -228,7 +244,7 @@ impl GitHubClients {
         merged_days: u32,
         today: Date,
         force: bool,
-    ) -> Result<MultiAccountPullResult, GitHubError> {
+    ) -> Result<MultiAccountPullResult, MultiAccountPullError> {
         let mut seen_accounts = HashSet::new();
         let ordered: Vec<AccountScope> = accounts
             .iter()
@@ -236,7 +252,10 @@ impl GitHubClients {
             .cloned()
             .collect();
         if ordered.is_empty() {
-            return Err(GitHubError::InvalidAccount);
+            return Err(MultiAccountPullError {
+                error: GitHubError::InvalidAccount,
+                revoked_accounts: Vec::new(),
+            });
         }
         let account_count = ordered.len();
         let outcomes: Vec<(AccountScope, Result<PullSearchResult, GitHubError>)> =
@@ -266,7 +285,11 @@ impl GitHubClients {
         for (account, outcome) in outcomes {
             match outcome {
                 Ok(result) => {
-                    if let Some(revoked) = result.warnings.iter().find(|w| is_access_revoked(w)) {
+                    if let Some(revoked) = result
+                        .warnings
+                        .iter()
+                        .find(|warning| is_credential_revoked(warning))
+                    {
                         if matches!(revoked, GitHubError::Authentication) {
                             auth_errors += 1;
                         }
@@ -331,13 +354,17 @@ impl GitHubClients {
         }
 
         if successful_accounts == 0 {
-            if let Some(revoked) = first_revoked_error {
-                return Err(revoked);
-            }
-            if auth_errors == account_count {
-                return Err(GitHubError::Authentication);
-            }
-            return Err(first_error.unwrap_or(GitHubError::InvalidData));
+            let error = if let Some(revoked) = first_revoked_error {
+                revoked
+            } else if auth_errors == account_count {
+                GitHubError::Authentication
+            } else {
+                first_error.unwrap_or(GitHubError::InvalidData)
+            };
+            return Err(MultiAccountPullError {
+                error,
+                revoked_accounts,
+            });
         }
 
         items.sort_by(|left, right| {
@@ -406,7 +433,7 @@ impl GitHubClient {
                     }
                 }
                 Err(error) => {
-                    if is_access_revoked(&error) {
+                    if is_credential_revoked(&error) {
                         return Err(error);
                     }
                     let limited = matches!(error, GitHubError::RateLimited { .. });
@@ -1047,10 +1074,12 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert_eq!(err, GitHubError::Authentication);
+        assert_eq!(err.error, GitHubError::Authentication);
+        assert_eq!(err.revoked_accounts, vec![first.clone(), second.clone()]);
 
         // Mixed total failure (Account 1 times out, Account 2 loses auth): must
-        // return the access-revoked error so callers clear cached private rows.
+        // return the access-revoked error with ONLY Account 2 in revoked_accounts
+        // so Account 1's unrelated caches stay intact during an outage.
         let mut mixed_errors = BTreeMap::new();
         mixed_errors.insert("first".into(), GitHubError::Timeout);
         mixed_errors.insert("second".into(), GitHubError::Authentication);
@@ -1069,13 +1098,18 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert_eq!(mixed_err, GitHubError::Authentication);
+        assert_eq!(mixed_err.error, GitHubError::Authentication);
+        assert_eq!(mixed_err.revoked_accounts, vec![second.clone()]);
 
-        // Partial source revocation inside a multi-query mode (NeedsReview):
-        // if a second query for `first` fails with Denied, `first`'s partial
-        // items from query 1 must be discarded and `first` marked revoked.
-        struct PartialSourceRevocationFixture;
-        impl Transport for PartialSourceRevocationFixture {
+        // Partial source behavior inside a multi-query mode (NeedsReview):
+        // - A non-rate-limit GraphQL error (mapped to Denied by checked()) on one
+        //   search source preserves valid rows from the other sources and warns.
+        // - A genuine credential revocation (Authentication) discards partial rows
+        //   and marks the account revoked.
+        struct PartialSourceFixture {
+            first_error: GitHubError,
+        }
+        impl Transport for PartialSourceFixture {
             fn request<'a>(
                 &'a self,
                 account: &'a AccountScope,
@@ -1097,7 +1131,7 @@ mod tests {
                         .and_then(|b| b["variables"]["query"].as_str())
                         .unwrap_or("");
                     if account.username() == "first" && q.contains("reviewed-by:") {
-                        return Err(GitHubError::Denied);
+                        return Err(self.first_error.clone());
                     }
                     let number = if account.username() == "first" {
                         11
@@ -1127,20 +1161,37 @@ mod tests {
                 })
             }
         }
-        let partial_source =
-            GitHubClients::with_transport(Arc::new(PartialSourceRevocationFixture))
-                .pull_requests_all_at(
-                    &[first.clone(), second.clone()],
-                    PrMode::NeedsReview,
-                    7,
-                    Date::constant(2026, 10, 15),
-                    false,
-                )
-                .await
-                .unwrap();
-        assert_eq!(partial_source.revoked_accounts, vec![first]);
-        assert_eq!(partial_source.items.len(), 1);
-        assert_eq!(partial_source.items[0].account, second);
-        assert_eq!(partial_source.items[0].pull.target.number, 22);
+        let partial_graphql = GitHubClients::with_transport(Arc::new(PartialSourceFixture {
+            first_error: GitHubError::Denied,
+        }))
+        .pull_requests_all_at(
+            &[first.clone(), second.clone()],
+            PrMode::NeedsReview,
+            7,
+            Date::constant(2026, 10, 15),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(partial_graphql.revoked_accounts.is_empty());
+        assert_eq!(partial_graphql.items.len(), 2);
+        assert_eq!(partial_graphql.warnings.len(), 1);
+
+        let partial_auth = GitHubClients::with_transport(Arc::new(PartialSourceFixture {
+            first_error: GitHubError::Authentication,
+        }))
+        .pull_requests_all_at(
+            &[first.clone(), second.clone()],
+            PrMode::NeedsReview,
+            7,
+            Date::constant(2026, 10, 15),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(partial_auth.revoked_accounts, vec![first]);
+        assert_eq!(partial_auth.items.len(), 1);
+        assert_eq!(partial_auth.items[0].account, second);
+        assert_eq!(partial_auth.items[0].pull.target.number, 22);
     }
 }
