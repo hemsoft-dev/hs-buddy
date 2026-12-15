@@ -1,12 +1,40 @@
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::details::{valid_sha, web_url};
+use super::details::{is_safe_web_url, valid_sha, web_url};
 use super::pulls::text;
 use super::{
     ApiRequest, Commit, FileDiff, GitHubClient, GitHubError, Page, PageCursor, RepositoryRef,
 };
 
-#[derive(Debug, Clone)]
+fn deserialize_optional_web_url<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let value = Option::<String>::deserialize(deserializer)?;
+    match value {
+        Some(url) if is_safe_web_url(&url) => Ok(Some(url)),
+        Some(_) => Err(serde::de::Error::custom("unsafe cached web url")),
+        None => Ok(None),
+    }
+}
+
+fn deserialize_valid_login<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    let login = String::deserialize(deserializer)?;
+    valid_login(&login).map_err(serde::de::Error::custom)?;
+    Ok(login)
+}
+
+fn deserialize_valid_team_slug<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    let slug = String::deserialize(deserializer)?;
+    super::organization::valid_team(&slug).map_err(serde::de::Error::custom)?;
+    Ok(slug)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepositorySummary {
     pub id: Option<u64>,
     pub target: RepositoryRef,
@@ -25,6 +53,7 @@ pub struct RepositorySummary {
     pub size_kb: u64,
     pub updated_at: String,
     pub pushed_at: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_web_url")]
     pub homepage: Option<String>,
     pub license: Option<String>,
     pub topics: Vec<String>,
@@ -72,11 +101,13 @@ impl RepositorySummary {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserSummary {
+    #[serde(deserialize_with = "deserialize_valid_login")]
     pub login: String,
     pub name: Option<String>,
     pub kind: String,
+    #[serde(default, deserialize_with = "deserialize_optional_web_url")]
     pub url: Option<String>,
 }
 
@@ -93,13 +124,15 @@ impl UserSummary {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TeamSummary {
+    #[serde(deserialize_with = "deserialize_valid_team_slug")]
     pub slug: String,
     pub name: String,
     pub description: Option<String>,
     pub members: Option<u64>,
     pub repositories: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_optional_web_url")]
     pub url: Option<String>,
 }
 

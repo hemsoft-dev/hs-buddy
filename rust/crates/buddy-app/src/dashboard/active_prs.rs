@@ -3,11 +3,24 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use buddy_core::config::{GitHubConfig, PrConfig};
+use buddy_core::data_cache::CachedActivePrs;
 use buddy_core::github::{AccountScope, GitHubClients, PrMode};
 use gpui_kit::Context;
 
 use super::DashboardView;
 use crate::settings::Settings;
+
+pub(super) fn cache_key(github: &GitHubConfig, pr: &PrConfig) -> String {
+    let mut scopes: Vec<String> = github
+        .accounts
+        .iter()
+        .filter_map(|account| AccountScope::from_account(account).ok().map(|s| s.key()))
+        .collect();
+    scopes.sort();
+    scopes.dedup();
+    let days = pr.recently_merged_days.clamp(1.0, 3650.0) as u32;
+    format!("dashboard:active-prs:{}:d{days}", scopes.join(","))
+}
 
 #[derive(Default)]
 pub(super) struct ActivePrs {
@@ -88,6 +101,19 @@ fn interval(pr: &PrConfig) -> Duration {
 }
 
 impl ActivePrs {
+    pub(super) fn seed_cached(
+        &mut self,
+        github: &GitHubConfig,
+        pr: &PrConfig,
+        total: u64,
+        age: Duration,
+    ) {
+        self.inputs = Some((github.clone(), pr.clone()));
+        self.total = Some(total);
+        self.error = None;
+        self.refreshed = Instant::now().checked_sub(age);
+    }
+
     pub(super) fn clear(&mut self) {
         *self = Self {
             generation: self.generation + 1,
@@ -106,11 +132,12 @@ impl ActivePrs {
             self.error = None;
             self.refreshed = None;
         }
+        let needs_initial = self.attempted.is_none();
         let due = pr.auto_refresh
             && self
                 .attempted
                 .is_some_and(|at| at.elapsed() >= interval(pr));
-        if !changed && (self.loading || (!force && !due)) {
+        if !changed && (self.loading || (!force && !due && !needs_initial)) {
             return None;
         }
         self.inputs = Some((github.clone(), pr.clone()));
@@ -163,6 +190,24 @@ impl ActivePrs {
 }
 
 impl DashboardView {
+    pub(super) fn restore_cached_active_prs(&mut self, cx: &gpui_kit::App) {
+        let Some(cache) = crate::data_cache::cache(cx) else {
+            return;
+        };
+        let config = &Settings::global(cx).config;
+        if config.github.accounts.is_empty() {
+            return;
+        }
+        let key = cache_key(&config.github, &config.pr);
+        let now_ms = jiff::Timestamp::now().as_millisecond();
+        let Some(cached) = cache.get::<CachedActivePrs>(&key, now_ms) else {
+            return;
+        };
+        let age = Duration::from_millis(now_ms.saturating_sub(cached.fetched_at_ms).unsigned_abs());
+        self.active_prs
+            .seed_cached(&config.github, &config.pr, cached.data.total, age);
+    }
+
     pub(super) fn refresh_active_prs(&mut self, force: bool, cx: &mut Context<Self>) {
         // The shell also consumes this total while the dashboard is hidden.
         if !cx.has_global::<crate::runtime::Runtime>() {
@@ -174,13 +219,24 @@ impl DashboardView {
         let Some(generation) = self.active_prs.begin(&github, &pr, force) else {
             return;
         };
-        self.run(
-            cx,
-            count(GitHubClients::configured(), github, pr),
-            move |this, result, _| {
-                this.active_prs.complete(generation, result);
-            },
-        );
+        let cache = (!github.accounts.is_empty())
+            .then(|| crate::data_cache::cache(cx))
+            .flatten();
+        let clear_gen = cache.as_ref().map(|c| c.clear_generation()).unwrap_or(0);
+        let key = cache_key(&github, &pr);
+        let clients = crate::data_cache::github_clients(cx);
+        self.run(cx, count(clients, github, pr), move |this, result, cx| {
+            let total = result.as_ref().ok().copied();
+            this.active_prs.complete(generation, result);
+            if generation == this.active_prs.generation
+                && let Some(total) = total
+                && let Some(cache) = cache
+            {
+                let now_ms = jiff::Timestamp::now().as_millisecond();
+                let write = cache.put(clear_gen, key, &CachedActivePrs { total }, now_ms);
+                crate::data_cache::persist(write, cx);
+            }
+        });
     }
 }
 
@@ -461,5 +517,26 @@ mod tests {
         state.complete(generation, Ok(4));
         state.attempted = Some(Instant::now() - Duration::from_secs(3600));
         assert!(state.begin(&github, &pr, false).is_some());
+    }
+
+    #[test]
+    fn seeded_cache_preserves_total_and_age_while_initial_refresh_runs() {
+        let mut state = ActivePrs::default();
+        let github = one_account();
+        let pr = PrConfig::default();
+        state.seed_cached(&github, &pr, 7, Duration::from_secs(120));
+        assert_eq!(state.total, Some(7));
+        assert!(state.refreshed.is_some());
+        assert!(state.attempted.is_none());
+
+        // Initial refresh runs without wiping the seeded total on screen.
+        let generation = state.begin(&github, &pr, false).expect("initial refresh");
+        assert_eq!(state.total, Some(7));
+        assert!(state.loading);
+
+        // Once live refresh finishes, the new total replaces the seeded value.
+        state.complete(generation, Ok(9));
+        assert_eq!(state.total, Some(9));
+        assert!(!state.loading);
     }
 }

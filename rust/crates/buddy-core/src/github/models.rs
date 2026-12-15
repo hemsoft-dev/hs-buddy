@@ -55,10 +55,22 @@ impl std::hash::Hash for AccountScope {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub struct RepositoryRef {
     owner: String,
     name: String,
+}
+
+impl<'de> Deserialize<'de> for RepositoryRef {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Raw {
+            owner: String,
+            name: String,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        Self::new(&raw.owner, &raw.name).map_err(serde::de::Error::custom)
+    }
 }
 
 impl RepositoryRef {
@@ -107,10 +119,22 @@ impl RepositoryRef {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub struct PullRef {
     pub repository: RepositoryRef,
     pub number: u64,
+}
+
+impl<'de> Deserialize<'de> for PullRef {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Raw {
+            repository: RepositoryRef,
+            number: u64,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        Self::new(raw.repository, raw.number).map_err(serde::de::Error::custom)
+    }
 }
 
 impl PullRef {

@@ -140,7 +140,7 @@ impl ResultsView {
             detail_error: None,
             notice: None,
             skipped: 0,
-            publication: publish::State::default(),
+            publication: publish::State::new(crate::data_cache::github_clients(cx)),
             rerun: rerun::State::default(),
         }
     }

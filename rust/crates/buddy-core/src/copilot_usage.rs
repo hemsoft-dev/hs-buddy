@@ -6,7 +6,7 @@
 use jiff::Timestamp;
 use jiff::civil::{Date, DateTime};
 use jiff::tz::Offset;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::config::{GitHubAccount, GitHubConfig, UsageProvider};
 use crate::gh;
@@ -22,9 +22,11 @@ const SECONDS_PER_DAY: f64 = 86_400.0;
 pub const NO_ORG_POOL_ERROR: &str =
     "Per-account AI Credit data requires an organization with Copilot seats.";
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CommandCenterSummary {
     pub account_count: usize,
+    #[serde(skip)]
     pub loading: bool,
     pub total_used: i64,
     pub total_overage_cost: f64,
@@ -33,6 +35,11 @@ pub struct CommandCenterSummary {
 }
 
 impl CommandCenterSummary {
+    pub fn is_finite(&self) -> bool {
+        self.total_overage_cost.is_finite()
+            && self.projected_overage_cost.is_none_or(f64::is_finite)
+    }
+
     pub fn has_accounts(&self) -> bool {
         self.account_count > 0
     }

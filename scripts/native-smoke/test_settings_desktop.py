@@ -1685,6 +1685,43 @@ class DiagnosticsEnvironment(unittest.TestCase):
                 wait_visible.call_args.kwargs["scroll"]()
                 driver.reveal_scroll.assert_called_once_with(window, (100, 200))
 
+    def test_seed_native_data_cache_writes_valid_versioned_entry(self):
+        with tempfile.TemporaryDirectory(prefix="buddy-seed-cache-") as temporary:
+            cache_dir = Path(temporary) / "cache"
+            target = desktop.seed_native_data_cache(cache_dir)
+            self.assertEqual(target, cache_dir / "native-data-cache.json")
+            doc = json.loads(target.read_text(encoding="utf-8"))
+            self.assertEqual(doc["version"], 1)
+            self.assertEqual(len(doc["entries"]), 2)
+            for key, entry in doc["entries"].items():
+                self.assertFalse(key.startswith("dashboard:active-prs:"))
+                self.assertEqual(entry["schemaVersion"], 1)
+                self.assertEqual(
+                    entry["serializedBytes"],
+                    len(json.dumps(entry["data"], separators=(",", ":")).encode("utf-8")),
+                )
+            total_bytes = sum(entry["serializedBytes"] for entry in doc["entries"].values())
+            self.assertGreaterEqual(total_bytes, 2048)
+
+    def test_verify_cache_cleared_accepts_zero_or_ocr_o_and_rejects_seeded_readout(self):
+        with tempfile.TemporaryDirectory(prefix="buddy-clear-ocr-") as temporary:
+            image = Path(temporary) / "advanced-cleared-light.png"
+            image.write_bytes(b"png")
+            for sample in (
+                "Native cached data cleared.\nCached Data\n0 entries · 0 B\n",
+                "Native cached data cleared.\nCached Data\nOentries -0B\n",
+                "Native cached data cleared.\nCached Data\nentries -0b\n",
+            ):
+                with patch.object(desktop, "run", return_value=sample):
+                    desktop.verify_cache_cleared(image)
+            for bad in (
+                "Native cached data cleared.\nCached Data\n2 entries · 2.0 KiB\n",
+                "Native cached data cleared.\nCached Data\nlentries-118\n",
+            ):
+                with patch.object(desktop, "run", return_value=bad):
+                    with self.assertRaises(desktop.MissingVisibleText):
+                        desktop.verify_cache_cleared(image)
+
 
 if __name__ == "__main__":
     unittest.main()

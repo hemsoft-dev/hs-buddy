@@ -5,7 +5,7 @@
 //! it executes. Right after a holder drops its lock, `try_lock` can therefore still report
 //! it held for a moment. A lock counts as held only while that lasts about 200 ms.
 use std::fs::{File, TryLockError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const ATTEMPTS: u32 = 10;
 const PAUSE: Duration = Duration::from_millis(20);
@@ -21,6 +21,25 @@ pub(crate) fn acquire(file: &File) -> std::io::Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// Takes `file`'s exclusive lock, retrying up to `timeout` for security-sensitive
+/// invalidations that should wait past brief cross-process write contention.
+pub(crate) fn acquire_for(file: &File, timeout: Duration) -> std::io::Result<bool> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(true),
+            Err(TryLockError::WouldBlock) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Ok(false);
+                }
+                std::thread::sleep(PAUSE.min(deadline - now));
+            }
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+    }
 }
 
 /// Whether another holder keeps `file` locked. Taking the lock to find out releases it

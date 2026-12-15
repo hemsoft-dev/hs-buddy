@@ -92,7 +92,7 @@ impl GitHubClient {
     }
 }
 
-fn valid_team(slug: &str) -> Result<(), GitHubError> {
+pub(crate) fn valid_team(slug: &str) -> Result<(), GitHubError> {
     if slug.is_empty()
         || slug.len() > 100
         || !slug.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')

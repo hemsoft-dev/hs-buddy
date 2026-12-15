@@ -35,7 +35,7 @@ pub struct RepositoryDetail {
     pub warnings: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct OrganizationOverview {
     pub repositories: Vec<RepositorySummary>,
     pub private_repositories: u64,

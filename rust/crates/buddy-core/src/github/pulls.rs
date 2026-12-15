@@ -29,7 +29,7 @@ query NativePullRequests($query:String!,$reviewer:String!,$after:String) {
 }
 "#;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PullSummary {
     pub target: PullRef,
     /// GitHub's immutable numeric repository ID (`repository.databaseId`), when returned.
@@ -37,6 +37,8 @@ pub struct PullSummary {
     pub title: String,
     pub author: String,
     /// List queries omit the description; Some("") is a loaded empty body.
+    /// Never serialized to the disk data cache.
+    #[serde(skip)]
     pub body: Option<String>,
     pub state: String,
     pub created_at: String,

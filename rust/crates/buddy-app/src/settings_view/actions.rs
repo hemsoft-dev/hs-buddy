@@ -25,14 +25,19 @@ pub(super) fn cache_cleared_status(result: Result<(), String>) -> String {
     match result {
         Ok(()) => "Native cached data cleared. It reloads when the dashboard opens.".into(),
         Err(error) => format!(
-            "Native cached data was cleared from memory, but not from disk. {error} They are not shown again this session, but may be if Buddy restarts within 15 minutes."
+            "Native cached data was cleared from memory, but not from disk. {error} Cached entries will not be restored again this session."
         ),
     }
 }
 
 impl SettingsView {
+    pub(super) fn refresh_cache_stats(&mut self, cx: &App) {
+        self.cache_stats = crate::data_cache::storage_stats(cx);
+    }
+
     /// Show the outcome of Clear cached data (the app runs it on the views).
     pub(crate) fn cache_cleared(&mut self, result: Result<(), String>, cx: &mut Context<Self>) {
+        self.refresh_cache_stats(cx);
         self.status = Some(cache_cleared_status(result));
         cx.notify();
     }
@@ -83,6 +88,7 @@ impl SettingsView {
                 self.queue_saved_field(id, value.clone());
             }
         }
+        self.refresh_cache_stats(cx);
         cx.notify();
     }
     pub(super) fn choose_path(&mut self, field: String, directories: bool, cx: &mut Context<Self>) {
@@ -240,8 +246,34 @@ impl SettingsView {
                     Err(_) => "The configuration could not be read. Check the file and permissions.".into(),
                 }); cx.notify();
             })))
-            .child(div().child("Cached native dashboard data is held in memory, apart from the Finance quotes saved for the next launch. Clearing it leaves settings, credentials, and Convex records intact."))
-            .child(Button::new("clear-native-cache").label("Clear cached data").on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::ClearCache))))
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child("Cached Data"),
+                    )
+                    .child(div().child(
+                        "Buddy keeps a bounded local cache for faster startup and navigation. Clearing it leaves settings, credentials, and Convex records intact.",
+                    ))
+                    .child(
+                        div()
+                            .debug_selector(|| "settings-cache-stats".into())
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .bg(cx.theme().secondary)
+                            .child(self.cache_stats.label()),
+                    )
+                    .child(
+                        Button::new("clear-native-cache")
+                            .label("Clear cached data")
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::ClearCache))),
+                    ),
+            )
             .child(div().child("Reset local appearance, dashboard visibility, provider overrides, notifications, and the pollen key. Synced accounts, PR/Copilot preferences, and your saved weather city are retained."))
             .child(Button::new("reset-local-preferences").label(if self.confirm_reset { "Confirm reset local preferences" } else { "Reset local preferences" }).disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.reset_preferences(cx))))
             .children(self.confirm_reset.then(|| Button::new("cancel-local-reset").label("Cancel reset").on_click(cx.listener(|this, _, _, cx| { this.confirm_reset = false; cx.notify(); }))))
@@ -250,6 +282,8 @@ impl SettingsView {
 
 #[cfg(test)]
 mod tests {
+    use gpui_kit::AppContext as _;
+
     #[test]
     fn a_failed_cache_deletion_is_reported_not_called_cleared() {
         assert_eq!(
@@ -264,5 +298,91 @@ mod tests {
         );
         assert!(failed.contains("could not be deleted (permission denied)."));
         assert!(!failed.contains("Native cached data cleared."));
+    }
+
+    #[gpui_kit::test]
+    fn advanced_panel_reports_cached_entries_and_updates_on_clear(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_path = dir.path().join(buddy_core::data_cache::FILE_NAME);
+        let finance_path = dir.path().join(buddy_core::finance::cache::FILE_NAME);
+        let now_ms = jiff::Timestamp::now().as_millisecond();
+        let cache = Arc::new(buddy_core::data_cache::DataCache::open(
+            Some(data_path.clone()),
+            now_ms,
+        ));
+        let generation = cache.clear_generation();
+        cache
+            .put(
+                generation,
+                "dashboard:active-prs:test",
+                &serde_json::json!({"total": 3}),
+                now_ms,
+            )
+            .unwrap()
+            .commit()
+            .unwrap();
+        buddy_core::finance::cache::save(
+            &finance_path,
+            &["AAPL".into()],
+            &[buddy_core::finance::QuoteData {
+                symbol: "AAPL".into(),
+                name: "Apple".into(),
+                price: 200.0,
+                change: 1.0,
+                change_percent: 0.5,
+                previous_close: 199.0,
+                market_open: true,
+            }],
+            now_ms,
+        )
+        .unwrap();
+
+        let (window, view) = cx
+            .foreground_executor()
+            .clone()
+            .block_test(cx.update(|cx| {
+                gpui_kit::init(cx);
+                let config = buddy_core::config::AppConfig::default();
+                crate::theme::install(&config, cx);
+                cx.set_global(super::Settings::new(config));
+                crate::data_cache::install_for_test(
+                    cache.clone(),
+                    Some(finance_path.clone()),
+                    buddy_core::github::GitHubClients::default(),
+                    cx,
+                );
+                gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                    cx.new(|cx| {
+                        let mut view = super::SettingsView::new(window, cx);
+                        view.select_panel(super::Panel::Advanced);
+                        view
+                    })
+                })
+            }))
+            .unwrap();
+        let mut visual = gpui_kit::VisualTestContext::from_window(window, cx);
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("settings-cache-stats").is_some());
+        view.read_with(&visual, |view, _| {
+            assert_eq!(view.cache_stats.entry_count, 2);
+            assert!(view.cache_stats.total_bytes > 0);
+        });
+
+        cache.clear().unwrap();
+        buddy_core::finance::cache::Writer::shared(&finance_path)
+            .clear(&finance_path)
+            .unwrap();
+        view.update(&mut visual, |view, cx| {
+            view.cache_cleared(Ok(()), cx);
+        });
+        view.read_with(&visual, |view, _| {
+            assert_eq!(view.cache_stats.entry_count, 0);
+            assert_eq!(view.cache_stats.total_bytes, 0);
+            assert_eq!(view.cache_stats.label(), "0 entries · 0 B");
+        });
     }
 }

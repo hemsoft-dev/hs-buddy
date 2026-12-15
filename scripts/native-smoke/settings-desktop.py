@@ -8,6 +8,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import struct
@@ -17,7 +18,7 @@ import uuid
 from receipt_clock import stamp
 
 import colour_blocks
-from desktop import ALT_KEYS, UnixWindow, encode_recording, finish_cleanup, fixture, recording, run, mac_input_guard
+from desktop import ALT_KEYS, UnixWindow, encode_recording, finish_cleanup, fixture, isolated_cache, recording, run, mac_input_guard
 
 
 HERE = Path(__file__).resolve().parent
@@ -992,7 +993,56 @@ def verify_feedback_scope(path):
         raise RuntimeError("Notifications validation feedback leaked into another panel")
 
 
+def verify_cache_cleared(path):
+    """Verify Settings > Advanced cleared its seeded cache readout.
+
+    Tesseract reliably reads '2 entries · 2.0 KiB' on the seeded state, while
+    it reads '0 entries · 0 B' as either '0 entries' or 'Oentries' across OS
+    fonts. Require the cleared banner, a zero-entries readout, and the absence
+    of the prior seeded markers.
+    """
+    verify_text(path, "Cached Data", "Native cached data cleared")
+    text = path.with_suffix(".ocr.txt").read_text(encoding="utf-8")
+    compact = "".join(text.split())
+    if "2entries" in compact or "kib" in compact:
+        raise MissingVisibleText("Cleared Settings screenshot still shows seeded cache stats")
+    has_zero_entries = bool(re.search(r"(?<![a-z0-9])[0o]\s*entries\b", text))
+    has_zero_bytes = bool(re.search(r"\bentries\b[^\n]*[0o]\s*b\b", text))
+    if not (has_zero_entries or has_zero_bytes):
+        raise MissingVisibleText("Cleared Settings screenshot is missing the zero-entries readout")
+
+
+def seed_native_data_cache(cache_dir):
+    """Write two valid native-data-cache.json entries (~2 KiB) for Settings > Advanced qualification."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    now_ms = int(time.time() * 1000)
+    payload = {"padding": "x" * 1024}
+    serialized_bytes = len(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+    # Use startup-priority entries not owned by the fixture GitHub accounts so
+    # background PR auth failures in the unauthenticated smoke profile cannot
+    # evict the seed, and seed 2 entries (~2.0 KiB) so Tesseract never confuses
+    # '1 entries · 11 B' with 'lentries-118'.
+    entry = {
+        "data": payload,
+        "fetchedAt": now_ms,
+        "schemaVersion": 1,
+        "lastAccessedAt": now_ms,
+        "serializedBytes": serialized_bytes,
+    }
+    doc = {
+        "version": 1,
+        "entries": {
+            "dashboard:command-center:settings-fixture-1": entry,
+            "dashboard:command-center:settings-fixture-2": dict(entry),
+        },
+    }
+    target = cache_dir / "native-data-cache.json"
+    target.write_text(json.dumps(doc), encoding="utf-8")
+    return target
+
+
 def qualify(executable, output, session, checkout, backend, *, placement=None):
+    cache_dir = output / "cache"
     config = fixture(output, "dark")
     initial = json.loads(config.read_text())
     initial["native"]["activeSection"] = "settings"
@@ -1061,20 +1111,28 @@ def qualify(executable, output, session, checkout, backend, *, placement=None):
     if saved["packageQualificationSentinel"] != {"preserve": True}:
         raise RuntimeError("Unknown shared config fields were lost")
     verify_text(appearance / "keyboard-compact-light.png", "six-digit hex color")
-    preferences = driver.drive("preferences", [("nav", "Pull requests"), ("content", "10"), ("wait_text", "Saved"),
-        ("content", "Automatic refresh: on"), ("wait_text", "Saved"), ("capture", "pr-light"), ("nav", "Copilot"),
-        ("content", "fixture-native-one"), ("wait_text", "Saved"),
-        ("field", "Model ID|Model 1D|Model lD", "fixture-model"),
-        ("save", "Model ID|Model 1D|Model lD"), ("wait_text", "Saved"), ("capture", "copilot-light"),
-        # The summary is the panel's last block: scroll to the end so a small
-        # window (Windows) shows the whole box, not just its heading.
-        ("wait_scroll_text", "Current Configuration"), ("wheel", -2400), ("wait_text", "Current Configuration"),
-        ("capture", "copilot-summary-light"), ("wheel", 2400),
-        ("nav", "Notifications"), ("content", "Review completion sound: off"), ("wait_text", "Review completion sound: on"),
-        ("field", "Notification audio file", "relative.wav"), ("save", "Notification audio file"),
-        ("capture", "invalid-audio-light"), ("nav", "Weather"), ("capture", "weather-status-light"),
-        ("nav", "Advanced"), ("capture", "advanced-light")])
+    cache_file = seed_native_data_cache(cache_dir)
+    with isolated_cache(cache_dir):
+        preferences = driver.drive("preferences", [("nav", "Pull requests"), ("content", "10"), ("wait_text", "Saved"),
+            ("content", "Automatic refresh: on"), ("wait_text", "Saved"), ("capture", "pr-light"), ("nav", "Copilot"),
+            ("content", "fixture-native-one"), ("wait_text", "Saved"),
+            ("field", "Model ID|Model 1D|Model lD", "fixture-model"),
+            ("save", "Model ID|Model 1D|Model lD"), ("wait_text", "Saved"), ("capture", "copilot-light"),
+            # The summary is the panel's last block: scroll to the end so a small
+            # window (Windows) shows the whole box, not just its heading.
+            ("wait_scroll_text", "Current Configuration"), ("wheel", -2400), ("wait_text", "Current Configuration"),
+            ("capture", "copilot-summary-light"), ("wheel", 2400),
+            ("nav", "Notifications"), ("content", "Review completion sound: off"), ("wait_text", "Review completion sound: on"),
+            ("field", "Notification audio file", "relative.wav"), ("save", "Notification audio file"),
+            ("capture", "invalid-audio-light"), ("nav", "Weather"), ("capture", "weather-status-light"),
+            ("nav", "Advanced"), ("wait_text", "Cached Data"), ("capture", "advanced-light"),
+            ("content", "Clear cached data"), ("wait_text", "Native cached data cleared"),
+            ("capture", "advanced-cleared-light")])
     verify_text(preferences / "invalid-audio-light.png", "absolute")
+    verify_text(preferences / "advanced-light.png", "Cached Data", "2 entries", "KiB")
+    verify_cache_cleared(preferences / "advanced-cleared-light.png")
+    if cache_file.exists():
+        raise RuntimeError("Clear cached data did not remove native-data-cache.json (light)")
     # Tesseract split "Account: fixture-native-one" into "account" and
     # "ixture-native-one" on Ubuntu (run 45021593449). The picker above also
     # names the account, so require it after the summary heading instead.
@@ -1087,12 +1145,21 @@ def qualify(executable, output, session, checkout, backend, *, placement=None):
     snapshot = backend.query("settings:get")
     if snapshot["pr"]["refreshInterval"] != 10 or snapshot["pr"]["autoRefresh"] is not False or snapshot["copilot"]["model"] != "fixture-model" or snapshot["copilot"].get("ghAccount") != "fixture-native-one":
         raise RuntimeError("Synced settings did not reach Convex")
-    restarted = driver.drive("restart", [("nav", "Appearance"), ("capture", "persisted-light"),
-        ("resize", 900, 650), ("capture", "persisted-compact-light"), ("content", "Dark"),
-        ("capture", "persisted-compact-dark"), ("resize", 1200, 820), ("nav", "Accounts"),
-        ("capture", "accounts-after-restart-dark")])
+    cache_file = seed_native_data_cache(cache_dir)
+    with isolated_cache(cache_dir):
+        restarted = driver.drive("restart", [("nav", "Appearance"), ("capture", "persisted-light"),
+            ("resize", 900, 650), ("capture", "persisted-compact-light"), ("content", "Dark"),
+            ("capture", "persisted-compact-dark"), ("resize", 1200, 820), ("nav", "Accounts"),
+            ("capture", "accounts-after-restart-dark"),
+            ("nav", "Advanced"), ("wait_text", "Cached Data"), ("capture", "advanced-dark"),
+            ("content", "Clear cached data"), ("wait_text", "Native cached data cleared"),
+            ("capture", "advanced-cleared-dark")])
     verify_color(restarted / "persisted-light.png", "#8246af", session)
     verify_text(restarted / "accounts-after-restart-dark.png", "fixture-native-one", "fixture-native-two")
+    verify_text(restarted / "advanced-dark.png", "Cached Data", "2 entries", "KiB")
+    verify_cache_cleared(restarted / "advanced-cleared-dark.png")
+    if cache_file.exists():
+        raise RuntimeError("Clear cached data did not remove native-data-cache.json (dark)")
     font = "DejaVu Sans" if session == "x11" else "Arial"
     mono = "DejaVu Sans Mono" if session == "x11" else "Courier New"
     driver.drive("appearance-controls", [("nav", "Appearance"), ("wheel", -2400),

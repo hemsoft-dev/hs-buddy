@@ -12,6 +12,7 @@ mod command_line;
 mod copilot_view;
 mod crew_view;
 mod dashboard;
+mod data_cache;
 mod explorer_view;
 mod github_view;
 mod insights_view;
@@ -587,6 +588,7 @@ fn main() {
         theme::install(&config, cx);
         cx.set_global(Settings::new(config.clone()));
         cx.set_global(Runtime::start());
+        data_cache::init(cx);
         view_activity::install(cx);
         session_stats::install(cx);
         zoom::init(cx);

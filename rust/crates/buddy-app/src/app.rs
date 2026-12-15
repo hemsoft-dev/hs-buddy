@@ -901,10 +901,16 @@ impl BuddyApp {
         .detach();
         cx.subscribe(&settings_view, |this, settings, event, cx| match event {
             SettingsEvent::ClearCache => {
-                let cleared = this
+                let data_cleared = crate::data_cache::clear(cx);
+                let finance_cleared = this
                     .dashboard
                     .update(cx, |dashboard, cx| dashboard.clear_cached_data(cx));
                 this.github_view.update(cx, |view, cx| view.clear_cache(cx));
+                let cleared = match (data_cleared, finance_cleared) {
+                    (Ok(()), Ok(())) => Ok(()),
+                    (Err(err), Ok(())) | (Ok(()), Err(err)) => Err(err),
+                    (Err(data_err), Err(finance_err)) => Err(format!("{data_err} {finance_err}")),
+                };
                 settings.update(cx, |view, cx| view.cache_cleared(cleared, cx));
             }
         })
