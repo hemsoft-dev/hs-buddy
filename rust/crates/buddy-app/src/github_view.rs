@@ -864,8 +864,8 @@ impl GitHubView {
         if let Some(sync) = self.foreground_sync.take()
             && let Some(prefetch) = self.prefetch.clone()
         {
-            prefetch.update(cx, |prefetch, _| match sync {
-                ForegroundSync::Pulls(mode) => prefetch.end_foreground_pulls(mode),
+            prefetch.update(cx, |prefetch, cx| match sync {
+                ForegroundSync::Pulls(mode) => prefetch.cancel_foreground_pulls(mode, cx),
                 ForegroundSync::Repos(account) => prefetch.end_foreground_repos(&account),
             });
         }
@@ -1236,8 +1236,10 @@ impl GitHubView {
                         if let Some(sync) = this.foreground_sync.take()
                             && let Some(prefetch) = this.prefetch.clone()
                         {
-                            prefetch.update(cx, |prefetch, _| match sync {
-                                ForegroundSync::Pulls(mode) => prefetch.end_foreground_pulls(mode),
+                            prefetch.update(cx, |prefetch, cx| match sync {
+                                ForegroundSync::Pulls(mode) => {
+                                    prefetch.cancel_foreground_pulls(mode, cx)
+                                }
                                 ForegroundSync::Repos(account) => {
                                     prefetch.end_foreground_repos(&account)
                                 }

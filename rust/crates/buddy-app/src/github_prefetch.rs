@@ -77,7 +77,7 @@ pub(crate) struct GitHubPrefetch {
     clients: GitHubClients,
     cache: Option<Arc<DataCache>>,
     config_generation: u64,
-    seen_disk_epoch: u64,
+    seen_full_clear_gen: u64,
     inputs: Option<(Vec<AccountScope>, u32)>,
     modes: HashMap<PrMode, ModeSnapshot>,
     mode_attempted_at: HashMap<PrMode, i64>,
@@ -89,6 +89,7 @@ pub(crate) struct GitHubPrefetch {
     unseen_urls: HashMap<PrMode, HashSet<String>>,
     in_flight_modes: HashSet<PrMode>,
     foreground_modes: HashSet<PrMode>,
+    skipped_startup_modes: HashSet<PrMode>,
     mode_generation: HashMap<PrMode, u64>,
     in_flight_repos: HashSet<AccountScope>,
     foreground_repos: HashSet<AccountScope>,
@@ -165,7 +166,7 @@ impl GitHubPrefetch {
             clients: crate::data_cache::github_clients(cx),
             cache: crate::data_cache::cache(cx),
             config_generation: 0,
-            seen_disk_epoch: 0,
+            seen_full_clear_gen: 0,
             inputs: None,
             modes: HashMap::new(),
             mode_attempted_at: HashMap::new(),
@@ -177,6 +178,7 @@ impl GitHubPrefetch {
             unseen_urls: HashMap::new(),
             in_flight_modes: HashSet::new(),
             foreground_modes: HashSet::new(),
+            skipped_startup_modes: HashSet::new(),
             mode_generation: HashMap::new(),
             in_flight_repos: HashSet::new(),
             foreground_repos: HashSet::new(),
@@ -207,7 +209,7 @@ impl GitHubPrefetch {
             clients,
             cache,
             config_generation: 0,
-            seen_disk_epoch: 0,
+            seen_full_clear_gen: 0,
             inputs: None,
             modes: HashMap::new(),
             mode_attempted_at: HashMap::new(),
@@ -219,6 +221,7 @@ impl GitHubPrefetch {
             unseen_urls: HashMap::new(),
             in_flight_modes: HashSet::new(),
             foreground_modes: HashSet::new(),
+            skipped_startup_modes: HashSet::new(),
             mode_generation: HashMap::new(),
             in_flight_repos: HashSet::new(),
             foreground_repos: HashSet::new(),
@@ -284,20 +287,22 @@ impl GitHubPrefetch {
 
     /// Detect cross-process cache clears or account evictions even when
     /// `autoRefresh` is disabled, purging stale in-memory state and notifying
-    /// open views to drop private rows.
+    /// open views to drop private rows. Ordinary local GitHub writes do not
+    /// bump `full_clear_generation`, preserving PR badges and dashboard totals.
     fn sync_cross_process_epoch(&mut self, cx: &mut Context<Self>) {
         let Some(cache) = self.current_cache(cx) else {
             return;
         };
-        let disk_epoch = cache.disk_epoch();
-        if disk_epoch == self.seen_disk_epoch {
+        let full_clear_gen = cache.full_clear_generation();
+        if full_clear_gen == self.seen_full_clear_gen {
             return;
         }
-        self.seen_disk_epoch = disk_epoch;
+        self.seen_full_clear_gen = full_clear_gen;
         self.clients.clear();
         self.modes.clear();
         self.seen.clear();
         self.unseen_urls.clear();
+        self.skipped_startup_modes.clear();
         self.org_repos_fetched_at.clear();
         self.active_prs_total = None;
         self.hydrate_current(cx);
@@ -341,6 +346,7 @@ impl GitHubPrefetch {
         self.unseen_urls.clear();
         self.in_flight_modes.clear();
         self.foreground_modes.clear();
+        self.skipped_startup_modes.clear();
         self.mode_generation.clear();
         self.in_flight_repos.clear();
         self.foreground_repos.clear();
@@ -368,16 +374,16 @@ impl GitHubPrefetch {
     }
 
     fn hydrate_current(&mut self, cx: &App) {
+        let Some(cache) = self.current_cache(cx) else {
+            return;
+        };
+        self.seen_full_clear_gen = cache.full_clear_generation();
         let Some((accounts, days)) = self.inputs.clone() else {
             return;
         };
         if accounts.is_empty() {
             return;
         }
-        let Some(cache) = self.current_cache(cx) else {
-            return;
-        };
-        self.seen_disk_epoch = cache.disk_epoch();
         let keys = account_keys(&accounts);
         let now_ms = now_epoch_ms();
         let clear_gen = cache.clear_generation();
@@ -518,7 +524,7 @@ impl GitHubPrefetch {
     pub(crate) fn clear(&mut self, cx: &mut Context<Self>) {
         self.config_generation = self.config_generation.wrapping_add(1);
         if let Some(cache) = self.current_cache(cx) {
-            self.seen_disk_epoch = cache.disk_epoch();
+            self.seen_full_clear_gen = cache.full_clear_generation();
         }
         self.clients.clear();
         self.modes.clear();
@@ -531,6 +537,7 @@ impl GitHubPrefetch {
         self.unseen_urls.clear();
         self.in_flight_modes.clear();
         self.foreground_modes.clear();
+        self.skipped_startup_modes.clear();
         self.mode_generation.clear();
         self.in_flight_repos.clear();
         self.foreground_repos.clear();
@@ -597,13 +604,16 @@ impl GitHubPrefetch {
                 && self.modes.get(&mode).is_some_and(|m| {
                     m.complete && now_ms.saturating_sub(m.fetched_at_ms) < stale_ms
                 });
-            if fresh
-                || cooled_down
-                || self.in_flight_modes.contains(&mode)
-                || self.foreground_modes.contains(&mode)
-            {
+            if fresh || cooled_down || self.in_flight_modes.contains(&mode) {
                 continue;
             }
+            if self.foreground_modes.contains(&mode) {
+                if !periodic {
+                    self.skipped_startup_modes.insert(mode);
+                }
+                continue;
+            }
+            self.skipped_startup_modes.remove(&mode);
             self.mode_attempted_at.insert(mode, now_ms);
             self.mode_errors.remove(&mode);
             self.in_flight_modes.insert(mode);
@@ -919,6 +929,7 @@ impl GitHubPrefetch {
         self.seen.clear();
         self.unseen_urls.clear();
         self.pending_seen_marks.clear();
+        self.skipped_startup_modes.clear();
         self.in_flight_modes.clear();
         self.mode_generation.clear();
         self.in_flight_repos.clear();
@@ -975,6 +986,7 @@ impl GitHubPrefetch {
         clear_gen: Option<u64>,
         cx: &mut Context<Self>,
     ) {
+        self.skipped_startup_modes.remove(&mode);
         self.mode_errors.remove(&mode);
         let urls = snapshot.urls.clone();
         let fetched_at_ms = snapshot.fetched_at_ms;
@@ -1068,6 +1080,7 @@ impl GitHubPrefetch {
         self.pending_seen_marks.clear();
         self.in_flight_modes.clear();
         self.foreground_modes.clear();
+        self.skipped_startup_modes.clear();
         self.mode_generation.clear();
         self.in_flight_repos.clear();
         self.foreground_repos.clear();
@@ -1090,6 +1103,31 @@ impl GitHubPrefetch {
         self.foreground_modes.remove(&mode);
     }
 
+    /// Release a cancelled foreground PR load and backfill the mode if startup
+    /// prefetch skipped it while it was running.
+    pub(crate) fn cancel_foreground_pulls(&mut self, mode: PrMode, cx: &mut Context<Self>) {
+        self.foreground_modes.remove(&mode);
+        if !self.skipped_startup_modes.remove(&mode) {
+            return;
+        }
+        let weak = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            let _ = weak.update(cx, |this, cx| {
+                if this.foreground_modes.contains(&mode) {
+                    this.skipped_startup_modes.insert(mode);
+                    return;
+                }
+                if !this.modes.contains_key(&mode)
+                    && !this.in_flight_modes.contains(&mode)
+                    && !this.mode_errors.contains_key(&mode)
+                {
+                    this.initial_prefetch_done = false;
+                    this.prefetch_if_stale(false, false, cx);
+                }
+            });
+        });
+    }
+
     pub(crate) fn record_foreground_pull_error(
         &mut self,
         mode: PrMode,
@@ -1097,6 +1135,7 @@ impl GitHubPrefetch {
         cx: &mut Context<Self>,
     ) {
         self.foreground_modes.remove(&mode);
+        self.skipped_startup_modes.remove(&mode);
         self.mode_errors.insert(mode, error);
         self.recompute_active_prs_total(None, cx);
         cx.emit(GitHubPrefetchEvent::Updated);
@@ -2184,5 +2223,138 @@ mod tests {
             total_after_fail,
             "persistent auth failures must respect refresh_interval on 30s polls"
         );
+    }
+
+    #[gpui_kit::test]
+    fn ordinary_local_write_preserves_badges_and_totals_with_auto_refresh_off(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(buddy_core::data_cache::FILE_NAME);
+        let cache = Arc::new(DataCache::open(Some(path.clone()), now_epoch_ms()));
+        let other_process = DataCache::open(Some(path), now_epoch_ms());
+        let fixture = Arc::new(PrefetchFixture::new(vec![1, 2]));
+        let clients = GitHubClients::with_transport(fixture).with_data_cache(cache.clone());
+        let revoked_events = Arc::new(AtomicUsize::new(0));
+
+        let prefetch = cx.update(|cx| {
+            cx.set_global(Settings::new(config_with_accounts(
+                &[("alice", "team")],
+                false,
+            )));
+            cx.set_global(Runtime::for_test(cx.background_executor().clone()));
+            let entity = cx.new(|cx| {
+                GitHubPrefetch::with_test_deps(clients.clone(), Some(cache.clone()), false, cx)
+            });
+            let counter = revoked_events.clone();
+            cx.subscribe(&entity, move |_, event, _| {
+                if matches!(event, GitHubPrefetchEvent::Revoked) {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+            .detach();
+            entity.update(cx, |this, cx| this.refresh(false, cx));
+            entity
+        });
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            assert_eq!(prefetch.read(cx).active_prs_total(), Some(6));
+            assert_eq!(
+                prefetch.read(cx).mode_badge(PrMode::MyPrs).unwrap().count,
+                2
+            );
+            // Simulate an ordinary local GitHub write (e.g. posting a PR comment).
+            cache.invalidate_account_data_sync("team/alice");
+            prefetch.update(cx, |this, cx| this.sync_cross_process_epoch(cx));
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(
+                revoked_events.load(Ordering::SeqCst),
+                0,
+                "ordinary local write must not emit Revoked"
+            );
+            assert_eq!(
+                prefetch.read(cx).active_prs_total(),
+                Some(6),
+                "ordinary local write must preserve dashboard active-PR total"
+            );
+            assert_eq!(
+                prefetch.read(cx).mode_badge(PrMode::MyPrs).unwrap().count,
+                2,
+                "ordinary local write must preserve PR sidebar badges"
+            );
+
+            // A cross-process revocation MUST still purge and emit Revoked.
+            other_process.invalidate_account_sync("team/alice");
+            prefetch.update(cx, |this, cx| this.sync_cross_process_epoch(cx));
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(revoked_events.load(Ordering::SeqCst), 1);
+            assert_eq!(prefetch.read(cx).active_prs_total(), None);
+            assert!(prefetch.read(cx).mode_badge(PrMode::MyPrs).is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn cancelled_startup_foreground_load_backfills_missing_mode_with_auto_refresh_off(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let cache = Arc::new(DataCache::in_memory());
+        let fixture = Arc::new(PrefetchFixture::new(vec![1, 2]));
+        let clients = GitHubClients::with_transport(fixture).with_data_cache(cache.clone());
+
+        let prefetch = cx.update(|cx| {
+            cx.set_global(Settings::new(config_with_accounts(
+                &[("alice", "team")],
+                false,
+            )));
+            cx.set_global(Runtime::for_test(cx.background_executor().clone()));
+            let entity = cx.new(|cx| {
+                GitHubPrefetch::with_test_deps(clients.clone(), Some(cache.clone()), false, cx)
+            });
+            entity.update(cx, |this, cx| {
+                // Simulate GitHubView starting a foreground MyPrs load before startup prefetch runs.
+                this.begin_foreground_pulls(PrMode::MyPrs);
+                this.prefetch_if_stale(false, false, cx);
+            });
+            entity
+        });
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            // Startup finished the other three modes, skipping MyPrs.
+            assert!(prefetch.read(cx).mode_badge(PrMode::MyPrs).is_none());
+            assert_eq!(
+                prefetch
+                    .read(cx)
+                    .mode_badge(PrMode::NeedsReview)
+                    .unwrap()
+                    .count,
+                2
+            );
+            assert_eq!(prefetch.read(cx).active_prs_total(), None);
+
+            // User navigates away before foreground MyPrs returns.
+            prefetch.update(cx, |this, cx| {
+                this.cancel_foreground_pulls(PrMode::MyPrs, cx)
+            });
+        });
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            assert_eq!(
+                prefetch.read(cx).mode_badge(PrMode::MyPrs).unwrap().count,
+                2,
+                "cancelling a foreground load skipped by startup prefetch must backfill MyPrs"
+            );
+            assert_eq!(
+                prefetch.read(cx).active_prs_total(),
+                Some(6),
+                "backfilling the cancelled startup mode must complete the dashboard total"
+            );
+        });
     }
 }

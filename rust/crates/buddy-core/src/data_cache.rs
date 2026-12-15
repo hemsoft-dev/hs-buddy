@@ -608,6 +608,10 @@ struct WriterOrder {
     /// Monotonic high-water timestamp across writes committed by this writer so
     /// an older staged write committing out of order never drops a newer entry.
     max_write_now_ms: i64,
+    /// Last disk `clear_epoch` observed or written by this process under the
+    /// cross-process lock; seeing a higher epoch on disk before a local write
+    /// proves another process modified the cache epoch.
+    last_known_disk_epoch: u64,
 }
 
 /// Ticket-ordered disk writer so slow earlier saves can never replace a newer
@@ -616,20 +620,23 @@ struct DiskWriter {
     issued: AtomicU64,
     pending: AtomicUsize,
     last_local_epoch: AtomicU64,
+    foreign_epoch_seen: AtomicU64,
     order: Mutex<WriterOrder>,
 }
 
 impl DiskWriter {
-    fn new(initial_now_ms: i64) -> Self {
+    fn new(initial_now_ms: i64, initial_disk_epoch: u64) -> Self {
         Self {
             issued: AtomicU64::new(0),
             pending: AtomicUsize::new(0),
-            last_local_epoch: AtomicU64::new(0),
+            last_local_epoch: AtomicU64::new(initial_disk_epoch),
+            foreign_epoch_seen: AtomicU64::new(0),
             order: Mutex::new(WriterOrder {
                 clear_floor_ticket: 0,
                 upsert_floor_ticket: 0,
                 key_tickets: BTreeMap::new(),
                 max_write_now_ms: initial_now_ms,
+                last_known_disk_epoch: initial_disk_epoch,
             }),
         }
     }
@@ -702,6 +709,11 @@ impl DiskWriter {
                 // Drop stale saves staged before a clear or invalidation in another process.
                 let meta = read_epoch_meta(path)?;
                 if meta.clear_epoch != expected_disk_epoch {
+                    if meta.clear_epoch > order.last_known_disk_epoch {
+                        self.foreign_epoch_seen
+                            .fetch_max(meta.clear_epoch, Ordering::AcqRel);
+                        order.last_known_disk_epoch = meta.clear_epoch;
+                    }
                     return Ok(());
                 }
                 let effective_now = order.max_write_now_ms.max(now_ms).max(meta.high_water_ms);
@@ -739,6 +751,10 @@ impl DiskWriter {
                 // Persist stripped entries BEFORE bumping clear_epoch so another
                 // process reloading on the new epoch always observes the removal.
                 let meta = read_epoch_meta(path)?;
+                if meta.clear_epoch > order.last_known_disk_epoch {
+                    self.foreign_epoch_seen
+                        .fetch_max(meta.clear_epoch, Ordering::AcqRel);
+                }
                 let next_meta = EpochMeta {
                     clear_epoch: meta.clear_epoch.wrapping_add(1),
                     high_water_ms: meta.high_water_ms,
@@ -764,6 +780,11 @@ impl DiskWriter {
                 }
                 let meta = read_epoch_meta(path)?;
                 if meta.clear_epoch != expected_disk_epoch {
+                    if meta.clear_epoch > order.last_known_disk_epoch {
+                        self.foreign_epoch_seen
+                            .fetch_max(meta.clear_epoch, Ordering::AcqRel);
+                        order.last_known_disk_epoch = meta.clear_epoch;
+                    }
                     return Ok(());
                 }
                 let effective_now = order.max_write_now_ms.max(now_ms).max(meta.high_water_ms);
@@ -792,6 +813,7 @@ impl DiskWriter {
         }
         if let Some(meta) = meta_after {
             write_epoch_meta(path, meta)?;
+            order.last_known_disk_epoch = order.last_known_disk_epoch.max(meta.clear_epoch);
             self.last_local_epoch
                 .fetch_max(meta.clear_epoch, Ordering::AcqRel);
         }
@@ -837,6 +859,8 @@ impl DiskWriter {
             },
         )
         .map_err(|err| std::io::Error::other(err.to_string()))?;
+        order.last_known_disk_epoch = order.last_known_disk_epoch.max(next);
+        self.last_local_epoch.fetch_max(next, Ordering::AcqRel);
         Ok(next)
     }
 }
@@ -873,6 +897,7 @@ struct CacheState {
     account_generations: BTreeMap<String, u64>,
     login_generations: BTreeMap<String, u64>,
     seen_disk_epoch: u64,
+    seen_foreign_epoch: u64,
     entry_limit: usize,
     byte_limit: usize,
 }
@@ -929,12 +954,12 @@ impl DataCache {
         entry_limit: usize,
         byte_limit: usize,
     ) -> Self {
-        let writer = Arc::new(DiskWriter::new(now_ms));
         let seen_disk_epoch = path
             .as_deref()
             .and_then(|path| read_epoch_meta(path).ok())
             .map(|meta| meta.clear_epoch)
             .unwrap_or(0);
+        let writer = Arc::new(DiskWriter::new(now_ms, seen_disk_epoch));
         let entries = match &path {
             Some(path) => Self::load_from_disk(
                 path,
@@ -955,6 +980,7 @@ impl DataCache {
                 account_generations: BTreeMap::new(),
                 login_generations: BTreeMap::new(),
                 seen_disk_epoch,
+                seen_foreign_epoch: 0,
                 entry_limit,
                 byte_limit,
             }),
@@ -1001,20 +1027,27 @@ impl DataCache {
         let disk_epoch = read_epoch_meta(path)
             .map(|meta| meta.clear_epoch)
             .unwrap_or(0);
-        if disk_epoch != state.seen_disk_epoch {
+        let foreign_epoch = self.writer.foreign_epoch_seen.load(Ordering::Acquire);
+        let disk_changed = disk_epoch != state.seen_disk_epoch;
+        let foreign_detected = foreign_epoch > state.seen_foreign_epoch;
+        if disk_changed || foreign_detected {
             // Reload and validate from disk so another process's Clear drops
             // everything, account invalidation drops only the revoked account,
             // and tampered schema versions or oversized payloads are rejected.
-            let (validated, _) = normalize_and_prune(
-                read_raw_disk_entries(path),
-                now_ms,
-                state.entry_limit,
-                state.byte_limit,
-            );
-            state.entries = validated;
-            if disk_epoch > self.writer.last_local_epoch.load(Ordering::Acquire) {
+            if disk_changed {
+                let (validated, _) = normalize_and_prune(
+                    read_raw_disk_entries(path),
+                    now_ms,
+                    state.entry_limit,
+                    state.byte_limit,
+                );
+                state.entries = validated;
+            }
+            if foreign_detected || disk_epoch > self.writer.last_local_epoch.load(Ordering::Acquire)
+            {
                 state.full_clear_generation = state.full_clear_generation.wrapping_add(1);
             }
+            state.seen_foreign_epoch = state.seen_foreign_epoch.max(foreign_epoch);
             state.seen_disk_epoch = disk_epoch;
         }
         disk_epoch
@@ -1031,6 +1064,16 @@ impl DataCache {
     pub fn disk_epoch(&self) -> u64 {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         self.sync_disk_epoch(&mut state, None)
+    }
+
+    /// Monotonic generation bumped on local [`clear`](Self::clear) or any
+    /// cross-process disk epoch advance (such as revocation or clear in another
+    /// Buddy process). Ordinary local account write invalidations do not bump
+    /// this counter.
+    pub fn full_clear_generation(&self) -> u64 {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        self.sync_disk_epoch(&mut state, None);
+        state.full_clear_generation
     }
 
     fn account_generation_locked(
@@ -2491,6 +2534,46 @@ mod tests {
             reopened
                 .get::<CachedGitHubRoute>(&bob_activity_key, NOW)
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn local_invalidation_does_not_mask_earlier_cross_process_revocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let process_a = DataCache::open(Some(path.clone()), NOW);
+        let process_b = DataCache::open(Some(path), NOW);
+
+        let alice_gen_before = process_a.account_generation("alice@org-a", "alice");
+        let full_gen_before = process_a.full_clear_generation();
+
+        // Process B revokes alice@org-a on disk (epoch 0 -> 1).
+        process_b.invalidate_account_sync("alice@org-a");
+
+        // Before Process A observes epoch 1, Process A commits an ordinary local
+        // invalidation for bob@org-b (epoch 1 -> 2).
+        process_a.invalidate_account_data_sync("bob@org-b");
+
+        assert!(
+            process_a.full_clear_generation() > full_gen_before,
+            "local invalidation must not mask the earlier cross-process revocation"
+        );
+        assert!(
+            matches!(
+                process_a.put_for_account(
+                    "alice@org-a",
+                    "alice",
+                    alice_gen_before,
+                    "org-repos:alice@org-a",
+                    &CachedRepoCounts {
+                        open_issues: Some(1),
+                        open_prs: Some(1),
+                    },
+                    NOW + 1_000,
+                ),
+                PutOutcome::Rejected
+            ),
+            "in-flight write for the cross-process revoked account must be rejected"
         );
     }
 }
