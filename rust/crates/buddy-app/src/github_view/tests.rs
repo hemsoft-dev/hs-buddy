@@ -2582,6 +2582,9 @@ fn route_tab_labels_match_electron_before_data_loads() {
 
 #[gpui_kit::test]
 fn repo_pull_and_issue_lists_share_per_repo_view_modes(cx: &mut gpui_kit::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let config_file = dir.path().join("config.json");
+    std::fs::write(&config_file, "{}").unwrap();
     let repo = RepositoryRef::parse("HemSoft-Dev/HS-Buddy").unwrap();
     let (_, view) = cx
         .foreground_executor()
@@ -2613,12 +2616,14 @@ fn repo_pull_and_issue_lists_share_per_repo_view_modes(cx: &mut gpui_kit::TestAp
                 repo_display_name: Some("HemSoft-Dev/HS-Buddy".into()),
                 ..Default::default()
             });
+            this.remember_repo_display_names();
             assert!(this.supports_view_mode());
-            this.choose_view(ViewMode::List, cx);
+            this.choose_view_at(ViewMode::List, Some(&config_file), cx);
             assert_eq!(this.view_mode, ViewMode::List);
             assert!(this.shows_table());
 
-            // Closed PRs share the exact-case `repo-prs-HemSoft-Dev-HS-Buddy` key.
+            // Switching to an empty Closed PRs tab clears `data` yet retains exact-case key.
+            this.data = None;
             this.route = Route::Repository(repo.clone(), RepoTab::ClosedPulls);
             assert_eq!(
                 this.current_view_mode_key().as_deref(),
@@ -2632,9 +2637,9 @@ fn repo_pull_and_issue_lists_share_per_repo_view_modes(cx: &mut gpui_kit::TestAp
                 Some(ViewMode::List)
             );
 
-            // Issues use their own shared `repo-issues-HemSoft-Dev-HS-Buddy` key.
+            // Issues tabs also retain the exact-case `repo-issues-HemSoft-Dev-HS-Buddy` key.
             this.route = Route::Repository(repo.clone(), RepoTab::Issues);
-            this.choose_view(ViewMode::List, cx);
+            this.choose_view_at(ViewMode::List, Some(&config_file), cx);
             this.route = Route::Repository(repo, RepoTab::ClosedIssues);
             assert_eq!(
                 this.current_view_mode_key().as_deref(),

@@ -85,10 +85,15 @@ fn visible_rows(rows: &[data::Row], query: &str, filter: RepositoryFilter) -> Ve
         .filter(|(_, row)| {
             query.is_empty()
                 || format!(
-                    "{} {} {}",
+                    "{} {} {} {}",
                     row.title,
                     row.detail,
-                    row.body.as_deref().unwrap_or("")
+                    row.body.as_deref().unwrap_or(""),
+                    row.labels
+                        .iter()
+                        .map(|label| label.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ")
                 )
                 .to_lowercase()
                 .contains(query)
@@ -251,6 +256,10 @@ pub struct GitHubView {
     /// B2: where the last truncated banner read stopped, for its account and
     /// PR, so Retry and Refresh continue past it. Kept across invalidation.
     review_resume: Option<(String, ai_reviews::Resume)>,
+    /// Cached exact-case `owner/repo` spellings observed from loaded GitHub
+    /// payloads so empty repository subtabs and commits/issues tabs preserve
+    /// Electron-compatible bookmark and view-mode keys.
+    repo_display_names: BTreeMap<github::RepositoryRef, String>,
     /// Tests: entering the view does not read the Convex preferences, which
     /// need the app's I/O runtime.
     #[cfg(test)]
@@ -392,6 +401,7 @@ impl GitHubView {
             review_generation: 0,
             review_read_abort: None,
             review_resume: None,
+            repo_display_names: BTreeMap::new(),
             #[cfg(test)]
             skip_preference_sync: false,
         }
@@ -616,6 +626,7 @@ impl GitHubView {
         }
         self.data = Some(page);
         self.data_from_disk_cache = true;
+        self.remember_repo_display_names();
     }
 
     fn configured_accounts_from_settings(cx: &App) -> Vec<AccountScope> {
@@ -1480,6 +1491,7 @@ impl GitHubView {
                 } else {
                     self.data = Some(data);
                 }
+                self.remember_repo_display_names();
                 if let Route::Pulls(mode) = self.route
                     && let Some(data) = &self.data
                 {
@@ -1533,10 +1545,45 @@ impl GitHubView {
         )
     }
 
+    fn remember_repo_display_names(&mut self) {
+        let Some(data) = &self.data else {
+            return;
+        };
+        if let Route::Repository(repo, _) = &self.route
+            && let Some(full_name) = &data.repo_display_name
+            && github::RepositoryRef::parse(full_name).ok().as_ref() == Some(repo)
+        {
+            self.repo_display_names
+                .insert(repo.clone(), full_name.clone());
+        }
+        for row in &data.rows {
+            if let Some((repo_ref, full_name)) = &row.repo_bookmark
+                && github::RepositoryRef::parse(full_name).ok().as_ref() == Some(repo_ref)
+            {
+                self.repo_display_names
+                    .insert(repo_ref.clone(), full_name.clone());
+            }
+            if let Some(listed) = &row.listed
+                && let Some(full_name) = &listed.repo_full_name
+                && github::RepositoryRef::parse(full_name).ok().as_ref()
+                    == Some(&listed.target.repository)
+            {
+                self.repo_display_names
+                    .insert(listed.target.repository.clone(), full_name.clone());
+            }
+        }
+    }
+
     pub(super) fn current_repo_display_name(&self) -> Option<&str> {
         self.data
             .as_ref()
             .and_then(|d| d.repo_display_name.as_deref())
+            .or_else(|| {
+                let Route::Repository(repo, _) = &self.route else {
+                    return None;
+                };
+                self.repo_display_names.get(repo).map(String::as_str)
+            })
     }
 
     fn current_view_mode_key(&self) -> Option<String> {
@@ -1569,12 +1616,27 @@ impl GitHubView {
     }
 
     fn choose_view(&mut self, view: ViewMode, cx: &mut Context<Self>) {
+        self.choose_view_at(view, None, cx);
+    }
+
+    fn choose_view_at(
+        &mut self,
+        view: ViewMode,
+        path: Option<&std::path::Path>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(page_key) = self.current_view_mode_key() else {
             return;
         };
-        if !Settings::update(cx, |config| {
-            github::backend::set_view_mode_for_key(config, &page_key, view)
-        }) {
+        let saved = match path {
+            Some(path) => Settings::update_at(cx, path, |config| {
+                github::backend::set_view_mode_for_key(config, &page_key, view)
+            }),
+            None => Settings::update(cx, |config| {
+                github::backend::set_view_mode_for_key(config, &page_key, view)
+            }),
+        };
+        if !saved {
             return;
         }
         self.view_mode = view;

@@ -822,18 +822,26 @@ impl GitHubView {
                 let updated = row
                     .pull_meta
                     .as_ref()
-                    .map(|m| {
-                        short_date(m.merged_at.as_deref().unwrap_or(&m.updated_at)).to_string()
-                    })
+                    .map(|m| short_date(&m.updated_at).to_string())
                     .unwrap_or_else(|| "—".into());
                 let status_text = row
                     .pull_meta
                     .as_ref()
-                    .map(|m| match (m.threads_resolved, m.threads_unresolved) {
-                        (Some(_), Some(0)) => "✓ Clear".into(),
-                        (Some(_), Some(u)) => format!("{u} open"),
-                        _ if m.thread_count > 0 => format!("{} threads", m.thread_count),
-                        _ => m.state.clone(),
+                    .map(|m| {
+                        let threads = match (m.threads_resolved, m.threads_unresolved) {
+                            (Some(_), Some(0)) => Some("✓ Clear".to_string()),
+                            (Some(_), Some(u)) => Some(format!("{u} open")),
+                            _ if m.thread_count > 0 => Some(format!("{} threads", m.thread_count)),
+                            _ => None,
+                        };
+                        if m.state != "OPEN" {
+                            match threads {
+                                Some(t) => format!("{} · {t}", m.state),
+                                None => m.state.clone(),
+                            }
+                        } else {
+                            threads.unwrap_or_else(|| m.state.clone())
+                        }
                     })
                     .unwrap_or_default();
                 let reviews_text = row
