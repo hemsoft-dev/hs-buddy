@@ -21,6 +21,7 @@ use gpui_kit::component::IndexPath;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::searchable_list::SearchableVec;
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -89,8 +90,8 @@ pub struct SettingsView {
     /// Advanced by each account choice or explicit refresh, so a model list
     /// requested for an earlier account or request is never installed later.
     models_generation: u64,
-    default_model_select: Entity<SelectState<Vec<copilot::ModelChoice>>>,
-    premium_model_select: Entity<SelectState<Vec<copilot::ModelChoice>>>,
+    default_model_select: Entity<SelectState<SearchableVec<copilot::ModelChoice>>>,
+    premium_model_select: Entity<SelectState<SearchableVec<copilot::ModelChoice>>>,
     pending_model_selects: bool,
     /// The `gh` login the Copilot picker's first choice names, once read.
     active_cli_account: Option<String>,
@@ -107,13 +108,15 @@ impl gpui_kit::EventEmitter<SettingsEvent> for SettingsView {}
 impl SettingsView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let config = Settings::global(cx).config.clone();
-        let default_model_select =
-            cx.new(|cx| SelectState::new(Vec::new(), None, window, cx).searchable(true));
-        let premium_model_select =
-            cx.new(|cx| SelectState::new(Vec::new(), None, window, cx).searchable(true));
+        let default_model_select = cx.new(|cx| {
+            SelectState::new(SearchableVec::new(Vec::new()), None, window, cx).searchable(true)
+        });
+        let premium_model_select = cx.new(|cx| {
+            SelectState::new(SearchableVec::new(Vec::new()), None, window, cx).searchable(true)
+        });
         cx.subscribe(
             &default_model_select,
-            |this, _, event: &SelectEvent<Vec<copilot::ModelChoice>>, cx| {
+            |this, _, event: &SelectEvent<SearchableVec<copilot::ModelChoice>>, cx| {
                 if let SelectEvent::Confirm(Some(id)) = event {
                     this.handle_model_select(false, id.clone(), cx);
                 }
@@ -122,7 +125,7 @@ impl SettingsView {
         .detach();
         cx.subscribe(
             &premium_model_select,
-            |this, _, event: &SelectEvent<Vec<copilot::ModelChoice>>, cx| {
+            |this, _, event: &SelectEvent<SearchableVec<copilot::ModelChoice>>, cx| {
                 if let SelectEvent::Confirm(Some(id)) = event {
                     this.handle_model_select(true, id.clone(), cx);
                 }
@@ -406,16 +409,14 @@ impl SettingsView {
                             this.pending_snapshot = Some((snapshot, false));
                         } else if let BackendCommand::Preference(edit) = &mirror {
                             this.show_acknowledged(edit);
-                            if matches!(
+                            if matches!(edit, SyncedEdit::CopilotAccount(_)) {
+                                this.forget_models();
+                                this.maybe_auto_load_models(cx);
+                            } else if matches!(
                                 edit,
-                                SyncedEdit::CopilotAccount(_)
-                                    | SyncedEdit::CopilotModel(_)
-                                    | SyncedEdit::PremiumModel(_)
+                                SyncedEdit::CopilotModel(_) | SyncedEdit::PremiumModel(_)
                             ) {
                                 this.pending_model_selects = true;
-                            }
-                            if matches!(edit, SyncedEdit::CopilotAccount(_)) {
-                                this.maybe_auto_load_models(cx);
                             }
                         }
                         if matches!(
@@ -543,7 +544,7 @@ impl SettingsView {
             .position(|choice| choice.id == saved.model)
             .map(IndexPath::new);
         self.default_model_select.update(cx, |select, cx| {
-            select.set_items(default_choices, window, cx);
+            select.set_items(SearchableVec::new(default_choices), window, cx);
             select.set_selected_index(default_index, window, cx);
         });
         let premium_choices = copilot::model_choices_for(&models, &saved.premium_model);
@@ -552,7 +553,7 @@ impl SettingsView {
             .position(|choice| choice.id == saved.premium_model)
             .map(IndexPath::new);
         self.premium_model_select.update(cx, |select, cx| {
-            select.set_items(premium_choices, window, cx);
+            select.set_items(SearchableVec::new(premium_choices), window, cx);
             select.set_selected_index(premium_index, window, cx);
         });
     }
@@ -962,7 +963,7 @@ impl SettingsView {
     }
 
     fn load_models(&mut self, force: bool, cx: &mut Context<Self>) {
-        if !force && self.models_loading {
+        if self.busy || (!force && self.models_loading) {
             return;
         }
         if force {
@@ -977,7 +978,7 @@ impl SettingsView {
         let generation = self.models_generation;
         self.run(
             cx,
-            async move { buddy_core::copilot_models::list(&account).await },
+            async move { buddy_core::copilot_models::list_with_account(&account).await },
             move |this, result, cx| this.finish_models(generation, &selected, result, cx),
         );
     }
@@ -990,7 +991,10 @@ impl SettingsView {
         &mut self,
         generation: u64,
         selected: &str,
-        result: Result<Vec<buddy_core::copilot_models::Model>, &'static str>,
+        result: Result<
+            (String, Vec<buddy_core::copilot_models::Model>),
+            buddy_core::copilot_models::ListError,
+        >,
         cx: &mut Context<Self>,
     ) {
         if self.models_generation != generation || self.saved_copilot(cx).gh_account != selected {
@@ -998,7 +1002,12 @@ impl SettingsView {
         }
         self.models_loading = false;
         match result {
-            Ok(models) => {
+            Ok((resolved_account, models)) => {
+                if selected.is_empty() {
+                    self.cli_account_generation = self.cli_account_generation.wrapping_add(1);
+                    self.active_cli_account = Some(resolved_account.clone());
+                    self.models_requested_key = Some((String::new(), Some(resolved_account)));
+                }
                 self.models_error = None;
                 self.models_status = Some(format!(
                     "{} models available for this account",
@@ -1009,10 +1018,16 @@ impl SettingsView {
                 self.pending_model_selects = true;
             }
             Err(error) => {
+                if selected.is_empty() {
+                    self.cli_account_generation = self.cli_account_generation.wrapping_add(1);
+                    self.active_cli_account = error.resolved_account;
+                    self.models_requested_key =
+                        Some((String::new(), self.active_cli_account.clone()));
+                }
                 self.models.clear();
                 self.models_account.clear();
                 self.models_status = None;
-                self.models_error = Some(error.into());
+                self.models_error = Some(error.message.into());
                 self.pending_model_selects = true;
             }
         }

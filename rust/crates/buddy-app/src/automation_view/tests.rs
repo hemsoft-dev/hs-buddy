@@ -1142,7 +1142,7 @@ fn run_cleanup_waits_for_confirmation_and_closes_when_sent(cx: &mut gpui_kit::Te
         "opening a job editor must record a view open"
     );
     assert!(visual.update(|_, cx| !view.read(cx).cleanup_confirm));
-    // Opening a run's output counts; collapsing it does not.
+    // Expanding or collapsing run output uses local state (like Electron's RunList) and does not count.
     visual.update(|_, cx| {
         view.update(cx, |view, cx| {
             view.toggle_output("run-1", cx);
@@ -1151,8 +1151,8 @@ fn run_cleanup_waits_for_confirmation_and_closes_when_sent(cx: &mut gpui_kit::Te
     });
     assert_eq!(
         opens.get(),
-        3,
-        "expanding run output counts once; collapsing it counts zero"
+        2,
+        "toggling inline run output must not record a view open"
     );
     // And the prompt only ever renders over History's run list.
     visual.update(|_, cx| {

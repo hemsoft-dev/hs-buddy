@@ -477,12 +477,7 @@ impl BuddyApp {
     /// view as it changes (see `observe_navigation`).
     pub(crate) fn open_target(&mut self, target: ViewTarget, cx: &mut Context<Self>) {
         match target {
-            ViewTarget::Section(section) => {
-                self.set_section(Some(section), cx);
-                if self.active_section == Some(section) {
-                    crate::view_activity::record(cx);
-                }
-            }
+            ViewTarget::Section(section) => self.set_section(Some(section), cx),
             ViewTarget::MyPrs => {
                 self.set_section(Some(Section::GitHub), cx);
                 self.github_view
@@ -3041,9 +3036,13 @@ mod tests {
             }
             assert_eq!(opens.get(), 6);
 
-            // Dashboard and status-bar targets count once each.
+            // Electron's Organizations shortcut only switches the GitHub section
+            // (no openTab), while concrete dashboard/status targets count once each.
+            shell.update(cx, |app, cx| {
+                app.open_target(ViewTarget::Section(Section::GitHub), cx)
+            });
+            assert_eq!(opens.get(), 6);
             for target in [
-                ViewTarget::Section(Section::GitHub),
                 ViewTarget::AutomationJobs,
                 ViewTarget::AutomationSchedules,
                 ViewTarget::AutomationRuns,
@@ -3052,7 +3051,7 @@ mod tests {
             ] {
                 shell.update(cx, |app, cx| app.open_target(target, cx));
             }
-            assert_eq!(opens.get(), 12);
+            assert_eq!(opens.get(), 11);
 
             // Clicking an Automation sidebar entry counts once; restoring its
             // retained tab destination counts zero.
@@ -3062,7 +3061,7 @@ mod tests {
             window.render_frame(cx);
             window.click(("navigation-item", 1usize), cx);
             window.render_frame(cx);
-            assert_eq!(opens.get(), 13);
+            assert_eq!(opens.get(), 12);
 
             let first_tab_restore = shell.read_with(cx, |app, _| {
                 app.tabs.items.first().map(|tab| tab.restore.clone())
@@ -3071,7 +3070,7 @@ mod tests {
                 restore(window, cx);
             }
             BuddyApp::toggle_assistant(cx);
-            assert_eq!(opens.get(), 13);
+            assert_eq!(opens.get(), 12);
         });
     }
 

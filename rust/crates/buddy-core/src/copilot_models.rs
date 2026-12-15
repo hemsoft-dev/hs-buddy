@@ -77,55 +77,104 @@ fn fixture_stage(enabled: bool, stage: &'static str) {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListError {
+    pub resolved_account: Option<String>,
+    pub message: &'static str,
+}
+
 pub async fn list(account: &str) -> Result<Vec<Model>, &'static str> {
+    list_with_account(account)
+        .await
+        .map(|(_, models)| models)
+        .map_err(|error| error.message)
+}
+
+/// Like `list`, also returning the resolved GitHub CLI account that answered
+/// (or failed) the catalog lookup so Settings can keep its active CLI label
+/// synchronized with the fetched catalog.
+pub async fn list_with_account(account: &str) -> Result<(String, Vec<Model>), ListError> {
+    let fail = |resolved_account: Option<String>, message: &'static str| ListError {
+        resolved_account,
+        message,
+    };
     if account.trim().is_empty() && std::env::var_os("BUDDY_COPILOT_FIXTURE").is_some() {
-        return Err("Choose the synthetic qualification account.");
+        return Err(fail(None, "Choose the synthetic qualification account."));
     }
     let account = if account.trim().is_empty() {
         crate::gh::active_account()
             .await
-            .ok_or("Sign in with GitHub CLI before loading models.")?
+            .ok_or_else(|| fail(None, "Sign in with GitHub CLI before loading models."))?
     } else {
-        crate::gh::assert_valid_slug(account).map_err(|_| "Choose a valid GitHub CLI account.")?;
+        crate::gh::assert_valid_slug(account)
+            .map_err(|_| fail(None, "Choose a valid GitHub CLI account."))?;
         account.to_owned()
     };
+    let resolved = Some(account.clone());
     let owned = crate::config::config_path()
         .ok()
         .and_then(|path| path.parent().map(|parent| parent.join("native-assistant")))
-        .ok_or("The private assistant directory is unavailable.")?;
-    let executable =
-        std::env::current_exe().map_err(|_| "The packaged assistant runtime is unavailable.")?;
+        .ok_or_else(|| {
+            fail(
+                resolved.clone(),
+                "The private assistant directory is unavailable.",
+            )
+        })?;
+    let executable = std::env::current_exe().map_err(|_| {
+        fail(
+            resolved.clone(),
+            "The packaged assistant runtime is unavailable.",
+        )
+    })?;
     let fixture = crate::copilot_fixture::load(&owned)
-        .map_err(|_| "The offline model fixture is invalid.")?;
+        .map_err(|_| fail(resolved.clone(), "The offline model fixture is invalid."))?;
     if let Some(fixture) = &fixture {
-        fixture
-            .identity(&account, None)
-            .map_err(|_| "Choose the synthetic qualification account.")?;
+        fixture.identity(&account, None).map_err(|_| {
+            fail(
+                resolved.clone(),
+                "Choose the synthetic qualification account.",
+            )
+        })?;
     }
     // Fail fast on missing GitHub CLI credentials before unpacking or preparing
     // the packaged SDK runtime, so unauthenticated settings views stay responsive.
     let token = if fixture.is_some() {
         None
     } else {
-        Some(
-            crate::gh::auth_token(&account)
-                .await
-                .map_err(|_| "Sign in with GitHub CLI for the selected account.")?,
-        )
+        Some(crate::gh::auth_token(&account).await.map_err(|_| {
+            fail(
+                resolved.clone(),
+                "Sign in with GitHub CLI for the selected account.",
+            )
+        })?)
     };
     let diagnostics = fixture.is_some();
     fixture_stage(diagnostics, "preparing runtime");
     let program = crate::copilot_runtime::prepare(executable, owned.join("runtime"))
         .await
-        .map_err(|_| "The packaged assistant runtime could not be prepared.")?;
+        .map_err(|_| {
+            fail(
+                resolved.clone(),
+                "The packaged assistant runtime could not be prepared.",
+            )
+        })?;
     fixture_stage(diagnostics, "runtime prepared");
     let turns = owned.join("turns");
-    crate::copilot_sdk::private_directory(&turns)
-        .map_err(|_| "The private assistant directory is unavailable.")?;
+    crate::copilot_sdk::private_directory(&turns).map_err(|_| {
+        fail(
+            resolved.clone(),
+            "The private assistant directory is unavailable.",
+        )
+    })?;
     let directory = tempfile::Builder::new()
         .prefix("models-")
         .tempdir_in(turns)
-        .map_err(|_| "The private assistant directory is unavailable.")?;
+        .map_err(|_| {
+            fail(
+                resolved.clone(),
+                "The private assistant directory is unavailable.",
+            )
+        })?;
     fixture_stage(diagnostics, "starting SDK");
     let runtime = crate::copilot_sdk::AssistantRuntime::start_with_fixture(
         program.program(),
@@ -134,7 +183,12 @@ pub async fn list(account: &str) -> Result<Vec<Model>, &'static str> {
         fixture,
     )
     .await
-    .map_err(|_| "The packaged assistant runtime could not start.")?;
+    .map_err(|_| {
+        fail(
+            resolved.clone(),
+            "The packaged assistant runtime could not start.",
+        )
+    })?;
     fixture_stage(diagnostics, "loading catalog");
     let result = runtime.models(&account).await;
     fixture_stage(
@@ -165,14 +219,22 @@ pub async fn list(account: &str) -> Result<Vec<Model>, &'static str> {
         },
     );
     if stopped.is_err() || cleaned.is_err() {
-        return Err("Assistant cleanup could not be confirmed. Try loading models again.");
+        return Err(fail(
+            resolved,
+            "Assistant cleanup could not be confirmed. Try loading models again.",
+        ));
     }
-    result.map_err(|failure| match failure {
-        Failure::AuthenticationRequired => {
-            "Copilot is not authenticated as the selected GitHub account."
-        }
-        _ => "Model discovery is unavailable. Check account access and retry.",
-    })
+    match result {
+        Ok(models) => Ok((account, models)),
+        Err(Failure::AuthenticationRequired) => Err(fail(
+            resolved,
+            "Copilot is not authenticated as the selected GitHub account.",
+        )),
+        Err(_) => Err(fail(
+            resolved,
+            "Model discovery is unavailable. Check account access and retry.",
+        )),
+    }
 }
 
 #[cfg(test)]

@@ -291,14 +291,24 @@ fn models_requested_for_the_previous_account_are_dropped(cx: &mut gpui_kit::Test
         assert!(!view.models_loading);
         // Simulate a newer request in flight before the stale one completes.
         view.models_loading = true;
-        view.finish_models(requested, "one", Ok(vec![model("only-for-one")]), cx);
+        view.finish_models(
+            requested,
+            "one",
+            Ok(("one".into(), vec![model("only-for-one")])),
+            cx,
+        );
         assert!(view.models.is_empty());
         assert!(
             view.models_loading,
             "stale response must not clear a newer request's loading state"
         );
         let current = view.models_generation;
-        view.finish_models(current, "one", Ok(vec![model("current")]), cx);
+        view.finish_models(
+            current,
+            "one",
+            Ok(("one".into(), vec![model("current")])),
+            cx,
+        );
         assert_eq!(view.models.len(), 1);
         assert!(!view.models_loading);
     });
@@ -320,7 +330,7 @@ fn a_synced_account_change_hides_the_previous_accounts_models(cx: &mut gpui_kit:
     };
     view.update(&mut visual, |view, cx| {
         let generation = view.models_generation;
-        view.finish_models(generation, "one", Ok(vec![model]), cx);
+        view.finish_models(generation, "one", Ok(("one".into(), vec![model])), cx);
         assert_eq!(view.current_models(cx).len(), 1);
         let mut synced = config.copilot.clone();
         synced.gh_account = "two".into();
@@ -366,6 +376,56 @@ fn model_picker_keeps_all_models_orders_disabled_last_and_formats_billing() {
     assert!(choices[25].is_disabled);
     assert_eq!(choices[26].id, "custom-saved-model");
     assert_eq!(choices[26].label.as_ref(), "custom-saved-model (Custom)");
+    use gpui_kit::component::searchable_list::SearchableListItem as _;
+    assert!(!choices[0].disabled());
+    assert!(choices[24].disabled());
+    assert!(choices[25].disabled());
+}
+
+#[gpui_kit::test]
+fn model_picker_search_filters_by_name_and_id(cx: &mut gpui_kit::TestAppContext) {
+    use gpui_kit::component::searchable_list::{SearchableListDelegate as _, SearchableVec};
+    let choices = model_choices_for(
+        &[
+            buddy_core::copilot_models::Model {
+                id: "claude-opus-4.6".into(),
+                name: "Claude Opus".into(),
+                billing_multiplier: 3.0,
+                is_disabled: false,
+            },
+            buddy_core::copilot_models::Model {
+                id: "gpt-4.1".into(),
+                name: "GPT 4.1".into(),
+                billing_multiplier: 1.0,
+                is_disabled: false,
+            },
+        ],
+        "",
+    );
+    let mut delegate = SearchableVec::new(choices);
+    let (mut visual, _) = open(cx, AppConfig::default(), Panel::Copilot);
+    visual.update(|window, cx| {
+        drop(delegate.perform_search("opus", window, cx));
+        assert_eq!(delegate.items_count(0), 1);
+        assert_eq!(
+            delegate
+                .item(gpui_kit::component::IndexPath::new(0))
+                .unwrap()
+                .id,
+            "claude-opus-4.6"
+        );
+        drop(delegate.perform_search("gpt-4.1", window, cx));
+        assert_eq!(delegate.items_count(0), 1);
+        assert_eq!(
+            delegate
+                .item(gpui_kit::component::IndexPath::new(0))
+                .unwrap()
+                .id,
+            "gpt-4.1"
+        );
+        drop(delegate.perform_search("", window, cx));
+        assert_eq!(delegate.items_count(0), 2);
+    });
 }
 
 #[gpui_kit::test]
@@ -388,7 +448,10 @@ fn model_discovery_feedback_never_clobbers_saved_status_and_blocks_disabled_mode
         view.finish_models(
             generation,
             "one",
-            Err("Sign in with GitHub CLI for the selected account."),
+            Err(buddy_core::copilot_models::ListError {
+                resolved_account: Some("one".into()),
+                message: "Sign in with GitHub CLI for the selected account.",
+            }),
             cx,
         );
         assert_eq!(view.status.as_deref(), Some("Saved"));
@@ -400,20 +463,23 @@ fn model_discovery_feedback_never_clobbers_saved_status_and_blocks_disabled_mode
         view.finish_models(
             generation,
             "one",
-            Ok(vec![
-                buddy_core::copilot_models::Model {
-                    id: "enabled-model".into(),
-                    name: "Enabled".into(),
-                    billing_multiplier: 1.0,
-                    is_disabled: false,
-                },
-                buddy_core::copilot_models::Model {
-                    id: "blocked-model".into(),
-                    name: "Blocked".into(),
-                    billing_multiplier: 3.0,
-                    is_disabled: true,
-                },
-            ]),
+            Ok((
+                "one".into(),
+                vec![
+                    buddy_core::copilot_models::Model {
+                        id: "enabled-model".into(),
+                        name: "Enabled".into(),
+                        billing_multiplier: 1.0,
+                        is_disabled: false,
+                    },
+                    buddy_core::copilot_models::Model {
+                        id: "blocked-model".into(),
+                        name: "Blocked".into(),
+                        billing_multiplier: 3.0,
+                        is_disabled: true,
+                    },
+                ],
+            )),
             cx,
         );
         assert_eq!(view.status.as_deref(), Some("Saved"));
@@ -485,17 +551,44 @@ fn external_cli_login_change_invalidates_cached_models_for_active_cli_account(
         view.finish_models(
             generation,
             "",
-            Ok(vec![buddy_core::copilot_models::Model {
-                id: "octo-model".into(),
-                name: "Octo Model".into(),
-                billing_multiplier: 1.0,
-                is_disabled: false,
-            }]),
+            Ok((
+                "octo".into(),
+                vec![buddy_core::copilot_models::Model {
+                    id: "octo-model".into(),
+                    name: "Octo Model".into(),
+                    billing_multiplier: 1.0,
+                    is_disabled: false,
+                }],
+            )),
             cx,
         );
         assert_eq!(view.current_models(cx).len(), 1);
+        assert_eq!(view.active_cli_account.as_deref(), Some("octo"));
 
-        // External `gh auth switch` resolves a different CLI login -> models must be cleared.
+        // Manual refresh after an external `gh auth switch` updates the picker's
+        // displayed active CLI login to match the account that answered.
+        let generation = view.models_generation;
+        view.finish_models(
+            generation,
+            "",
+            Ok((
+                "switched-user".into(),
+                vec![buddy_core::copilot_models::Model {
+                    id: "switched-model".into(),
+                    name: "Switched Model".into(),
+                    billing_multiplier: 1.0,
+                    is_disabled: false,
+                }],
+            )),
+            cx,
+        );
+        assert_eq!(view.active_cli_account.as_deref(), Some("switched-user"));
+        assert_eq!(
+            view.models_requested_key,
+            Some((String::new(), Some("switched-user".into())))
+        );
+
+        // External `gh auth switch` detected on re-entry invalidates stale models.
         view.apply_active_cli_account(Some("hubot".into()), cx);
         assert!(view.current_models(cx).is_empty());
         assert!(view.models_requested_key.is_none());

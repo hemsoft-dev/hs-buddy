@@ -22,6 +22,9 @@ impl SearchableListItem for ModelChoice {
     fn value(&self) -> &String {
         &self.id
     }
+    fn disabled(&self) -> bool {
+        self.is_disabled
+    }
 }
 
 /// Build searchable dropdown choices matching `ModelPicker.tsx`: enabled models
@@ -400,7 +403,7 @@ impl SettingsView {
                                     } else {
                                         "Refresh models"
                                     })
-                                    .disabled(self.models_loading)
+                                    .disabled(self.models_loading || self.busy)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.load_models(true, cx);
                                     })),

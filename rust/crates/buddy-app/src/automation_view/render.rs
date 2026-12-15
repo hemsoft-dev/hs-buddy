@@ -1252,11 +1252,7 @@ impl AutomationView {
     }
 
     pub(super) fn toggle_output(&mut self, id: &str, cx: &mut Context<Self>) {
-        let opening = self.selected_run.as_deref() != Some(id);
-        self.selected_run = opening.then(|| id.to_owned());
-        if opening {
-            crate::view_activity::record(cx);
-        }
+        self.selected_run = (self.selected_run.as_deref() != Some(id)).then(|| id.to_owned());
         cx.notify();
     }
 
