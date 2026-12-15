@@ -468,16 +468,35 @@ impl GitHubView {
                 .rounded(zpx(8.0))
                 .bg(cx.theme().secondary);
         }
+        let unseen = row
+            .listed
+            .as_ref()
+            .is_some_and(|listed| self.is_pull_unseen(&listed.target.web_url(), cx));
         if let Some(route) = &row.route {
             let route = route.clone();
             let row_account = row.account.clone();
-            item = item.child(
-                Button::new(format!("github-item-{index}"))
-                    .label(row.title.clone())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_in_account(row_account.clone(), route.clone(), cx)
-                    })),
-            );
+            let title_button = Button::new(format!("github-item-{index}"))
+                .label(row.title.clone())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_in_account(row_account.clone(), route.clone(), cx)
+                }));
+            if unseen {
+                item = item.child(
+                    h_flex().items_center().gap_2().child(title_button).child(
+                        div()
+                            .px(zpx(6.0))
+                            .py(zpx(1.0))
+                            .rounded(zpx(6.0))
+                            .bg(cx.theme().primary)
+                            .text_color(cx.theme().primary_foreground)
+                            .text_size(zpx(10.0))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child("New"),
+                    ),
+                );
+            } else {
+                item = item.child(title_button);
+            }
         } else {
             item = item.child(
                 div()

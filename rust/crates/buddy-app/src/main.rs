@@ -14,6 +14,7 @@ mod crew_view;
 mod dashboard;
 mod data_cache;
 mod explorer_view;
+mod github_prefetch;
 mod github_view;
 mod insights_view;
 mod key_binding;

@@ -115,6 +115,14 @@ pub struct CachedActivePrs {
     pub total: u64,
 }
 
+/// Persisted repository open issue/PR counts (`repo-counts:<account>:<repo>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CachedRepoCounts {
+    pub open_issues: Option<u64>,
+    pub open_prs: Option<u64>,
+}
+
 /// Explicitly approved, non-secret GitHub read models persisted to the native
 /// disk data cache so startup and navigation render without a loading flash.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,6 +149,9 @@ pub enum CachedGitHubRoute {
     },
     Teams {
         page: crate::github::Page<crate::github::TeamSummary>,
+    },
+    UserActivity {
+        page: crate::github::Page<crate::github::UserEvent>,
     },
 }
 
@@ -208,6 +219,47 @@ pub fn merged_pulls_cache_key(account_keys: &[String], mode_key: &str, merged_da
     format!("pr:all-h:{hex}:{mode_key}:d{merged_days}")
 }
 
+/// Build a bounded, account-set-scoped cache key for seen PR URL snapshots
+/// (`seen-prs:<mode>:all-h:<sha256>`).
+///
+/// Sorts and deduplicates `account_keys` with length framing and excludes
+/// `recently_merged_days` so seen-PR state stays bound to the configured
+/// account set without leaking across configurations or exceeding [`MAX_KEY_LEN`].
+pub fn seen_prs_cache_key(account_keys: &[String], mode_key: &str) -> String {
+    let mut normalized: Vec<String> = account_keys
+        .iter()
+        .map(|key| key.to_ascii_lowercase())
+        .collect();
+    normalized.sort();
+    normalized.dedup();
+    use sha2::{Digest as _, Sha256};
+    let mut hasher = Sha256::new();
+    for key in &normalized {
+        hasher.update((key.len() as u64).to_be_bytes());
+        hasher.update(key.as_bytes());
+    }
+    let hex = crate::sha256::hex(&hasher.finalize());
+    format!("seen-prs:{mode_key}:all-h:{hex}")
+}
+
+/// Persisted repository open issue/PR counts cache key (`repo-counts:<account>:<owner>/<repo>`).
+pub fn repo_counts_cache_key(account_key: &str, repo_full_name: &str) -> String {
+    format!(
+        "repo-counts:{}:{}",
+        account_key.to_ascii_lowercase(),
+        repo_full_name.to_ascii_lowercase()
+    )
+}
+
+/// Persisted user activity cache key (`user-activity:<account>:<login>`).
+pub fn user_activity_cache_key(account_key: &str, login: &str) -> String {
+    format!(
+        "user-activity:{}:{}",
+        account_key.to_ascii_lowercase(),
+        login.to_ascii_lowercase()
+    )
+}
+
 fn scope_matches_login(scope: &str, login_lower: &str) -> bool {
     scope
         .rsplit_once('/')
@@ -215,12 +267,23 @@ fn scope_matches_login(scope: &str, login_lower: &str) -> bool {
 }
 
 fn matches_login_invalidation(key: &str, login_lower: &str) -> bool {
-    if key.starts_with("pr:all-h:") || key.starts_with("dashboard:active-prs:") {
+    if key.starts_with("pr:all-h:")
+        || key.starts_with("seen-prs:")
+        || key.starts_with("dashboard:active-prs:")
+    {
         return true;
     }
     for prefix in ["org-repos:", "org-overview:", "org-members:", "org-teams:"] {
         if let Some(scope) = key.strip_prefix(prefix) {
             return scope_matches_login(scope, login_lower);
+        }
+    }
+    for prefix in ["repo-counts:", "user-activity:"] {
+        if let Some(rest) = key.strip_prefix(prefix) {
+            return rest
+                .split(':')
+                .next()
+                .is_some_and(|scope| scope_matches_login(scope, login_lower));
         }
     }
     if let Some(rest) = key.strip_prefix("pr:all:") {
@@ -1030,7 +1093,10 @@ impl DataCache {
         ];
         let prefixes = vec![
             format!("pr:{account_key}:"),
+            format!("repo-counts:{account_key}:"),
+            format!("user-activity:{account_key}:"),
             "pr:all-h:".to_string(),
+            "seen-prs:".to_string(),
             "dashboard:active-prs:".to_string(),
         ];
         (exact_keys, prefixes)
@@ -2092,5 +2158,137 @@ mod tests {
                 .is_none()
         );
         assert!(reopened.get::<Value>("org-repos:org-c/bob", NOW).is_some());
+    }
+
+    #[test]
+    fn seen_prs_repo_counts_and_user_activity_persist_and_evict_on_account_and_login_revocation() {
+        let accounts_ab = vec!["org-a/alice".to_string(), "org-b/bob".to_string()];
+        let accounts_ba = vec![
+            "org-b/bob".to_string(),
+            "ORG-A/ALICE".to_string(),
+            "org-a/alice".to_string(),
+        ];
+        let seen_key = seen_prs_cache_key(&accounts_ab, "my-prs");
+        assert_eq!(seen_key, seen_prs_cache_key(&accounts_ba, "my-prs"));
+        assert!(seen_key.starts_with("seen-prs:my-prs:all-h:"));
+        assert!(seen_key.len() <= MAX_KEY_LEN);
+        assert!(is_startup_critical(&seen_key));
+        assert_eq!(ttl_ms(&seen_key), 30 * DAY_MS);
+
+        let counts_key = repo_counts_cache_key("org-a/alice", "org-a/demo");
+        let bob_counts_key = repo_counts_cache_key("org-b/bob", "org-b/demo");
+        let activity_key = user_activity_cache_key("org-a/alice", "octocat");
+        let bob_activity_key = user_activity_cache_key("org-b/bob", "octocat");
+        assert!(is_startup_critical(&counts_key));
+        assert_eq!(ttl_ms(&activity_key), DAY_MS);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let cache = DataCache::open(Some(path.clone()), NOW);
+        let generation = cache.clear_generation();
+        cache
+            .put(
+                generation,
+                &seen_key,
+                &vec!["https://github.com/org-a/demo/pull/1".to_string()],
+                NOW,
+            )
+            .unwrap()
+            .commit()
+            .unwrap();
+        cache
+            .put(
+                generation,
+                &counts_key,
+                &CachedRepoCounts {
+                    open_issues: Some(4),
+                    open_prs: Some(2),
+                },
+                NOW,
+            )
+            .unwrap()
+            .commit()
+            .unwrap();
+        cache
+            .put(
+                generation,
+                &bob_counts_key,
+                &CachedRepoCounts {
+                    open_issues: Some(1),
+                    open_prs: Some(1),
+                },
+                NOW,
+            )
+            .unwrap()
+            .commit()
+            .unwrap();
+        let activity = CachedGitHubRoute::UserActivity {
+            page: crate::github::Page {
+                items: vec![crate::github::UserEvent {
+                    id: "ev-1".into(),
+                    kind: "PushEvent".into(),
+                    action: None,
+                    repository: crate::github::RepositoryRef::new("org-a", "demo").unwrap(),
+                    created_at: "2026-10-15T12:00:00Z".into(),
+                    title: "Pushed to main".into(),
+                    url: Some("https://github.com/org-a/demo".into()),
+                }],
+                next: None,
+                truncated: false,
+            },
+        };
+        cache
+            .put(generation, &activity_key, &activity, NOW)
+            .unwrap()
+            .commit()
+            .unwrap();
+        cache
+            .put(generation, &bob_activity_key, &activity, NOW)
+            .unwrap()
+            .commit()
+            .unwrap();
+
+        // Reopen from disk and confirm all entries survive restart.
+        let reopened = DataCache::open(Some(path.clone()), NOW);
+        assert_eq!(
+            reopened.get::<Vec<String>>(&seen_key, NOW).unwrap().data,
+            vec!["https://github.com/org-a/demo/pull/1".to_string()]
+        );
+        assert_eq!(
+            reopened
+                .get::<CachedRepoCounts>(&counts_key, NOW)
+                .unwrap()
+                .data,
+            CachedRepoCounts {
+                open_issues: Some(4),
+                open_prs: Some(2),
+            }
+        );
+        assert!(
+            reopened
+                .get::<CachedGitHubRoute>(&activity_key, NOW)
+                .is_some()
+        );
+
+        // Login revocation for "alice" evicts seen-prs + alice's repo-counts & user-activity,
+        // while preserving bob's repo-counts and user-activity.
+        reopened.invalidate_login_sync("alice");
+        assert!(reopened.get::<Vec<String>>(&seen_key, NOW).is_none());
+        assert!(reopened.get::<CachedRepoCounts>(&counts_key, NOW).is_none());
+        assert!(
+            reopened
+                .get::<CachedGitHubRoute>(&activity_key, NOW)
+                .is_none()
+        );
+        assert!(
+            reopened
+                .get::<CachedRepoCounts>(&bob_counts_key, NOW)
+                .is_some()
+        );
+        assert!(
+            reopened
+                .get::<CachedGitHubRoute>(&bob_activity_key, NOW)
+                .is_some()
+        );
     }
 }

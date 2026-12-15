@@ -1,7 +1,8 @@
 use jiff::ToSpan;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::browsing::{number, valid_login};
+use super::browsing::{deserialize_optional_web_url, number, valid_login};
 use super::details::web_url;
 use super::pulls::text;
 use super::{
@@ -37,7 +38,7 @@ pub struct UserContributions {
     pub status_emoji: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserEvent {
     pub id: String,
     pub kind: String,
@@ -45,6 +46,7 @@ pub struct UserEvent {
     pub repository: RepositoryRef,
     pub created_at: String,
     pub title: String,
+    #[serde(default, deserialize_with = "deserialize_optional_web_url")]
     pub url: Option<String>,
 }
 

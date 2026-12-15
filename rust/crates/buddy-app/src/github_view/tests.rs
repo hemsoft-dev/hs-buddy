@@ -1832,3 +1832,640 @@ fn concurrent_revocation_during_merged_refresh_discards_pre_revocation_rows_and_
         assert_eq!(data.rows[0].title, "#2 Second PR");
     });
 }
+
+#[gpui_kit::test]
+fn sidebar_order_prefetched_badges_and_explicit_open_vs_restore_mark_seen(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use buddy_core::data_cache::{
+        CachedGitHubRoute, DataCache, merged_pulls_cache_key, seen_prs_cache_key,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let now_ms = jiff::Timestamp::now().as_millisecond();
+    let cache = Arc::new(DataCache::open(
+        Some(dir.path().join(buddy_core::data_cache::FILE_NAME)),
+        now_ms,
+    ));
+    let first = account("First");
+    let second = account("Second");
+    let keys = vec![first.key(), second.key()];
+    let generation = cache.clear_generation();
+
+    let make_pull = |number: u64, title: &str| github::PullSummary {
+        target: PullRef {
+            repository: RepositoryRef::new("team", "demo").unwrap(),
+            number,
+        },
+        repository_id: Some(100 + number),
+        title: title.into(),
+        body: None,
+        state: "OPEN".into(),
+        author: "alice".into(),
+        draft: false,
+        head_branch: "feature".into(),
+        base_branch: "main".into(),
+        head_sha: "1111111111111111111111111111111111111111".into(),
+        review_decision: None,
+        i_approved: false,
+        approval_count: None,
+        changed_files: 1,
+        thread_count: 0,
+        created_at: "2026-10-15T12:00:00Z".into(),
+        updated_at: "2026-10-15T12:05:00Z".into(),
+        merged_at: None,
+    };
+
+    let pr1 = make_pull(1, "Seen PR");
+    let pr2 = make_pull(2, "Brand New PR");
+    let pr1_url = pr1.target.web_url();
+    let pr2_url = pr2.target.web_url();
+
+    for (mode, items) in [
+        (
+            PrMode::MyPrs,
+            vec![
+                github::AccountPull {
+                    account: first.clone(),
+                    pull: pr1.clone(),
+                },
+                github::AccountPull {
+                    account: second.clone(),
+                    pull: pr2.clone(),
+                },
+            ],
+        ),
+        (PrMode::NeedsReview, Vec::new()),
+        (PrMode::NeedANudge, Vec::new()),
+        (PrMode::RecentlyMerged, Vec::new()),
+    ] {
+        let key = merged_pulls_cache_key(&keys, mode.key(), 7);
+        cache
+            .put(
+                generation,
+                &key,
+                &CachedGitHubRoute::MergedPulls {
+                    mode,
+                    items,
+                    truncated: false,
+                },
+                now_ms,
+            )
+            .unwrap()
+            .commit()
+            .unwrap();
+    }
+    let seen_key = seen_prs_cache_key(&keys, PrMode::MyPrs.key());
+    cache
+        .put(generation, &seen_key, &vec![pr1_url.clone()], now_ms)
+        .unwrap()
+        .commit()
+        .unwrap();
+
+    let prefetch = cx.update(|cx| {
+        setup(cx);
+        let mut config = Settings::global(cx).config.clone();
+        config.pr.recently_merged_days = 7.0;
+        Settings::replace(cx, config);
+        cx.set_global(crate::runtime::Runtime::for_test(
+            cx.background_executor().clone(),
+        ));
+        cx.new(|cx| {
+            crate::github_prefetch::GitHubPrefetch::with_test_deps(
+                GitHubClients::default(),
+                Some(cache.clone()),
+                true,
+                cx,
+            )
+        })
+    });
+    let prefetch_for_view = prefetch.clone();
+    let (window_handle, view) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::open_window(Default::default(), cx, move |window, cx| {
+                cx.new(|cx| {
+                    let mut view = GitHubView::new(window, cx);
+                    view.skip_preference_sync = true;
+                    view.set_prefetch(prefetch_for_view.clone(), cx);
+                    view
+                })
+            })
+        }))
+        .unwrap();
+
+    let links = cx.update(|cx| view.read(cx).sidebar(view.clone(), cx));
+    let labels: Vec<&str> = links
+        .iter()
+        .map(|link| link.destination.label.as_str())
+        .collect();
+    assert_eq!(
+        labels,
+        vec!["My PRs", "Needs Review", "Needs a nudge", "Recently Merged"],
+        "sidebar order must match Electron's useSidebarPRTree.ts"
+    );
+    let my_prs_badge = links[0]
+        .destination
+        .badge
+        .as_ref()
+        .expect("prefetched My PRs badge present before opening GitHub");
+    assert_eq!(my_prs_badge.count, 2);
+    assert_eq!(my_prs_badge.unseen, 1);
+    assert!(my_prs_badge.progress.is_some());
+    assert!(my_prs_badge.tooltip.contains("Next in"));
+
+    // Restoring the Destination must NOT mark PRs as seen.
+    let dest = links[0].destination.clone();
+    cx.update(|cx| {
+        window_handle
+            .update(cx, |_, window, cx| (dest.restore)(window, cx))
+            .unwrap();
+    });
+    cx.update(|cx| {
+        assert_eq!(
+            prefetch.read(cx).mode_badge(PrMode::MyPrs).unwrap().unseen,
+            1,
+            "Destination.restore must never clear unseen badge"
+        );
+    });
+
+    // Explicit open via open_pr_list_with clears the sidebar unseen badge while
+    // retaining the "New" row highlight for the newly opened list.
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.open_pr_list_with(PrMode::MyPrs, cx, |_, _| {});
+        });
+    });
+    cx.update(|cx| {
+        assert_eq!(
+            prefetch.read(cx).mode_badge(PrMode::MyPrs).unwrap().unseen,
+            0
+        );
+        let view_ref = view.read(cx);
+        assert!(view_ref.is_pull_unseen(&pr2_url, cx));
+        assert!(!view_ref.is_pull_unseen(&pr1_url, cx));
+    });
+
+    // Reopening the same list clears the in-view "New" highlight.
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.open_pr_list_with(PrMode::MyPrs, cx, |_, _| {});
+        });
+    });
+    cx.update(|cx| {
+        assert!(!view.read(cx).is_pull_unseen(&pr2_url, cx));
+    });
+}
+
+#[gpui_kit::test]
+fn user_activity_hydrates_from_disk_cache(cx: &mut gpui_kit::TestAppContext) {
+    use buddy_core::data_cache::{CachedGitHubRoute, DataCache, user_activity_cache_key};
+
+    let dir = tempfile::tempdir().unwrap();
+    let now_ms = jiff::Timestamp::now().as_millisecond();
+    let cache = Arc::new(DataCache::open(
+        Some(dir.path().join(buddy_core::data_cache::FILE_NAME)),
+        now_ms,
+    ));
+    let first = account("First");
+    let activity_key = user_activity_cache_key(&first.key(), "octocat");
+    cache
+        .put(
+            cache.clear_generation(),
+            &activity_key,
+            &CachedGitHubRoute::UserActivity {
+                page: github::Page {
+                    items: vec![github::UserEvent {
+                        id: "ev-42".into(),
+                        kind: "PushEvent".into(),
+                        action: None,
+                        repository: RepositoryRef::new("team", "demo").unwrap(),
+                        created_at: "2026-10-15T12:00:00Z".into(),
+                        title: "Pushed cached commit".into(),
+                        url: Some("https://github.com/team/demo".into()),
+                    }],
+                    next: None,
+                    truncated: false,
+                },
+            },
+            now_ms,
+        )
+        .unwrap()
+        .commit()
+        .unwrap();
+
+    let (_, view) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            setup(cx);
+            crate::data_cache::install_for_test(cache.clone(), None, GitHubClients::default(), cx);
+            gpui_kit::open_window(Default::default(), cx, move |window, cx| {
+                cx.new(|cx| {
+                    let mut view = GitHubView::new(window, cx);
+                    view.skip_preference_sync = true;
+                    view.account = Some(first.clone());
+                    view.route = Route::User("octocat".into(), UserTab::Activity);
+                    view.hydrate_from_cache(cx);
+                    view
+                })
+            })
+        }))
+        .unwrap();
+
+    cx.update(|cx| {
+        let view_ref = view.read(cx);
+        assert!(view_ref.data_from_disk_cache);
+        let page = view_ref.data.as_ref().expect("user activity hydrated");
+        assert_eq!(page.rows.len(), 1);
+        assert_eq!(page.rows[0].body.as_deref(), Some("Pushed cached commit"));
+    });
+}
+
+#[gpui_kit::test]
+fn repo_counts_hydrates_on_repository_overview(cx: &mut gpui_kit::TestAppContext) {
+    use buddy_core::data_cache::{CachedRepoCounts, DataCache, repo_counts_cache_key};
+
+    let dir = tempfile::tempdir().unwrap();
+    let now_ms = jiff::Timestamp::now().as_millisecond();
+    let cache = Arc::new(DataCache::open(
+        Some(dir.path().join(buddy_core::data_cache::FILE_NAME)),
+        now_ms,
+    ));
+    let first = account("First");
+    let repo = RepositoryRef::new("team", "demo").unwrap();
+    let counts_key = repo_counts_cache_key(&first.key(), &repo.full_name());
+    cache
+        .put(
+            cache.clear_generation(),
+            &counts_key,
+            &CachedRepoCounts {
+                open_issues: Some(4),
+                open_prs: Some(2),
+            },
+            now_ms,
+        )
+        .unwrap()
+        .commit()
+        .unwrap();
+
+    let (_, view) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            setup(cx);
+            crate::data_cache::install_for_test(cache.clone(), None, GitHubClients::default(), cx);
+            gpui_kit::open_window(Default::default(), cx, move |window, cx| {
+                cx.new(|cx| {
+                    let mut view = GitHubView::new(window, cx);
+                    view.skip_preference_sync = true;
+                    view.account = Some(first.clone());
+                    view.route = Route::Repository(repo.clone(), RepoTab::Overview);
+                    view.hydrate_from_cache(cx);
+                    view
+                })
+            })
+        }))
+        .unwrap();
+
+    cx.update(|cx| {
+        let view_ref = view.read(cx);
+        assert!(view_ref.data_from_disk_cache);
+        let page = view_ref.data.as_ref().expect("repo counts hydrated");
+        assert_eq!(page.title, "team/demo");
+        assert_eq!(page.rows.len(), 1);
+        assert_eq!(page.rows[0].detail, "4 open issues · 2 open PRs");
+    });
+}
+
+#[gpui_kit::test]
+fn background_revocation_purges_github_view_rows_badges_and_unseen_immediately(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use buddy_core::data_cache::DataCache;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct BgRevokeFixture {
+        revoke_repos: AtomicBool,
+    }
+
+    impl github::Transport for BgRevokeFixture {
+        fn request<'a>(
+            &'a self,
+            _account: &'a AccountScope,
+            request: github::ApiRequest,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<github::ApiResponse, GitHubError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                if request.path.starts_with("/users/") {
+                    return Ok(github::ApiResponse {
+                        status: 200,
+                        headers: std::collections::BTreeMap::new(),
+                        body: serde_json::json!({"type": "Organization"}),
+                    });
+                }
+                if request.path.contains("/repos") {
+                    if self.revoke_repos.load(Ordering::SeqCst) {
+                        return Err(GitHubError::Authentication);
+                    }
+                    return Ok(github::ApiResponse {
+                        status: 200,
+                        headers: std::collections::BTreeMap::new(),
+                        body: serde_json::json!([]),
+                    });
+                }
+                if self.revoke_repos.load(Ordering::SeqCst) {
+                    return Err(GitHubError::Authentication);
+                }
+                Ok(github::ApiResponse {
+                    status: 200,
+                    headers: std::collections::BTreeMap::new(),
+                    body: serde_json::json!({
+                        "data": {
+                            "search": {
+                                "issueCount": 1,
+                                "pageInfo": {"hasNextPage": false, "endCursor": null},
+                                "nodes": [{
+                                    "number": 5,
+                                    "title": "Private PR",
+                                    "state": "OPEN",
+                                    "createdAt": "2026-10-15T12:00:00Z",
+                                    "updatedAt": "2026-10-15T12:05:00Z",
+                                    "mergedAt": "2026-10-15T12:00:00Z",
+                                    "headRefName": "feature",
+                                    "baseRefName": "main",
+                                    "headRefOid": "1111111111111111111111111111111111111111",
+                                    "changedFiles": 1,
+                                    "isDraft": false,
+                                    "reviewDecision": null,
+                                    "author": {"login": "First"},
+                                    "repository": {"nameWithOwner": "team/private", "databaseId": 105},
+                                    "latestOpinion": {"nodes": []},
+                                    "reviewThreads": {"totalCount": 0}
+                                }]
+                            }
+                        }
+                    }),
+                })
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let now_ms = jiff::Timestamp::now().as_millisecond();
+    let cache = Arc::new(DataCache::open(
+        Some(dir.path().join(buddy_core::data_cache::FILE_NAME)),
+        now_ms,
+    ));
+    let fixture = Arc::new(BgRevokeFixture {
+        revoke_repos: AtomicBool::new(false),
+    });
+    let clients = GitHubClients::with_transport(fixture.clone()).with_data_cache(cache.clone());
+
+    let prefetch = cx.update(|cx| {
+        setup(cx);
+        let mut config = Settings::global(cx).config.clone();
+        config.github.accounts.truncate(1);
+        Settings::replace(cx, config);
+        crate::data_cache::install_for_test(cache.clone(), None, clients.clone(), cx);
+        cx.set_global(crate::runtime::Runtime::for_test(
+            cx.background_executor().clone(),
+        ));
+        cx.new(|cx| {
+            crate::github_prefetch::GitHubPrefetch::with_test_deps(
+                clients.clone(),
+                Some(cache.clone()),
+                false,
+                cx,
+            )
+        })
+    });
+    let prefetch_for_view = prefetch.clone();
+    let clients_for_view = clients.clone();
+    let (_, view) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::open_window(Default::default(), cx, move |window, cx| {
+                cx.new(|cx| {
+                    let mut view = GitHubView::new(window, cx);
+                    view.skip_preference_sync = true;
+                    view.clients = clients_for_view;
+                    view.set_prefetch(prefetch_for_view, cx);
+                    view.set_active(true, cx);
+                    view
+                })
+            })
+        }))
+        .unwrap();
+    cx.run_until_parked();
+
+    cx.update(|cx| {
+        view.update(cx, |view, _| {
+            let mut unseen = HashSet::new();
+            unseen.insert("https://github.com/team/private/pull/5".into());
+            view.active_unseen = Some((PrMode::MyPrs, unseen));
+        });
+        assert_eq!(view.read(cx).data.as_ref().unwrap().rows.len(), 1);
+    });
+
+    // Background prefetch hits 401; GitHubView must immediately clear retained private state.
+    fixture.revoke_repos.store(true, Ordering::SeqCst);
+    cx.update(|cx| {
+        prefetch.update(cx, |prefetch, cx| prefetch.refresh(true, cx));
+    });
+    cx.run_until_parked();
+
+    cx.update(|cx| {
+        let view_ref = view.read(cx);
+        assert!(
+            view_ref.data.is_none(),
+            "background revocation must purge private rows from GitHubView"
+        );
+        assert!(view_ref.mode_badges.is_empty());
+        assert!(view_ref.active_unseen.is_none());
+        assert!(prefetch.read(cx).mode_badge(PrMode::MyPrs).is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn foreground_load_coalesces_with_inflight_background_prefetch(cx: &mut gpui_kit::TestAppContext) {
+    use buddy_core::data_cache::DataCache;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CoalesceFixture {
+        my_prs_gate: Mutex<Option<futures::channel::oneshot::Receiver<()>>>,
+        my_prs_started: Mutex<Option<futures::channel::oneshot::Sender<()>>>,
+        my_prs_calls: AtomicUsize,
+    }
+
+    impl github::Transport for CoalesceFixture {
+        fn request<'a>(
+            &'a self,
+            _account: &'a AccountScope,
+            request: github::ApiRequest,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<github::ApiResponse, GitHubError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                if request.path.starts_with("/users/") {
+                    return Ok(github::ApiResponse {
+                        status: 200,
+                        headers: std::collections::BTreeMap::new(),
+                        body: serde_json::json!({"type": "Organization"}),
+                    });
+                }
+                if request.path.contains("/repos") {
+                    return Ok(github::ApiResponse {
+                        status: 200,
+                        headers: std::collections::BTreeMap::new(),
+                        body: serde_json::json!([]),
+                    });
+                }
+                let is_my_prs = request.body.as_ref().is_some_and(|b| {
+                    let s = b.to_string();
+                    s.contains("author:First")
+                        && !s.contains("-author:")
+                        && !s.contains("is:merged")
+                        && !s.contains("reviewed-by:")
+                });
+                if is_my_prs {
+                    self.my_prs_calls.fetch_add(1, Ordering::SeqCst);
+                    if let Some(tx) = self.my_prs_started.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let rx = self.my_prs_gate.lock().unwrap().take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                }
+                Ok(github::ApiResponse {
+                    status: 200,
+                    headers: std::collections::BTreeMap::new(),
+                    body: serde_json::json!({
+                        "data": {
+                            "search": {
+                                "issueCount": 1,
+                                "pageInfo": {"hasNextPage": false, "endCursor": null},
+                                "nodes": [{
+                                    "number": 7,
+                                    "title": "Coalesced PR",
+                                    "state": "OPEN",
+                                    "createdAt": "2026-10-15T12:00:00Z",
+                                    "updatedAt": "2026-10-15T12:07:00Z",
+                                    "mergedAt": "2026-10-15T12:00:00Z",
+                                    "headRefName": "feature",
+                                    "baseRefName": "main",
+                                    "headRefOid": "1111111111111111111111111111111111111111",
+                                    "changedFiles": 1,
+                                    "isDraft": false,
+                                    "reviewDecision": null,
+                                    "author": {"login": "First"},
+                                    "repository": {"nameWithOwner": "team/demo", "databaseId": 107},
+                                    "latestOpinion": {"nodes": []},
+                                    "reviewThreads": {"totalCount": 0}
+                                }]
+                            }
+                        }
+                    }),
+                })
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let now_ms = jiff::Timestamp::now().as_millisecond();
+    let cache = Arc::new(DataCache::open(
+        Some(dir.path().join(buddy_core::data_cache::FILE_NAME)),
+        now_ms,
+    ));
+    let (gate_tx, gate_rx) = futures::channel::oneshot::channel();
+    let (started_tx, started_rx) = futures::channel::oneshot::channel();
+    let fixture = Arc::new(CoalesceFixture {
+        my_prs_gate: Mutex::new(Some(gate_rx)),
+        my_prs_started: Mutex::new(Some(started_tx)),
+        my_prs_calls: AtomicUsize::new(0),
+    });
+    let clients = GitHubClients::with_transport(fixture.clone()).with_data_cache(cache.clone());
+
+    let prefetch = cx.update(|cx| {
+        setup(cx);
+        let mut config = Settings::global(cx).config.clone();
+        config.github.accounts.truncate(1);
+        Settings::replace(cx, config);
+        crate::data_cache::install_for_test(cache.clone(), None, clients.clone(), cx);
+        cx.set_global(crate::runtime::Runtime::for_test(
+            cx.background_executor().clone(),
+        ));
+        let entity = cx.new(|cx| {
+            crate::github_prefetch::GitHubPrefetch::with_test_deps(
+                clients.clone(),
+                Some(cache.clone()),
+                false,
+                cx,
+            )
+        });
+        entity.update(cx, |p, cx| p.refresh(false, cx));
+        entity
+    });
+    cx.foreground_executor()
+        .clone()
+        .block_test(started_rx)
+        .unwrap();
+
+    // Open GitHubView while MyPrs background prefetch is still in flight.
+    let prefetch_for_view = prefetch.clone();
+    let clients_for_view = clients.clone();
+    let (_, view) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::open_window(Default::default(), cx, move |window, cx| {
+                cx.new(|cx| {
+                    let mut view = GitHubView::new(window, cx);
+                    view.skip_preference_sync = true;
+                    view.clients = clients_for_view;
+                    view.set_prefetch(prefetch_for_view, cx);
+                    view.set_active(true, cx);
+                    view
+                })
+            })
+        }))
+        .unwrap();
+
+    assert_eq!(
+        fixture.my_prs_calls.load(Ordering::SeqCst),
+        1,
+        "foreground open must coalesce with the in-flight background prefetch"
+    );
+    cx.update(|cx| {
+        assert_eq!(
+            view.read(cx).coalesced_route,
+            Some(Route::Pulls(PrMode::MyPrs))
+        );
+    });
+
+    let _ = gate_tx.send(());
+    cx.run_until_parked();
+
+    cx.update(|cx| {
+        let view_ref = view.read(cx);
+        assert!(!view_ref.loading);
+        assert!(!view_ref.data_from_disk_cache);
+        let data = view_ref.data.as_ref().expect("coalesced PR list hydrated");
+        assert_eq!(data.rows.len(), 1);
+        assert_eq!(data.rows[0].title, "#7 Coalesced PR");
+        assert_eq!(fixture.my_prs_calls.load(Ordering::SeqCst), 1);
+    });
+}

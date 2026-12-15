@@ -171,6 +171,7 @@ pub struct BuddyApp {
     /// The account the `gh` CLI is currently using, once resolved.
     pub active_account: Option<String>,
     pub(crate) dashboard: Entity<DashboardView>,
+    github_prefetch: Entity<crate::github_prefetch::GitHubPrefetch>,
     settings_view: Entity<SettingsView>,
     pub(crate) github_view: Entity<GitHubView>,
     terminal_view: Entity<TerminalView>,
@@ -703,6 +704,14 @@ impl BuddyApp {
 
     fn observe_settings(window: &Window, cx: &mut Context<Self>) {
         cx.observe_global_in::<Settings>(window, |this, window, cx| {
+            let accounts_changed = this.github_prefetch.update(cx, |prefetch, cx| {
+                let changed = prefetch.reconcile(cx);
+                if changed {
+                    prefetch.refresh(false, cx);
+                }
+                changed
+            });
+            let _ = accounts_changed;
             this.github_view.update(cx, |view, cx| view.reconcile(cx));
             let pruned = this.tabs.prune_unavailable(cx);
             let saved = &Settings::global(cx).config.native.active_section;
@@ -722,7 +731,20 @@ impl BuddyApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let saved = Settings::global(cx).config.native.active_section.clone();
         let section = saved.as_deref().and_then(Section::from_id);
-        let dashboard = cx.new(|cx| DashboardView::new(window, cx, section.is_none()));
+        let github_prefetch = cx.new(crate::github_prefetch::GitHubPrefetch::new);
+        cx.subscribe(
+            &github_prefetch,
+            |_, _, _: &crate::github_prefetch::GitHubPrefetchEvent, cx| cx.notify(),
+        )
+        .detach();
+        let dashboard = cx.new(|cx| {
+            DashboardView::new_with_prefetch(
+                window,
+                cx,
+                section.is_none(),
+                Some(github_prefetch.clone()),
+            )
+        });
         cx.observe(&dashboard, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&dashboard, |this, _, event, cx| {
             let DashboardEvent::Navigate(target) = event;
@@ -815,7 +837,10 @@ impl BuddyApp {
 
         let settings_view = cx.new(|cx| SettingsView::new(window, cx));
         let github_view = cx.new(|cx| GitHubView::new(window, cx));
-        github_view.update(cx, |view, _| view.shell_navigation = true);
+        github_view.update(cx, |view, cx| {
+            view.shell_navigation = true;
+            view.set_prefetch(github_prefetch.clone(), cx);
+        });
         cx.observe(&github_view, |_, _, cx| cx.notify()).detach();
         let terminal_view = cx.new(|cx| TerminalView::new(window, cx));
         let copilot_view = cx.new(|cx| CopilotView::new(window, cx));
@@ -934,6 +959,8 @@ impl BuddyApp {
                 let finance_cleared = this
                     .dashboard
                     .update(cx, |dashboard, cx| dashboard.clear_cached_data(cx));
+                this.github_prefetch
+                    .update(cx, |prefetch, cx| prefetch.clear(cx));
                 this.github_view.update(cx, |view, cx| view.clear_cache(cx));
                 let cleared = match (data_cleared, finance_cleared) {
                     (Ok(()), Ok(())) => Ok(()),
@@ -976,6 +1003,7 @@ impl BuddyApp {
             active_section: section,
             active_account: None,
             dashboard,
+            github_prefetch,
             settings_view,
             github_view,
             terminal_view,
@@ -1222,7 +1250,7 @@ impl BuddyApp {
                 let d = &link.destination;
                 let selected = self.tabs.active.as_ref() == Some(&d.key);
                 let badge = d.badge.as_ref().map(|badge| {
-                    if let Some(progress) = badge.progress {
+                    let count_el = if let Some(progress) = badge.progress {
                         use gpui_kit::component::Sizable as _;
                         let color = if progress <= 25.0 {
                             0x4ec9b0
@@ -1243,6 +1271,25 @@ impl BuddyApp {
                             .into_any_element()
                     } else {
                         div().child(badge.count.to_string()).into_any_element()
+                    };
+                    if badge.unseen > 0 {
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .px_1()
+                                    .rounded(zpx(8.0))
+                                    .bg(cx.theme().primary)
+                                    .text_color(cx.theme().primary_foreground)
+                                    .text_size(zpx(10.0))
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .child(badge.unseen.to_string()),
+                            )
+                            .child(count_el)
+                            .into_any_element()
+                    } else {
+                        count_el
                     }
                 });
                 Button::new(("navigation-item", i))
@@ -1253,7 +1300,15 @@ impl BuddyApp {
                     .tooltip(
                         d.badge
                             .as_ref()
-                            .map(|b| b.tooltip.clone())
+                            .map(|b| {
+                                if b.unseen == 1 {
+                                    format!("1 new PR · {}", b.tooltip)
+                                } else if b.unseen > 1 {
+                                    format!("{} new PRs · {}", b.unseen, b.tooltip)
+                                } else {
+                                    b.tooltip.clone()
+                                }
+                            })
                             .unwrap_or_else(|| d.label.clone()),
                     )
                     .children(badge)
@@ -1730,10 +1785,19 @@ mod tests {
                     let dashboard = cx.new(|cx| DashboardView::new(window, cx, false));
                     cx.new(|cx| {
                         BuddyApp::observe_settings(window, cx);
+                        let github_prefetch = cx.new(|cx| {
+                            crate::github_prefetch::GitHubPrefetch::with_test_deps(
+                                crate::data_cache::github_clients(cx),
+                                None,
+                                true,
+                                cx,
+                            )
+                        });
                         BuddyApp {
                             active_section: section,
                             active_account: None,
                             dashboard,
+                            github_prefetch,
                             settings_view: cx.new(|cx| SettingsView::new(window, cx)),
                             github_view: cx.new(|cx| GitHubView::new(window, cx)),
                             terminal_view: cx.new(|cx| TerminalView::new(window, cx)),
@@ -3179,10 +3243,19 @@ mod tests {
                     let dashboard = cx.new(|cx| DashboardView::new(window, cx, false));
                     cx.new(|cx| {
                         BuddyApp::observe_settings(window, cx);
+                        let github_prefetch = cx.new(|cx| {
+                            crate::github_prefetch::GitHubPrefetch::with_test_deps(
+                                crate::data_cache::github_clients(cx),
+                                None,
+                                true,
+                                cx,
+                            )
+                        });
                         BuddyApp {
                             active_section: Some(Section::GitHub),
                             active_account: None,
                             dashboard,
+                            github_prefetch,
                             settings_view: cx.new(|cx| SettingsView::new(window, cx)),
                             github_view: cx.new(|cx| GitHubView::new(window, cx)),
                             terminal_view: cx.new(|cx| TerminalView::new(window, cx)),

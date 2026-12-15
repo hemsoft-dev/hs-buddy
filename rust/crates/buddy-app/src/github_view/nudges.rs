@@ -18,7 +18,7 @@ impl GitHubView {
         {
             return;
         }
-        self.cancel_read();
+        self.cancel_read(cx);
         self.pending = None;
         self.loading = true;
         let email = self.nudge_email.read(cx).value().to_string();

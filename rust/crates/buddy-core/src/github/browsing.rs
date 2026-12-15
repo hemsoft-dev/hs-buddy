@@ -7,7 +7,7 @@ use super::{
     ApiRequest, Commit, FileDiff, GitHubClient, GitHubError, Page, PageCursor, RepositoryRef,
 };
 
-fn deserialize_optional_web_url<'de, D: serde::Deserializer<'de>>(
+pub(super) fn deserialize_optional_web_url<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<String>, D::Error> {
     let value = Option::<String>::deserialize(deserializer)?;

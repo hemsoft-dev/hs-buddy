@@ -150,6 +150,7 @@ pub struct DashboardView {
     session_start: Instant,
     stats: Option<BuddyStats>,
     active_prs: active_prs::ActivePrs,
+    github_prefetch: Option<Entity<crate::github_prefetch::GitHubPrefetch>>,
     repo_bookmark_count: usize,
     convex_connection_error: Option<String>,
     convex_stats_error: Option<String>,
@@ -214,13 +215,23 @@ pub struct DashboardView {
 impl EventEmitter<DashboardEvent> for DashboardView {}
 
 impl DashboardView {
+    #[cfg(test)]
     pub fn new(window: &mut Window, cx: &mut Context<Self>, active: bool) -> Self {
+        Self::new_with_prefetch(window, cx, active, None)
+    }
+
+    pub(crate) fn new_with_prefetch(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        active: bool,
+        github_prefetch: Option<Entity<crate::github_prefetch::GitHubPrefetch>>,
+    ) -> Self {
         let weather_search =
             cx.new(|cx| InputState::new(window, cx).placeholder("City, state or zip code…"));
         let finance_add = cx
             .new(|cx| InputState::new(window, cx).placeholder("Add symbol (e.g. AAPL, ETH-USD)…"));
 
-        let subscriptions = vec![
+        let mut subscriptions = vec![
             cx.observe_global::<Settings>(|this, cx| this.settings_changed(cx)),
             cx.subscribe_in(&weather_search, window, |this, _, event, window, cx| {
                 match event {
@@ -239,6 +250,12 @@ impl DashboardView {
                 }
             }),
         ];
+        if let Some(prefetch) = &github_prefetch {
+            subscriptions.push(cx.subscribe(
+                prefetch,
+                |_, _, _: &crate::github_prefetch::GitHubPrefetchEvent, cx| cx.notify(),
+            ));
+        }
 
         let config = &Settings::global(cx).config;
         let intervals = config.native.auto_refresh.clone();
@@ -254,6 +271,7 @@ impl DashboardView {
             session_start: Instant::now(),
             stats: None,
             active_prs: Default::default(),
+            github_prefetch,
             repo_bookmark_count: 0,
             convex_connection_error: None,
             convex_stats_error: None,
@@ -303,9 +321,13 @@ impl DashboardView {
             _subscriptions: subscriptions,
         };
 
-        this.restore_cached_active_prs(cx);
+        if this.github_prefetch.is_none() {
+            this.restore_cached_active_prs(cx);
+        }
         this.restore_cached_command_center(cx);
-        this.refresh_active_prs(false, cx);
+        if this.github_prefetch.is_none() {
+            this.refresh_active_prs(false, cx);
+        }
         if active {
             this.start_visible_work(cx);
         }
@@ -998,20 +1020,42 @@ impl DashboardView {
         self.layout.stat_columns(card, min_tile)
     }
 
-    pub fn pulse(&self) -> WorkspacePulse {
+    pub fn pulse(&self, cx: &App) -> WorkspacePulse {
         let stats = self.stats.clone().unwrap_or_default();
-        WorkspacePulse::from_stats(
-            &stats,
-            self.active_prs.total,
-            self.repo_bookmark_count as u64,
-        )
+        let active_prs = self
+            .github_prefetch
+            .as_ref()
+            .map(|prefetch| prefetch.read(cx).active_prs_total())
+            .unwrap_or(self.active_prs.total);
+        WorkspacePulse::from_stats(&stats, active_prs, self.repo_bookmark_count as u64)
     }
 
-    pub(crate) fn status_prs(&self) -> (Option<u64>, bool) {
+    pub(crate) fn active_prs_loading(&self, cx: &App) -> bool {
+        self.github_prefetch
+            .as_ref()
+            .map(|prefetch| prefetch.read(cx).active_prs_loading())
+            .unwrap_or(self.active_prs.loading)
+    }
+
+    pub(crate) fn active_prs_error(&self, cx: &App) -> Option<String> {
+        self.github_prefetch
+            .as_ref()
+            .map(|prefetch| prefetch.read(cx).active_prs_error().map(ToOwned::to_owned))
+            .unwrap_or_else(|| self.active_prs.error.clone())
+    }
+
+    pub(crate) fn status_prs(&self, cx: &App) -> (Option<u64>, bool) {
+        if let Some(prefetch) = &self.github_prefetch {
+            let state = prefetch.read(cx);
+            return (state.active_prs_total(), state.active_prs_error().is_some());
+        }
         (self.active_prs.total, self.active_prs.error.is_some())
     }
 
     pub(crate) fn sync_status(&self, cx: &App) -> SyncStatus {
+        if let Some(prefetch) = &self.github_prefetch {
+            return prefetch.read(cx).sync_status(cx, Instant::now());
+        }
         let config = &Settings::global(cx).config;
         self.active_prs
             .sync_status(&config.github, &config.pr, Instant::now())
@@ -1144,6 +1188,9 @@ impl DashboardView {
     /// be, so a relaunch within 15 minutes could show them again.
     pub fn clear_cached_data(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         self.active_prs.clear();
+        if let Some(prefetch) = &self.github_prefetch {
+            prefetch.update(cx, |prefetch, cx| prefetch.clear(cx));
+        }
         self.weather_generation = self.weather_generation.wrapping_add(1);
         self.pollen_generation = self.pollen_generation.wrapping_add(1);
         self.pollen_key_generation = self.pollen_key_generation.wrapping_add(1);

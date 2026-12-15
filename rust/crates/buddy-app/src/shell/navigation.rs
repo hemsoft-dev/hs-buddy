@@ -8,6 +8,7 @@ type Restore = Rc<dyn Fn(&mut Window, &mut App)>;
 #[derive(Clone)]
 pub struct Badge {
     pub count: usize,
+    pub unseen: usize,
     pub progress: Option<f32>,
     pub tooltip: String,
 }
