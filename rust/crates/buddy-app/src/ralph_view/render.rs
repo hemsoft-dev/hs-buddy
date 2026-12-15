@@ -237,11 +237,17 @@ impl RalphView {
                     );
             }
             Page::Launch | Page::Detail(_) => {
+                let from_detail = matches!(self.page, Page::Detail(_));
                 buttons = buttons.child(
                     Button::new("ralph-back")
                         .label("All loops")
                         .disabled(self.busy)
-                        .on_click(cx.listener(|this, _, _, cx| this.open_dashboard(cx))),
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if from_detail {
+                                crate::view_activity::record(cx);
+                            }
+                            this.open_dashboard(cx);
+                        })),
                 );
             }
         }
@@ -321,7 +327,10 @@ impl RalphView {
         let mut buttons = h_flex().flex_wrap().gap_2().child(
             Button::new(("ralph-open", index))
                 .label("Open")
-                .on_click(cx.listener(move |this, _, _, cx| this.open_detail(open.clone(), cx))),
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    crate::view_activity::record(cx);
+                    this.open_detail(open.clone(), cx);
+                })),
         );
         if run.state.is_active() {
             buttons = buttons.child(

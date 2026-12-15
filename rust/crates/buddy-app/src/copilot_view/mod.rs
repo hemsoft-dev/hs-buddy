@@ -74,6 +74,7 @@ impl CopilotView {
 
     /// A Recent row, in the prompt box or the sidebar: the result's tab.
     fn open_result(&mut self, id: String, cx: &mut Context<Self>) {
+        crate::view_activity::record(cx);
         self.select(Pane::Results, cx);
         self.results
             .update(cx, |results, cx| results.inspect(id, cx));
@@ -164,7 +165,10 @@ impl Render for CopilotView {
                 Button::new(("copilot-pane", index))
                     .label(name)
                     .selected(self.pane == pane)
-                    .on_click(cx.listener(move |this, _, _, cx| this.select(pane, cx))),
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        crate::view_activity::record(cx);
+                        this.select(pane, cx);
+                    })),
             );
         }
         let body = div().flex_1().min_h_0().w_full();

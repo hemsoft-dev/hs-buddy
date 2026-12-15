@@ -30,6 +30,7 @@ impl ExplorerView {
             cx.notify();
             return;
         }
+        crate::view_activity::record(cx);
         self.open(path, cx);
         if let Some(focus) = &self.focus {
             window.focus(focus, cx);
@@ -53,6 +54,7 @@ impl ExplorerView {
                 match result {
                     Ok(Ok(Some(paths))) => {
                         if let Some(path) = paths.into_iter().next() {
+                            crate::view_activity::record(cx);
                             this.open(path, cx);
                         }
                     }

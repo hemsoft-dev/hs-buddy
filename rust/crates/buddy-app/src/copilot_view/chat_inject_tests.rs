@@ -158,6 +158,8 @@ fn catalogue(
             .map(|id| Model {
                 id: id.to_string(),
                 name: id.to_string(),
+                billing_multiplier: 1.0,
+                is_disabled: false,
             })
             .collect()
     });

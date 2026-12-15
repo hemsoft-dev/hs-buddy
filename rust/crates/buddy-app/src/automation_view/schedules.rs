@@ -227,7 +227,8 @@ impl AutomationView {
                                     .child(div().text_color(muted).child(worker)),
                             )
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.set_schedule_detail(Some(id.clone()), cx)
+                                crate::view_activity::record(cx);
+                                this.set_schedule_detail(Some(id.clone()), cx);
                             })),
                     );
                 index += 1;

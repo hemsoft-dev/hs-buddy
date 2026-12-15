@@ -483,7 +483,7 @@ impl AutomationView {
     pub(crate) fn sidebar(
         &self,
         entity: Entity<Self>,
-    ) -> Vec<crate::shell::navigation::Destination> {
+    ) -> Vec<crate::shell::navigation::SidebarLink> {
         [
             (Pane::Jobs, "Jobs", self.snapshot.jobs.len()),
             (Pane::Schedules, "Schedules", self.snapshot.schedules.len()),
@@ -515,7 +515,10 @@ impl AutomationView {
                     cx.notify();
                 })
             });
-            d
+            crate::shell::navigation::SidebarLink {
+                destination: d,
+                on_open: std::rc::Rc::new(|cx| crate::view_activity::record(cx)),
+            }
         })
         .collect()
     }

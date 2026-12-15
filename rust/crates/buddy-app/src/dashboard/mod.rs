@@ -1093,6 +1093,12 @@ impl DashboardView {
 
     /// Whether the dashboard is the shown section. Becoming active runs any
     /// refresh that fell due meanwhile.
+    #[cfg(test)]
+    pub(crate) fn suppress_io_for_test(&mut self) {
+        self.active = true;
+        self.started = true;
+    }
+
     pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
         if self.active == active {
             return;

@@ -507,6 +507,7 @@ impl CrewView {
                         if this.selected.as_ref() == Some(&id) {
                             this.scan(cx);
                         } else {
+                            crate::view_activity::record(cx);
                             this.select(id, window, cx);
                         }
                         this.notice = Some(format!("Added {slug}."));

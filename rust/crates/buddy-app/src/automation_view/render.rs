@@ -216,6 +216,7 @@ impl AutomationView {
             )
             .on_click(move |index, _, cx| {
                 if let Some(pane) = panes.get(*index).copied() {
+                    crate::view_activity::record(cx);
                     let _ = view.update(cx, |this, cx| this.select_pane(pane, cx));
                 }
             })
@@ -1044,7 +1045,8 @@ impl AutomationView {
                 Button::new(("automation-schedule-details", index))
                     .label("Details")
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_schedule_detail(Some(detail.clone()), cx)
+                        crate::view_activity::record(cx);
+                        this.set_schedule_detail(Some(detail.clone()), cx);
                     })),
             );
         }

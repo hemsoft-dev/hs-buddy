@@ -66,6 +66,7 @@ impl TodoistView {
         if self.busy || self.editor.is_some() {
             return;
         }
+        crate::view_activity::record(cx);
         if pane != Pane::Projects
             && self
                 .data
@@ -93,6 +94,7 @@ impl TodoistView {
         if self.busy {
             return;
         }
+        crate::view_activity::record(cx);
         if self.data.as_ref().is_some_and(|data| {
             data.coverage == Coverage::All || data.coverage == Coverage::Project(project.clone())
         }) {

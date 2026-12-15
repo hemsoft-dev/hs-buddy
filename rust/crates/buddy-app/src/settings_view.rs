@@ -17,9 +17,12 @@ use buddy_core::application_settings::{
 use buddy_core::config::{GitHubConfig, ThemeName, UsageProvider};
 use buddy_core::settings_backend::{self, BackendCommand, BackendError, SettingsSnapshot};
 use gpui_kit::base::{Disableable, Selectable};
+use gpui_kit::component::IndexPath;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::searchable_list::SearchableVec;
+use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -78,12 +81,24 @@ pub struct SettingsView {
     /// The account `models` was loaded for. The list is offered only while
     /// that is still the saved account, however the account changed.
     models_account: String,
+    /// When `models_account` is empty ("Use active CLI account"), the resolved
+    /// `gh` login that answered the currently installed catalog.
+    models_resolved_cli_account: Option<String>,
     models_loading: bool,
-    /// Advanced by each account choice, so a model list requested for the
-    /// previous account is never installed under the new one.
+    /// Dedicated Copilot model discovery error and status (never clobbers `self.status`).
+    models_error: Option<String>,
+    models_status: Option<String>,
+    /// Deduplicates automatic model discovery per `(saved_account, active_cli_account)`.
+    models_requested_key: Option<(String, Option<String>)>,
+    /// Advanced by each account choice or explicit refresh, so a model list
+    /// requested for an earlier account or request is never installed later.
     models_generation: u64,
+    default_model_select: Entity<SelectState<SearchableVec<copilot::ModelChoice>>>,
+    premium_model_select: Entity<SelectState<SearchableVec<copilot::ModelChoice>>>,
+    pending_model_selects: bool,
     /// The `gh` login the Copilot picker's first choice names, once read.
     active_cli_account: Option<String>,
+    cli_account_generation: u64,
     /// Validated cached-data storage summary displayed in Settings > Advanced.
     cache_stats: buddy_core::data_cache::StorageStats,
 }
@@ -96,6 +111,30 @@ impl gpui_kit::EventEmitter<SettingsEvent> for SettingsView {}
 impl SettingsView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let config = Settings::global(cx).config.clone();
+        let default_model_select = cx.new(|cx| {
+            SelectState::new(SearchableVec::new(Vec::new()), None, window, cx).searchable(true)
+        });
+        let premium_model_select = cx.new(|cx| {
+            SelectState::new(SearchableVec::new(Vec::new()), None, window, cx).searchable(true)
+        });
+        cx.subscribe(
+            &default_model_select,
+            |this, _, event: &SelectEvent<SearchableVec<copilot::ModelChoice>>, cx| {
+                if let SelectEvent::Confirm(Some(id)) = event {
+                    this.handle_model_select(false, id.clone(), cx);
+                }
+            },
+        )
+        .detach();
+        cx.subscribe(
+            &premium_model_select,
+            |this, _, event: &SelectEvent<SearchableVec<copilot::ModelChoice>>, cx| {
+                if let SelectEvent::Confirm(Some(id)) = event {
+                    this.handle_model_select(true, id.clone(), cx);
+                }
+            },
+        )
+        .detach();
         let mut this = Self {
             on_category_open: std::rc::Rc::new(activity::record),
             panel: if config.github.accounts.is_empty() {
@@ -123,9 +162,17 @@ impl SettingsView {
             key_generation: 0,
             models: Vec::new(),
             models_account: String::new(),
+            models_resolved_cli_account: None,
             models_loading: false,
+            models_error: None,
+            models_status: None,
+            models_requested_key: None,
             models_generation: 0,
+            default_model_select,
+            premium_model_select,
+            pending_model_selects: true,
             active_cli_account: None,
+            cli_account_generation: 0,
             cache_stats: crate::data_cache::storage_stats(cx),
         };
         for (id, value) in [
@@ -141,7 +188,6 @@ impl SettingsView {
             ("mono-font", config.ui.mono_font_family),
             ("enterprise", config.ui.enterprise_slug),
             ("model", config.copilot.model),
-            ("model-filter", String::new()),
             ("premium-model", config.copilot.premium_model),
             ("sound", config.notifications.review_complete_sound_path),
             ("pollen", String::new()),
@@ -367,6 +413,23 @@ impl SettingsView {
                             this.pending_snapshot = Some((snapshot, false));
                         } else if let BackendCommand::Preference(edit) = &mirror {
                             this.show_acknowledged(edit);
+                            if matches!(edit, SyncedEdit::CopilotAccount(_)) {
+                                this.forget_models();
+                                this.maybe_auto_load_models(cx);
+                            } else if matches!(
+                                edit,
+                                SyncedEdit::CopilotModel(_) | SyncedEdit::PremiumModel(_)
+                            ) {
+                                this.pending_model_selects = true;
+                            }
+                        }
+                        if matches!(
+                            &mirror,
+                            BackendCommand::Preference(
+                                SyncedEdit::CopilotModel(_) | SyncedEdit::PremiumModel(_)
+                            )
+                        ) {
+                            this.pending_model_selects = true;
                         }
                         this.confirm_remove = None;
                     }
@@ -390,6 +453,14 @@ impl SettingsView {
                         );
                         if this.must_reload {
                             this.status = None;
+                        }
+                        if matches!(
+                            &mirror,
+                            BackendCommand::Preference(
+                                SyncedEdit::CopilotModel(_) | SyncedEdit::PremiumModel(_)
+                            )
+                        ) {
+                            this.pending_model_selects = true;
                         }
                     }
                 }
@@ -418,41 +489,119 @@ impl SettingsView {
                 input.set_masked(true, window, cx);
             });
         }
-        let Some((snapshot, replace_drafts)) = self.pending_snapshot.take() else {
-            return;
-        };
-        let mirror_result = Settings::try_update(cx, |config| snapshot.apply_mirror(config));
-        if let Err(error) = mirror_result {
-            self.backend_warning = Some(format!(
-                "Loaded from Convex. Local account mirror needs retry: {error}"
-            ));
-            self.status = None;
-        }
-        for record in &snapshot.accounts {
-            let id = format!("repo-{}", record.id);
-            if replace_drafts || !self.fields.contains_key(&id) {
-                self.add_field(id, record.repo_root.clone().unwrap_or_default(), window, cx);
+        if let Some((snapshot, replace_drafts)) = self.pending_snapshot.take() {
+            let previous_copilot = self.saved_copilot(cx);
+            let mirror_result = Settings::try_update(cx, |config| snapshot.apply_mirror(config));
+            if let Err(error) = mirror_result {
+                self.backend_warning = Some(format!(
+                    "Loaded from Convex. Local account mirror needs retry: {error}"
+                ));
+                self.status = None;
+            }
+            for record in &snapshot.accounts {
+                let id = format!("repo-{}", record.id);
+                if replace_drafts || !self.fields.contains_key(&id) {
+                    self.add_field(id, record.repo_root.clone().unwrap_or_default(), window, cx);
+                }
+            }
+            self.fields.retain(|key, _| {
+                !key.starts_with("repo-")
+                    || snapshot
+                        .accounts
+                        .iter()
+                        .any(|record| key == &format!("repo-{}", record.id))
+            });
+            self.field_baselines
+                .retain(|key, _| self.fields.contains_key(key));
+            if replace_drafts {
+                for (id, value) in [
+                    ("model", snapshot.copilot.model.clone()),
+                    ("premium-model", snapshot.copilot.premium_model.clone()),
+                ] {
+                    self.field_baselines.insert(id.into(), value.clone());
+                    self.fields[id].update(cx, |input, cx| input.set_value(value, window, cx));
+                }
+            }
+            let account_changed = previous_copilot.gh_account != snapshot.copilot.gh_account;
+            let models_changed = previous_copilot.model != snapshot.copilot.model
+                || previous_copilot.premium_model != snapshot.copilot.premium_model;
+            self.snapshot = Some(snapshot);
+            if account_changed {
+                self.forget_models();
+                self.maybe_auto_load_models(cx);
+            } else if models_changed {
+                self.pending_model_selects = true;
             }
         }
-        self.fields.retain(|key, _| {
-            !key.starts_with("repo-")
-                || snapshot
-                    .accounts
-                    .iter()
-                    .any(|record| key == &format!("repo-{}", record.id))
+        if self.pending_model_selects {
+            self.pending_model_selects = false;
+            self.sync_model_selects(window, cx);
+        }
+    }
+
+    fn sync_model_selects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let saved = self.saved_copilot(cx);
+        let models = self.current_models(cx).to_vec();
+        let default_choices = copilot::model_choices_for(&models, &saved.model);
+        let default_index = default_choices
+            .iter()
+            .position(|choice| choice.id == saved.model)
+            .map(IndexPath::new);
+        self.default_model_select.update(cx, |select, cx| {
+            select.set_items(SearchableVec::new(default_choices), window, cx);
+            select.set_selected_index(default_index, window, cx);
         });
-        self.field_baselines
-            .retain(|key, _| self.fields.contains_key(key));
-        if replace_drafts {
-            for (id, value) in [
-                ("model", snapshot.copilot.model.clone()),
-                ("premium-model", snapshot.copilot.premium_model.clone()),
-            ] {
-                self.field_baselines.insert(id.into(), value.clone());
-                self.fields[id].update(cx, |input, cx| input.set_value(value, window, cx));
-            }
+        let premium_choices = copilot::model_choices_for(&models, &saved.premium_model);
+        let premium_index = premium_choices
+            .iter()
+            .position(|choice| choice.id == saved.premium_model)
+            .map(IndexPath::new);
+        self.premium_model_select.update(cx, |select, cx| {
+            select.set_items(SearchableVec::new(premium_choices), window, cx);
+            select.set_selected_index(premium_index, window, cx);
+        });
+        self.refresh_disabled_model_warning(cx);
+    }
+
+    /// Keep the configured-disabled-model banner in sync with the saved models
+    /// whenever a loaded catalog is present (clearing it once an enabled
+    /// replacement is saved).
+    fn refresh_disabled_model_warning(&mut self, cx: &App) {
+        const PREFIX: &str = "The configured model '";
+        let models = self.current_models(cx);
+        if models.is_empty() {
+            return;
         }
-        self.snapshot = Some(snapshot);
+        let saved = self.saved_copilot(cx);
+        let disabled_saved = [saved.model.trim(), saved.premium_model.trim()]
+            .into_iter()
+            .find(|id| {
+                !id.is_empty()
+                    && models
+                        .iter()
+                        .any(|model| model.id == *id && model.is_disabled)
+            });
+        match disabled_saved {
+            Some(id)
+                if self.models_error.is_none()
+                    || self
+                        .models_error
+                        .as_deref()
+                        .is_some_and(|message| message.starts_with(PREFIX)) =>
+            {
+                self.models_error = Some(format!(
+                    "{PREFIX}{id}' is disabled by policy for this account. Choose an enabled model."
+                ));
+            }
+            None if self
+                .models_error
+                .as_deref()
+                .is_some_and(|message| message.starts_with(PREFIX)) =>
+            {
+                self.models_error = None;
+            }
+            _ => {}
+        }
     }
 
     fn field<F: Fn(&mut Self, String, &mut Context<Self>) + 'static>(
@@ -859,46 +1008,110 @@ impl SettingsView {
             )
     }
 
-    fn load_models(&mut self, cx: &mut Context<Self>) {
-        if self.models_loading {
+    fn load_models(&mut self, force: bool, cx: &mut Context<Self>) {
+        if self.busy || (!force && self.models_loading) {
             return;
         }
+        if force {
+            self.models_generation += 1;
+        }
+        let key = self.models_account_key(cx);
+        self.models_requested_key = Some(key.clone());
         self.models_loading = true;
-        let account = self.saved_copilot(cx).gh_account;
+        self.models_error = None;
+        let account = key.0;
         let selected = account.clone();
         let generation = self.models_generation;
+        let cli_generation = self.cli_account_generation;
         self.run(
             cx,
-            async move { buddy_core::copilot_models::list(&account).await },
-            move |this, result, cx| this.finish_models(generation, &selected, result, cx),
+            async move { buddy_core::copilot_models::list_with_account(&account).await },
+            move |this, result, cx| {
+                this.finish_models(generation, cli_generation, &selected, result, cx)
+            },
         );
     }
 
     /// A model list arrived. It belongs to the account it was requested for:
-    /// a later account choice, or a save that changed the account, drops it.
+    /// a later account choice, refresh, or save that changed the account drops
+    /// it without clearing a newer request's loading indicator or touching
+    /// unrelated panel save feedback.
     fn finish_models(
         &mut self,
         generation: u64,
+        cli_generation: u64,
         selected: &str,
-        result: Result<Vec<buddy_core::copilot_models::Model>, &'static str>,
+        result: Result<
+            (String, Vec<buddy_core::copilot_models::Model>),
+            buddy_core::copilot_models::ListError,
+        >,
         cx: &mut Context<Self>,
     ) {
-        self.models_loading = false;
         if self.models_generation != generation || self.saved_copilot(cx).gh_account != selected {
             return;
         }
+        self.models_loading = false;
+        let can_sync_cli = selected.is_empty() && self.cli_account_generation == cli_generation;
         match result {
-            Ok(models) => {
-                self.status = Some(format!(
+            Ok((resolved_account, models)) => {
+                if selected.is_empty()
+                    && !can_sync_cli
+                    && self
+                        .active_cli_account
+                        .as_deref()
+                        .is_none_or(|active| !active.eq_ignore_ascii_case(&resolved_account))
+                {
+                    // A newer CLI login probe resolved a different account (or
+                    // signed out); drop this stale catalog and reload if needed.
+                    self.forget_models();
+                    if self.active_cli_account.is_some() {
+                        self.maybe_auto_load_models(cx);
+                    }
+                    return;
+                }
+                if can_sync_cli {
+                    self.cli_account_generation = self.cli_account_generation.wrapping_add(1);
+                    self.active_cli_account = Some(resolved_account.clone());
+                    self.models_requested_key =
+                        Some((String::new(), Some(resolved_account.clone())));
+                }
+                self.models_error = None;
+                self.models_status = Some(format!(
                     "{} models available for this account",
                     models.len()
                 ));
                 self.models = models;
                 self.models_account = selected.to_string();
+                self.models_resolved_cli_account = selected.is_empty().then_some(resolved_account);
+                self.refresh_disabled_model_warning(cx);
+                self.pending_model_selects = true;
             }
             Err(error) => {
+                if selected.is_empty()
+                    && !can_sync_cli
+                    && self.active_cli_account.as_deref().is_some_and(|active| {
+                        error
+                            .resolved_account
+                            .as_deref()
+                            .is_none_or(|resolved| !active.eq_ignore_ascii_case(resolved))
+                    })
+                {
+                    self.forget_models();
+                    self.maybe_auto_load_models(cx);
+                    return;
+                }
+                if can_sync_cli {
+                    self.cli_account_generation = self.cli_account_generation.wrapping_add(1);
+                    self.active_cli_account = error.resolved_account;
+                    self.models_requested_key =
+                        Some((String::new(), self.active_cli_account.clone()));
+                }
                 self.models.clear();
-                self.status = Some(error.into());
+                self.models_account.clear();
+                self.models_resolved_cli_account = None;
+                self.models_status = None;
+                self.models_error = Some(error.message.into());
+                self.pending_model_selects = true;
             }
         }
     }
@@ -911,60 +1124,6 @@ impl SettingsView {
         } else {
             &[]
         }
-    }
-
-    fn model_choices(&self, cx: &mut Context<Self>) -> Vec<gpui_kit::AnyElement> {
-        let filter = self.value("model-filter", cx).to_lowercase();
-        self.current_models(cx)
-            .iter()
-            .filter(|model| {
-                model.name.to_lowercase().contains(&filter)
-                    || model.id.to_lowercase().contains(&filter)
-            })
-            .take(20)
-            .enumerate()
-            .map(|(index, model)| {
-                let default = model.id.clone();
-                let premium = model.id.clone();
-                h_flex()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(format!("{} ({})", model.name, model.id)),
-                    )
-                    .child(
-                        Button::new(format!("default-model-{index}"))
-                            .label("Set default")
-                            .disabled(self.busy || self.must_reload || self.snapshot.is_none())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.pending_fields.push(("model".into(), default.clone()));
-                                this.backend(
-                                    BackendCommand::Preference(SyncedEdit::CopilotModel(
-                                        default.clone(),
-                                    )),
-                                    cx,
-                                );
-                            })),
-                    )
-                    .child(
-                        Button::new(format!("premium-model-{index}"))
-                            .label("Set premium")
-                            .disabled(self.busy || self.must_reload || self.snapshot.is_none())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.pending_fields
-                                    .push(("premium-model".into(), premium.clone()));
-                                this.backend(
-                                    BackendCommand::Preference(SyncedEdit::PremiumModel(
-                                        premium.clone(),
-                                    )),
-                                    cx,
-                                );
-                            })),
-                    )
-                    .into_any_element()
-            })
-            .collect()
     }
 
     fn notifications(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1171,6 +1330,11 @@ impl SettingsView {
         self.select_panel(panel);
         if panel == Panel::Advanced {
             self.refresh_cache_stats(cx);
+        } else if panel == Panel::Copilot {
+            if self.saved_copilot(cx).gh_account.is_empty() && cx.has_global::<Runtime>() {
+                self.detect_active_account(cx);
+            }
+            self.maybe_auto_load_models(cx);
         }
         cx.notify();
     }
@@ -1212,6 +1376,9 @@ impl Render for SettingsView {
             self.load_backend(cx);
             self.load_key_status(cx);
             self.detect_active_account(cx);
+        }
+        if self.panel == Panel::Copilot {
+            self.maybe_auto_load_models(cx);
         }
         let panel = match self.panel {
             Panel::Accounts => self.accounts(cx).into_any_element(),
@@ -1413,6 +1580,12 @@ impl SettingsView {
                 let _ = window;
                 entity.update(cx, |view, cx| {
                     view.select_panel(panel);
+                    if panel == Panel::Copilot
+                        && view.saved_copilot(cx).gh_account.is_empty()
+                        && cx.has_global::<Runtime>()
+                    {
+                        view.detect_active_account(cx);
+                    }
                     cx.notify();
                 });
             }),

@@ -152,6 +152,8 @@ impl Harness {
                 Ok(vec![Model {
                     id: "premium-a".into(),
                     name: "Premium A".into(),
+                    billing_multiplier: 1.0,
+                    is_disabled: false,
                 }])
             }) as BoxFuture<'static, Result<Vec<Model>, &'static str>>
         });

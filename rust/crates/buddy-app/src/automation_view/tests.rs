@@ -1102,8 +1102,18 @@ fn run_cleanup_waits_for_confirmation_and_closes_when_sent(cx: &mut gpui_kit::Te
             cx.notify();
         })
     });
+    let opens = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let counter = opens.clone();
+    visual.update(|_, cx| {
+        cx.set_global(crate::view_activity::ViewOpens(std::rc::Rc::new(
+            move |_| counter.set(counter.get() + 1),
+        )))
+    });
     let jobs = visual.update(|_, cx| view.read(cx).sidebar(view.clone()).remove(0));
-    visual.update(|window, cx| (jobs.restore)(window, cx));
+    visual.update(|window, cx| (jobs.destination.restore)(window, cx));
+    assert_eq!(opens.get(), 0, "tab restore must not record a view open");
+    visual.update(|_, cx| (jobs.on_open)(cx));
+    assert_eq!(opens.get(), 1, "sidebar click must record a view open");
     assert!(visual.update(|_, cx| !view.read(cx).cleanup_confirm));
     assert!(visual.update(|_, cx| view.read(cx).pane == Pane::Jobs));
     // And going back through the shell's history to a saved Jobs tab.
@@ -1118,7 +1128,8 @@ fn run_cleanup_waits_for_confirmation_and_closes_when_sent(cx: &mut gpui_kit::Te
     visual.update(|window, cx| (saved.restore)(window, cx));
     assert!(visual.update(|_, cx| !view.read(cx).cleanup_confirm));
     assert!(visual.update(|_, cx| view.read(cx).pane == Pane::Jobs));
-    // Opening an editor from History drops it too.
+    // Opening an editor from History drops it too, without recording a tab open
+    // (matching Electron's local editor toggle inside JobDetailPanel/ScheduleDetailPanel).
     visual.update(|window, cx| {
         view.update(cx, |view, cx| {
             view.select_pane(Pane::History, cx);
@@ -1126,7 +1137,24 @@ fn run_cleanup_waits_for_confirmation_and_closes_when_sent(cx: &mut gpui_kit::Te
             view.open_job(None, false, window, cx);
         })
     });
+    assert_eq!(
+        opens.get(),
+        1,
+        "opening an inline editor must not record an extra view open"
+    );
     assert!(visual.update(|_, cx| !view.read(cx).cleanup_confirm));
+    // Expanding or collapsing run output uses local state (like Electron's RunList) and does not count.
+    visual.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.toggle_output("run-1", cx);
+            view.toggle_output("run-1", cx);
+        })
+    });
+    assert_eq!(
+        opens.get(),
+        1,
+        "toggling inline run output must not record a view open"
+    );
     // And the prompt only ever renders over History's run list.
     visual.update(|_, cx| {
         view.update(cx, |view, cx| {
