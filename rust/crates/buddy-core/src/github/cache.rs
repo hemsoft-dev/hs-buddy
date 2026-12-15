@@ -99,6 +99,7 @@ pub struct GitHubClients {
     cache: Arc<Mutex<Cache>>,
     data_cache: Option<Arc<crate::data_cache::DataCache>>,
     revocation_generation: Arc<AtomicU64>,
+    revoked_at: Arc<Mutex<HashMap<String, u64>>>,
 }
 
 impl Default for GitHubClients {
@@ -114,7 +115,12 @@ impl GitHubClients {
             cache: Arc::new(Mutex::new(Cache::default())),
             data_cache: None,
             revocation_generation: Arc::new(AtomicU64::new(0)),
+            revoked_at: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub fn has_data_cache(&self) -> bool {
+        self.data_cache.is_some()
     }
 
     /// Monotonic counter incremented whenever any client observes credential or
@@ -123,8 +129,30 @@ impl GitHubClients {
         self.revocation_generation.load(Ordering::Acquire)
     }
 
-    pub(crate) fn record_revocation(&self) {
-        self.revocation_generation.fetch_add(1, Ordering::Release);
+    /// Whether `account` (or its shared `gh` login) has recorded a revocation
+    /// strictly after `since_generation`.
+    pub fn is_revoked_since(&self, account: &AccountScope, since_generation: u64) -> bool {
+        let map = self.revoked_at.lock().unwrap_or_else(|p| p.into_inner());
+        map.get(&account.key())
+            .is_some_and(|&generation| generation > since_generation)
+            || map
+                .get(&format!(
+                    "login:{}",
+                    account.username().to_ascii_lowercase()
+                ))
+                .is_some_and(|&generation| generation > since_generation)
+    }
+
+    pub(crate) fn record_account_revocation(&self, account: &AccountScope, login_wide: bool) {
+        let generation = self.revocation_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut map = self.revoked_at.lock().unwrap_or_else(|p| p.into_inner());
+        map.insert(account.key(), generation);
+        if login_wide {
+            map.insert(
+                format!("login:{}", account.username().to_ascii_lowercase()),
+                generation,
+            );
+        }
     }
 
     /// Attach the process-wide disk data cache so write invalidations clear
@@ -201,26 +229,12 @@ impl GitHubClient {
         }
     }
 
-    /// Evict in-memory and disk cache entries for every configured organization
-    /// sharing this client's GitHub username (since `gh` CLI credentials are
-    /// scoped by login).
+    /// Evict in-memory and disk cache entries for every organization sharing
+    /// this client's GitHub username (including disk-only sibling organizations
+    /// never loaded in memory during this process).
     pub(crate) fn invalidate_login(&self) {
-        let evicted_keys: Vec<String> = {
+        {
             let mut cache = self.shared.cache.lock().unwrap_or_else(|p| p.into_inner());
-            let mut keys: Vec<String> = cache
-                .entries
-                .keys()
-                .chain(cache.pending.keys())
-                .filter(|key| {
-                    key.account
-                        .username()
-                        .eq_ignore_ascii_case(self.account.username())
-                })
-                .map(|key| key.account.key())
-                .collect();
-            keys.push(self.account.key());
-            keys.sort();
-            keys.dedup();
             cache.entries.retain(|key, _| {
                 !key.account
                     .username()
@@ -231,12 +245,9 @@ impl GitHubClient {
                     .username()
                     .eq_ignore_ascii_case(self.account.username())
             });
-            keys
-        };
+        }
         if let Some(data_cache) = &self.shared.data_cache {
-            for account_key in evicted_keys {
-                data_cache.invalidate_account_sync(&account_key);
-            }
+            data_cache.invalidate_login_sync(self.account.username());
         }
     }
 
@@ -290,7 +301,8 @@ impl GitHubClient {
         );
         let access_revoked = login_revoked || matches!(result, Err(GitHubError::Denied));
         if access_revoked {
-            self.shared.record_revocation();
+            self.shared
+                .record_account_revocation(&self.account, login_revoked);
         }
         if login_revoked {
             self.invalidate_login();

@@ -1664,3 +1664,171 @@ fn leaving_github_mid_refresh_after_auth_failure_clears_retained_rows_on_return(
         assert_eq!(data.rows[0].title, "#2 Second PR");
     });
 }
+
+#[gpui_kit::test]
+fn concurrent_revocation_during_merged_refresh_discards_pre_revocation_rows_and_reloads(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct ConcurrentRevocationFixture {
+        fail_first: AtomicBool,
+        gate_second: AtomicBool,
+        second_gate: Mutex<Option<futures::channel::oneshot::Receiver<()>>>,
+        first_succeeded_tx: Mutex<Option<futures::channel::oneshot::Sender<()>>>,
+    }
+
+    impl github::Transport for ConcurrentRevocationFixture {
+        fn request<'a>(
+            &'a self,
+            account: &'a AccountScope,
+            request: github::ApiRequest,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<github::ApiResponse, GitHubError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                if account.username() == "First" && self.fail_first.load(Ordering::SeqCst) {
+                    return Err(GitHubError::Authentication);
+                }
+                if account.username() == "Second" && self.gate_second.load(Ordering::SeqCst) {
+                    let rx = self.second_gate.lock().unwrap().take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                }
+                if request.path.starts_with("/users/") {
+                    return Ok(github::ApiResponse {
+                        status: 200,
+                        headers: std::collections::BTreeMap::new(),
+                        body: serde_json::json!({"type": "Organization"}),
+                    });
+                }
+                let (repo, number, title) = if account.username() == "First" {
+                    if self.gate_second.load(Ordering::SeqCst)
+                        && let Some(tx) = self.first_succeeded_tx.lock().unwrap().take()
+                    {
+                        let _ = tx.send(());
+                    }
+                    ("team/first-private", 1, "First private PR")
+                } else {
+                    ("team/second-public", 2, "Second PR")
+                };
+                Ok(github::ApiResponse {
+                    status: 200,
+                    headers: std::collections::BTreeMap::new(),
+                    body: serde_json::json!({
+                        "data": {
+                            "search": {
+                                "issueCount": 1,
+                                "pageInfo": {"hasNextPage": false, "endCursor": null},
+                                "nodes": [{
+                                    "number": number,
+                                    "title": title,
+                                    "state": "OPEN",
+                                    "createdAt": "2026-10-15T12:00:00Z",
+                                    "updatedAt": format!("2026-10-15T12:0{number}:00Z"),
+                                    "mergedAt": null,
+                                    "headRefName": "feature",
+                                    "baseRefName": "main",
+                                    "headRefOid": "1111111111111111111111111111111111111111",
+                                    "changedFiles": 1,
+                                    "isDraft": false,
+                                    "reviewDecision": null,
+                                    "author": {"login": "fixture-author"},
+                                    "repository": {"nameWithOwner": repo, "databaseId": 100 + number},
+                                    "latestOpinion": {"nodes": []},
+                                    "reviewThreads": {"totalCount": 0}
+                                }]
+                            }
+                        }
+                    }),
+                })
+            })
+        }
+    }
+
+    let (second_tx, second_rx) = futures::channel::oneshot::channel();
+    let (first_done_tx, first_done_rx) = futures::channel::oneshot::channel();
+    let transport = Arc::new(ConcurrentRevocationFixture {
+        fail_first: AtomicBool::new(false),
+        gate_second: AtomicBool::new(false),
+        second_gate: Mutex::new(Some(second_rx)),
+        first_succeeded_tx: Mutex::new(Some(first_done_tx)),
+    });
+    let fixture = transport.clone();
+
+    let (_, view) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            setup(cx);
+            cx.set_global(crate::runtime::Runtime::for_test(
+                cx.background_executor().clone(),
+            ));
+            gpui_kit::open_window(Default::default(), cx, move |window, cx| {
+                cx.new(|cx| {
+                    let mut view = GitHubView::new(window, cx);
+                    view.skip_preference_sync = true;
+                    view.clients = GitHubClients::with_transport(fixture);
+                    view.set_active(true, cx);
+                    view
+                })
+            })
+        }))
+        .unwrap();
+
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(view.read(cx).data.as_ref().unwrap().rows.len(), 2);
+    });
+
+    // Start a refresh where First succeeds before Second is released.
+    transport.gate_second.store(true, Ordering::SeqCst);
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.load(true, false, cx);
+        });
+    });
+    cx.foreground_executor()
+        .clone()
+        .block_test(first_done_rx)
+        .unwrap();
+
+    // While Second is still in flight, a separate action (e.g. Address Comments)
+    // hits 401 on First, recording a revocation after First already succeeded in the refresh.
+    transport.fail_first.store(true, Ordering::SeqCst);
+    let first_client = cx.update(|cx| view.read(cx).clients.for_account(account("First")));
+    let auth_err = cx
+        .foreground_executor()
+        .clone()
+        .block_test(
+            first_client.request(github::ApiRequest::get("/repos/team/first-private"), true),
+        )
+        .err();
+    assert_eq!(auth_err, Some(GitHubError::Authentication));
+
+    // Now release Second so the pre-revocation batch completes.
+    transport.gate_second.store(false, Ordering::SeqCst);
+    let _ = second_tx.send(());
+    cx.run_until_parked();
+
+    cx.update(|cx| {
+        let view_ref = view.read(cx);
+        assert!(!view_ref.loading);
+        let data = view_ref
+            .data
+            .as_ref()
+            .expect("post-revocation reload shown");
+        assert_eq!(
+            data.rows.len(),
+            1,
+            "pre-revocation First rows must never be installed after concurrent 401"
+        );
+        assert_eq!(data.rows[0].title, "#2 Second PR");
+    });
+}

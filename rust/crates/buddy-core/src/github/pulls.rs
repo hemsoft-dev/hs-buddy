@@ -259,18 +259,12 @@ impl GitHubClients {
                     let result = client
                         .pull_requests_at(mode, merged_days, today, force)
                         .await;
-                    if let Err(ref error) = result
-                        && is_access_revoked(error)
-                    {
-                        clients.record_revocation();
-                        if matches!(
-                            error,
-                            GitHubError::Authentication | GitHubError::CliUnavailable
-                        ) {
-                            client.invalidate_login();
-                        } else {
-                            client.invalidate();
-                        }
+                    if let Err(GitHubError::NotFound) = result {
+                        // `cache.rs` already records and evicts Authentication,
+                        // Denied, and CliUnavailable once; NotFound is only an
+                        // account-level revocation for namespace PR searches.
+                        clients.record_account_revocation(&account, false);
+                        client.invalidate();
                     }
                     (account, result)
                 }
@@ -334,7 +328,6 @@ impl GitHubClients {
                         if matches!(revoked, GitHubError::Authentication) {
                             auth_errors += 1;
                         }
-                        self.record_revocation();
                         self.for_account(account.clone()).invalidate_memory();
                         revoked_accounts.push(account.clone());
                         if first_revoked_error.is_none() {
@@ -386,7 +379,6 @@ impl GitHubClients {
                         auth_errors += 1;
                     }
                     if let Some(revoked) = effective_revoked {
-                        self.record_revocation();
                         self.for_account(account.clone()).invalidate_memory();
                         revoked_accounts.push(account.clone());
                         if first_revoked_error.is_none() {

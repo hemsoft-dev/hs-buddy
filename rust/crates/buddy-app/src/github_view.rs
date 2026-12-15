@@ -942,6 +942,12 @@ impl GitHubView {
         self.error = None;
         let account_key = ticket.account.key();
         let is_pulls = matches!(route, Route::Pulls(_));
+        let start_revocation_gen = self.clients.revocation_generation();
+        let load_accounts = if is_pulls {
+            accounts.clone()
+        } else {
+            vec![ticket.account.clone()]
+        };
         let clients = self.clients.clone();
         let client = self.clients.for_account(ticket.account.clone());
         let rx = Runtime::global(cx).spawn(Abortable::new(
@@ -970,6 +976,25 @@ impl GitHubView {
                     };
                     let post_load_revocation_generation = this.clients.revocation_generation();
                     let accepted_ticket = this.selection.accepts(&ticket);
+                    let concurrent_revocation = accepted_ticket
+                        && result.is_ok()
+                        && load_accounts.iter().any(|acct| {
+                            !revoked_accounts.contains(acct)
+                                && this.clients.is_revoked_since(acct, start_revocation_gen)
+                        });
+                    if concurrent_revocation {
+                        this.seen_revocation_generation = post_load_revocation_generation;
+                        this.cancel_read();
+                        this.data = None;
+                        this.data_from_disk_cache = false;
+                        this.mode_badges.clear();
+                        this.selection.invalidate();
+                        if this.active {
+                            this.load(true, false, cx);
+                        }
+                        cx.notify();
+                        return;
+                    }
                     if accepted_ticket {
                         this.seen_revocation_generation = post_load_revocation_generation;
                     }
@@ -982,6 +1007,7 @@ impl GitHubView {
                                 | GitHubError::NotFound)
                         );
                     let accepted = accepted_ticket && result.is_ok();
+                    let is_not_found = matches!(result, Err(GitHubError::NotFound));
                     let shown = this.receive_load(
                         LoadContext {
                             ticket,
@@ -993,11 +1019,18 @@ impl GitHubView {
                         result,
                     );
                     if let Some(cache) = crate::data_cache::cache(cx) {
-                        for revoked in &revoked_accounts {
-                            let write = cache.invalidate_account(&revoked.key());
-                            crate::data_cache::persist(write, cx);
-                        }
-                        if access_revoked && !is_pulls {
+                        if !this.clients.has_data_cache() {
+                            for revoked in &revoked_accounts {
+                                let write = cache.invalidate_account(&revoked.key());
+                                crate::data_cache::persist(write, cx);
+                            }
+                            if access_revoked && !is_pulls {
+                                let write = cache.invalidate_account(&account_key);
+                                crate::data_cache::persist(write, cx);
+                            }
+                        } else if access_revoked && !is_pulls && is_not_found {
+                            // `cache.rs` already evicted Authentication/Denied/CliUnavailable
+                            // synchronously; single-account NotFound needs disk eviction here.
                             let write = cache.invalidate_account(&account_key);
                             crate::data_cache::persist(write, cx);
                         }

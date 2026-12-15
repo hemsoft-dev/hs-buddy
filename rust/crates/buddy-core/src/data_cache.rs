@@ -208,6 +208,37 @@ pub fn merged_pulls_cache_key(account_keys: &[String], mode_key: &str, merged_da
     format!("pr:all-h:{hex}:{mode_key}:d{merged_days}")
 }
 
+fn scope_matches_login(scope: &str, login_lower: &str) -> bool {
+    scope
+        .rsplit_once('/')
+        .is_some_and(|(_, user)| user.eq_ignore_ascii_case(login_lower))
+}
+
+fn matches_login_invalidation(key: &str, login_lower: &str) -> bool {
+    if key.starts_with("pr:all-h:") || key.starts_with("dashboard:active-prs:") {
+        return true;
+    }
+    for prefix in ["org-repos:", "org-overview:", "org-members:", "org-teams:"] {
+        if let Some(scope) = key.strip_prefix(prefix) {
+            return scope_matches_login(scope, login_lower);
+        }
+    }
+    if let Some(rest) = key.strip_prefix("pr:all:") {
+        return rest.split(':').next().is_some_and(|scopes| {
+            scopes
+                .split('+')
+                .any(|s| scope_matches_login(s, login_lower))
+        });
+    }
+    if let Some(rest) = key.strip_prefix("pr:") {
+        return rest
+            .split(':')
+            .next()
+            .is_some_and(|scope| scope_matches_login(scope, login_lower));
+    }
+    false
+}
+
 fn matches_account_invalidation(
     key: &str,
     account_key: &str,
@@ -455,6 +486,30 @@ fn read_disk_entries(
     )
 }
 
+enum InvalidationTarget {
+    Account {
+        account_key: String,
+        exact_keys: Vec<String>,
+        prefixes: Vec<String>,
+    },
+    Login {
+        login_lower: String,
+    },
+}
+
+impl InvalidationTarget {
+    fn matches(&self, key: &str) -> bool {
+        match self {
+            Self::Account {
+                account_key,
+                exact_keys,
+                prefixes,
+            } => matches_account_invalidation(key, account_key, exact_keys, prefixes),
+            Self::Login { login_lower } => matches_login_invalidation(key, login_lower),
+        }
+    }
+}
+
 enum DiskMutation {
     Upsert {
         key: String,
@@ -466,9 +521,7 @@ enum DiskMutation {
         access_times: BTreeMap<String, i64>,
     },
     Remove {
-        account_key: String,
-        exact_keys: Vec<String>,
-        prefixes: Vec<String>,
+        target: InvalidationTarget,
     },
     Prune {
         now_ms: i64,
@@ -617,11 +670,7 @@ impl DiskWriter {
                 });
                 (Some(pruned), meta_before, None)
             }
-            DiskMutation::Remove {
-                account_key,
-                exact_keys,
-                prefixes,
-            } => {
+            DiskMutation::Remove { target } => {
                 // Persist stripped entries BEFORE bumping clear_epoch so another
                 // process reloading on the new epoch always observes the removal.
                 let meta = read_epoch_meta(path)?;
@@ -632,9 +681,7 @@ impl DiskWriter {
                 let updated_entries = if std::fs::symlink_metadata(path).is_ok() {
                     let mut entries = read_raw_disk_entries(path);
                     let before = entries.len();
-                    entries.retain(|key, _| {
-                        !matches_account_invalidation(key, &account_key, &exact_keys, &prefixes)
-                    });
+                    entries.retain(|key, _| !target.matches(key));
                     (entries.len() != before).then_some(entries)
                 } else {
                     None
@@ -1002,10 +1049,35 @@ impl DataCache {
         // Acquire the disk ticket while holding `state` so its ticket is
         // strictly ordered with respect to any concurrent `put`.
         self.stage_mutation(DiskMutation::Remove {
-            account_key: account_key.to_string(),
-            exact_keys,
-            prefixes,
+            target: InvalidationTarget::Account {
+                account_key: account_key.to_string(),
+                exact_keys,
+                prefixes,
+            },
         })
+    }
+
+    /// Remove every cached GitHub/dashboard entry tied to any organization
+    /// using `username` (both in memory and on disk, including disk-only
+    /// sibling organizations never queried in this process).
+    pub fn invalidate_login(&self, username: &str) -> Option<DiskWrite> {
+        let login_lower = username.to_ascii_lowercase();
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.clear_generation = state.clear_generation.wrapping_add(1);
+        state
+            .entries
+            .retain(|key, _| !matches_login_invalidation(key, &login_lower));
+        self.stage_mutation(DiskMutation::Remove {
+            target: InvalidationTarget::Login { login_lower },
+        })
+    }
+
+    /// Remove every cached GitHub/dashboard entry tied to `username` across all
+    /// organizations and persist the removal synchronously.
+    pub fn invalidate_login_sync(&self, username: &str) {
+        if let Some(write) = self.invalidate_login(username) {
+            let _ = write.commit();
+        }
     }
 
     /// Remove every cached GitHub/dashboard entry tied to `account_key` and
@@ -1944,5 +2016,81 @@ mod tests {
         assert!(cache.get::<Value>(&key, NOW).is_none());
         let reopened = DataCache::open(Some(path), NOW);
         assert!(reopened.get::<Value>(&key, NOW).is_none());
+    }
+
+    #[test]
+    fn login_invalidation_evicts_disk_only_sibling_organization_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        {
+            let seeded = DataCache::open(Some(path.clone()), NOW);
+            let generation = seeded.clear_generation();
+            seeded
+                .put(
+                    generation,
+                    "org-repos:org-a/alice",
+                    &json!({"repos": ["secret"]}),
+                    NOW,
+                )
+                .unwrap()
+                .commit()
+                .unwrap();
+            seeded
+                .put(
+                    generation,
+                    "org-repos:org-b/alice",
+                    &json!({"repos": ["b"]}),
+                    NOW,
+                )
+                .unwrap()
+                .commit()
+                .unwrap();
+            seeded
+                .put(
+                    generation,
+                    "org-repos:org-c/bob",
+                    &json!({"repos": ["bob"]}),
+                    NOW,
+                )
+                .unwrap()
+                .commit()
+                .unwrap();
+            seeded
+                .put(
+                    generation,
+                    "pr:all:org-a/alice+org-c/bob:my-prs:d7",
+                    &json!({"items": [1, 2]}),
+                    NOW,
+                )
+                .unwrap()
+                .commit()
+                .unwrap();
+        }
+
+        // Open a fresh process instance and invalidate login "Alice" (mixed case).
+        let cache = DataCache::open(Some(path.clone()), NOW);
+        cache.invalidate_login_sync("Alice");
+
+        assert!(cache.get::<Value>("org-repos:org-a/alice", NOW).is_none());
+        assert!(cache.get::<Value>("org-repos:org-b/alice", NOW).is_none());
+        assert!(
+            cache
+                .get::<Value>("pr:all:org-a/alice+org-c/bob:my-prs:d7", NOW)
+                .is_none()
+        );
+        assert!(cache.get::<Value>("org-repos:org-c/bob", NOW).is_some());
+
+        let reopened = DataCache::open(Some(path), NOW);
+        assert!(
+            reopened
+                .get::<Value>("org-repos:org-a/alice", NOW)
+                .is_none()
+        );
+        assert!(
+            reopened
+                .get::<Value>("org-repos:org-b/alice", NOW)
+                .is_none()
+        );
+        assert!(reopened.get::<Value>("org-repos:org-c/bob", NOW).is_some());
     }
 }
