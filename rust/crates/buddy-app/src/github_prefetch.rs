@@ -77,6 +77,7 @@ pub(crate) struct GitHubPrefetch {
     clients: GitHubClients,
     cache: Option<Arc<DataCache>>,
     config_generation: u64,
+    seen_disk_epoch: u64,
     inputs: Option<(Vec<AccountScope>, u32)>,
     modes: HashMap<PrMode, ModeSnapshot>,
     mode_attempted_at: HashMap<PrMode, i64>,
@@ -164,6 +165,7 @@ impl GitHubPrefetch {
             clients: crate::data_cache::github_clients(cx),
             cache: crate::data_cache::cache(cx),
             config_generation: 0,
+            seen_disk_epoch: 0,
             inputs: None,
             modes: HashMap::new(),
             mode_attempted_at: HashMap::new(),
@@ -205,6 +207,7 @@ impl GitHubPrefetch {
             clients,
             cache,
             config_generation: 0,
+            seen_disk_epoch: 0,
             inputs: None,
             modes: HashMap::new(),
             mode_attempted_at: HashMap::new(),
@@ -254,6 +257,7 @@ impl GitHubPrefetch {
                     .await;
                 if weak
                     .update(cx, |this, cx| {
+                        this.sync_cross_process_epoch(cx);
                         let auto_refresh = Settings::global(cx).config.pr.auto_refresh;
                         if auto_refresh {
                             this.prefetch_if_stale(false, true, cx);
@@ -276,6 +280,28 @@ impl GitHubPrefetch {
 
     fn current_cache(&self, cx: &App) -> Option<Arc<DataCache>> {
         self.cache.clone().or_else(|| crate::data_cache::cache(cx))
+    }
+
+    /// Detect cross-process cache clears or account evictions even when
+    /// `autoRefresh` is disabled, purging stale in-memory state and notifying
+    /// open views to drop private rows.
+    fn sync_cross_process_epoch(&mut self, cx: &mut Context<Self>) {
+        let Some(cache) = self.current_cache(cx) else {
+            return;
+        };
+        let disk_epoch = cache.disk_epoch();
+        if disk_epoch == self.seen_disk_epoch {
+            return;
+        }
+        self.seen_disk_epoch = disk_epoch;
+        self.clients.clear();
+        self.modes.clear();
+        self.seen.clear();
+        self.unseen_urls.clear();
+        self.org_repos_fetched_at.clear();
+        self.active_prs_total = None;
+        self.hydrate_current(cx);
+        cx.emit(GitHubPrefetchEvent::Revoked);
     }
 
     /// Synchronize configured accounts and `recently_merged_days`, clearing
@@ -351,6 +377,7 @@ impl GitHubPrefetch {
         let Some(cache) = self.current_cache(cx) else {
             return;
         };
+        self.seen_disk_epoch = cache.disk_epoch();
         let keys = account_keys(&accounts);
         let now_ms = now_epoch_ms();
         let clear_gen = cache.clear_generation();
@@ -490,6 +517,9 @@ impl GitHubPrefetch {
     /// coalescing markers (called from Settings > Advanced > Clear cache).
     pub(crate) fn clear(&mut self, cx: &mut Context<Self>) {
         self.config_generation = self.config_generation.wrapping_add(1);
+        if let Some(cache) = self.current_cache(cx) {
+            self.seen_disk_epoch = cache.disk_epoch();
+        }
         self.clients.clear();
         self.modes.clear();
         self.mode_attempted_at.clear();
@@ -843,26 +873,26 @@ impl GitHubPrefetch {
                         this.purge_account_revocation(&acct_for_cb, cx);
                         return;
                     }
-                    if let (Some(cache), Some(expected_acct_gen)) = (&cache_clone, start_acct_gen)
-                        && cache.account_generation(&acct_for_cb.key(), acct_for_cb.username())
-                            != expected_acct_gen
-                    {
-                        cx.emit(GitHubPrefetchEvent::Updated);
-                        return;
-                    }
                     match outcome {
                         Ok((_, Some(cached))) => {
                             let completed_ms = now_epoch_ms();
-                            if let Some(cache) = &cache_clone {
-                                let put_gen = cache.clear_generation();
-                                let write = cache.put(put_gen, repo_key, &cached, completed_ms);
-                                if (cache.is_persistent() && write.is_none())
-                                    || cache.clear_generation() != put_gen
-                                {
+                            if let (Some(cache), Some(expected_acct_gen)) =
+                                (&cache_clone, start_acct_gen)
+                            {
+                                let buddy_core::data_cache::PutOutcome::Stored(write) = cache
+                                    .put_for_account(
+                                        &acct_for_cb.key(),
+                                        acct_for_cb.username(),
+                                        expected_acct_gen,
+                                        repo_key,
+                                        &cached,
+                                        completed_ms,
+                                    )
+                                else {
                                     cx.emit(GitHubPrefetchEvent::Updated);
                                     return;
-                                }
-                                crate::data_cache::persist(write, cx);
+                                };
+                                crate::data_cache::persist(write.map(|w| *w), cx);
                             }
                             this.repo_errors.remove(&acct_for_cb);
                             let seq = this.repo_commit_seq.entry(acct_for_cb.clone()).or_insert(0);
@@ -1199,15 +1229,16 @@ impl GitHubPrefetch {
                 self.recompute_unseen();
                 cx.emit(GitHubPrefetchEvent::Updated);
             } else {
-                // Another process cleared/evicted the cache or invalidated this
-                // snapshot's generation: purge all stale snapshots, clear the
-                // 60s HTTP cache, queue mark-as-seen, and emit Revoked so any
-                // open GitHubView immediately clears private rows and reloads.
+                // Another process cleared/evicted the cache or a write invalidated
+                // this snapshot's generation: clear stale in-memory state, re-hydrate
+                // any surviving persisted entries (preserving `seen-prs:` for other
+                // modes after ordinary writes), queue mark-as-seen, and notify views.
                 self.clients.clear();
                 self.modes.clear();
                 self.seen.clear();
                 self.unseen_urls.clear();
                 self.active_prs_total = None;
+                self.hydrate_current(cx);
                 self.pending_seen_marks.insert(mode);
                 cx.emit(GitHubPrefetchEvent::Revoked);
             }
@@ -1302,6 +1333,7 @@ mod tests {
         fail_auth: std::sync::atomic::AtomicBool,
         fail_query_substr: Mutex<Option<String>>,
         truncated: std::sync::atomic::AtomicBool,
+        total_calls: AtomicUsize,
         search_calls: AtomicUsize,
         repo_calls: AtomicUsize,
     }
@@ -1313,6 +1345,7 @@ mod tests {
                 fail_auth: std::sync::atomic::AtomicBool::new(false),
                 fail_query_substr: Mutex::new(None),
                 truncated: std::sync::atomic::AtomicBool::new(false),
+                total_calls: AtomicUsize::new(0),
                 search_calls: AtomicUsize::new(0),
                 repo_calls: AtomicUsize::new(0),
             }
@@ -1328,6 +1361,7 @@ mod tests {
             Box<dyn std::future::Future<Output = Result<ApiResponse, GitHubError>> + Send + 'a>,
         > {
             Box::pin(async move {
+                self.total_calls.fetch_add(1, Ordering::SeqCst);
                 if self.fail_auth.load(Ordering::SeqCst) {
                     return Err(GitHubError::Authentication);
                 }
@@ -2134,8 +2168,11 @@ mod tests {
         });
         cx.run_until_parked();
 
-        let search_after_fail = fixture.search_calls.load(Ordering::SeqCst);
-        let repo_after_fail = fixture.repo_calls.load(Ordering::SeqCst);
+        let total_after_fail = fixture.total_calls.load(Ordering::SeqCst);
+        assert!(
+            total_after_fail > 0,
+            "initial prefetch must have attempted GitHub requests"
+        );
 
         // Next 30-second periodic poll while still inside refresh_interval must not retry.
         cx.update(|cx| {
@@ -2143,14 +2180,9 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(
-            fixture.search_calls.load(Ordering::SeqCst),
-            search_after_fail,
+            fixture.total_calls.load(Ordering::SeqCst),
+            total_after_fail,
             "persistent auth failures must respect refresh_interval on 30s polls"
-        );
-        assert_eq!(
-            fixture.repo_calls.load(Ordering::SeqCst),
-            repo_after_fail,
-            "persistent auth failures on org repos must respect refresh_interval on 30s polls"
         );
     }
 }

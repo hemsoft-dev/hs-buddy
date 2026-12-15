@@ -884,6 +884,16 @@ pub struct DataCache {
     writer: Arc<DiskWriter>,
 }
 
+/// Outcome of an account-scoped [`DataCache::put_for_account`] write.
+pub enum PutOutcome {
+    /// Entry was accepted into memory (with an optional staged [`DiskWrite`]
+    /// when the cache is disk-backed).
+    Stored(Option<Box<DiskWrite>>),
+    /// Entry was rejected because the account or cache generation advanced,
+    /// or the key/payload failed validation.
+    Rejected,
+}
+
 impl DataCache {
     /// Resolve the native data cache path, returning `None` when a fixture
     /// environment is active without an explicit `BUDDY_CACHE_DIR` or when
@@ -1023,13 +1033,11 @@ impl DataCache {
         self.sync_disk_epoch(&mut state, None)
     }
 
-    /// Account-scoped invalidation tuple combining full clears (including
-    /// cross-process clears/evictions), per-account invalidations, and
-    /// per-login invalidations. Revoking or writing a different account does
-    /// not advance this tuple for an unaffected account.
-    pub fn account_generation(&self, account_key: &str, username: &str) -> (u64, u64, u64) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        self.sync_disk_epoch(&mut state, None);
+    fn account_generation_locked(
+        state: &CacheState,
+        account_key: &str,
+        username: &str,
+    ) -> (u64, u64, u64) {
         let acct_gen = state
             .account_generations
             .get(account_key)
@@ -1041,6 +1049,16 @@ impl DataCache {
             .copied()
             .unwrap_or(0);
         (state.full_clear_generation, acct_gen, login_gen)
+    }
+
+    /// Account-scoped invalidation tuple combining full clears (including
+    /// cross-process clears/evictions), per-account invalidations, and
+    /// per-login invalidations. Revoking or writing a different account does
+    /// not advance this tuple for an unaffected account.
+    pub fn account_generation(&self, account_key: &str, username: &str) -> (u64, u64, u64) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        self.sync_disk_epoch(&mut state, None);
+        Self::account_generation_locked(&state, account_key, username)
     }
 
     /// Monotonic generation bumped on every [`clear`](Self::clear) or
@@ -1128,6 +1146,69 @@ impl DataCache {
             expected_disk_epoch: disk_epoch,
             access_times,
         })
+    }
+
+    /// Atomically verify `expected_account_gen` (under the state lock after
+    /// syncing cross-process disk epoch) and store `value` under `key`.
+    pub fn put_for_account<T: Serialize>(
+        &self,
+        account_key: &str,
+        username: &str,
+        expected_account_gen: (u64, u64, u64),
+        key: impl Into<String>,
+        value: &T,
+        now_ms: i64,
+    ) -> PutOutcome {
+        let key = key.into();
+        if key.is_empty() || key.len() > 512 || key.chars().any(char::is_control) {
+            return PutOutcome::Rejected;
+        }
+        let Ok(data) = serde_json::to_value(value) else {
+            return PutOutcome::Rejected;
+        };
+        let Some(bytes) = serialized_len(&data) else {
+            return PutOutcome::Rejected;
+        };
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let disk_epoch = self.sync_disk_epoch(&mut state, Some(now_ms));
+        if Self::account_generation_locked(&state, account_key, username) != expected_account_gen
+            || bytes > state.byte_limit
+        {
+            return PutOutcome::Rejected;
+        }
+        let entry = StoredEntry {
+            data,
+            fetched_at: now_ms,
+            schema_version: SCHEMA_VERSION,
+            last_accessed_at: now_ms,
+            serialized_bytes: bytes,
+        };
+        state.entries.insert(key.clone(), entry);
+        let entry_limit = state.entry_limit;
+        let byte_limit = state.byte_limit;
+        let taken = std::mem::take(&mut state.entries);
+        let (pruned, _) = normalize_and_prune(taken, Some(now_ms), entry_limit, byte_limit);
+        state.entries = pruned;
+        let Some(entry) = state.entries.get(&key).cloned() else {
+            return PutOutcome::Rejected;
+        };
+        let access_times: BTreeMap<String, i64> = state
+            .entries
+            .iter()
+            .map(|(k, v)| (k.clone(), v.last_accessed_at))
+            .collect();
+        PutOutcome::Stored(
+            self.stage_mutation(DiskMutation::Upsert {
+                key,
+                entry,
+                now_ms,
+                entry_limit,
+                byte_limit,
+                expected_disk_epoch: disk_epoch,
+                access_times,
+            })
+            .map(Box::new),
+        )
     }
 
     fn account_invalidation_targets(

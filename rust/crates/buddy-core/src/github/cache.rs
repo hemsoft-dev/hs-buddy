@@ -185,9 +185,9 @@ impl GitHubClients {
         }
     }
 
-    fn sync_cross_process_epoch(&self) {
+    fn sync_cross_process_epoch(&self) -> u64 {
         let Some(data_cache) = &self.data_cache else {
-            return;
+            return 0;
         };
         let disk_epoch = data_cache.disk_epoch();
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
@@ -196,11 +196,20 @@ impl GitHubClients {
             cache.pending.clear();
             cache.seen_disk_epoch = disk_epoch;
         }
+        disk_epoch
     }
 
-    fn record_local_disk_epoch(&self, disk_epoch: u64) {
+    /// Acknowledge a local disk-epoch increment only when `after` is at most
+    /// one step ahead of `before` (our own write/remove). If another process
+    /// also advanced the epoch in the meantime, purge the 60s HTTP cache too.
+    fn acknowledge_local_disk_epoch(&self, before: u64, after: u64) {
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-        cache.seen_disk_epoch = disk_epoch;
+        if after > before.saturating_add(1) || (after != before && cache.seen_disk_epoch != before)
+        {
+            cache.entries.clear();
+            cache.pending.clear();
+        }
+        cache.seen_disk_epoch = after;
     }
 
     /// Every cached and in-flight request, as `cached account path` and
@@ -253,9 +262,10 @@ impl GitHubClient {
     pub fn invalidate(&self) {
         self.invalidate_memory();
         if let Some(data_cache) = &self.shared.data_cache {
-            self.shared.sync_cross_process_epoch();
+            let before = self.shared.sync_cross_process_epoch();
             data_cache.invalidate_account_sync(&self.account.key());
-            self.shared.record_local_disk_epoch(data_cache.disk_epoch());
+            self.shared
+                .acknowledge_local_disk_epoch(before, data_cache.disk_epoch());
         }
     }
 
@@ -264,9 +274,10 @@ impl GitHubClient {
     fn invalidate_for_write(&self) {
         self.invalidate_memory();
         if let Some(data_cache) = &self.shared.data_cache {
-            self.shared.sync_cross_process_epoch();
+            let before = self.shared.sync_cross_process_epoch();
             data_cache.invalidate_account_data_sync(&self.account.key());
-            self.shared.record_local_disk_epoch(data_cache.disk_epoch());
+            self.shared
+                .acknowledge_local_disk_epoch(before, data_cache.disk_epoch());
         }
     }
 
@@ -288,9 +299,10 @@ impl GitHubClient {
             });
         }
         if let Some(data_cache) = &self.shared.data_cache {
-            self.shared.sync_cross_process_epoch();
+            let before = self.shared.sync_cross_process_epoch();
             data_cache.invalidate_login_sync(self.account.username());
-            self.shared.record_local_disk_epoch(data_cache.disk_epoch());
+            self.shared
+                .acknowledge_local_disk_epoch(before, data_cache.disk_epoch());
         }
     }
 
