@@ -200,7 +200,7 @@ pub struct MultiAccountPullError {
 fn is_credential_revoked(error: &GitHubError) -> bool {
     matches!(
         error,
-        GitHubError::Authentication | GitHubError::CliUnavailable
+        GitHubError::Authentication | GitHubError::Denied | GitHubError::CliUnavailable
     )
 }
 
@@ -1161,37 +1161,40 @@ mod tests {
                 })
             }
         }
-        let partial_graphql = GitHubClients::with_transport(Arc::new(PartialSourceFixture {
-            first_error: GitHubError::Denied,
-        }))
-        .pull_requests_all_at(
-            &[first.clone(), second.clone()],
-            PrMode::NeedsReview,
-            7,
-            Date::constant(2026, 10, 15),
-            false,
-        )
-        .await
-        .unwrap();
-        assert!(partial_graphql.revoked_accounts.is_empty());
-        assert_eq!(partial_graphql.items.len(), 2);
-        assert_eq!(partial_graphql.warnings.len(), 1);
+        let partial_non_permission =
+            GitHubClients::with_transport(Arc::new(PartialSourceFixture {
+                first_error: GitHubError::InvalidData,
+            }))
+            .pull_requests_all_at(
+                &[first.clone(), second.clone()],
+                PrMode::NeedsReview,
+                7,
+                Date::constant(2026, 10, 15),
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(partial_non_permission.revoked_accounts.is_empty());
+        assert_eq!(partial_non_permission.items.len(), 2);
+        assert_eq!(partial_non_permission.warnings.len(), 1);
 
-        let partial_auth = GitHubClients::with_transport(Arc::new(PartialSourceFixture {
-            first_error: GitHubError::Authentication,
-        }))
-        .pull_requests_all_at(
-            &[first.clone(), second.clone()],
-            PrMode::NeedsReview,
-            7,
-            Date::constant(2026, 10, 15),
-            false,
-        )
-        .await
-        .unwrap();
-        assert_eq!(partial_auth.revoked_accounts, vec![first]);
-        assert_eq!(partial_auth.items.len(), 1);
-        assert_eq!(partial_auth.items[0].account, second);
-        assert_eq!(partial_auth.items[0].pull.target.number, 22);
+        for revoked_error in [GitHubError::Denied, GitHubError::Authentication] {
+            let partial_revoked = GitHubClients::with_transport(Arc::new(PartialSourceFixture {
+                first_error: revoked_error,
+            }))
+            .pull_requests_all_at(
+                &[first.clone(), second.clone()],
+                PrMode::NeedsReview,
+                7,
+                Date::constant(2026, 10, 15),
+                false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(partial_revoked.revoked_accounts, vec![first.clone()]);
+            assert_eq!(partial_revoked.items.len(), 1);
+            assert_eq!(partial_revoked.items[0].account, second);
+            assert_eq!(partial_revoked.items[0].pull.target.number, 22);
+        }
     }
 }

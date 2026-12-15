@@ -1707,20 +1707,23 @@ impl GitHubView {
         let account = self.account.clone();
         let _ = cx;
         if let Route::Pulls(mode) = route {
+            let had_accounts = !Self::configured_accounts_from_settings(cx).is_empty();
             return crate::shell::navigation::Destination {
                 key: format!("github:pulls:{}", mode.key()),
                 label: mode.label().into(),
                 section: Some(crate::app::Section::GitHub),
                 badge: None,
-                available: std::rc::Rc::new(|cx| {
-                    !Self::configured_accounts_from_settings(cx).is_empty()
+                available: std::rc::Rc::new(move |cx| {
+                    !had_accounts || !Self::configured_accounts_from_settings(cx).is_empty()
                 }),
                 close: std::rc::Rc::new(|_| {}),
                 restore: std::rc::Rc::new(move |window, cx| {
                     let _ = window;
                     entity.update(cx, |view, cx| {
                         view.reconcile(cx);
-                        view.navigate(Route::Pulls(mode), cx);
+                        if !had_accounts || !view.pull_list_accounts().is_empty() {
+                            view.navigate(Route::Pulls(mode), cx);
+                        }
                     });
                 }),
             };
@@ -1762,6 +1765,7 @@ impl GitHubView {
         entity: Entity<Self>,
         cx: &App,
     ) -> Vec<crate::shell::navigation::SidebarLink> {
+        let had_accounts = !Self::configured_accounts_from_settings(cx).is_empty();
         PrMode::ALL
             .into_iter()
             .map(|mode| {
@@ -1771,8 +1775,9 @@ impl GitHubView {
                 ));
                 d.key = format!("github:pulls:{}", mode.key());
                 d.label = mode.label().into();
-                d.available =
-                    std::rc::Rc::new(|cx| !Self::configured_accounts_from_settings(cx).is_empty());
+                d.available = std::rc::Rc::new(move |cx| {
+                    !had_accounts || !Self::configured_accounts_from_settings(cx).is_empty()
+                });
                 d.badge = self.mode_badges.get(mode.key()).map(|(count, at)| {
                     let interval = Settings::global(cx)
                         .config
@@ -1794,7 +1799,7 @@ impl GitHubView {
                 d.restore = std::rc::Rc::new(move |_, cx| {
                     entity.update(cx, |view, cx| {
                         view.reconcile(cx);
-                        if !view.pull_list_accounts().is_empty() {
+                        if !had_accounts || !view.pull_list_accounts().is_empty() {
                             view.navigate(Route::Pulls(mode), cx);
                         }
                     })

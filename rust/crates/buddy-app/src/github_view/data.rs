@@ -27,14 +27,11 @@ pub fn route_cache_key_for_accounts(
             if accounts.is_empty() {
                 return None;
             }
-            let fingerprint = accounts
-                .iter()
-                .map(AccountScope::key)
-                .collect::<Vec<_>>()
-                .join("+");
-            Some(format!(
-                "pr:all:{fingerprint}:{}:d{merged_days}",
-                mode.key()
+            let keys: Vec<String> = accounts.iter().map(AccountScope::key).collect();
+            Some(buddy_core::data_cache::merged_pulls_cache_key(
+                &keys,
+                mode.key(),
+                merged_days,
             ))
         }
         Route::Repositories => Some(format!("org-repos:{}", account?.key())),

@@ -39,6 +39,8 @@ pub const ENTRY_LIMIT: usize = 200;
 pub const BYTE_LIMIT: usize = 10 * 1024 * 1024;
 /// Hard ceiling on raw file bytes read from disk before JSON parsing (12 MiB).
 pub const MAX_FILE_BYTES: u64 = 12 * 1024 * 1024;
+/// Maximum allowed cache key length in bytes.
+pub const MAX_KEY_LEN: usize = 512;
 
 const HOUR_MS: i64 = 60 * 60 * 1000;
 const DAY_MS: i64 = 24 * HOUR_MS;
@@ -184,6 +186,28 @@ fn serialized_len(data: &Value) -> Option<usize> {
     serde_json::to_string(data).ok().map(|s| s.len())
 }
 
+/// Build a bounded cache key for merged multi-account PR lists.
+///
+/// Uses the readable `pr:all:<account1>+<account2>:<mode>:d<days>` format when
+/// it fits within [`MAX_KEY_LEN`], and falls back to a deterministic SHA-256
+/// digest (`pr:all-h:<hex>:<mode>:d<days>`) when long scope combinations would
+/// otherwise exceed the key ceiling.
+pub fn merged_pulls_cache_key(account_keys: &[String], mode_key: &str, merged_days: u32) -> String {
+    let fingerprint = account_keys.join("+");
+    let readable = format!("pr:all:{fingerprint}:{mode_key}:d{merged_days}");
+    if readable.len() <= MAX_KEY_LEN {
+        return readable;
+    }
+    use sha2::{Digest as _, Sha256};
+    let mut hasher = Sha256::new();
+    for key in account_keys {
+        hasher.update((key.len() as u64).to_be_bytes());
+        hasher.update(key.as_bytes());
+    }
+    let hex = crate::sha256::hex(&hasher.finalize());
+    format!("pr:all-h:{hex}:{mode_key}:d{merged_days}")
+}
+
 fn matches_account_invalidation(
     key: &str,
     account_key: &str,
@@ -206,7 +230,7 @@ fn normalize_entry(
     now_ms: Option<i64>,
     byte_limit: usize,
 ) -> Option<StoredEntry> {
-    if key.is_empty() || key.len() > 512 || key.chars().any(char::is_control) {
+    if key.is_empty() || key.len() > MAX_KEY_LEN || key.chars().any(char::is_control) {
         return None;
     }
     if entry.schema_version != SCHEMA_VERSION {
@@ -959,6 +983,7 @@ impl DataCache {
         ];
         let prefixes = vec![
             format!("pr:{account_key}:"),
+            "pr:all-h:".to_string(),
             "dashboard:active-prs:".to_string(),
         ];
         (exact_keys, prefixes)
@@ -1888,5 +1913,36 @@ mod tests {
         let reopened = DataCache::open(Some(path), NOW);
         assert!(reopened.get::<Value>(shared_key, NOW).is_none());
         assert!(reopened.get::<Value>(second_only_key, NOW).is_some());
+    }
+
+    #[test]
+    fn merged_pulls_cache_key_hashes_overlong_fingerprints_and_evicts_on_invalidation() {
+        let long_accounts: Vec<String> = (0..10)
+            .map(|idx| format!("organization-{idx:02}-long-namespace/username-{idx:02}-long-login"))
+            .collect();
+        let key = merged_pulls_cache_key(&long_accounts, "needs-review", 7);
+        assert!(key.starts_with("pr:all-h:"));
+        assert!(key.len() <= MAX_KEY_LEN);
+        assert!(is_startup_critical(&key));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let cache = DataCache::open(Some(path.clone()), NOW);
+        let generation = cache.clear_generation();
+        cache
+            .put(generation, &key, &json!({"items": [1]}), NOW)
+            .unwrap()
+            .commit()
+            .unwrap();
+        assert!(cache.get::<Value>(&key, NOW).is_some());
+
+        cache
+            .invalidate_account(&long_accounts[0])
+            .unwrap()
+            .commit()
+            .unwrap();
+        assert!(cache.get::<Value>(&key, NOW).is_none());
+        let reopened = DataCache::open(Some(path), NOW);
+        assert!(reopened.get::<Value>(&key, NOW).is_none());
     }
 }

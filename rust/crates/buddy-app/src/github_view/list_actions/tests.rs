@@ -840,10 +840,10 @@ fn an_open_menu_acts_on_the_row_as_the_list_shows_it_now(cx: &mut gpui_kit::Test
     assert!(writes(&transport).is_empty());
 }
 
-#[derive(Default)]
 struct MultiAccountActionFixture {
     calls: Mutex<Vec<(String, github::ApiRequest)>>,
-    delay_first_search: bool,
+    first_search_gate: Mutex<Option<futures::channel::oneshot::Receiver<()>>>,
+    release_first_search: Mutex<Option<futures::channel::oneshot::Sender<()>>>,
 }
 
 impl MultiAccountActionFixture {
@@ -891,20 +891,23 @@ impl github::Transport for MultiAccountActionFixture {
                 .and_then(|body| body["query"].as_str())
                 .unwrap_or("")
                 .to_string();
-            if self.delay_first_search
-                && username.eq_ignore_ascii_case("First")
-                && query.contains("NativePullRequests")
-            {
-                // Yield several times so Second's search finishes ahead of First's
-                // without spawning an external Tokio timer on the GPUI test scheduler.
-                for _ in 0..8 {
-                    futures::future::ready(()).await;
+            let is_pull_search = query.contains("NativePullRequests");
+            if is_pull_search && username.eq_ignore_ascii_case("First") {
+                let gate = self.first_search_gate.lock().unwrap().take();
+                if let Some(rx) = gate {
+                    let _ = rx.await;
                 }
             }
             self.calls
                 .lock()
                 .unwrap()
                 .push((username.clone(), request.clone()));
+            if is_pull_search
+                && username.eq_ignore_ascii_case("Second")
+                && let Some(tx) = self.release_first_search.lock().unwrap().take()
+            {
+                let _ = tx.send(());
+            }
 
             if request.path.starts_with("/users/") {
                 return Ok(github::ApiResponse {
@@ -1086,9 +1089,11 @@ impl github::Transport for MultiAccountActionFixture {
 fn multi_account_merged_list_binds_every_action_and_detail_to_the_winning_source_account(
     cx: &mut gpui_kit::TestAppContext,
 ) {
+    let (release_tx, first_gate_rx) = futures::channel::oneshot::channel();
     let transport = Arc::new(MultiAccountActionFixture {
         calls: Mutex::new(Vec::new()),
-        delay_first_search: true,
+        first_search_gate: Mutex::new(Some(first_gate_rx)),
+        release_first_search: Mutex::new(Some(release_tx)),
     });
     let fixture = transport.clone();
     let (_, view) = cx
@@ -1132,6 +1137,36 @@ fn multi_account_merged_list_binds_every_action_and_detail_to_the_winning_source
     });
 
     cx.run_until_parked();
+
+    {
+        let calls = transport.calls.lock().unwrap();
+        let second_search_idx = calls
+            .iter()
+            .position(|(acct, req)| {
+                acct == "Second"
+                    && req
+                        .body
+                        .as_ref()
+                        .and_then(|b| b["query"].as_str())
+                        .is_some_and(|q| q.contains("NativePullRequests"))
+            })
+            .expect("Second pull search recorded");
+        let first_search_idx = calls
+            .iter()
+            .position(|(acct, req)| {
+                acct == "First"
+                    && req
+                        .body
+                        .as_ref()
+                        .and_then(|b| b["query"].as_str())
+                        .is_some_and(|q| q.contains("NativePullRequests"))
+            })
+            .expect("First pull search recorded");
+        assert!(
+            second_search_idx < first_search_idx,
+            "Second must complete its pull search before First to prove configured-order dedup"
+        );
+    }
 
     let (pr7_target, pr2_target, pr2_route) = cx.update(|cx| {
         let view_ref = view.read(cx);

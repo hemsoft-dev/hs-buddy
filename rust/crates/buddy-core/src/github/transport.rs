@@ -120,12 +120,32 @@ impl ApiResponse {
             if is_write && self.body.get("data").is_some_and(|v| !v.is_null()) {
                 return Err(GitHubError::UnknownWriteResult);
             }
-            if errors.iter().any(|e| e["type"] == "RATE_LIMITED") {
+            if errors
+                .iter()
+                .any(|e| graphql_error_kind(e) == Some("RATE_LIMITED"))
+            {
                 return Err(GitHubError::RateLimited {
                     retry_after_seconds: self.retry_after(),
                 });
             }
-            return Err(GitHubError::Denied);
+            if errors.iter().any(|e| {
+                matches!(
+                    graphql_error_kind(e),
+                    Some("FORBIDDEN" | "UNAUTHORIZED" | "INSUFFICIENT_SCOPES")
+                )
+            }) {
+                return Err(GitHubError::Denied);
+            }
+            if errors
+                .iter()
+                .any(|e| graphql_error_kind(e) == Some("NOT_FOUND"))
+            {
+                return Err(GitHubError::NotFound);
+            }
+            if is_write {
+                return Err(GitHubError::Rejected);
+            }
+            return Err(GitHubError::InvalidData);
         }
         Ok(self.body)
     }
@@ -147,6 +167,13 @@ impl ApiResponse {
             .unwrap_or(60)
             .clamp(1, 86_400)
     }
+}
+
+fn graphql_error_kind(error: &Value) -> Option<&str> {
+    error
+        .get("type")
+        .and_then(Value::as_str)
+        .or_else(|| error.pointer("/extensions/code").and_then(Value::as_str))
 }
 
 pub trait Transport: Send + Sync {
@@ -583,6 +610,30 @@ mod tests {
         assert_eq!(error, GitHubError::UnknownWriteResult);
         assert!(!error.to_string().contains("credential-marker"));
         assert_eq!(response(200,json!({"data":{"addComment":{"id":"already-saved"}},"errors":[{"type":"FORBIDDEN"}]})).checked(true),Err(GitHubError::UnknownWriteResult));
+        assert_eq!(
+            response(200, json!({"errors":[{"type":"FORBIDDEN"}]})).checked(false),
+            Err(GitHubError::Denied)
+        );
+        assert_eq!(
+            response(
+                200,
+                json!({"errors":[{"extensions":{"code":"INSUFFICIENT_SCOPES"}}]})
+            )
+            .checked(false),
+            Err(GitHubError::Denied)
+        );
+        assert_eq!(
+            response(200, json!({"errors":[{"type":"NOT_FOUND"}]})).checked(false),
+            Err(GitHubError::NotFound)
+        );
+        assert_eq!(
+            response(200, json!({"errors":[{"type":"INTERNAL"}]})).checked(false),
+            Err(GitHubError::InvalidData)
+        );
+        assert_eq!(
+            response(200, json!({"errors":[{"type":"UNPROCESSABLE"}]})).checked(true),
+            Err(GitHubError::Rejected)
+        );
     }
 
     #[test]
