@@ -741,7 +741,10 @@ impl Render for ResultsView {
                         .w_full()
                         .selected(self.selected_id.as_deref() == Some(&row.id))
                         .disabled(self.busy())
-                        .on_click(cx.listener(move |this, _, _, cx| this.open(id.clone(), cx))),
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            crate::view_activity::record(cx);
+                            this.open(id.clone(), cx);
+                        })),
                 ),
             );
             if let Some(url) = row.pull_request_url() {

@@ -175,6 +175,7 @@ impl AutomationView {
         cx: &mut Context<Self>,
     ) {
         self.form = Some(Form::new_job(job.as_ref(), duplicate, window, cx));
+        crate::view_activity::record(cx);
         self.cleanup_confirm = false;
         self.dismiss_notice();
         self.error = None;
@@ -196,6 +197,7 @@ impl AutomationView {
             window,
             cx,
         ));
+        crate::view_activity::record(cx);
         self.cleanup_confirm = false;
         self.dismiss_notice();
         self.error = None;
@@ -216,6 +218,7 @@ impl AutomationView {
             )
             .on_click(move |index, _, cx| {
                 if let Some(pane) = panes.get(*index).copied() {
+                    crate::view_activity::record(cx);
                     let _ = view.update(cx, |this, cx| this.select_pane(pane, cx));
                 }
             })
@@ -1044,7 +1047,8 @@ impl AutomationView {
                 Button::new(("automation-schedule-details", index))
                     .label("Details")
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_schedule_detail(Some(detail.clone()), cx)
+                        crate::view_activity::record(cx);
+                        this.set_schedule_detail(Some(detail.clone()), cx);
                     })),
             );
         }
@@ -1248,7 +1252,11 @@ impl AutomationView {
     }
 
     pub(super) fn toggle_output(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.selected_run = (self.selected_run.as_deref() != Some(id)).then(|| id.to_owned());
+        let opening = self.selected_run.as_deref() != Some(id);
+        self.selected_run = opening.then(|| id.to_owned());
+        if opening {
+            crate::view_activity::record(cx);
+        }
         cx.notify();
     }
 

@@ -86,9 +86,18 @@ impl SettingsView {
                 && !self.pending_fields.iter().any(|(key, _)| key == id)
             {
                 self.queue_saved_field(id, value.clone());
+                if matches!(id, "model" | "premium-model") {
+                    self.pending_model_selects = true;
+                }
             }
         }
         self.refresh_cache_stats(cx);
+        if self.panel == Panel::Copilot
+            && self.saved_copilot(cx).gh_account.is_empty()
+            && cx.has_global::<Runtime>()
+        {
+            self.detect_active_account(cx);
+        }
         cx.notify();
     }
     pub(super) fn choose_path(&mut self, field: String, directories: bool, cx: &mut Context<Self>) {

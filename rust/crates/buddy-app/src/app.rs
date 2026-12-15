@@ -453,14 +453,22 @@ impl BuddyApp {
         self.show_section(section, cx);
     }
 
-    /// An activity-bar click. Electron's `openTab` counts the Dashboard and
-    /// Bookmarks (`bookmarks-all`) opens. Other sections count their own
-    /// opens, or none, as their Electron views do: Insights counts its
-    /// sidebar entries, as Electron's activity bar opens no Insights tab.
+    /// An activity-bar click. Electron's `openTab` counts the Dashboard,
+    /// Bookmarks (`bookmarks-all`), Ralph (`ralph-dashboard`), and Terminal
+    /// (`terminal-workspace`) opens directly; Tempo has no separate native
+    /// sidebar so its activity-bar click opens the timesheet directly too.
+    /// Sections with their own sidebars or views count their own opens.
     pub(crate) fn open_section(&mut self, section: Option<Section>, cx: &mut Context<Self>) {
         self.set_section(section, cx);
         // Only an open that happened counts: a failed save keeps the old section.
-        if self.active_section == section && matches!(section, None | Some(Section::Bookmarks)) {
+        if self.active_section == section
+            && matches!(
+                section,
+                None | Some(
+                    Section::Bookmarks | Section::Ralph | Section::Terminal | Section::Tempo
+                )
+            )
+        {
             crate::view_activity::record(cx);
         }
     }
@@ -469,7 +477,12 @@ impl BuddyApp {
     /// view as it changes (see `observe_navigation`).
     pub(crate) fn open_target(&mut self, target: ViewTarget, cx: &mut Context<Self>) {
         match target {
-            ViewTarget::Section(section) => self.set_section(Some(section), cx),
+            ViewTarget::Section(section) => {
+                self.set_section(Some(section), cx);
+                if self.active_section == Some(section) {
+                    crate::view_activity::record(cx);
+                }
+            }
             ViewTarget::MyPrs => {
                 self.set_section(Some(Section::GitHub), cx);
                 self.github_view
@@ -479,16 +492,25 @@ impl BuddyApp {
             | ViewTarget::AutomationSchedules
             | ViewTarget::AutomationRuns => {
                 self.set_section(Some(Section::Automation), cx);
+                if self.active_section == Some(Section::Automation) {
+                    crate::view_activity::record(cx);
+                }
                 self.automation_view
                     .update(cx, |view, cx| view.show_target(target, cx));
             }
             ViewTarget::SettingsAccounts => {
                 self.set_section(Some(Section::Settings), cx);
+                if self.active_section == Some(Section::Settings) {
+                    crate::view_activity::record(cx);
+                }
                 self.settings_view
                     .update(cx, |view, cx| view.show_accounts(cx));
             }
             ViewTarget::CopilotUsage => {
                 self.set_section(Some(Section::Copilot), cx);
+                if self.active_section == Some(Section::Copilot) {
+                    crate::view_activity::record(cx);
+                }
                 self.copilot_view.update(cx, |view, cx| view.show_usage(cx));
             }
         }
@@ -830,6 +852,9 @@ impl BuddyApp {
             |this, _, event: &crate::github_view::GitHubEvent, window, cx| match event {
                 crate::github_view::GitHubEvent::PrepareAssistantReview(client, pull) => {
                     this.set_section(Some(Section::Copilot), cx);
+                    if this.active_section == Some(Section::Copilot) {
+                        crate::view_activity::record(cx);
+                    }
                     this.copilot_view.update(cx, |view, cx| {
                         view.prepare_review(client.clone(), pull.clone(), cx)
                     });
@@ -843,6 +868,9 @@ impl BuddyApp {
                     reviewed_head,
                 } => {
                     this.set_section(Some(Section::Copilot), cx);
+                    if this.active_section == Some(Section::Copilot) {
+                        crate::view_activity::record(cx);
+                    }
                     this.copilot_view.update(cx, |view, cx| {
                         view.prepare_review_with(
                             client.clone(),
@@ -856,12 +884,18 @@ impl BuddyApp {
                 }
                 crate::github_view::GitHubEvent::OpenSavedResult { id, publish } => {
                     this.set_section(Some(Section::Copilot), cx);
+                    if this.active_section == Some(Section::Copilot) {
+                        crate::view_activity::record(cx);
+                    }
                     this.copilot_view.update(cx, |view, cx| {
                         view.open_saved_result(id.clone(), publish.clone(), cx)
                     });
                 }
                 crate::github_view::GitHubEvent::StartRalph(handoff) => {
                     this.set_section(Some(Section::Ralph), cx);
+                    if this.active_section == Some(Section::Ralph) {
+                        crate::view_activity::record(cx);
+                    }
                     this.ralph_view.update(cx, |view, cx| {
                         view.open_handoff(handoff.clone(), window, cx)
                     });
@@ -1173,10 +1207,7 @@ impl BuddyApp {
             Some(Section::Automation) => self
                 .automation_view
                 .read(cx)
-                .sidebar(self.automation_view.clone())
-                .into_iter()
-                .map(crate::shell::navigation::SidebarLink::from)
-                .collect(),
+                .sidebar(self.automation_view.clone()),
             Some(Section::Insights) => self
                 .insights_view
                 .read(cx)
@@ -2951,6 +2982,96 @@ mod tests {
                 Some("Productivity")
             );
             assert_eq!(window.find("coming-soon-text").label(), Some(COMING_SOON));
+        });
+    }
+
+    /// Explicit view opens across activity-bar direct views, dashboard/status
+    /// targets, and Automation sidebar links count `tabsOpened` (including
+    /// repeats), while tab switches, restores, and assistant toggles do not.
+    #[gpui_kit::test]
+    fn explicit_shell_view_opens_count_while_restores_and_toggles_do_not(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        if status_click_child(
+            "app::tests::explicit_shell_view_opens_count_while_restores_and_toggles_do_not",
+        ) {
+            return;
+        }
+        use gpui_kit::test::TestWindowExt as _;
+        let mut config = buddy_core::config::AppConfig::default();
+        for card in buddy_core::dashboard::DASHBOARD_CARDS {
+            config.ui.dashboard_cards.insert(card.key().into(), false);
+        }
+        let (window, shell) = test_shell(cx, config, Default::default(), Some(Section::GitHub));
+        let opens = Rc::new(Cell::new(0));
+        let count = opens.clone();
+        cx.update(|cx| {
+            cx.set_global(crate::runtime::Runtime::start());
+            cx.set_global(crate::view_activity::ViewOpens(Rc::new(move |_| {
+                count.set(count.get() + 1)
+            })))
+        });
+        let mut visual = gpui_kit::VisualTestContext::from_window(window, cx);
+        visual.update(|window, cx| {
+            // Activity-bar direct views (Dashboard, Bookmarks, Ralph, Terminal, Tempo)
+            // each count on open and on repeat.
+            for section in [
+                None,
+                Some(Section::Bookmarks),
+                Some(Section::Ralph),
+                Some(Section::Terminal),
+                Some(Section::Tempo),
+                Some(Section::Ralph),
+            ] {
+                shell.update(cx, |app, cx| app.open_section(section, cx));
+            }
+            assert_eq!(opens.get(), 6);
+
+            // Sections with their own sidebars or inner view tabs do not count on
+            // the activity-bar click alone.
+            for section in [
+                Some(Section::Copilot),
+                Some(Section::Automation),
+                Some(Section::Tasks),
+                Some(Section::Crew),
+                Some(Section::GitHub),
+                Some(Section::Settings),
+            ] {
+                shell.update(cx, |app, cx| app.open_section(section, cx));
+            }
+            assert_eq!(opens.get(), 6);
+
+            // Dashboard and status-bar targets count once each.
+            for target in [
+                ViewTarget::Section(Section::GitHub),
+                ViewTarget::AutomationJobs,
+                ViewTarget::AutomationSchedules,
+                ViewTarget::AutomationRuns,
+                ViewTarget::SettingsAccounts,
+                ViewTarget::CopilotUsage,
+            ] {
+                shell.update(cx, |app, cx| app.open_target(target, cx));
+            }
+            assert_eq!(opens.get(), 12);
+
+            // Clicking an Automation sidebar entry counts once; restoring its
+            // retained tab destination counts zero.
+            shell.update(cx, |app, cx| {
+                app.open_section(Some(Section::Automation), cx)
+            });
+            window.render_frame(cx);
+            window.click(("navigation-item", 1usize), cx);
+            window.render_frame(cx);
+            assert_eq!(opens.get(), 13);
+
+            let first_tab_restore = shell.read_with(cx, |app, _| {
+                app.tabs.items.first().map(|tab| tab.restore.clone())
+            });
+            if let Some(restore) = first_tab_restore {
+                restore(window, cx);
+            }
+            BuddyApp::toggle_assistant(cx);
+            assert_eq!(opens.get(), 13);
         });
     }
 

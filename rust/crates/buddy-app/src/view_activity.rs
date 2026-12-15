@@ -1,10 +1,10 @@
-//! `tabsOpened` for shell view opens that have no view of their own to count
-//! them: Electron's `openTab` adds one for every call (`useAppSessionStats.ts`
-//! `trackViewOpen`), including the Dashboard tab it opens at launch. Here that
-//! is the Dashboard at window start and from the activity bar, the Bookmarks
-//! activity-bar entry, the Insights sidebar's Productivity and Activity, and
-//! a folder view opened from a terminal. Tab switches, Back and Forward, and
-//! restored tabs are not opens.
+//! `tabsOpened` for explicit view opens across the native shell, matching
+//! Electron's `openTab` callback (`useAppSessionStats.ts` `trackViewOpen`),
+//! including the Dashboard opened at launch, activity-bar direct views
+//! (Dashboard, Bookmarks, Ralph, Terminal, Tempo), dashboard/status targets,
+//! GitHub handoffs, Copilot/Automation/Todoist/Ralph/Crew/Insights view opens,
+//! and folder opens. Tab switches, Back and Forward, restored tabs, refreshes,
+//! and assistant panel toggles are not opens.
 //!
 //! Without the global nothing is sent, so view tests never reach Convex.
 use std::rc::Rc;

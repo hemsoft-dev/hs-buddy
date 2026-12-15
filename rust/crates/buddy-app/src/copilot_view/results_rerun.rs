@@ -287,7 +287,10 @@ impl ResultsView {
                 Button::new("copilot-rerun-open")
                     .label("Open re-run result")
                     .disabled(self.busy())
-                    .on_click(cx.listener(move |this, _, _, cx| this.open(id.clone(), cx))),
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        crate::view_activity::record(cx);
+                        this.open(id.clone(), cx);
+                    })),
             );
         }
         Some(status.child(actions).into_any_element())

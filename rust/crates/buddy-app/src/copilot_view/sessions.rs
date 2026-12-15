@@ -295,7 +295,10 @@ impl Render for SessionsView {
                         .w_full()
                         .selected(self.selected == Some(index))
                         .disabled(self.busy)
-                        .on_click(cx.listener(move |this, _, _, cx| this.open(index, cx))),
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            crate::view_activity::record(cx);
+                            this.open(index, cx);
+                        })),
                 ),
             );
         }

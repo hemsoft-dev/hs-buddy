@@ -232,6 +232,9 @@ impl RalphView {
                             .label("New loop")
                             .disabled(self.catalog.is_none() || self.busy)
                             .on_click(cx.listener(|this, _, window, cx| {
+                                if this.catalog.is_some() {
+                                    crate::view_activity::record(cx);
+                                }
                                 this.new_form(Script::Ralph, None, window, cx)
                             })),
                     );
@@ -241,7 +244,10 @@ impl RalphView {
                     Button::new("ralph-back")
                         .label("All loops")
                         .disabled(self.busy)
-                        .on_click(cx.listener(|this, _, _, cx| this.open_dashboard(cx))),
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            crate::view_activity::record(cx);
+                            this.open_dashboard(cx);
+                        })),
                 );
             }
         }
@@ -305,6 +311,9 @@ impl RalphView {
                                 .w_full()
                                 .disabled(self.catalog.is_none() || self.busy)
                                 .on_click(cx.listener(move |this, _, window, cx| {
+                                    if this.catalog.is_some() {
+                                        crate::view_activity::record(cx);
+                                    }
                                     this.new_form(script.clone(), None, window, cx)
                                 })),
                         ),
@@ -321,7 +330,10 @@ impl RalphView {
         let mut buttons = h_flex().flex_wrap().gap_2().child(
             Button::new(("ralph-open", index))
                 .label("Open")
-                .on_click(cx.listener(move |this, _, _, cx| this.open_detail(open.clone(), cx))),
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    crate::view_activity::record(cx);
+                    this.open_detail(open.clone(), cx);
+                })),
         );
         if run.state.is_active() {
             buttons = buttons.child(
@@ -334,6 +346,7 @@ impl RalphView {
                     .disabled(self.stopping || run.state == RunState::Stopping)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         // Stop is confirmed on the run's own page, next to its log.
+                        crate::view_activity::record(cx);
                         this.open_detail(act.clone(), cx);
                         this.stop_confirm = Some(act.clone());
                     })),
@@ -540,7 +553,10 @@ impl RalphView {
                         Button::new("ralph-close")
                             .label("Close")
                             .disabled(busy)
-                            .on_click(cx.listener(|this, _, _, cx| this.open_dashboard(cx))),
+                            .on_click(cx.listener(|this, _, _, cx| {
+                            crate::view_activity::record(cx);
+                            this.open_dashboard(cx);
+                        })),
                     ),
             )
             .child(muted(self.script_description(&script), cx))
@@ -816,6 +832,9 @@ impl RalphView {
                         .label("Edit and launch")
                         .disabled(self.busy || self.catalog.is_none())
                         .on_click(cx.listener(move |this, _, window, cx| {
+                            if this.catalog.is_some() {
+                                crate::view_activity::record(cx);
+                            }
                             this.new_form(edit.script.clone(), Some(&edit), window, cx)
                         })),
                 );

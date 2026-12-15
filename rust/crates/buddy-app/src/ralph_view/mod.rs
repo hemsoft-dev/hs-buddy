@@ -446,6 +446,7 @@ impl RalphView {
                 match result {
                     Ok(Some(id)) => {
                         this.form = None;
+                        crate::view_activity::record(cx);
                         this.open_detail(id.clone(), cx);
                         this.notice = Some(notice.into());
                         this.notice_run = Some(id);

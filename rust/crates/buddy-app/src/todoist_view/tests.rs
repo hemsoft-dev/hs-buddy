@@ -321,7 +321,15 @@ fn returning_to_project_reveals_first_task(cx: &mut gpui_kit::TestAppContext) {
         primary
     );
     assert_eq!(visual.debug_bounds("todoist-task-row-0").unwrap(), initial);
+    let opens = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let counter = opens.clone();
+    visual.update(|_, cx| {
+        cx.set_global(crate::view_activity::ViewOpens(std::rc::Rc::new(
+            move |_| counter.set(counter.get() + 1),
+        )))
+    });
     visual.update(|_, cx| view.update(cx, |view, cx| view.select_pane(Pane::Upcoming, cx)));
+    assert_eq!(opens.get(), 1);
     visual.update(|window, cx| window.draw(cx).clear(cx));
     let viewport = visual.debug_bounds("todoist-task-list-viewport").unwrap();
     visual.simulate_event(gpui_kit::ScrollEvent {
@@ -335,6 +343,19 @@ fn returning_to_project_reveals_first_task(cx: &mut gpui_kit::TestAppContext) {
         "The regression must actually scroll Upcoming"
     );
     visual.update(|_, cx| view.update(cx, |view, cx| view.select_pane(Pane::Projects, cx)));
+    assert_eq!(opens.get(), 2);
+    visual.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.busy = true;
+            view.select_pane(Pane::Today, cx);
+            view.busy = false;
+        })
+    });
+    assert_eq!(
+        opens.get(),
+        2,
+        "blocked pane click while busy must not count"
+    );
     visual.update(|window, cx| window.draw(cx).clear(cx));
     let row = visual.debug_bounds("todoist-task-row-0").unwrap();
     let viewport = visual.debug_bounds("todoist-task-list-viewport").unwrap();

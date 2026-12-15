@@ -119,9 +119,10 @@ impl CrewView {
                     .border_color(if selected { primary } else { border })
                     .when_selected(selected, cx)
                     .cursor_pointer()
-                    .on_click(
-                        cx.listener(move |this, _, window, cx| this.select(id.clone(), window, cx)),
-                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        crate::view_activity::record(cx);
+                        this.select(id.clone(), window, cx);
+                    }))
                     .child(div().child(project.display_name.clone()))
                     .child(muted(project.github_slug.clone(), cx))
                     .child(muted(self.project_state(project), cx))
