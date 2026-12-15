@@ -615,6 +615,7 @@ struct WriterOrder {
 struct DiskWriter {
     issued: AtomicU64,
     pending: AtomicUsize,
+    last_local_epoch: AtomicU64,
     order: Mutex<WriterOrder>,
 }
 
@@ -623,6 +624,7 @@ impl DiskWriter {
         Self {
             issued: AtomicU64::new(0),
             pending: AtomicUsize::new(0),
+            last_local_epoch: AtomicU64::new(0),
             order: Mutex::new(WriterOrder {
                 clear_floor_ticket: 0,
                 upsert_floor_ticket: 0,
@@ -790,6 +792,8 @@ impl DiskWriter {
         }
         if let Some(meta) = meta_after {
             write_epoch_meta(path, meta)?;
+            self.last_local_epoch
+                .fetch_max(meta.clear_epoch, Ordering::AcqRel);
         }
         Ok(())
     }
@@ -865,6 +869,9 @@ impl Drop for DiskWrite {
 struct CacheState {
     entries: BTreeMap<String, StoredEntry>,
     clear_generation: u64,
+    full_clear_generation: u64,
+    account_generations: BTreeMap<String, u64>,
+    login_generations: BTreeMap<String, u64>,
     seen_disk_epoch: u64,
     entry_limit: usize,
     byte_limit: usize,
@@ -934,6 +941,9 @@ impl DataCache {
             state: Mutex::new(CacheState {
                 entries,
                 clear_generation: 0,
+                full_clear_generation: 0,
+                account_generations: BTreeMap::new(),
+                login_generations: BTreeMap::new(),
                 seen_disk_epoch,
                 entry_limit,
                 byte_limit,
@@ -992,6 +1002,9 @@ impl DataCache {
                 state.byte_limit,
             );
             state.entries = validated;
+            if disk_epoch > self.writer.last_local_epoch.load(Ordering::Acquire) {
+                state.full_clear_generation = state.full_clear_generation.wrapping_add(1);
+            }
             state.seen_disk_epoch = disk_epoch;
         }
         disk_epoch
@@ -1008,6 +1021,26 @@ impl DataCache {
     pub fn disk_epoch(&self) -> u64 {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         self.sync_disk_epoch(&mut state, None)
+    }
+
+    /// Account-scoped invalidation tuple combining full clears (including
+    /// cross-process clears/evictions), per-account invalidations, and
+    /// per-login invalidations. Revoking or writing a different account does
+    /// not advance this tuple for an unaffected account.
+    pub fn account_generation(&self, account_key: &str, username: &str) -> (u64, u64, u64) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        self.sync_disk_epoch(&mut state, None);
+        let acct_gen = state
+            .account_generations
+            .get(account_key)
+            .copied()
+            .unwrap_or(0);
+        let login_gen = state
+            .login_generations
+            .get(&username.to_ascii_lowercase())
+            .copied()
+            .unwrap_or(0);
+        (state.full_clear_generation, acct_gen, login_gen)
     }
 
     /// Monotonic generation bumped on every [`clear`](Self::clear) or
@@ -1124,6 +1157,11 @@ impl DataCache {
         let (exact_keys, prefixes) = Self::account_invalidation_targets(account_key, include_seen);
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.clear_generation = state.clear_generation.wrapping_add(1);
+        let acct_entry = state
+            .account_generations
+            .entry(account_key.to_string())
+            .or_insert(0);
+        *acct_entry = acct_entry.wrapping_add(1);
         state.entries.retain(|key, _| {
             !matches_account_invalidation(key, account_key, &exact_keys, &prefixes)
         });
@@ -1159,6 +1197,11 @@ impl DataCache {
         let login_lower = username.to_ascii_lowercase();
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.clear_generation = state.clear_generation.wrapping_add(1);
+        let login_entry = state
+            .login_generations
+            .entry(login_lower.clone())
+            .or_insert(0);
+        *login_entry = login_entry.wrapping_add(1);
         state
             .entries
             .retain(|key, _| !matches_login_invalidation(key, &login_lower));
@@ -1201,6 +1244,7 @@ impl DataCache {
         let ticket = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.clear_generation = state.clear_generation.wrapping_add(1);
+            state.full_clear_generation = state.full_clear_generation.wrapping_add(1);
             state.entries.clear();
             self.writer.ticket()
         };

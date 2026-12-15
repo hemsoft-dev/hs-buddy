@@ -26,6 +26,7 @@ struct Cache {
     entries: HashMap<CacheKey, Entry>,
     pending: HashMap<CacheKey, u64>,
     sequence: u64,
+    seen_disk_epoch: u64,
 }
 
 impl Cache {
@@ -98,7 +99,6 @@ pub struct GitHubClients {
     transport: Arc<dyn Transport>,
     cache: Arc<Mutex<Cache>>,
     data_cache: Option<Arc<crate::data_cache::DataCache>>,
-    seen_disk_epoch: Arc<AtomicU64>,
     revocation_generation: Arc<AtomicU64>,
     revoked_at: Arc<Mutex<HashMap<String, u64>>>,
 }
@@ -115,7 +115,6 @@ impl GitHubClients {
             transport,
             cache: Arc::new(Mutex::new(Cache::default())),
             data_cache: None,
-            seen_disk_epoch: Arc::new(AtomicU64::new(0)),
             revocation_generation: Arc::new(AtomicU64::new(0)),
             revoked_at: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -160,8 +159,11 @@ impl GitHubClients {
     /// Attach the process-wide disk data cache so write invalidations clear
     /// persisted read models for the written account as well.
     pub fn with_data_cache(mut self, data_cache: Arc<crate::data_cache::DataCache>) -> Self {
-        self.seen_disk_epoch
-            .store(data_cache.disk_epoch(), Ordering::Release);
+        let disk_epoch = data_cache.disk_epoch();
+        self.cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .seen_disk_epoch = disk_epoch;
         self.data_cache = Some(data_cache);
         self
     }
@@ -174,13 +176,13 @@ impl GitHubClients {
     }
 
     pub fn clear(&self) {
-        if let Some(data_cache) = &self.data_cache {
-            self.seen_disk_epoch
-                .store(data_cache.disk_epoch(), Ordering::Release);
-        }
+        let disk_epoch = self.data_cache.as_ref().map(|dc| dc.disk_epoch());
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
         cache.entries.clear();
         cache.pending.clear();
+        if let Some(epoch) = disk_epoch {
+            cache.seen_disk_epoch = epoch;
+        }
     }
 
     fn sync_cross_process_epoch(&self) {
@@ -188,12 +190,17 @@ impl GitHubClients {
             return;
         };
         let disk_epoch = data_cache.disk_epoch();
-        let previous = self.seen_disk_epoch.swap(disk_epoch, Ordering::AcqRel);
-        if disk_epoch != previous {
-            let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        if disk_epoch != cache.seen_disk_epoch {
             cache.entries.clear();
             cache.pending.clear();
+            cache.seen_disk_epoch = disk_epoch;
         }
+    }
+
+    fn record_local_disk_epoch(&self, disk_epoch: u64) {
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        cache.seen_disk_epoch = disk_epoch;
     }
 
     /// Every cached and in-flight request, as `cached account path` and
@@ -248,9 +255,7 @@ impl GitHubClient {
         if let Some(data_cache) = &self.shared.data_cache {
             self.shared.sync_cross_process_epoch();
             data_cache.invalidate_account_sync(&self.account.key());
-            self.shared
-                .seen_disk_epoch
-                .store(data_cache.disk_epoch(), Ordering::Release);
+            self.shared.record_local_disk_epoch(data_cache.disk_epoch());
         }
     }
 
@@ -261,9 +266,7 @@ impl GitHubClient {
         if let Some(data_cache) = &self.shared.data_cache {
             self.shared.sync_cross_process_epoch();
             data_cache.invalidate_account_data_sync(&self.account.key());
-            self.shared
-                .seen_disk_epoch
-                .store(data_cache.disk_epoch(), Ordering::Release);
+            self.shared.record_local_disk_epoch(data_cache.disk_epoch());
         }
     }
 
@@ -287,9 +290,7 @@ impl GitHubClient {
         if let Some(data_cache) = &self.shared.data_cache {
             self.shared.sync_cross_process_epoch();
             data_cache.invalidate_login_sync(self.account.username());
-            self.shared
-                .seen_disk_epoch
-                .store(data_cache.disk_epoch(), Ordering::Release);
+            self.shared.record_local_disk_epoch(data_cache.disk_epoch());
         }
     }
 

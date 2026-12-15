@@ -432,7 +432,7 @@ impl GitHubPrefetch {
                 Duration::from_millis(now_ms.saturating_sub(entry.fetched_at_ms).unsigned_abs());
             self.active_prs_total = Some(entry.data.total);
             self.active_prs_refreshed = Instant::now().checked_sub(age);
-        } else if let Some(derived) = self.derived_complete_total() {
+        } else if let Some(derived) = self.derived_complete_total(Some(clear_gen)) {
             self.active_prs_total = Some(derived);
             let oldest_ms = self
                 .modes
@@ -445,7 +445,7 @@ impl GitHubPrefetch {
         }
     }
 
-    fn derived_complete_total(&self) -> Option<u64> {
+    fn derived_complete_total(&self, required_clear_gen: Option<u64>) -> Option<u64> {
         if !self.mode_errors.is_empty() {
             return None;
         }
@@ -453,6 +453,11 @@ impl GitHubPrefetch {
         for mode in PrMode::ALL {
             let snapshot = self.modes.get(&mode)?;
             if !snapshot.complete {
+                return None;
+            }
+            if let Some(required) = required_clear_gen
+                && snapshot.clear_gen != required
+            {
                 return None;
             }
             total += snapshot.count as u64;
@@ -782,6 +787,9 @@ impl GitHubPrefetch {
             };
             let clients = self.clients.clone();
             let start_rev_gen = clients.revocation_generation();
+            let start_acct_gen = cache
+                .as_ref()
+                .map(|c| c.account_generation(&account.key(), account.username()));
             let client = clients.for_account(account.clone());
             let repo_key = format!("org-repos:{}", account.key());
             let cache_clone = cache.clone();
@@ -835,9 +843,9 @@ impl GitHubPrefetch {
                         this.purge_account_revocation(&acct_for_cb, cx);
                         return;
                     }
-                    if cache_clone
-                        .as_ref()
-                        .is_some_and(|c| c.clear_generation() != clear_gen)
+                    if let (Some(cache), Some(expected_acct_gen)) = (&cache_clone, start_acct_gen)
+                        && cache.account_generation(&acct_for_cb.key(), acct_for_cb.username())
+                            != expected_acct_gen
                     {
                         cx.emit(GitHubPrefetchEvent::Updated);
                         return;
@@ -846,9 +854,10 @@ impl GitHubPrefetch {
                         Ok((_, Some(cached))) => {
                             let completed_ms = now_epoch_ms();
                             if let Some(cache) = &cache_clone {
-                                let write = cache.put(clear_gen, repo_key, &cached, completed_ms);
+                                let put_gen = cache.clear_generation();
+                                let write = cache.put(put_gen, repo_key, &cached, completed_ms);
                                 if (cache.is_persistent() && write.is_none())
-                                    || cache.clear_generation() != clear_gen
+                                    || cache.clear_generation() != put_gen
                                 {
                                     cx.emit(GitHubPrefetchEvent::Updated);
                                     return;
@@ -993,7 +1002,9 @@ impl GitHubPrefetch {
             self.active_prs_error = Some(error);
             return;
         }
-        if let Some(total) = self.derived_complete_total() {
+        let required_gen =
+            clear_gen.or_else(|| self.current_cache(cx).map(|cache| cache.clear_generation()));
+        if let Some(total) = self.derived_complete_total(required_gen) {
             self.active_prs_total = Some(total);
             self.active_prs_error = None;
             self.active_prs_refreshed = Some(Instant::now());
@@ -1001,7 +1012,7 @@ impl GitHubPrefetch {
                 && !accounts.is_empty()
                 && let Some(cache) = self.current_cache(cx)
             {
-                let target_gen = clear_gen.unwrap_or_else(|| cache.clear_generation());
+                let target_gen = required_gen.unwrap_or_else(|| cache.clear_generation());
                 if cache.clear_generation() == target_gen {
                     let key = dashboard_active_prs_key(accounts, *days);
                     let write =
@@ -1189,14 +1200,16 @@ impl GitHubPrefetch {
                 cx.emit(GitHubPrefetchEvent::Updated);
             } else {
                 // Another process cleared/evicted the cache or invalidated this
-                // snapshot's generation: drop the stale snapshot and clear the
-                // 60s HTTP cache so the next read fetches live instead of
-                // restoring potentially revoked URLs, and queue mark-as-seen.
+                // snapshot's generation: purge all stale snapshots, clear the
+                // 60s HTTP cache, queue mark-as-seen, and emit Revoked so any
+                // open GitHubView immediately clears private rows and reloads.
                 self.clients.clear();
-                self.modes.remove(&mode);
-                self.unseen_urls.remove(&mode);
+                self.modes.clear();
+                self.seen.clear();
+                self.unseen_urls.clear();
+                self.active_prs_total = None;
                 self.pending_seen_marks.insert(mode);
-                cx.emit(GitHubPrefetchEvent::Updated);
+                cx.emit(GitHubPrefetchEvent::Revoked);
             }
         } else {
             self.pending_seen_marks.insert(mode);
@@ -1960,7 +1973,83 @@ mod tests {
             assert_eq!(badge.unseen, 0);
             assert!(state.active_prs_total().is_none());
             assert!(state.seen.is_empty());
+            assert!(
+                cache
+                    .get::<CachedGitHubRoute>("org-repos:team-b/bob", now_epoch_ms())
+                    .is_some(),
+                "healthy account's org-repo prefetch must still warm cache when another account fails auth"
+            );
         });
+    }
+
+    #[gpui_kit::test]
+    fn single_list_refresh_after_write_does_not_persist_stale_hybrid_dashboard_total(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(buddy_core::data_cache::FILE_NAME);
+        let cache = Arc::new(DataCache::open(Some(path.clone()), now_epoch_ms()));
+        let fixture = Arc::new(PrefetchFixture::new(vec![1]));
+        let clients = GitHubClients::with_transport(fixture.clone()).with_data_cache(cache.clone());
+
+        let prefetch = cx.update(|cx| {
+            cx.set_global(Settings::new(config_with_accounts(
+                &[("alice", "team")],
+                true,
+            )));
+            cx.set_global(Runtime::for_test(cx.background_executor().clone()));
+            let entity = cx.new(|cx| {
+                GitHubPrefetch::with_test_deps(clients.clone(), Some(cache.clone()), false, cx)
+            });
+            entity.update(cx, |this, cx| this.refresh(false, cx));
+            entity
+        });
+        cx.run_until_parked();
+
+        let initial_total = cx.update(|cx| prefetch.read(cx).active_prs_total().unwrap());
+
+        // Simulate an ordinary GitHub write (e.g. approving a PR) invalidating cached lists/total.
+        cache.invalidate_account_data_sync("team/alice");
+        let post_write_gen = cache.clear_generation();
+        let active_key =
+            dashboard_active_prs_key(&[AccountScope::new("alice", "team").unwrap()], 7);
+        assert!(
+            cache
+                .get::<CachedActivePrs>(&active_key, now_epoch_ms())
+                .is_none()
+        );
+
+        // Refreshing only MyPrs must NOT combine it with pre-write NeedsReview/NeedANudge/RecentlyMerged.
+        cx.update(|cx| {
+            prefetch.update(cx, |this, cx| {
+                this.record_foreground_pulls(
+                    ForegroundPullLoad {
+                        accounts: &[AccountScope::new("alice", "team").unwrap()],
+                        days: 7,
+                        mode: PrMode::MyPrs,
+                        count: 2,
+                        urls: vec![
+                            "https://github.com/team/demo/pull/1".into(),
+                            "https://github.com/team/demo/pull/2".into(),
+                        ],
+                        complete: true,
+                        clear_gen: post_write_gen,
+                    },
+                    cx,
+                );
+            });
+            assert_eq!(
+                prefetch.read(cx).active_prs_total(),
+                Some(initial_total),
+                "single-list refresh must not fabricate a fresh total from invalidated peer lists"
+            );
+        });
+        assert!(
+            cache
+                .get::<CachedActivePrs>(&active_key, now_epoch_ms())
+                .is_none(),
+            "stale hybrid total must not be persisted to DataCache"
+        );
     }
 
     #[gpui_kit::test]
