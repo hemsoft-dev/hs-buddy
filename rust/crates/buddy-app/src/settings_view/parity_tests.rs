@@ -286,6 +286,7 @@ fn models_requested_for_the_previous_account_are_dropped(cx: &mut gpui_kit::Test
     };
     view.update(&mut visual, |view, cx| {
         let requested = view.models_generation;
+        let cli_gen = view.cli_account_generation;
         view.models_loading = true;
         view.forget_models();
         assert!(!view.models_loading);
@@ -293,6 +294,7 @@ fn models_requested_for_the_previous_account_are_dropped(cx: &mut gpui_kit::Test
         view.models_loading = true;
         view.finish_models(
             requested,
+            cli_gen,
             "one",
             Ok(("one".into(), vec![model("only-for-one")])),
             cx,
@@ -303,8 +305,10 @@ fn models_requested_for_the_previous_account_are_dropped(cx: &mut gpui_kit::Test
             "stale response must not clear a newer request's loading state"
         );
         let current = view.models_generation;
+        let cli_gen = view.cli_account_generation;
         view.finish_models(
             current,
+            cli_gen,
             "one",
             Ok(("one".into(), vec![model("current")])),
             cx,
@@ -330,7 +334,14 @@ fn a_synced_account_change_hides_the_previous_accounts_models(cx: &mut gpui_kit:
     };
     view.update(&mut visual, |view, cx| {
         let generation = view.models_generation;
-        view.finish_models(generation, "one", Ok(("one".into(), vec![model])), cx);
+        let cli_gen = view.cli_account_generation;
+        view.finish_models(
+            generation,
+            cli_gen,
+            "one",
+            Ok(("one".into(), vec![model])),
+            cx,
+        );
         assert_eq!(view.current_models(cx).len(), 1);
         let mut synced = config.copilot.clone();
         synced.gh_account = "two".into();
@@ -445,8 +456,10 @@ fn model_discovery_feedback_never_clobbers_saved_status_and_blocks_disabled_mode
         });
         view.status = Some("Saved".into());
         let generation = view.models_generation;
+        let cli_gen = view.cli_account_generation;
         view.finish_models(
             generation,
+            cli_gen,
             "one",
             Err(buddy_core::copilot_models::ListError {
                 resolved_account: Some("one".into()),
@@ -462,6 +475,7 @@ fn model_discovery_feedback_never_clobbers_saved_status_and_blocks_disabled_mode
 
         view.finish_models(
             generation,
+            cli_gen,
             "one",
             Ok((
                 "one".into(),
@@ -541,15 +555,19 @@ fn external_cli_login_change_invalidates_cached_models_for_active_cli_account(
     config.copilot.gh_account = String::new();
     let (mut visual, view) = open(cx, config, Panel::Copilot);
     view.update(&mut visual, |view, cx| {
+        // Startup relabeling only applies while the initial lookup is healthy/in-flight.
         view.models_requested_key = Some((String::new(), None));
+        view.models_loading = true;
         view.apply_active_cli_account(Some("octo".into()), cx);
         assert_eq!(
             view.models_requested_key,
             Some((String::new(), Some("octo".into())))
         );
         let generation = view.models_generation;
+        let cli_gen = view.cli_account_generation;
         view.finish_models(
             generation,
+            cli_gen,
             "",
             Ok((
                 "octo".into(),
@@ -568,8 +586,10 @@ fn external_cli_login_change_invalidates_cached_models_for_active_cli_account(
         // Manual refresh after an external `gh auth switch` updates the picker's
         // displayed active CLI login to match the account that answered.
         let generation = view.models_generation;
+        let cli_gen = view.cli_account_generation;
         view.finish_models(
             generation,
+            cli_gen,
             "",
             Ok((
                 "switched-user".into(),
@@ -588,10 +608,94 @@ fn external_cli_login_change_invalidates_cached_models_for_active_cli_account(
             Some((String::new(), Some("switched-user".into())))
         );
 
+        // An older catalog response must not clobber a newer CLI account check.
+        let older_cli_gen = view.cli_account_generation;
+        view.cli_account_generation = older_cli_gen.wrapping_add(1);
+        let newer_cli_gen = view.cli_account_generation;
+        view.finish_models(
+            generation,
+            older_cli_gen,
+            "",
+            Ok((
+                "stale-user".into(),
+                vec![buddy_core::copilot_models::Model {
+                    id: "stale-model".into(),
+                    name: "Stale Model".into(),
+                    billing_multiplier: 1.0,
+                    is_disabled: false,
+                }],
+            )),
+            cx,
+        );
+        assert_eq!(view.cli_account_generation, newer_cli_gen);
+        assert_eq!(view.active_cli_account.as_deref(), Some("switched-user"));
+
+        // Signing in after an unauthenticated lookup failed must clear the failed
+        // key so discovery runs for the newly authenticated account.
+        view.active_cli_account = None;
+        view.models.clear();
+        view.models_loading = false;
+        view.models_requested_key = Some((String::new(), None));
+        view.models_error = Some("Sign in with GitHub CLI before loading models.".into());
+        view.apply_active_cli_account(Some("signed-in".into()), cx);
+        assert!(view.models_error.is_none());
+        assert!(view.models_requested_key.is_none());
+
         // External `gh auth switch` detected on re-entry invalidates stale models.
+        view.finish_models(
+            view.models_generation,
+            view.cli_account_generation,
+            "",
+            Ok((
+                "signed-in".into(),
+                vec![buddy_core::copilot_models::Model {
+                    id: "signed-in-model".into(),
+                    name: "Signed In Model".into(),
+                    billing_multiplier: 1.0,
+                    is_disabled: false,
+                }],
+            )),
+            cx,
+        );
+        let before_switch_gen = view.models_generation;
         view.apply_active_cli_account(Some("hubot".into()), cx);
         assert!(view.current_models(cx).is_empty());
         assert!(view.models_requested_key.is_none());
-        assert_ne!(view.models_generation, generation);
+        assert_ne!(view.models_generation, before_switch_gen);
+    });
+}
+
+#[gpui_kit::test]
+fn arriving_catalog_warns_when_saved_model_is_disabled_by_policy(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let mut config = AppConfig::default();
+    config.copilot.gh_account = "one".into();
+    config.copilot.model = "blocked-model".into();
+    let (mut visual, view) = open(cx, config, Panel::Copilot);
+    view.update(&mut visual, |view, cx| {
+        let generation = view.models_generation;
+        let cli_gen = view.cli_account_generation;
+        view.finish_models(
+            generation,
+            cli_gen,
+            "one",
+            Ok((
+                "one".into(),
+                vec![buddy_core::copilot_models::Model {
+                    id: "blocked-model".into(),
+                    name: "Blocked".into(),
+                    billing_multiplier: 1.0,
+                    is_disabled: true,
+                }],
+            )),
+            cx,
+        );
+        assert_eq!(
+            view.models_error.as_deref(),
+            Some(
+                "The configured model 'blocked-model' is disabled by policy for this account. Choose an enabled model."
+            )
+        );
     });
 }

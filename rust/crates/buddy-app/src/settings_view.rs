@@ -976,10 +976,13 @@ impl SettingsView {
         let account = key.0;
         let selected = account.clone();
         let generation = self.models_generation;
+        let cli_generation = self.cli_account_generation;
         self.run(
             cx,
             async move { buddy_core::copilot_models::list_with_account(&account).await },
-            move |this, result, cx| this.finish_models(generation, &selected, result, cx),
+            move |this, result, cx| {
+                this.finish_models(generation, cli_generation, &selected, result, cx)
+            },
         );
     }
 
@@ -990,6 +993,7 @@ impl SettingsView {
     fn finish_models(
         &mut self,
         generation: u64,
+        cli_generation: u64,
         selected: &str,
         result: Result<
             (String, Vec<buddy_core::copilot_models::Model>),
@@ -1001,14 +1005,28 @@ impl SettingsView {
             return;
         }
         self.models_loading = false;
+        let can_sync_cli = selected.is_empty() && self.cli_account_generation == cli_generation;
         match result {
             Ok((resolved_account, models)) => {
-                if selected.is_empty() {
+                if can_sync_cli {
                     self.cli_account_generation = self.cli_account_generation.wrapping_add(1);
                     self.active_cli_account = Some(resolved_account.clone());
                     self.models_requested_key = Some((String::new(), Some(resolved_account)));
                 }
-                self.models_error = None;
+                let saved = self.saved_copilot(cx);
+                let disabled_saved = [saved.model.trim(), saved.premium_model.trim()]
+                    .into_iter()
+                    .find(|id| {
+                        !id.is_empty()
+                            && models
+                                .iter()
+                                .any(|model| model.id == *id && model.is_disabled)
+                    });
+                self.models_error = disabled_saved.map(|id| {
+                    format!(
+                        "The configured model '{id}' is disabled by policy for this account. Choose an enabled model."
+                    )
+                });
                 self.models_status = Some(format!(
                     "{} models available for this account",
                     models.len()
@@ -1018,7 +1036,7 @@ impl SettingsView {
                 self.pending_model_selects = true;
             }
             Err(error) => {
-                if selected.is_empty() {
+                if can_sync_cli {
                     self.cli_account_generation = self.cli_account_generation.wrapping_add(1);
                     self.active_cli_account = error.resolved_account;
                     self.models_requested_key =

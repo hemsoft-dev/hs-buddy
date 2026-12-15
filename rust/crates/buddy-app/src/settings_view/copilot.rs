@@ -187,9 +187,13 @@ impl SettingsView {
     ) {
         let previous = std::mem::replace(&mut self.active_cli_account, account);
         if self.panel == Panel::Copilot && self.saved_copilot(cx).gh_account.is_empty() {
+            // Relabel only a healthy in-flight or populated lookup from startup;
+            // if the earlier unauthenticated lookup failed, clear it and reload.
             if previous.is_none()
                 && let Some(active) = self.active_cli_account.clone()
                 && self.models_requested_key == Some((String::new(), None))
+                && (self.models_loading || !self.models.is_empty())
+                && self.models_error.is_none()
             {
                 self.models_requested_key = Some((String::new(), Some(active)));
             } else if previous != self.active_cli_account {
