@@ -81,6 +81,9 @@ pub struct SettingsView {
     /// The account `models` was loaded for. The list is offered only while
     /// that is still the saved account, however the account changed.
     models_account: String,
+    /// When `models_account` is empty ("Use active CLI account"), the resolved
+    /// `gh` login that answered the currently installed catalog.
+    models_resolved_cli_account: Option<String>,
     models_loading: bool,
     /// Dedicated Copilot model discovery error and status (never clobbers `self.status`).
     models_error: Option<String>,
@@ -159,6 +162,7 @@ impl SettingsView {
             key_generation: 0,
             models: Vec::new(),
             models_account: String::new(),
+            models_resolved_cli_account: None,
             models_loading: false,
             models_error: None,
             models_status: None,
@@ -556,6 +560,48 @@ impl SettingsView {
             select.set_items(SearchableVec::new(premium_choices), window, cx);
             select.set_selected_index(premium_index, window, cx);
         });
+        self.refresh_disabled_model_warning(cx);
+    }
+
+    /// Keep the configured-disabled-model banner in sync with the saved models
+    /// whenever a loaded catalog is present (clearing it once an enabled
+    /// replacement is saved).
+    fn refresh_disabled_model_warning(&mut self, cx: &App) {
+        const PREFIX: &str = "The configured model '";
+        let models = self.current_models(cx);
+        if models.is_empty() {
+            return;
+        }
+        let saved = self.saved_copilot(cx);
+        let disabled_saved = [saved.model.trim(), saved.premium_model.trim()]
+            .into_iter()
+            .find(|id| {
+                !id.is_empty()
+                    && models
+                        .iter()
+                        .any(|model| model.id == *id && model.is_disabled)
+            });
+        match disabled_saved {
+            Some(id)
+                if self.models_error.is_none()
+                    || self
+                        .models_error
+                        .as_deref()
+                        .is_some_and(|message| message.starts_with(PREFIX)) =>
+            {
+                self.models_error = Some(format!(
+                    "{PREFIX}{id}' is disabled by policy for this account. Choose an enabled model."
+                ));
+            }
+            None if self
+                .models_error
+                .as_deref()
+                .is_some_and(|message| message.starts_with(PREFIX)) =>
+            {
+                self.models_error = None;
+            }
+            _ => {}
+        }
     }
 
     fn field<F: Fn(&mut Self, String, &mut Context<Self>) + 'static>(
@@ -1008,34 +1054,50 @@ impl SettingsView {
         let can_sync_cli = selected.is_empty() && self.cli_account_generation == cli_generation;
         match result {
             Ok((resolved_account, models)) => {
+                if selected.is_empty()
+                    && !can_sync_cli
+                    && self
+                        .active_cli_account
+                        .as_deref()
+                        .is_some_and(|active| !active.eq_ignore_ascii_case(&resolved_account))
+                {
+                    // A newer CLI login probe already resolved a different account;
+                    // drop this stale catalog and reload for the newer login.
+                    self.forget_models();
+                    self.maybe_auto_load_models(cx);
+                    return;
+                }
                 if can_sync_cli {
                     self.cli_account_generation = self.cli_account_generation.wrapping_add(1);
                     self.active_cli_account = Some(resolved_account.clone());
-                    self.models_requested_key = Some((String::new(), Some(resolved_account)));
+                    self.models_requested_key =
+                        Some((String::new(), Some(resolved_account.clone())));
                 }
-                let saved = self.saved_copilot(cx);
-                let disabled_saved = [saved.model.trim(), saved.premium_model.trim()]
-                    .into_iter()
-                    .find(|id| {
-                        !id.is_empty()
-                            && models
-                                .iter()
-                                .any(|model| model.id == *id && model.is_disabled)
-                    });
-                self.models_error = disabled_saved.map(|id| {
-                    format!(
-                        "The configured model '{id}' is disabled by policy for this account. Choose an enabled model."
-                    )
-                });
+                self.models_error = None;
                 self.models_status = Some(format!(
                     "{} models available for this account",
                     models.len()
                 ));
                 self.models = models;
                 self.models_account = selected.to_string();
+                self.models_resolved_cli_account = selected.is_empty().then_some(resolved_account);
+                self.refresh_disabled_model_warning(cx);
                 self.pending_model_selects = true;
             }
             Err(error) => {
+                if selected.is_empty()
+                    && !can_sync_cli
+                    && self.active_cli_account.as_deref().is_some_and(|active| {
+                        error
+                            .resolved_account
+                            .as_deref()
+                            .is_none_or(|resolved| !active.eq_ignore_ascii_case(resolved))
+                    })
+                {
+                    self.forget_models();
+                    self.maybe_auto_load_models(cx);
+                    return;
+                }
                 if can_sync_cli {
                     self.cli_account_generation = self.cli_account_generation.wrapping_add(1);
                     self.active_cli_account = error.resolved_account;
@@ -1044,6 +1106,7 @@ impl SettingsView {
                 }
                 self.models.clear();
                 self.models_account.clear();
+                self.models_resolved_cli_account = None;
                 self.models_status = None;
                 self.models_error = Some(error.message.into());
                 self.pending_model_selects = true;

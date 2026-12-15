@@ -343,7 +343,6 @@ impl RalphView {
                     .disabled(self.stopping || run.state == RunState::Stopping)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         // Stop is confirmed on the run's own page, next to its log.
-                        crate::view_activity::record(cx);
                         this.open_detail(act.clone(), cx);
                         this.stop_confirm = Some(act.clone());
                     })),

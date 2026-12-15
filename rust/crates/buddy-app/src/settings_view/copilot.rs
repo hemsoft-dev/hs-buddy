@@ -187,16 +187,23 @@ impl SettingsView {
     ) {
         let previous = std::mem::replace(&mut self.active_cli_account, account);
         if self.panel == Panel::Copilot && self.saved_copilot(cx).gh_account.is_empty() {
-            // Relabel only a healthy in-flight or populated lookup from startup;
-            // if the earlier unauthenticated lookup failed, clear it and reload.
+            // Relabel only a healthy in-flight or matching lookup from startup;
+            // if the earlier lookup failed or resolved a different CLI login,
+            // clear it and reload for the newly detected login.
+            let matches_resolved = self
+                .models_resolved_cli_account
+                .as_deref()
+                .zip(self.active_cli_account.as_deref())
+                .is_none_or(|(resolved, active)| resolved.eq_ignore_ascii_case(active));
             if previous.is_none()
                 && let Some(active) = self.active_cli_account.clone()
                 && self.models_requested_key == Some((String::new(), None))
                 && (self.models_loading || !self.models.is_empty())
                 && self.models_error.is_none()
+                && matches_resolved
             {
                 self.models_requested_key = Some((String::new(), Some(active)));
-            } else if previous != self.active_cli_account {
+            } else if previous != self.active_cli_account || !matches_resolved {
                 self.forget_models();
                 self.maybe_auto_load_models(cx);
             }
@@ -229,6 +236,7 @@ impl SettingsView {
     pub(super) fn forget_models(&mut self) {
         self.models.clear();
         self.models_account.clear();
+        self.models_resolved_cli_account = None;
         self.models_loading = false;
         self.models_error = None;
         self.models_status = None;

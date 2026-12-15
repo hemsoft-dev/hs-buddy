@@ -608,7 +608,8 @@ fn external_cli_login_change_invalidates_cached_models_for_active_cli_account(
             Some((String::new(), Some("switched-user".into())))
         );
 
-        // An older catalog response must not clobber a newer CLI account check.
+        // An older catalog response for a different CLI login must not clobber
+        // a newer CLI account check or install the stale account's models.
         let older_cli_gen = view.cli_account_generation;
         view.cli_account_generation = older_cli_gen.wrapping_add(1);
         let newer_cli_gen = view.cli_account_generation;
@@ -629,6 +630,8 @@ fn external_cli_login_change_invalidates_cached_models_for_active_cli_account(
         );
         assert_eq!(view.cli_account_generation, newer_cli_gen);
         assert_eq!(view.active_cli_account.as_deref(), Some("switched-user"));
+        assert!(view.current_models(cx).is_empty());
+        assert!(view.models_requested_key.is_none());
 
         // Signing in after an unauthenticated lookup failed must clear the failed
         // key so discovery runs for the newly authenticated account.
@@ -672,8 +675,13 @@ fn arriving_catalog_warns_when_saved_model_is_disabled_by_policy(
     let mut config = AppConfig::default();
     config.copilot.gh_account = "one".into();
     config.copilot.model = "blocked-model".into();
-    let (mut visual, view) = open(cx, config, Panel::Copilot);
+    let (mut visual, view) = open(cx, config.clone(), Panel::Copilot);
     view.update(&mut visual, |view, cx| {
+        view.snapshot = Some(SettingsSnapshot {
+            accounts: Vec::new(),
+            pr: config.pr.clone(),
+            copilot: config.copilot.clone(),
+        });
         let generation = view.models_generation;
         let cli_gen = view.cli_account_generation;
         view.finish_models(
@@ -682,12 +690,20 @@ fn arriving_catalog_warns_when_saved_model_is_disabled_by_policy(
             "one",
             Ok((
                 "one".into(),
-                vec![buddy_core::copilot_models::Model {
-                    id: "blocked-model".into(),
-                    name: "Blocked".into(),
-                    billing_multiplier: 1.0,
-                    is_disabled: true,
-                }],
+                vec![
+                    buddy_core::copilot_models::Model {
+                        id: "enabled-model".into(),
+                        name: "Enabled".into(),
+                        billing_multiplier: 1.0,
+                        is_disabled: false,
+                    },
+                    buddy_core::copilot_models::Model {
+                        id: "blocked-model".into(),
+                        name: "Blocked".into(),
+                        billing_multiplier: 1.0,
+                        is_disabled: true,
+                    },
+                ],
             )),
             cx,
         );
@@ -697,5 +713,13 @@ fn arriving_catalog_warns_when_saved_model_is_disabled_by_policy(
                 "The configured model 'blocked-model' is disabled by policy for this account. Choose an enabled model."
             )
         );
+        // Saving an enabled replacement clears the disabled-model warning on resync.
+        view.show_acknowledged(&SyncedEdit::CopilotModel("enabled-model".into()));
+        view.pending_model_selects = true;
+        cx.notify();
+    });
+    visual.run_until_parked();
+    view.read_with(&visual, |view, _| {
+        assert!(view.models_error.is_none());
     });
 }
