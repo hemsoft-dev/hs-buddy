@@ -1,11 +1,16 @@
 use std::collections::{BTreeMap, HashSet};
 
+use futures::stream::{self, StreamExt};
 use jiff::{ToSpan, civil::Date};
 use serde_json::{Value, json};
 
-use super::{ApiRequest, GitHubClient, GitHubError, PrMode, PullRef, RepositoryRef};
+use super::{
+    AccountScope, ApiRequest, GitHubClient, GitHubClients, GitHubError, PrMode, PullRef,
+    RepositoryRef,
+};
 
 const MAX_SEARCH_PAGES: usize = 50;
+const ACCOUNT_FETCH_CONCURRENCY: usize = 3;
 pub(crate) const PULL_LIST_FRAGMENT: &str = r#"
 fragment NativePullList on PullRequest {
    number title state createdAt updatedAt mergedAt headRefName baseRefName headRefOid
@@ -165,6 +170,191 @@ pub struct PullSearchResult {
     pub warnings: Vec<GitHubError>,
 }
 
+/// A pull request summary paired with the configured account that read it.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct AccountPull {
+    pub account: AccountScope,
+    pub pull: PullSummary,
+}
+
+/// Combined pull request list across all configured GitHub accounts.
+#[derive(Debug)]
+pub struct MultiAccountPullResult {
+    pub items: Vec<AccountPull>,
+    pub truncated: bool,
+    /// Per-account non-fatal warnings when at least one account succeeded.
+    pub warnings: Vec<String>,
+    /// Accounts whose credentials or access failed during this read.
+    pub revoked_accounts: Vec<AccountScope>,
+}
+
+fn is_access_revoked(error: &GitHubError) -> bool {
+    matches!(
+        error,
+        GitHubError::Authentication
+            | GitHubError::Denied
+            | GitHubError::CliUnavailable
+            | GitHubError::NotFound
+    )
+}
+
+impl GitHubClients {
+    /// Fetch a PR list mode across all configured accounts in parallel (bounded),
+    /// retaining each winning row's source account and deduplicating by PR URL
+    /// in configured account order.
+    pub async fn pull_requests_all(
+        &self,
+        accounts: &[AccountScope],
+        mode: PrMode,
+        merged_days: u32,
+        force: bool,
+    ) -> Result<MultiAccountPullResult, GitHubError> {
+        self.pull_requests_all_at(
+            accounts,
+            mode,
+            merged_days,
+            jiff::tz::Offset::UTC
+                .to_datetime(jiff::Timestamp::now())
+                .date(),
+            force,
+        )
+        .await
+    }
+
+    pub async fn pull_requests_all_at(
+        &self,
+        accounts: &[AccountScope],
+        mode: PrMode,
+        merged_days: u32,
+        today: Date,
+        force: bool,
+    ) -> Result<MultiAccountPullResult, GitHubError> {
+        let mut seen_accounts = HashSet::new();
+        let ordered: Vec<AccountScope> = accounts
+            .iter()
+            .filter(|account| seen_accounts.insert(account.key()))
+            .cloned()
+            .collect();
+        if ordered.is_empty() {
+            return Err(GitHubError::InvalidAccount);
+        }
+        let account_count = ordered.len();
+        let outcomes: Vec<(AccountScope, Result<PullSearchResult, GitHubError>)> =
+            stream::iter(ordered.into_iter().map(|account| {
+                let client = self.for_account(account.clone());
+                async move {
+                    let result = client
+                        .pull_requests_at(mode, merged_days, today, force)
+                        .await;
+                    (account, result)
+                }
+            }))
+            .buffered(ACCOUNT_FETCH_CONCURRENCY)
+            .collect()
+            .await;
+
+        let mut successful_accounts = 0usize;
+        let mut auth_errors = 0usize;
+        let mut first_error: Option<GitHubError> = None;
+        let mut first_revoked_error: Option<GitHubError> = None;
+        let mut truncated = false;
+        let mut warnings = Vec::new();
+        let mut revoked_accounts = Vec::new();
+        let mut seen_urls = HashSet::new();
+        let mut items = Vec::new();
+
+        for (account, outcome) in outcomes {
+            match outcome {
+                Ok(result) => {
+                    if let Some(revoked) = result.warnings.iter().find(|w| is_access_revoked(w)) {
+                        if matches!(revoked, GitHubError::Authentication) {
+                            auth_errors += 1;
+                        }
+                        self.for_account(account.clone()).invalidate_memory();
+                        revoked_accounts.push(account.clone());
+                        if first_revoked_error.is_none() {
+                            first_revoked_error = Some(revoked.clone());
+                        }
+                        if first_error.is_none() {
+                            first_error = Some(revoked.clone());
+                        }
+                        warnings.push(format!(
+                            "{}/{}: {revoked}",
+                            account.organization(),
+                            account.username()
+                        ));
+                        continue;
+                    }
+                    successful_accounts += 1;
+                    truncated |= result.truncated;
+                    for warning in result.warnings {
+                        if account_count > 1 {
+                            warnings.push(format!(
+                                "{}/{}: {warning}",
+                                account.organization(),
+                                account.username()
+                            ));
+                        } else {
+                            warnings.push(warning.to_string());
+                        }
+                    }
+                    for pull in result.items {
+                        if seen_urls.insert(pull.target.web_url()) {
+                            items.push(AccountPull {
+                                account: account.clone(),
+                                pull,
+                            });
+                        }
+                    }
+                }
+                Err(error) => {
+                    if matches!(error, GitHubError::Authentication) {
+                        auth_errors += 1;
+                    }
+                    if is_access_revoked(&error) {
+                        self.for_account(account.clone()).invalidate_memory();
+                        revoked_accounts.push(account.clone());
+                        if first_revoked_error.is_none() {
+                            first_revoked_error = Some(error.clone());
+                        }
+                    }
+                    if first_error.is_none() {
+                        first_error = Some(error.clone());
+                    }
+                    warnings.push(format!(
+                        "{}/{}: {error}",
+                        account.organization(),
+                        account.username()
+                    ));
+                }
+            }
+        }
+
+        if successful_accounts == 0 {
+            if let Some(revoked) = first_revoked_error {
+                return Err(revoked);
+            }
+            if auth_errors == account_count {
+                return Err(GitHubError::Authentication);
+            }
+            return Err(first_error.unwrap_or(GitHubError::InvalidData));
+        }
+
+        items.sort_by(|left, right| {
+            sort_date(&right.pull, mode)
+                .cmp(sort_date(&left.pull, mode))
+                .then_with(|| left.pull.target.cmp(&right.pull.target))
+        });
+
+        Ok(MultiAccountPullResult {
+            items,
+            truncated,
+            warnings,
+            revoked_accounts,
+        })
+    }
+}
+
 impl GitHubClient {
     pub async fn pull_requests(
         &self,
@@ -216,6 +406,9 @@ impl GitHubClient {
                     }
                 }
                 Err(error) => {
+                    if is_access_revoked(&error) {
+                        return Err(error);
+                    }
                     let limited = matches!(error, GitHubError::RateLimited { .. });
                     result.warnings.push(error);
                     if limited {
@@ -631,5 +824,323 @@ mod tests {
             .unwrap();
         assert!(query.contains("user:Personal"));
         assert!(!query.contains("org:Personal"));
+    }
+
+    struct MultiAccountFixture {
+        /// Optional delay in milliseconds per username so responses can arrive out of order.
+        delays_ms: BTreeMap<String, u64>,
+        /// Optional error returned for a username.
+        errors: BTreeMap<String, GitHubError>,
+        /// GraphQL nodes returned per username.
+        nodes: BTreeMap<String, Vec<Value>>,
+    }
+
+    impl Transport for MultiAccountFixture {
+        fn request<'a>(
+            &'a self,
+            account: &'a AccountScope,
+            request: ApiRequest,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<ApiResponse, GitHubError>> + Send + 'a>,
+        > {
+            Box::pin(async move {
+                if let Some(&ms) = self.delays_ms.get(account.username()) {
+                    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                }
+                if let Some(error) = self.errors.get(account.username()) {
+                    return Err(error.clone());
+                }
+                if request.path.starts_with("/users/") {
+                    return Ok(ApiResponse {
+                        status: 200,
+                        headers: BTreeMap::new(),
+                        body: json!({"type": "Organization"}),
+                    });
+                }
+                let nodes = self
+                    .nodes
+                    .get(account.username())
+                    .cloned()
+                    .unwrap_or_default();
+                Ok(ApiResponse {
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    body: json!({
+                        "data": {
+                            "search": {
+                                "issueCount": nodes.len(),
+                                "pageInfo": {"hasNextPage": false, "endCursor": null},
+                                "nodes": nodes
+                            }
+                        }
+                    }),
+                })
+            })
+        }
+    }
+
+    fn pr_node(
+        repo: &str,
+        number: u64,
+        title: &str,
+        updated: &str,
+        merged: Option<&str>,
+        approved: bool,
+    ) -> Value {
+        json!({
+            "number": number,
+            "title": title,
+            "state": if merged.is_some() { "MERGED" } else { "OPEN" },
+            "createdAt": "2026-10-01T00:00:00Z",
+            "updatedAt": updated,
+            "mergedAt": merged,
+            "headRefName": "feat",
+            "baseRefName": "main",
+            "headRefOid": format!("{number:040x}"),
+            "changedFiles": 1,
+            "isDraft": false,
+            "reviewDecision": if approved { "APPROVED" } else { "REVIEW_REQUIRED" },
+            "author": {"login": "alice"},
+            "repository": {"nameWithOwner": repo, "databaseId": 42},
+            "latestOpinion": {"nodes": if approved { vec![json!({"state": "APPROVED"})] } else { vec![] }},
+            "reviewThreads": {"totalCount": 1}
+        })
+    }
+
+    #[tokio::test]
+    async fn multi_account_aggregation_preserves_configured_order_and_source_viewer_state() {
+        // Account 1 responds slower than Account 2, yet Account 1 must win the
+        // duplicate PR #7 and retain its own unapproved state without merging.
+        let mut delays_ms = BTreeMap::new();
+        delays_ms.insert("first".into(), 30);
+        delays_ms.insert("second".into(), 1);
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            "first".into(),
+            vec![
+                pr_node(
+                    "team/shared",
+                    7,
+                    "Shared PR",
+                    "2026-10-10T10:00:00Z",
+                    None,
+                    false,
+                ),
+                pr_node(
+                    "team/alpha",
+                    1,
+                    "First only",
+                    "2026-10-08T10:00:00Z",
+                    None,
+                    false,
+                ),
+            ],
+        );
+        nodes.insert(
+            "second".into(),
+            vec![
+                pr_node(
+                    "team/shared",
+                    7,
+                    "Shared PR",
+                    "2026-10-10T10:00:00Z",
+                    None,
+                    true,
+                ),
+                pr_node(
+                    "team/beta",
+                    2,
+                    "Second only",
+                    "2026-10-12T10:00:00Z",
+                    None,
+                    false,
+                ),
+            ],
+        );
+        let clients = GitHubClients::with_transport(Arc::new(MultiAccountFixture {
+            delays_ms,
+            errors: BTreeMap::new(),
+            nodes,
+        }));
+        let first = AccountScope::new("first", "team").unwrap();
+        let second = AccountScope::new("second", "team").unwrap();
+        let merged = clients
+            .pull_requests_all_at(
+                &[first.clone(), second.clone(), first.clone()],
+                PrMode::MyPrs,
+                7,
+                Date::constant(2026, 10, 15),
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(merged.warnings.is_empty());
+        assert!(merged.revoked_accounts.is_empty());
+        // Sorted by updated_at desc: #2 (10-12, second), #7 (10-10, first), #1 (10-08, first).
+        assert_eq!(merged.items.len(), 3);
+        assert_eq!(merged.items[0].pull.target.number, 2);
+        assert_eq!(merged.items[0].account, second);
+        assert_eq!(merged.items[1].pull.target.number, 7);
+        assert_eq!(merged.items[1].account, first);
+        assert!(
+            !merged.items[1].pull.i_approved,
+            "winning row must retain first account's unapproved state, never merging second's approval"
+        );
+        assert_eq!(merged.items[2].pull.target.number, 1);
+        assert_eq!(merged.items[2].account, first);
+    }
+
+    #[tokio::test]
+    async fn multi_account_partial_auth_failure_warns_and_all_auth_failure_errors() {
+        let first = AccountScope::new("first", "team").unwrap();
+        let second = AccountScope::new("second", "team").unwrap();
+
+        let mut errors = BTreeMap::new();
+        errors.insert("first".into(), GitHubError::Authentication);
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            "second".into(),
+            vec![pr_node(
+                "team/beta",
+                9,
+                "Second merged",
+                "2026-10-10T10:00:00Z",
+                Some("2026-10-14T12:00:00Z"),
+                false,
+            )],
+        );
+        let partial_clients = GitHubClients::with_transport(Arc::new(MultiAccountFixture {
+            delays_ms: BTreeMap::new(),
+            errors,
+            nodes,
+        }));
+        let partial = partial_clients
+            .pull_requests_all_at(
+                &[first.clone(), second.clone()],
+                PrMode::RecentlyMerged,
+                7,
+                Date::constant(2026, 10, 15),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(partial.items.len(), 1);
+        assert_eq!(partial.items[0].account, second);
+        assert_eq!(partial.revoked_accounts, vec![first.clone()]);
+        assert_eq!(partial.warnings.len(), 1);
+
+        let mut all_errors = BTreeMap::new();
+        all_errors.insert("first".into(), GitHubError::Authentication);
+        all_errors.insert("second".into(), GitHubError::Authentication);
+        let failing_clients = GitHubClients::with_transport(Arc::new(MultiAccountFixture {
+            delays_ms: BTreeMap::new(),
+            errors: all_errors,
+            nodes: BTreeMap::new(),
+        }));
+        let err = failing_clients
+            .pull_requests_all_at(
+                &[first.clone(), second.clone()],
+                PrMode::MyPrs,
+                7,
+                Date::constant(2026, 10, 15),
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, GitHubError::Authentication);
+
+        // Mixed total failure (Account 1 times out, Account 2 loses auth): must
+        // return the access-revoked error so callers clear cached private rows.
+        let mut mixed_errors = BTreeMap::new();
+        mixed_errors.insert("first".into(), GitHubError::Timeout);
+        mixed_errors.insert("second".into(), GitHubError::Authentication);
+        let mixed_clients = GitHubClients::with_transport(Arc::new(MultiAccountFixture {
+            delays_ms: BTreeMap::new(),
+            errors: mixed_errors,
+            nodes: BTreeMap::new(),
+        }));
+        let mixed_err = mixed_clients
+            .pull_requests_all_at(
+                &[first.clone(), second.clone()],
+                PrMode::MyPrs,
+                7,
+                Date::constant(2026, 10, 15),
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(mixed_err, GitHubError::Authentication);
+
+        // Partial source revocation inside a multi-query mode (NeedsReview):
+        // if a second query for `first` fails with Denied, `first`'s partial
+        // items from query 1 must be discarded and `first` marked revoked.
+        struct PartialSourceRevocationFixture;
+        impl Transport for PartialSourceRevocationFixture {
+            fn request<'a>(
+                &'a self,
+                account: &'a AccountScope,
+                request: ApiRequest,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<ApiResponse, GitHubError>> + Send + 'a>,
+            > {
+                Box::pin(async move {
+                    if request.path.starts_with("/users/") {
+                        return Ok(ApiResponse {
+                            status: 200,
+                            headers: BTreeMap::new(),
+                            body: json!({"type": "Organization"}),
+                        });
+                    }
+                    let q = request
+                        .body
+                        .as_ref()
+                        .and_then(|b| b["variables"]["query"].as_str())
+                        .unwrap_or("");
+                    if account.username() == "first" && q.contains("reviewed-by:") {
+                        return Err(GitHubError::Denied);
+                    }
+                    let number = if account.username() == "first" {
+                        11
+                    } else {
+                        22
+                    };
+                    Ok(ApiResponse {
+                        status: 200,
+                        headers: BTreeMap::new(),
+                        body: json!({
+                            "data": {
+                                "search": {
+                                    "issueCount": 1,
+                                    "pageInfo": {"hasNextPage": false, "endCursor": null},
+                                    "nodes": [pr_node(
+                                        "team/repo",
+                                        number,
+                                        "Needs review PR",
+                                        "2026-10-14T00:00:00Z",
+                                        None,
+                                        false
+                                    )]
+                                }
+                            }
+                        }),
+                    })
+                })
+            }
+        }
+        let partial_source =
+            GitHubClients::with_transport(Arc::new(PartialSourceRevocationFixture))
+                .pull_requests_all_at(
+                    &[first.clone(), second.clone()],
+                    PrMode::NeedsReview,
+                    7,
+                    Date::constant(2026, 10, 15),
+                    false,
+                )
+                .await
+                .unwrap();
+        assert_eq!(partial_source.revoked_accounts, vec![first]);
+        assert_eq!(partial_source.items.len(), 1);
+        assert_eq!(partial_source.items[0].account, second);
+        assert_eq!(partial_source.items[0].pull.target.number, 22);
     }
 }

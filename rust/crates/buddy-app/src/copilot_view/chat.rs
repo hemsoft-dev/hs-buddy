@@ -1709,6 +1709,7 @@ mod sidebar_tests {
                         kind: "pr-detail",
                         details: "Visible synthetic PR description".into(),
                         account: Some("fixture-account".into()),
+                        multi_account: false,
                     },
                     cx,
                 );

@@ -9,6 +9,9 @@ pub(crate) struct AssistantContext {
     /// The GitHub account the page's data was loaded as; `None` for a view
     /// that shows no GitHub data. See [`AssistantContext::preamble_for`].
     pub account: Option<String>,
+    /// True when a merged view combines GitHub data from more than one account,
+    /// so its details must never be shared with a single-account conversation.
+    pub multi_account: bool,
 }
 impl AssistantContext {
     pub fn section(section: Option<Section>) -> Self {
@@ -19,6 +22,7 @@ impl AssistantContext {
             kind: "welcome",
             details: String::new(),
             account: None,
+            multi_account: false,
         }
     }
     pub fn suggestions(&self) -> &'static [&'static str] {
@@ -42,6 +46,12 @@ impl AssistantContext {
     /// account is withheld whole, its summary included; the error is the
     /// one-line notice saying so.
     pub fn preamble_for(&self, conversation_account: &str) -> Result<String, String> {
+        if self.multi_account {
+            return Err(
+                "This pull request list combines multiple GitHub accounts, so it was not shared with this conversation."
+                    .into(),
+            );
+        }
         match &self.account {
             Some(page) if !page.eq_ignore_ascii_case(conversation_account.trim()) => {
                 let conversation = match conversation_account.trim() {

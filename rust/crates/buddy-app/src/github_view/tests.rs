@@ -719,11 +719,22 @@ fn global_tabs_restore_account_and_route_and_badges_never_cross_accounts(
                 view.update(cx, |view, cx| {
                     view.change_account(Some(account("Second")), cx);
                     view.navigate(Route::Repositories, cx);
-                    assert!(view.mode_badges.is_empty());
+                    // Merged PR list badges belong to all configured accounts, so
+                    // switching the org-browsing account pill preserves them.
+                    assert_eq!(
+                        view.mode_badges.get(PrMode::MyPrs.key()).map(|(c, _)| *c),
+                        Some(3)
+                    );
                 });
                 (destination.restore)(window, cx);
                 assert_eq!(view.read(cx).account, Some(account("First")));
                 assert_eq!(view.read(cx).route, Route::Pull(pull(), PullTab::Files));
+                // Changing configured accounts clears merged PR badges.
+                Settings::update(cx, |config| config.github.accounts.truncate(1));
+                view.update(cx, |view, cx| {
+                    view.reconcile(cx);
+                    assert!(view.mode_badges.is_empty());
+                });
                 view
             })
         }))
@@ -768,21 +779,65 @@ fn removing_an_account_invalidates_tabs_history_and_retained_sidebar_callbacks(
                 assert!(tabs.items.iter().all(|tab| tab.key != stale.key));
                 let ticket = view.update(cx, |view, _| view.selection.begin().unwrap());
                 (stale.restore)(window, cx);
-                for link in sidebar {
-                    assert!(link.open(cx).is_none());
-                    (link.destination.restore)(window, cx);
-                }
                 assert_eq!(view.read(cx).account, Some(account("Second")));
                 assert_eq!(view.read(cx).route, Route::Repositories);
                 assert!(
                     view.read(cx).selection.accepts(&ticket),
                     "stale callbacks must not start a new selection/read"
                 );
+                // Sidebar PR links stay available while at least one account remains configured,
+                // then become unavailable once every account is removed.
+                assert!(sidebar.iter().all(|link| (link.destination.available)(cx)));
+                let mut empty_config = Settings::global(cx).config.clone();
+                empty_config.github.accounts.clear();
+                Settings::replace(cx, empty_config);
+                for link in sidebar {
+                    assert!(link.open(cx).is_none());
+                    (link.destination.restore)(window, cx);
+                }
+                assert_eq!(view.read(cx).account, None);
+                assert_eq!(view.read(cx).route, Route::Pulls(PrMode::MyPrs));
                 tabs.travel(false);
                 assert_eq!(tabs.active.as_deref(), Some("dashboard"));
                 tabs.travel(true);
                 assert_ne!(tabs.active.as_deref(), Some(stale.key.as_str()));
                 view
+            })
+        }))
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn back_discards_removed_accounts_routes_instead_of_reopening_under_another_account(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    cx.foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            setup(cx);
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    let mut view = GitHubView::new(window, cx);
+                    view.change_account(Some(account("First")), cx);
+                    // Simulate navigating from MyPrs -> Second's PR -> First's Repositories.
+                    view.history
+                        .push((Some(account("First")), Route::Pulls(PrMode::MyPrs)));
+                    view.history.push((
+                        Some(account("Second")),
+                        Route::Pull(pull(), PullTab::Conversation),
+                    ));
+                    view.route = Route::Repositories;
+                    // Remove Second from configured_accounts before clicking Back.
+                    view.configured_accounts.retain(|a| a.username() == "First");
+                    view.go_back(cx);
+                    assert_eq!(
+                        view.route,
+                        Route::Pulls(PrMode::MyPrs),
+                        "Back must skip Second's removed-account PR route and land on MyPrs"
+                    );
+                    assert_eq!(view.account, Some(account("First")));
+                    view
+                })
             })
         }))
         .unwrap();
@@ -1092,9 +1147,12 @@ fn github_view_hydrates_cached_pulls_synchronously_and_write_invalidates_account
         thread_count: 0,
         changed_files: 2,
     };
-    let seeded = buddy_core::data_cache::CachedGitHubRoute::Pulls {
+    let seeded = buddy_core::data_cache::CachedGitHubRoute::MergedPulls {
         mode: PrMode::MyPrs,
-        items: vec![pull],
+        items: vec![github::AccountPull {
+            account: scope.clone(),
+            pull,
+        }],
         truncated: false,
     };
 

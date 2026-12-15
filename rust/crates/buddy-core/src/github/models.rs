@@ -4,10 +4,22 @@ use super::GitHubError;
 use crate::config::GitHubAccount;
 
 /// Both organization and username participate in routing and cache identity.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct AccountScope {
     username: String,
     organization: String,
+}
+
+impl<'de> Deserialize<'de> for AccountScope {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Raw {
+            username: String,
+            organization: String,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        Self::new(&raw.username, &raw.organization).map_err(serde::de::Error::custom)
+    }
 }
 
 impl AccountScope {

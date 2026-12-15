@@ -14,11 +14,12 @@ mod injection_property_tests;
 mod tests;
 
 /// Where a confirmation prepared from a PR list row came from. The write is
-/// scoped to its PR, and is refused once the list it was prepared from has
-/// been reloaded, left or shown for another account.
+/// scoped to its PR and source account, and is refused once the list it was
+/// prepared from has been reloaded, left, or its source account removed.
 pub(super) struct ListOrigin {
     list: RequestTicket,
     scope: SelectionState,
+    account: AccountScope,
 }
 
 impl ListOrigin {
@@ -26,11 +27,16 @@ impl ListOrigin {
         self,
         current: &SelectionState,
         pending: PendingWrite,
+        account_available: bool,
     ) -> Result<ConfirmedWrite, GitHubError> {
-        if !current.accepts(&self.list) {
+        if !account_available || !current.accepts(&self.list) {
             return Err(GitHubError::StaleConfirmation);
         }
         pending.confirm(&self.scope)
+    }
+
+    pub(super) fn account(&self) -> &AccountScope {
+        &self.account
     }
 }
 
@@ -102,8 +108,8 @@ impl GitHubView {
     }
 
     pub(super) fn row_write(&self, pull: &ListedPull) -> Option<&RowWrite> {
-        self.write_key(&pull.target)
-            .and_then(|key| self.row_writes.get(&key))
+        self.row_writes
+            .get(&write_lock_key(&pull.account, &pull.target))
     }
 
     /// While a write runs, a read loads or a confirmation is open, a row
@@ -112,30 +118,36 @@ impl GitHubView {
         self.write_busy || self.loading || self.pending.is_some()
     }
 
-    /// Whether the row may start a GitHub write to its PR: open, nothing
-    /// else running, and not locked by an earlier write from the row or the
-    /// PR page, which [`GitHubView::write_locked`] decides for both.
+    /// Whether the row may start a GitHub write to its PR: open, source
+    /// account still configured, nothing else running, and not locked by an
+    /// earlier write from the row or the PR page.
     fn row_writable(&self, pull: &ListedPull) -> bool {
-        pull.open && !self.rows_busy() && !self.write_locked(&pull.target)
+        pull.open
+            && !self.rows_busy()
+            && self.pull_account_available(&pull.account)
+            && !self.write_locked_for(&pull.account, &pull.target)
     }
 
     /// Why the row's writes are disabled after an earlier write.
     pub(super) fn row_locked(&self, pull: &ListedPull) -> Option<&'static str> {
-        self.write_locked(&pull.target).then_some(ROW_LOCKED)
+        self.write_locked_for(&pull.account, &pull.target)
+            .then_some(ROW_LOCKED)
     }
 
-    /// The identity an open row menu acts on.
+    /// The identity an open row menu acts on: always the row's own source
+    /// account, never the view's org-browsing account selector.
     pub(super) fn row_target(&self, pull: &ListedPull) -> Option<RowTarget> {
         Some(RowTarget {
-            account: self.account.clone()?,
+            account: pull.account.clone(),
             pull: pull.target.clone(),
         })
     }
 
-    /// The row as the list shows it now, if the list is still a PR list for
-    /// the menu's account and still holds its PR.
+    /// The row as the list shows it now, if the list is still a PR list, the
+    /// row's source account is still configured, and the same account/PR pair
+    /// is still listed.
     pub(super) fn current_listed(&self, target: &RowTarget) -> Option<ListedPull> {
-        if self.account.as_ref() != Some(&target.account) {
+        if !matches!(self.route, Route::Pulls(_)) || !self.pull_account_available(&target.account) {
             return None;
         }
         self.data
@@ -143,7 +155,7 @@ impl GitHubView {
             .rows
             .iter()
             .filter_map(|row| self.listed(row))
-            .find(|listed| listed.target == target.pull)
+            .find(|listed| listed.target == target.pull && listed.account == target.account)
             .cloned()
     }
 
@@ -185,10 +197,11 @@ impl GitHubView {
         } else {
             format!("Bookmark {}", repo.name())
         };
+        let account_ready = self.pull_account_available(&pull.account);
         vec![
             MenuEntry {
                 label: "Request AI Review…".into(),
-                enabled: self.account.is_some(),
+                enabled: account_ready,
                 action: RowAction::AiReview,
             },
             MenuEntry {
@@ -206,7 +219,7 @@ impl GitHubView {
                 } else {
                     "Address Unresolved Comments".into()
                 },
-                enabled: self.account.is_some() && pull.threads > 0 && self.addressing.is_none(),
+                enabled: account_ready && pull.threads > 0 && self.addressing.is_none(),
                 action: RowAction::AddressComments,
             },
             MenuEntry {
@@ -253,21 +266,21 @@ impl GitHubView {
         }
         match action {
             RowAction::AiReview => {
-                if let Some(account) = self.account.clone() {
-                    cx.emit(GitHubEvent::PrepareAssistantReview(
-                        self.clients.for_account(account),
-                        pull.target.clone(),
-                    ));
-                }
+                cx.emit(GitHubEvent::PrepareAssistantReview(
+                    self.clients.for_account(pull.account.clone()),
+                    pull.target.clone(),
+                ));
             }
             RowAction::AddressComments => self.address_comments(target, pull, cx),
             RowAction::RequestCopilot => self.prepare_listed(
+                pull.account.clone(),
                 WriteAction::RequestCopilot {
                     pull: pull.target.clone(),
                 },
                 cx,
             ),
             RowAction::Approve => self.prepare_listed(
+                pull.account.clone(),
                 WriteAction::Approve {
                     pull: pull.target.clone(),
                     head_sha: pull.head_sha.clone(),
@@ -419,11 +432,18 @@ impl GitHubView {
         }
     }
 
-    /// Open the PR page's confirmation for a write from a list row.
-    pub(super) fn prepare_listed(&mut self, action: WriteAction, cx: &mut Context<Self>) {
+    /// Open the PR page's confirmation for a write from a list row, bound to
+    /// the row's exact source account rather than the org-browsing selector.
+    pub(super) fn prepare_listed(
+        &mut self,
+        account: AccountScope,
+        action: WriteAction,
+        cx: &mut Context<Self>,
+    ) {
         if self.rows_busy()
             || !matches!(self.route, Route::Pulls(_))
-            || self.write_locked(action.pull())
+            || !self.pull_account_available(&account)
+            || self.write_locked_for(&account, action.pull())
         {
             return;
         }
@@ -431,13 +451,17 @@ impl GitHubView {
             return;
         };
         let mut scope = SelectionState::default();
-        scope.select(Some(list.account.clone()), action.pull().key());
+        scope.select(Some(account.clone()), action.pull().key());
         scope.begin();
         self.pending_nudge = None;
         match PendingWrite::new(&scope, action) {
             Ok(pending) => {
                 self.pending = Some(pending);
-                self.pending_list = Some(ListOrigin { list, scope });
+                self.pending_list = Some(ListOrigin {
+                    list,
+                    scope,
+                    account,
+                });
             }
             Err(error) => self.status = Some(error.to_string()),
         }
@@ -453,27 +477,25 @@ impl GitHubView {
         self.row_writes.insert(key.into(), RowWrite::Running(text));
     }
 
-    /// Show a list write's outcome on its row. An approval marks the PR's
-    /// rows approved, as Electron's markApproved does, but only while its
-    /// account is shown: another account's list may hold the same PR.
+    /// Show a list write's outcome on its row. An approval marks only rows
+    /// owned by the approving account so another account's row for the same PR
+    /// is never marked approved.
     pub(super) fn finish_row_write(
         &mut self,
         key: &str,
+        account: &AccountScope,
         approval: bool,
         result: &Result<WriteReceipt, GitHubError>,
-        shown: bool,
     ) {
         match result {
             Ok(receipt) => {
                 self.row_writes
                     .insert(key.into(), RowWrite::Done(receipt.label));
-                if approval
-                    && shown
-                    && let Some(data) = &mut self.data
-                {
+                if approval && let Some(data) = &mut self.data {
                     for row in &mut data.rows {
                         if let Some(listed) = &mut row.listed
                             && listed.target == receipt.pull
+                            && listed.account == *account
                         {
                             listed.i_approved = true;
                         }

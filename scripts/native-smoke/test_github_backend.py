@@ -44,7 +44,9 @@ class GitHubBackendTests(unittest.TestCase):
             first = self.request(server, "/graphql", body)[1]["data"]["search"]
             second = self.request(server, "/graphql", body, "fixture-two")[1]["data"]["search"]
             self.assertIn("First private", first["nodes"][0]["title"])
+            self.assertEqual(first["nodes"][0]["number"], 7)
             self.assertIn("Second private", second["nodes"][0]["title"])
+            self.assertEqual(second["nodes"][0]["number"], 9)
             self.assertTrue(first["pageInfo"]["hasNextPage"])
             self.assertEqual(self.request(server, "/users/fixture-org", account="real-account")[0], 401)
             self.assertNotIn("Authorization", json.dumps(server.requests))

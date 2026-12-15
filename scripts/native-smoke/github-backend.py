@@ -155,7 +155,7 @@ class GitHubBackend:
             return 200, value, headers or {}
         parsed = urlparse(path)
         route, params = parsed.path, parse_qs(parsed.query)
-        if account is None or self.scenario == "auth" and account == "fixture-two":
+        if account is None or (self.scenario == "auth" and account == "fixture-two") or self.scenario == "auth-all":
             return 401, dict(message="Fixture authentication failure"), {}
         variables = (body or {}).get("variables", {})
         repo = variables.get("repo", "")
@@ -170,7 +170,8 @@ class GitHubBackend:
                 return ok(dict(data=dict(viewer=dict(login=account, pullRequests=connection([] if self.scenario == "empty" else [authored])))))
             if "NativePullRequests(" in query:
                 search = variables["query"]
-                nodes = [] if self.scenario in ("empty", "search-degraded") else [pull(account, approved="reviewed-by:" in search, merged="is:merged" in search)]
+                number = 9 if account == "fixture-two" else 7
+                nodes = [] if self.scenario in ("empty", "search-degraded") else [pull(account, number=number, approved="reviewed-by:" in search, merged="is:merged" in search)]
                 more = "author:" in search and "is:open" in search and not variables.get("after") and bool(nodes)
                 if variables.get("after"):
                     nodes = [dict(pull(account, 8), title="Paginated fixture follow-up")]

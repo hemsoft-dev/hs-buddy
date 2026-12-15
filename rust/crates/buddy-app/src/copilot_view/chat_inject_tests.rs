@@ -83,6 +83,7 @@ fn chat(
                                 details: PAGE.into(),
                                 // Loaded as the sidebar's own account.
                                 account: Some(SIDEBAR.into()),
+                                multi_account: false,
                             },
                             cx,
                         );
@@ -771,6 +772,7 @@ fn a_typed_turn_carries_the_page_only_when_it_was_loaded_as_the_conversations_ac
                     kind: "pr-detail",
                     details: PAGE.into(),
                     account: Some(LIST.to_uppercase()),
+                    multi_account: false,
                 },
                 cx,
             )

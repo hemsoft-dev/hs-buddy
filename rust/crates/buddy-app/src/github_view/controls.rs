@@ -470,10 +470,13 @@ impl GitHubView {
         }
         if let Some(route) = &row.route {
             let route = route.clone();
+            let row_account = row.account.clone();
             item = item.child(
                 Button::new(format!("github-item-{index}"))
                     .label(row.title.clone())
-                    .on_click(cx.listener(move |this, _, _, cx| this.open(route.clone(), cx))),
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_in_account(row_account.clone(), route.clone(), cx)
+                    })),
             );
         } else {
             item = item.child(
@@ -505,11 +508,16 @@ impl GitHubView {
         let mut links = h_flex().flex_wrap().gap_2();
         if let Some(author) = &row.author {
             let login = author.clone();
+            let row_account = row.account.clone();
             links = links.child(
                 Button::new(format!("github-item-author-{index}"))
                     .label(format!("@{login}"))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open(Route::User(login.clone(), UserTab::Overview), cx)
+                        this.open_in_account(
+                            row_account.clone(),
+                            Route::User(login.clone(), UserTab::Overview),
+                            cx,
+                        )
                     })),
             );
         }

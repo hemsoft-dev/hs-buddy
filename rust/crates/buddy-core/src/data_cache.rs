@@ -123,6 +123,11 @@ pub enum CachedGitHubRoute {
         items: Vec<crate::github::PullSummary>,
         truncated: bool,
     },
+    MergedPulls {
+        mode: crate::github::PrMode,
+        items: Vec<crate::github::AccountPull>,
+        truncated: bool,
+    },
     Repositories {
         page: crate::github::Page<crate::github::RepositorySummary>,
     },
@@ -177,6 +182,22 @@ pub fn ttl_ms(key: &str) -> i64 {
 
 fn serialized_len(data: &Value) -> Option<usize> {
     serde_json::to_string(data).ok().map(|s| s.len())
+}
+
+fn matches_account_invalidation(
+    key: &str,
+    account_key: &str,
+    exact_keys: &[String],
+    prefixes: &[String],
+) -> bool {
+    if exact_keys.iter().any(|exact| exact == key)
+        || prefixes.iter().any(|prefix| key.starts_with(prefix))
+    {
+        return true;
+    }
+    key.strip_prefix("pr:all:")
+        .and_then(|rest| rest.split(':').next())
+        .is_some_and(|accounts| accounts.split('+').any(|item| item == account_key))
 }
 
 fn normalize_entry(
@@ -421,6 +442,7 @@ enum DiskMutation {
         access_times: BTreeMap<String, i64>,
     },
     Remove {
+        account_key: String,
         exact_keys: Vec<String>,
         prefixes: Vec<String>,
     },
@@ -572,6 +594,7 @@ impl DiskWriter {
                 (Some(pruned), meta_before, None)
             }
             DiskMutation::Remove {
+                account_key,
                 exact_keys,
                 prefixes,
             } => {
@@ -586,8 +609,7 @@ impl DiskWriter {
                     let mut entries = read_raw_disk_entries(path);
                     let before = entries.len();
                     entries.retain(|key, _| {
-                        !exact_keys.iter().any(|exact| exact == key)
-                            && !prefixes.iter().any(|prefix| key.starts_with(prefix))
+                        !matches_account_invalidation(key, &account_key, &exact_keys, &prefixes)
                     });
                     (entries.len() != before).then_some(entries)
                 } else {
@@ -950,12 +972,12 @@ impl DataCache {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.clear_generation = state.clear_generation.wrapping_add(1);
         state.entries.retain(|key, _| {
-            !exact_keys.iter().any(|exact| exact == key)
-                && !prefixes.iter().any(|prefix| key.starts_with(prefix))
+            !matches_account_invalidation(key, account_key, &exact_keys, &prefixes)
         });
         // Acquire the disk ticket while holding `state` so its ticket is
         // strictly ordered with respect to any concurrent `put`.
         self.stage_mutation(DiskMutation::Remove {
+            account_key: account_key.to_string(),
             exact_keys,
             prefixes,
         })
@@ -1831,5 +1853,40 @@ mod tests {
             .get::<Vec<crate::github::TeamSummary>>("org-teams:org/user", NOW)
             .expect("long double-hyphen team slug must round-trip");
         assert_eq!(round_trip.data[0].slug, long_slug);
+    }
+
+    #[test]
+    fn account_invalidation_evicts_merged_pull_entries_containing_that_account_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let cache = DataCache::open(Some(path.clone()), NOW);
+        let generation = cache.clear_generation();
+
+        let shared_key = "pr:all:team/first+team/second:my-prs:d7";
+        let second_only_key = "pr:all:team/second:my-prs:d7";
+        cache
+            .put(generation, shared_key, &json!({"items": [1, 2]}), NOW)
+            .unwrap()
+            .commit()
+            .unwrap();
+        cache
+            .put(generation, second_only_key, &json!({"items": [2]}), NOW)
+            .unwrap()
+            .commit()
+            .unwrap();
+
+        cache
+            .invalidate_account("team/first")
+            .unwrap()
+            .commit()
+            .unwrap();
+
+        assert!(cache.get::<Value>(shared_key, NOW).is_none());
+        assert!(cache.get::<Value>(second_only_key, NOW).is_some());
+
+        // Reopen from disk to confirm merged-key removal was persisted too.
+        let reopened = DataCache::open(Some(path), NOW);
+        assert!(reopened.get::<Value>(shared_key, NOW).is_none());
+        assert!(reopened.get::<Value>(second_only_key, NOW).is_some());
     }
 }

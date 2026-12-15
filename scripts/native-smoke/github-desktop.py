@@ -196,6 +196,21 @@ def check_column(path, anchor, *markers):
     raise RuntimeError("The screenshot does not show all required text in one OCR column layout") from missing
 
 
+def require_second_account_detail_reads(requests):
+    """Opening #9 from the merged PR list must read it strictly as fixture-two.
+    `github-backend.py` records each GraphQL query up to its first `(`.
+    """
+    pr9_reads = [
+        request for request in requests
+        if request.get("query", "").strip() == "query NativePull"
+        and (request.get("variables") or {}).get("number") == 9
+    ]
+    if not any(request.get("account") == "fixture-two" for request in pr9_reads):
+        raise RuntimeError("Opening #9 from the merged PR list did not load it as fixture-two")
+    if any(request.get("account") == "fixture-one" for request in pr9_reads):
+        raise RuntimeError("Opening #9 from the merged PR list leaked a request to fixture-one")
+
+
 def verify_detail_requests(requests):
     reads = [request for request in requests if request.get("account") == "fixture-one"]
     for operation in ("NativePullComments", "NativePullReviews", "NativePullCommits",
@@ -619,6 +634,7 @@ def qualify(executable, output, session, version, backend, api):
         # The acknowledgement also says Refresh. Identify the toolbar row.
         ("between", "Refresh", "Filter loaded items", "Conversation"),
     ], record=True)
+    check(review / "list-dark.png", "First private", "Second private")
     check(review / "filter-list-dark.png", "First private", "List")
     check(review / "diff-dark.png", "navigation.rs", "native navigation", "Patch unavailable")
     check(review / "confirmation-dark.png", "Confirm as", "fixture-one", "Installed native fixture comment")
@@ -734,14 +750,18 @@ def qualify(executable, output, session, version, backend, api):
     value["ui"]["showBookmarkedOnly"] = False
     value["native"]["activeSection"] = "github"
     config.write_text(json.dumps(value))
+    light_start = len(api.requests)
     light = driver.drive("accounts-light", [
         ("resize", 900, 650), ("input", "Filter loaded items", "First private"),
         ("key", "Tab"), ("key", "Return"), ("sleep", 1), ("capture", "compact-keyboard-light"),
         ("resize", 1200, 820), ("content", "fixture-org / fixture-two"), ("sleep", 1), ("capture", "second-account-light"),
+        ("content", "#9 Second private navigation review"), ("wait_content", "Open on GitHub"), ("capture", "second-pr-detail-light"),
         ("content", "Repositories"), ("content", "fixture-org/limited"), ("capture", "rate-limit-light"),
         ("content", "Repositories"), ("content", "fixture-org/denied"), ("capture", "denied-light"),
     ])
-    check(light / "second-account-light.png", "Second private", absent=("First private", "Installed native fixture comment"))
+    check(light / "second-account-light.png", "First private", "Second private", absent=("Installed native fixture comment",))
+    check(light / "second-pr-detail-light.png", "Second private", absent=("First private", "Installed native fixture comment"))
+    require_second_account_detail_reads(api.requests[light_start:])
     check(light / "rate-limit-light.png", "GitHub is limiting requests")
     check(light / "denied-light.png", "cannot access")
     check(light / "compact-keyboard-light.png", "My PRs", "First private")
@@ -751,9 +771,16 @@ def qualify(executable, output, session, version, backend, api):
     qualify_issue_row_menu(driver, config, api, theme="light")
     qualify_ai_reviews(driver, config, backend, api, theme="light")
 
+    # Partial auth failure (fixture-two rejected, fixture-one healthy): merged
+    # My PRs keeps fixture-one's rows, drops fixture-two's rows, and warns.
     api.scenario = "auth"
     reset_section(config)
-    missing = driver.drive("missing-auth", [("content", "fixture-org / fixture-two"), ("sleep", 1), ("capture", "missing-auth-light")])
+    partial_auth = driver.drive("partial-auth", [("sleep", 1), ("capture", "partial-auth-light")])
+    check(partial_auth / "partial-auth-light.png", "First private", "Sign in to GitHub CLI", absent=("Second private",))
+    # Total auth failure (all configured accounts rejected): full-page auth error.
+    api.scenario = "auth-all"
+    reset_section(config)
+    missing = driver.drive("missing-auth", [("sleep", 1), ("capture", "missing-auth-light")])
     check(missing / "missing-auth-light.png", "Sign in to GitHub CLI", absent=("First private", "Second private"))
     api.scenario = "empty"
     reset_section(config)

@@ -4,29 +4,80 @@ use buddy_core::github::*;
 
 /// Persistent cache key for approved read-only list and overview routes.
 /// Detail routes (diffs, threads, issue bodies, commits) are never cached.
+#[cfg(test)]
 pub fn route_cache_key(account: &AccountScope, route: &Route, merged_days: u32) -> Option<String> {
-    let scope = account.key();
+    route_cache_key_for_accounts(
+        Some(account),
+        std::slice::from_ref(account),
+        route,
+        merged_days,
+    )
+}
+
+/// Persistent cache key supporting multi-account merged PR lists as well as
+/// single-account org/repo/member/team routes.
+pub fn route_cache_key_for_accounts(
+    account: Option<&AccountScope>,
+    accounts: &[AccountScope],
+    route: &Route,
+    merged_days: u32,
+) -> Option<String> {
     match route {
-        Route::Pulls(mode) => Some(format!("pr:{scope}:{}:d{merged_days}", mode.key())),
-        Route::Repositories => Some(format!("org-repos:{scope}")),
-        Route::Organization => Some(format!("org-overview:{scope}")),
-        Route::Members => Some(format!("org-members:{scope}")),
-        Route::Teams => Some(format!("org-teams:{scope}")),
+        Route::Pulls(mode) => {
+            if accounts.is_empty() {
+                return None;
+            }
+            let fingerprint = accounts
+                .iter()
+                .map(AccountScope::key)
+                .collect::<Vec<_>>()
+                .join("+");
+            Some(format!(
+                "pr:all:{fingerprint}:{}:d{merged_days}",
+                mode.key()
+            ))
+        }
+        Route::Repositories => Some(format!("org-repos:{}", account?.key())),
+        Route::Organization => Some(format!("org-overview:{}", account?.key())),
+        Route::Members => Some(format!("org-members:{}", account?.key())),
+        Route::Teams => Some(format!("org-teams:{}", account?.key())),
         _ => None,
     }
 }
 
 /// Reconstruct a [`PageData`] view model from a validated [`CachedRoute`].
-pub fn page_from_cached(account: &AccountScope, cached: CachedRoute) -> PageData {
+pub fn page_from_cached(account: Option<&AccountScope>, cached: CachedRoute) -> PageData {
     let mut data = PageData::default();
     match cached {
+        CachedRoute::MergedPulls {
+            mode,
+            items,
+            truncated,
+        } => {
+            data.title = mode.label().into();
+            data.rows = items
+                .into_iter()
+                .map(|item| pull_row(item.account, item.pull))
+                .collect();
+            if truncated {
+                data.warnings.push(
+                    "Search is limited to 1,000 results. Narrow the search on GitHub for older items."
+                        .into(),
+                );
+            }
+        }
         CachedRoute::Pulls {
             mode,
             items,
             truncated,
         } => {
             data.title = mode.label().into();
-            data.rows = items.into_iter().map(pull_row).collect();
+            if let Some(account) = account {
+                data.rows = items
+                    .into_iter()
+                    .map(|pull| pull_row(account.clone(), pull))
+                    .collect();
+            }
             if truncated {
                 data.warnings.push(
                     "Search is limited to 1,000 results. Narrow the search on GitHub for older items."
@@ -39,7 +90,7 @@ pub fn page_from_cached(account: &AccountScope, cached: CachedRoute) -> PageData
             data.paged(page, repository_row);
         }
         CachedRoute::Organization { overview } => {
-            data.title = account.organization().into();
+            data.title = account.map(AccountScope::organization).unwrap_or("").into();
             data.description = Some(format!(
                 "{} repositories · {} private or internal · {} archived · {} stars · {} forks · {} open issues and PRs · last push {}",
                 overview.repositories.len(),
@@ -155,6 +206,9 @@ pub struct Row {
     pub detail: String,
     pub body: Option<String>,
     pub route: Option<Route>,
+    /// The configured account that produced this row, when navigating from a
+    /// multi-account list must bind the destination to that source account.
+    pub account: Option<AccountScope>,
     pub author: Option<String>,
     pub url: Option<String>,
     pub comment: Option<CommentRef>,
@@ -179,6 +233,8 @@ pub struct ListedIssue {
 /// What a PR list row needs to approve its PR or offer Electron's card menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListedPull {
+    /// The configured GitHub account whose search returned this PR row.
+    pub account: AccountScope,
     pub target: PullRef,
     /// The head the list showed; an approval pins it, as the PR page's does.
     pub head_sha: String,
@@ -194,6 +250,7 @@ impl Row {
             detail: detail.into(),
             body: None,
             route: None,
+            account: None,
             author: None,
             url: None,
             comment: None,
@@ -241,7 +298,7 @@ impl PageData {
     }
 }
 
-pub(super) fn pull_row(pull: PullSummary) -> Row {
+pub(super) fn pull_row(account: AccountScope, pull: PullSummary) -> Row {
     let timestamp = pull
         .merged_at
         .as_deref()
@@ -259,9 +316,11 @@ pub(super) fn pull_row(pull: PullSummary) -> Row {
             timestamp
         ),
     );
+    row.account = Some(account.clone());
     row.author = Some(pull.author);
     row.url = Some(pull.target.web_url());
     row.listed = Some(ListedPull {
+        account,
         target: pull.target.clone(),
         head_sha: pull.head_sha,
         open: pull.state == "OPEN",
@@ -375,6 +434,55 @@ fn file_row(file: FileDiff) -> Row {
     row
 }
 
+/// Load a PR list mode across all configured accounts, preserving each row's
+/// source account for downstream actions and cache hydration.
+pub async fn load_pulls_with_cache(
+    clients: GitHubClients,
+    accounts: Vec<AccountScope>,
+    mode: PrMode,
+    force: bool,
+    merged_days: u32,
+) -> Result<(PageData, Option<CachedRoute>, Vec<AccountScope>), GitHubError> {
+    let mut data = PageData {
+        title: mode.label().into(),
+        ..Default::default()
+    };
+    let result = clients
+        .pull_requests_all(&accounts, mode, merged_days, force)
+        .await?;
+    let cached = if result.warnings.is_empty() {
+        let items = result
+            .items
+            .iter()
+            .cloned()
+            .map(|mut item| {
+                item.pull.body = None;
+                item
+            })
+            .collect();
+        Some(CachedRoute::MergedPulls {
+            mode,
+            items,
+            truncated: result.truncated,
+        })
+    } else {
+        None
+    };
+    data.rows = result
+        .items
+        .into_iter()
+        .map(|item| pull_row(item.account, item.pull))
+        .collect();
+    data.warnings = result.warnings;
+    if result.truncated {
+        data.warnings.push(
+            "Search is limited to 1,000 results. Narrow the search on GitHub for older items."
+                .into(),
+        );
+    }
+    Ok((data, cached, result.revoked_accounts))
+}
+
 pub async fn load_with_cache(
     client: GitHubClient,
     route: Route,
@@ -396,16 +504,24 @@ pub async fn load_with_cache(
                     .cloned()
                     .map(|mut pull| {
                         pull.body = None;
-                        pull
+                        AccountPull {
+                            account: client.account.clone(),
+                            pull,
+                        }
                     })
                     .collect();
-                cached = Some(CachedRoute::Pulls {
+                cached = Some(CachedRoute::MergedPulls {
                     mode,
                     items,
                     truncated: result.truncated,
                 });
             }
-            data.rows = result.items.into_iter().map(pull_row).collect();
+            let account = client.account.clone();
+            data.rows = result
+                .items
+                .into_iter()
+                .map(|pull| pull_row(account.clone(), pull))
+                .collect();
             data.warnings = result
                 .warnings
                 .into_iter()
@@ -521,12 +637,20 @@ pub async fn load_with_cache(
                         data.rows.push(row);
                     }
                 }
-                RepoTab::Pulls | RepoTab::ClosedPulls => data.paged(
-                    client
-                        .repository_pull_requests(&repo, tab == RepoTab::ClosedPulls, after, force)
-                        .await?,
-                    pull_row,
-                ),
+                RepoTab::Pulls | RepoTab::ClosedPulls => {
+                    let account = client.account.clone();
+                    data.paged(
+                        client
+                            .repository_pull_requests(
+                                &repo,
+                                tab == RepoTab::ClosedPulls,
+                                after,
+                                force,
+                            )
+                            .await?,
+                        |pull| pull_row(account.clone(), pull),
+                    )
+                }
                 RepoTab::Issues | RepoTab::ClosedIssues => data.paged(
                     client
                         .repository_issues(&repo, tab == RepoTab::ClosedIssues, after, force)
@@ -761,7 +885,12 @@ pub async fn load_with_cache(
                     let result = client
                         .user_pull_requests(&login, tab == UserTab::Reviewed, force)
                         .await?;
-                    data.rows = result.items.into_iter().map(pull_row).collect();
+                    let account = client.account.clone();
+                    data.rows = result
+                        .items
+                        .into_iter()
+                        .map(|pull| pull_row(account.clone(), pull))
+                        .collect();
                     data.warnings = result
                         .warnings
                         .into_iter()
