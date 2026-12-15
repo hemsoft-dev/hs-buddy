@@ -197,13 +197,6 @@ pub struct MultiAccountPullError {
     pub revoked_accounts: Vec<AccountScope>,
 }
 
-fn is_credential_revoked(error: &GitHubError) -> bool {
-    matches!(
-        error,
-        GitHubError::Authentication | GitHubError::Denied | GitHubError::CliUnavailable
-    )
-}
-
 fn is_access_revoked(error: &GitHubError) -> bool {
     matches!(
         error,
@@ -288,7 +281,7 @@ impl GitHubClients {
                     if let Some(revoked) = result
                         .warnings
                         .iter()
-                        .find(|warning| is_credential_revoked(warning))
+                        .find(|warning| is_access_revoked(warning))
                     {
                         if matches!(revoked, GitHubError::Authentication) {
                             auth_errors += 1;
@@ -433,7 +426,7 @@ impl GitHubClient {
                     }
                 }
                 Err(error) => {
-                    if is_credential_revoked(&error) {
+                    if is_access_revoked(&error) {
                         return Err(error);
                     }
                     let limited = matches!(error, GitHubError::RateLimited { .. });
@@ -1178,7 +1171,11 @@ mod tests {
         assert_eq!(partial_non_permission.items.len(), 2);
         assert_eq!(partial_non_permission.warnings.len(), 1);
 
-        for revoked_error in [GitHubError::Denied, GitHubError::Authentication] {
+        for revoked_error in [
+            GitHubError::Denied,
+            GitHubError::Authentication,
+            GitHubError::NotFound,
+        ] {
             let partial_revoked = GitHubClients::with_transport(Arc::new(PartialSourceFixture {
                 first_error: revoked_error,
             }))
