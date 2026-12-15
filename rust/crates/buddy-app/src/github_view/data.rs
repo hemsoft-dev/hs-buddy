@@ -614,13 +614,15 @@ pub async fn load_with_cache(
             match tab {
                 RepoTab::Overview => {
                     let detail = client.repository_detail(&repo, force).await?;
-                    data.repo_counts = Some((
-                        repo.clone(),
-                        buddy_core::data_cache::CachedRepoCounts {
-                            open_issues: detail.open_issues,
-                            open_prs: detail.open_prs,
-                        },
-                    ));
+                    if detail.open_issues.is_some() || detail.open_prs.is_some() {
+                        data.repo_counts = Some((
+                            repo.clone(),
+                            buddy_core::data_cache::CachedRepoCounts {
+                                open_issues: detail.open_issues,
+                                open_prs: detail.open_prs,
+                            },
+                        ));
+                    }
                     let summary = detail.repository;
                     data.description = summary.description;
                     data.warnings = detail.warnings;

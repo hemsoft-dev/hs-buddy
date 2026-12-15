@@ -49,6 +49,11 @@ pub(crate) struct ModeSnapshot {
     pub fetched_at_ms: i64,
     /// True only when the list loaded with zero warnings and `truncated == false`.
     pub complete: bool,
+    /// `DataCache::clear_generation()` when this snapshot was hydrated or fetched.
+    pub clear_gen: u64,
+    /// Accounts whose data may be represented in this snapshot (used to purge
+    /// only snapshots containing a revoked account while retaining healthy ones).
+    pub source_accounts: HashSet<AccountScope>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -74,7 +79,9 @@ pub(crate) struct GitHubPrefetch {
     config_generation: u64,
     inputs: Option<(Vec<AccountScope>, u32)>,
     modes: HashMap<PrMode, ModeSnapshot>,
+    mode_attempted_at: HashMap<PrMode, i64>,
     mode_errors: HashMap<PrMode, String>,
+    repo_attempted_at: HashMap<AccountScope, i64>,
     repo_errors: HashMap<AccountScope, String>,
     seen: HashMap<PrMode, HashSet<String>>,
     pending_seen_marks: HashSet<PrMode>,
@@ -158,7 +165,9 @@ impl GitHubPrefetch {
             config_generation: 0,
             inputs: None,
             modes: HashMap::new(),
+            mode_attempted_at: HashMap::new(),
             mode_errors: HashMap::new(),
+            repo_attempted_at: HashMap::new(),
             repo_errors: HashMap::new(),
             seen: HashMap::new(),
             pending_seen_marks: HashSet::new(),
@@ -196,7 +205,9 @@ impl GitHubPrefetch {
             config_generation: 0,
             inputs: None,
             modes: HashMap::new(),
+            mode_attempted_at: HashMap::new(),
             mode_errors: HashMap::new(),
+            repo_attempted_at: HashMap::new(),
             repo_errors: HashMap::new(),
             seen: HashMap::new(),
             pending_seen_marks: HashSet::new(),
@@ -292,7 +303,9 @@ impl GitHubPrefetch {
         }
         self.config_generation = self.config_generation.wrapping_add(1);
         self.modes.clear();
+        self.mode_attempted_at.clear();
         self.mode_errors.clear();
+        self.repo_attempted_at.clear();
         self.repo_errors.clear();
         self.seen.clear();
         self.pending_seen_marks.clear();
@@ -377,6 +390,8 @@ impl GitHubPrefetch {
                     urls,
                     fetched_at_ms: entry.fetched_at_ms,
                     complete: !truncated,
+                    clear_gen,
+                    source_accounts: accounts.iter().cloned().collect(),
                 },
             );
         }
@@ -469,7 +484,9 @@ impl GitHubPrefetch {
         self.config_generation = self.config_generation.wrapping_add(1);
         self.clients.clear();
         self.modes.clear();
+        self.mode_attempted_at.clear();
         self.mode_errors.clear();
+        self.repo_attempted_at.clear();
         self.repo_errors.clear();
         self.seen.clear();
         self.pending_seen_marks.clear();
@@ -532,17 +549,24 @@ impl GitHubPrefetch {
         let mut started_any_pr = false;
 
         for mode in PrMode::ALL {
+            let cooled_down = !force
+                && self
+                    .mode_attempted_at
+                    .get(&mode)
+                    .is_some_and(|at| now_ms.saturating_sub(*at) < stale_ms);
             let fresh = !force
                 && !self.mode_errors.contains_key(&mode)
                 && self.modes.get(&mode).is_some_and(|m| {
                     m.complete && now_ms.saturating_sub(m.fetched_at_ms) < stale_ms
                 });
             if fresh
+                || cooled_down
                 || self.in_flight_modes.contains(&mode)
                 || self.foreground_modes.contains(&mode)
             {
                 continue;
             }
+            self.mode_attempted_at.insert(mode, now_ms);
             self.mode_errors.remove(&mode);
             self.in_flight_modes.insert(mode);
             let mode_gen = {
@@ -586,7 +610,7 @@ impl GitHubPrefetch {
                                 !revoked.contains(acct)
                                     && this.clients.is_revoked_since(acct, start_rev_gen)
                             });
-                            if !revoked.is_empty() || concurrent_revocation {
+                            if concurrent_revocation {
                                 if let Some(cache) = &cache_clone
                                     && !this.clients.has_data_cache()
                                 {
@@ -596,6 +620,42 @@ impl GitHubPrefetch {
                                     }
                                 }
                                 this.purge_after_revocation(cx);
+                                return;
+                            }
+                            if !revoked.is_empty() {
+                                if let Some(cache) = &cache_clone
+                                    && !this.clients.has_data_cache()
+                                {
+                                    for acct in &revoked {
+                                        let write = cache.invalidate_account(&acct.key());
+                                        crate::data_cache::persist(write, cx);
+                                    }
+                                }
+                                let urls = canonical_sorted_urls(page_data.rows.iter().filter_map(
+                                    |row| row.listed.as_ref().map(|listed| listed.target.web_url()),
+                                ));
+                                let post_gen = cache_clone
+                                    .as_ref()
+                                    .map(|c| c.clear_generation())
+                                    .unwrap_or(clear_gen);
+                                let healthy_accounts: HashSet<AccountScope> = accounts_check
+                                    .iter()
+                                    .filter(|acct| !revoked.contains(*acct))
+                                    .cloned()
+                                    .collect();
+                                this.apply_partial_revocation(
+                                    mode,
+                                    ModeSnapshot {
+                                        count: page_data.rows.len(),
+                                        urls,
+                                        fetched_at_ms: completed_ms,
+                                        complete: false,
+                                        clear_gen: post_gen,
+                                        source_accounts: healthy_accounts,
+                                    },
+                                    &revoked,
+                                    cx,
+                                );
                                 return;
                             }
                             if cache_clone
@@ -633,6 +693,8 @@ impl GitHubPrefetch {
                                     urls,
                                     fetched_at_ms: completed_ms,
                                     complete,
+                                    clear_gen,
+                                    source_accounts: accounts_check.iter().cloned().collect(),
                                 },
                                 Some(clear_gen),
                                 cx,
@@ -688,6 +750,11 @@ impl GitHubPrefetch {
 
         // Prefetch first page of org repositories for each unique configured account.
         for account in accounts {
+            let cooled_down = !force
+                && self
+                    .repo_attempted_at
+                    .get(&account)
+                    .is_some_and(|at| now_ms.saturating_sub(*at) < stale_ms);
             let fresh = !force
                 && !self.repo_errors.contains_key(&account)
                 && self
@@ -695,11 +762,13 @@ impl GitHubPrefetch {
                     .get(&account)
                     .is_some_and(|at| now_ms.saturating_sub(*at) < stale_ms);
             if fresh
+                || cooled_down
                 || self.in_flight_repos.contains(&account)
                 || self.foreground_repos.contains(&account)
             {
                 continue;
             }
+            self.repo_attempted_at.insert(account.clone(), now_ms);
             self.repo_errors.remove(&account);
             self.in_flight_repos.insert(account.clone());
             let repo_gen = {
@@ -756,9 +825,10 @@ impl GitHubPrefetch {
                             crate::data_cache::persist(write, cx);
                         }
                         if let Err(err) = &outcome {
-                            this.repo_errors.insert(acct_for_cb, err.to_string());
+                            this.repo_errors
+                                .insert(acct_for_cb.clone(), err.to_string());
                         }
-                        this.purge_after_revocation(cx);
+                        this.purge_account_revocation(&acct_for_cb, cx);
                         return;
                     }
                     if cache_clone
@@ -800,6 +870,7 @@ impl GitHubPrefetch {
     fn purge_after_revocation(&mut self, cx: &mut Context<Self>) {
         self.config_generation = self.config_generation.wrapping_add(1);
         self.modes.clear();
+        self.mode_attempted_at.clear();
         self.seen.clear();
         self.unseen_urls.clear();
         self.pending_seen_marks.clear();
@@ -807,7 +878,48 @@ impl GitHubPrefetch {
         self.mode_generation.clear();
         self.in_flight_repos.clear();
         self.repo_generation.clear();
+        self.repo_attempted_at.clear();
         self.org_repos_fetched_at.clear();
+        self.active_prs_total = None;
+        cx.emit(GitHubPrefetchEvent::Revoked);
+    }
+
+    /// Retain healthy accounts' partial PR snapshot when another configured
+    /// account was revoked, without aborting healthy accounts' org-repo prefetches.
+    fn apply_partial_revocation(
+        &mut self,
+        mode: PrMode,
+        healthy_snapshot: ModeSnapshot,
+        revoked: &[AccountScope],
+        cx: &mut Context<Self>,
+    ) {
+        for acct in revoked {
+            self.org_repos_fetched_at.remove(acct);
+            self.modes
+                .retain(|_, snapshot| !snapshot.source_accounts.contains(acct));
+        }
+        self.seen.clear();
+        self.unseen_urls.clear();
+        self.pending_seen_marks.clear();
+        self.active_prs_total = None;
+        self.active_prs_error = Some(
+            "Active PR total unavailable: a GitHub account lost access. Retry or open Settings."
+                .into(),
+        );
+        self.modes.insert(mode, healthy_snapshot);
+        cx.emit(GitHubPrefetchEvent::Revoked);
+    }
+
+    /// Purge cached data potentially containing a revoked account's private rows
+    /// while preserving post-revocation healthy-only snapshots and other healthy
+    /// accounts' org-repo loads.
+    fn purge_account_revocation(&mut self, revoked: &AccountScope, cx: &mut Context<Self>) {
+        self.org_repos_fetched_at.remove(revoked);
+        self.modes
+            .retain(|_, snapshot| !snapshot.source_accounts.contains(revoked));
+        self.seen.clear();
+        self.unseen_urls.clear();
+        self.pending_seen_marks.clear();
         self.active_prs_total = None;
         cx.emit(GitHubPrefetchEvent::Revoked);
     }
@@ -843,26 +955,27 @@ impl GitHubPrefetch {
         now_ms: i64,
         clear_gen: Option<u64>,
         cx: &App,
-    ) {
+    ) -> bool {
         let Some((accounts, _)) = &self.inputs else {
-            return;
+            return false;
         };
         if accounts.is_empty() {
-            return;
+            return false;
         }
         if let Some(cache) = self.current_cache(cx) {
             let target_gen = clear_gen.unwrap_or_else(|| cache.clear_generation());
             if cache.clear_generation() != target_gen {
-                return;
+                return false;
             }
             let seen_key = seen_prs_cache_key(&account_keys(accounts), mode.key());
             let Some(write) = cache.put(target_gen, seen_key, &urls, now_ms) else {
-                return;
+                return false;
             };
             crate::data_cache::persist(Some(write), cx);
         }
         self.seen
             .insert(mode, urls.iter().cloned().collect::<HashSet<_>>());
+        true
     }
 
     fn recompute_active_prs_total(&mut self, clear_gen: Option<u64>, cx: &App) {
@@ -902,6 +1015,7 @@ impl GitHubPrefetch {
     pub(crate) fn record_revocation(&mut self, cx: &mut Context<Self>) {
         self.config_generation = self.config_generation.wrapping_add(1);
         self.modes.clear();
+        self.mode_attempted_at.clear();
         self.seen.clear();
         self.unseen_urls.clear();
         self.pending_seen_marks.clear();
@@ -911,6 +1025,7 @@ impl GitHubPrefetch {
         self.in_flight_repos.clear();
         self.foreground_repos.clear();
         self.repo_generation.clear();
+        self.repo_attempted_at.clear();
         self.org_repos_fetched_at.clear();
         self.active_prs_total = None;
         cx.emit(GitHubPrefetchEvent::Updated);
@@ -1007,6 +1122,8 @@ impl GitHubPrefetch {
                 urls,
                 fetched_at_ms: now_epoch_ms(),
                 complete: load.complete,
+                clear_gen: load.clear_gen,
+                source_accounts: load.accounts.iter().cloned().collect(),
             },
             Some(load.clear_gen),
             cx,
@@ -1051,10 +1168,26 @@ impl GitHubPrefetch {
         if let Some(snapshot) = self.modes.get(&mode).cloned()
             && snapshot.complete
         {
-            self.pending_seen_marks.remove(&mode);
-            self.persist_seen_set(mode, &snapshot.urls, now_epoch_ms(), None, cx);
-            self.recompute_unseen();
-            cx.emit(GitHubPrefetchEvent::Updated);
+            if self.persist_seen_set(
+                mode,
+                &snapshot.urls,
+                now_epoch_ms(),
+                Some(snapshot.clear_gen),
+                cx,
+            ) {
+                self.pending_seen_marks.remove(&mode);
+                self.recompute_unseen();
+                cx.emit(GitHubPrefetchEvent::Updated);
+            } else {
+                // Another process cleared/evicted the cache or invalidated this
+                // snapshot's generation: drop the stale snapshot instead of
+                // restoring potentially revoked URLs, and queue mark-as-seen
+                // for the next fresh complete load.
+                self.modes.remove(&mode);
+                self.unseen_urls.remove(&mode);
+                self.pending_seen_marks.insert(mode);
+                cx.emit(GitHubPrefetchEvent::Updated);
+            }
         } else {
             self.pending_seen_marks.insert(mode);
         }
@@ -1612,6 +1745,211 @@ mod tests {
                     .get::<Vec<String>>(&seen_key, now_epoch_ms())
                     .is_none()
             );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn cross_process_eviction_blocks_mark_as_seen_from_restoring_private_urls(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(buddy_core::data_cache::FILE_NAME);
+        let cache_b = Arc::new(DataCache::open(Some(path.clone()), now_epoch_ms()));
+        let fixture = Arc::new(PrefetchFixture::new(vec![1]));
+        let clients =
+            GitHubClients::with_transport(fixture.clone()).with_data_cache(cache_b.clone());
+
+        let prefetch = cx.update(|cx| {
+            cx.set_global(Settings::new(config_with_accounts(
+                &[("alice", "team")],
+                true,
+            )));
+            cx.set_global(Runtime::for_test(cx.background_executor().clone()));
+            let entity = cx.new(|cx| {
+                GitHubPrefetch::with_test_deps(clients.clone(), Some(cache_b.clone()), false, cx)
+            });
+            entity.update(cx, |this, cx| this.refresh(false, cx));
+            entity
+        });
+        cx.run_until_parked();
+
+        // A second PR arrives so MyPrs has a complete snapshot with an unseen URL.
+        *fixture.pr_numbers.lock().unwrap() = vec![1, 2];
+        cx.update(|cx| {
+            prefetch.update(cx, |this, cx| this.refresh(true, cx));
+        });
+        cx.run_until_parked();
+
+        // Another Buddy process revokes team/alice on the shared disk cache.
+        let cache_a = DataCache::open(Some(path.clone()), now_epoch_ms());
+        cache_a.invalidate_account_sync("team/alice");
+
+        // Opening MyPrs in Process B must NOT restore private PR URLs to disk.
+        cx.update(|cx| {
+            prefetch.update(cx, |this, cx| {
+                let _ = this.mark_as_seen(PrMode::MyPrs, cx);
+            });
+            let state = prefetch.read(cx);
+            assert!(
+                state.mode_badge(PrMode::MyPrs).is_none(),
+                "stale snapshot invalidated across processes must be dropped"
+            );
+            assert!(state.pending_seen_marks.contains(&PrMode::MyPrs));
+        });
+        let reopened = DataCache::open(Some(path), now_epoch_ms());
+        let seen_key = seen_prs_cache_key(&["team/alice".into()], PrMode::MyPrs.key());
+        assert!(
+            reopened
+                .get::<Vec<String>>(&seen_key, now_epoch_ms())
+                .is_none(),
+            "revoked private URLs must not be restored to disk after cross-process eviction"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn incomplete_prefetch_respects_refresh_interval_instead_of_retrying_every_poll(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(DataCache::open(
+            Some(dir.path().join(buddy_core::data_cache::FILE_NAME)),
+            now_epoch_ms(),
+        ));
+        let fixture = Arc::new(PrefetchFixture::new(vec![1]));
+        fixture.truncated.store(true, Ordering::SeqCst);
+        let clients = GitHubClients::with_transport(fixture.clone()).with_data_cache(cache.clone());
+
+        let prefetch = cx.update(|cx| {
+            cx.set_global(Settings::new(config_with_accounts(
+                &[("alice", "team")],
+                true,
+            )));
+            cx.set_global(Runtime::for_test(cx.background_executor().clone()));
+            let entity = cx.new(|cx| {
+                GitHubPrefetch::with_test_deps(clients.clone(), Some(cache.clone()), false, cx)
+            });
+            entity.update(cx, |this, cx| this.refresh(false, cx));
+            entity
+        });
+        cx.run_until_parked();
+
+        let calls_after_initial = fixture.search_calls.load(Ordering::SeqCst);
+        assert!(calls_after_initial > 0);
+
+        // Periodic 30-second poll within refresh_interval must NOT re-query capped modes.
+        cx.update(|cx| {
+            prefetch.update(cx, |this, cx| this.prefetch_if_stale(false, true, cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            fixture.search_calls.load(Ordering::SeqCst),
+            calls_after_initial,
+            "capped/incomplete searches must wait for refresh_interval instead of hammering on every 30s poll"
+        );
+
+        // Manual forced refresh still retries immediately.
+        cx.update(|cx| {
+            prefetch.update(cx, |this, cx| this.refresh(true, cx));
+        });
+        cx.run_until_parked();
+        assert!(fixture.search_calls.load(Ordering::SeqCst) > calls_after_initial);
+    }
+
+    #[gpui_kit::test]
+    fn partial_revocation_preserves_healthy_accounts_badge(cx: &mut gpui_kit::TestAppContext) {
+        struct PartialRevokeFixture;
+
+        impl Transport for PartialRevokeFixture {
+            fn request<'a>(
+                &'a self,
+                account: &'a AccountScope,
+                request: ApiRequest,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<ApiResponse, GitHubError>> + Send + 'a>,
+            > {
+                Box::pin(async move {
+                    if account.username() == "alice" {
+                        return Err(GitHubError::Authentication);
+                    }
+                    if request.path.starts_with("/users/") {
+                        return Ok(ApiResponse {
+                            status: 200,
+                            headers: BTreeMap::new(),
+                            body: serde_json::json!({"type": "Organization"}),
+                        });
+                    }
+                    if request.path.contains("/repos") {
+                        return Ok(ApiResponse {
+                            status: 200,
+                            headers: BTreeMap::new(),
+                            body: serde_json::json!([]),
+                        });
+                    }
+                    Ok(ApiResponse {
+                        status: 200,
+                        headers: BTreeMap::new(),
+                        body: serde_json::json!({
+                            "data": {
+                                "search": {
+                                    "issueCount": 1,
+                                    "pageInfo": {"hasNextPage": false, "endCursor": null},
+                                    "nodes": [{
+                                        "number": 42,
+                                        "title": "Healthy Bob PR",
+                                        "state": "OPEN",
+                                        "createdAt": "2026-10-15T12:00:00Z",
+                                        "updatedAt": "2026-10-15T12:42:00Z",
+                                        "mergedAt": "2026-10-15T12:00:00Z",
+                                        "headRefName": "feature",
+                                        "baseRefName": "main",
+                                        "headRefOid": "1111111111111111111111111111111111111111",
+                                        "changedFiles": 1,
+                                        "isDraft": false,
+                                        "reviewDecision": "REVIEW_REQUIRED",
+                                        "author": {"login": "bob"},
+                                        "repository": {"nameWithOwner": "team-b/demo", "databaseId": 142},
+                                        "latestOpinion": {"nodes": []},
+                                        "reviewThreads": {"totalCount": 0}
+                                    }]
+                                }
+                            }
+                        }),
+                    })
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(DataCache::open(
+            Some(dir.path().join(buddy_core::data_cache::FILE_NAME)),
+            now_epoch_ms(),
+        ));
+        let clients = GitHubClients::with_transport(Arc::new(PartialRevokeFixture))
+            .with_data_cache(cache.clone());
+
+        let prefetch = cx.update(|cx| {
+            cx.set_global(Settings::new(config_with_accounts(
+                &[("alice", "team-a"), ("bob", "team-b")],
+                true,
+            )));
+            cx.set_global(Runtime::for_test(cx.background_executor().clone()));
+            let entity = cx.new(|cx| {
+                GitHubPrefetch::with_test_deps(clients.clone(), Some(cache.clone()), false, cx)
+            });
+            entity.update(cx, |this, cx| this.refresh(false, cx));
+            entity
+        });
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            let state = prefetch.read(cx);
+            let badge = state
+                .mode_badge(PrMode::MyPrs)
+                .expect("healthy account PR count must remain available on partial revocation");
+            assert_eq!(badge.count, 1);
+            assert_eq!(badge.unseen, 0);
+            assert!(state.active_prs_total().is_none());
+            assert!(state.seen.is_empty());
         });
     }
 }

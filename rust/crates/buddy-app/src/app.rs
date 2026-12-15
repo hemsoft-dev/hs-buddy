@@ -1292,25 +1292,25 @@ impl BuddyApp {
                         count_el
                     }
                 });
+                let badge_tooltip = d.badge.as_ref().map(|b| {
+                    if b.unseen == 1 {
+                        format!("1 new PR · {}", b.tooltip)
+                    } else if b.unseen > 1 {
+                        format!("{} new PRs · {}", b.unseen, b.tooltip)
+                    } else {
+                        b.tooltip.clone()
+                    }
+                });
+                let accessible_name = match (&d.badge, &badge_tooltip) {
+                    (Some(b), Some(status)) => format!("{} ({}, {status})", d.label, b.count),
+                    _ => d.label.clone(),
+                };
                 Button::new(("navigation-item", i))
                     .ghost()
                     .label(d.label.clone())
-                    .accessibility_label(d.label.clone())
+                    .accessibility_label(accessible_name)
                     .selected(selected)
-                    .tooltip(
-                        d.badge
-                            .as_ref()
-                            .map(|b| {
-                                if b.unseen == 1 {
-                                    format!("1 new PR · {}", b.tooltip)
-                                } else if b.unseen > 1 {
-                                    format!("{} new PRs · {}", b.unseen, b.tooltip)
-                                } else {
-                                    b.tooltip.clone()
-                                }
-                            })
-                            .unwrap_or_else(|| d.label.clone()),
-                    )
+                    .tooltip(badge_tooltip.unwrap_or_else(|| d.label.clone()))
                     .children(badge)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if let Some(destination) = link.open(cx) {

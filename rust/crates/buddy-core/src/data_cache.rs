@@ -1084,29 +1084,31 @@ impl DataCache {
         })
     }
 
-    fn account_invalidation_targets(account_key: &str) -> (Vec<String>, Vec<String>) {
+    fn account_invalidation_targets(
+        account_key: &str,
+        include_seen: bool,
+    ) -> (Vec<String>, Vec<String>) {
         let exact_keys = vec![
             format!("org-repos:{account_key}"),
             format!("org-overview:{account_key}"),
             format!("org-members:{account_key}"),
             format!("org-teams:{account_key}"),
         ];
-        let prefixes = vec![
+        let mut prefixes = vec![
             format!("pr:{account_key}:"),
             format!("repo-counts:{account_key}:"),
             format!("user-activity:{account_key}:"),
             "pr:all-h:".to_string(),
-            "seen-prs:".to_string(),
             "dashboard:active-prs:".to_string(),
         ];
+        if include_seen {
+            prefixes.push("seen-prs:".to_string());
+        }
         (exact_keys, prefixes)
     }
 
-    /// Remove every cached GitHub/dashboard entry tied to `account_key`, bump
-    /// [`clear_generation`](Self::clear_generation) so in-flight pre-write
-    /// reads cannot repopulate stale rows, and return a staged [`DiskWrite`].
-    pub fn invalidate_account(&self, account_key: &str) -> Option<DiskWrite> {
-        let (exact_keys, prefixes) = Self::account_invalidation_targets(account_key);
+    fn invalidate_account_inner(&self, account_key: &str, include_seen: bool) -> Option<DiskWrite> {
+        let (exact_keys, prefixes) = Self::account_invalidation_targets(account_key, include_seen);
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.clear_generation = state.clear_generation.wrapping_add(1);
         state.entries.retain(|key, _| {
@@ -1121,6 +1123,20 @@ impl DataCache {
                 prefixes,
             },
         })
+    }
+
+    /// Remove every cached GitHub/dashboard entry tied to `account_key` (including
+    /// `seen-prs:` snapshots), bump [`clear_generation`](Self::clear_generation)
+    /// so in-flight reads cannot repopulate stale rows, and return a staged
+    /// [`DiskWrite`]. Use for account removal or access revocation.
+    pub fn invalidate_account(&self, account_key: &str) -> Option<DiskWrite> {
+        self.invalidate_account_inner(account_key, true)
+    }
+
+    /// Remove cached GitHub data entries tied to `account_key` after an ordinary
+    /// write while preserving persisted `seen-prs:` unread tracking across restarts.
+    pub fn invalidate_account_data(&self, account_key: &str) -> Option<DiskWrite> {
+        self.invalidate_account_inner(account_key, false)
     }
 
     /// Remove every cached GitHub/dashboard entry tied to any organization
@@ -1146,14 +1162,23 @@ impl DataCache {
         }
     }
 
-    /// Remove every cached GitHub/dashboard entry tied to `account_key` and
-    /// persist the removal synchronously (used from background I/O threads on
-    /// GitHub writes, including uncertain writes).
+    /// Remove every cached GitHub/dashboard entry tied to `account_key` (including
+    /// `seen-prs:` snapshots) and persist synchronously (used on access revocation).
     pub fn invalidate_account_sync(&self, account_key: &str) {
         if let Some(write) = self.invalidate_account(account_key)
             && let Err(err) = write.commit()
         {
             log::warn!("native data cache invalidation could not be persisted: {err}");
+        }
+    }
+
+    /// Remove cached GitHub data entries tied to `account_key` and persist
+    /// synchronously after ordinary GitHub writes, preserving `seen-prs:` state.
+    pub fn invalidate_account_data_sync(&self, account_key: &str) {
+        if let Some(write) = self.invalidate_account_data(account_key)
+            && let Err(err) = write.commit()
+        {
+            log::warn!("native data cache write invalidation could not be persisted: {err}");
         }
     }
 
@@ -2270,8 +2295,47 @@ mod tests {
                 .is_some()
         );
 
-        // Login revocation for "alice" evicts seen-prs + alice's repo-counts & user-activity,
-        // while preserving bob's repo-counts and user-activity.
+        // Ordinary GitHub write invalidation evicts alice's data routes while
+        // preserving persisted seen-prs tracking across restarts.
+        reopened.invalidate_account_data_sync("org-a/alice");
+        assert!(
+            reopened.get::<Vec<String>>(&seen_key, NOW).is_some(),
+            "ordinary GitHub writes must preserve persisted seen-prs snapshots"
+        );
+        assert!(reopened.get::<CachedRepoCounts>(&counts_key, NOW).is_none());
+        assert!(
+            reopened
+                .get::<CachedGitHubRoute>(&activity_key, NOW)
+                .is_none()
+        );
+        assert!(
+            reopened
+                .get::<CachedRepoCounts>(&bob_counts_key, NOW)
+                .is_some()
+        );
+
+        // Repopulate alice's counts/activity, then verify login revocation evicts
+        // seen-prs AND alice's entries while preserving bob's.
+        let gen_after_write = reopened.clear_generation();
+        reopened
+            .put(
+                gen_after_write,
+                &counts_key,
+                &CachedRepoCounts {
+                    open_issues: Some(4),
+                    open_prs: Some(2),
+                },
+                NOW,
+            )
+            .unwrap()
+            .commit()
+            .unwrap();
+        reopened
+            .put(gen_after_write, &activity_key, &activity, NOW)
+            .unwrap()
+            .commit()
+            .unwrap();
+
         reopened.invalidate_login_sync("alice");
         assert!(reopened.get::<Vec<String>>(&seen_key, NOW).is_none());
         assert!(reopened.get::<CachedRepoCounts>(&counts_key, NOW).is_none());

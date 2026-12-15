@@ -229,6 +229,15 @@ impl GitHubClient {
         }
     }
 
+    /// Evict in-memory and cached GitHub data entries for an ordinary write
+    /// while preserving persisted `seen-prs:` unread tracking across restarts.
+    fn invalidate_for_write(&self) {
+        self.invalidate_memory();
+        if let Some(data_cache) = &self.shared.data_cache {
+            data_cache.invalidate_account_data_sync(&self.account.key());
+        }
+    }
+
     /// Evict in-memory and disk cache entries for every organization sharing
     /// this client's GitHub username (including disk-only sibling organizations
     /// never loaded in memory during this process).
@@ -262,8 +271,9 @@ impl GitHubClient {
         };
         if request.is_write {
             // Also invalidate on uncertain/failed writes. A prior cached GET
-            // must not be mistaken for post-write verification.
-            self.invalidate();
+            // must not be mistaken for post-write verification, while seen-PR
+            // unread indicators remain intact across ordinary writes.
+            self.invalidate_for_write();
         } else if !force {
             let cached = self
                 .shared
@@ -306,10 +316,14 @@ impl GitHubClient {
         }
         if login_revoked {
             self.invalidate_login();
-        } else if is_write || access_revoked {
-            // Reads begun during a write or before credentials were revoked
-            // must not stay cached in memory or on disk.
+        } else if access_revoked {
+            // Reads begun before credentials were revoked must not stay cached
+            // in memory or on disk, and seen-PR snapshots are evicted too.
             self.invalidate();
+        } else if is_write {
+            // Reads begun during an ordinary write must not stay cached in
+            // memory or on disk, while preserving persisted seen-PR tracking.
+            self.invalidate_for_write();
         } else if let Some(sequence) = sequence {
             self.shared
                 .cache
