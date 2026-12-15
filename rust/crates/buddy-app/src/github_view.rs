@@ -470,6 +470,7 @@ impl GitHubView {
             let revoked_while_away = revocation_generation != self.seen_revocation_generation;
             if revoked_while_away {
                 self.seen_revocation_generation = revocation_generation;
+                self.cancel_read();
                 self.data = None;
                 self.data_from_disk_cache = false;
                 self.mode_badges.clear();

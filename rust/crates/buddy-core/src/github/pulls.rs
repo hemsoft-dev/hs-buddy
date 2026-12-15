@@ -253,11 +253,25 @@ impl GitHubClients {
         let account_count = ordered.len();
         let outcomes: Vec<(AccountScope, Result<PullSearchResult, GitHubError>)> =
             stream::iter(ordered.into_iter().map(|account| {
+                let clients = self.clone();
                 let client = self.for_account(account.clone());
                 async move {
                     let result = client
                         .pull_requests_at(mode, merged_days, today, force)
                         .await;
+                    if let Err(ref error) = result
+                        && is_access_revoked(error)
+                    {
+                        clients.record_revocation();
+                        if matches!(
+                            error,
+                            GitHubError::Authentication | GitHubError::CliUnavailable
+                        ) {
+                            client.invalidate_login();
+                        } else {
+                            client.invalidate();
+                        }
+                    }
                     (account, result)
                 }
             }))
@@ -359,15 +373,24 @@ impl GitHubClients {
                     }
                 }
                 Err(error) => {
-                    if matches!(error, GitHubError::Authentication) {
+                    let effective_revoked = if is_access_revoked(&error) {
+                        Some(error.clone())
+                    } else {
+                        revoked_logins
+                            .get(&account.username().to_ascii_lowercase())
+                            .cloned()
+                    };
+                    if matches!(error, GitHubError::Authentication)
+                        || matches!(effective_revoked, Some(GitHubError::Authentication))
+                    {
                         auth_errors += 1;
                     }
-                    if is_access_revoked(&error) {
+                    if let Some(revoked) = effective_revoked {
                         self.record_revocation();
                         self.for_account(account.clone()).invalidate_memory();
                         revoked_accounts.push(account.clone());
                         if first_revoked_error.is_none() {
-                            first_revoked_error = Some(error.clone());
+                            first_revoked_error = Some(revoked);
                         }
                     }
                     if first_error.is_none() {
@@ -1315,7 +1338,38 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.error, GitHubError::Authentication);
-        assert_eq!(err.revoked_accounts, vec![org_a, org_b]);
+        assert_eq!(err.revoked_accounts, vec![org_a.clone(), org_b.clone()]);
         assert!(clients.cache_contents().is_empty());
+
+        // Also confirm a sibling scope that timed out is included in revoked_accounts
+        // when the shared login hits Authentication on another organization.
+        struct SiblingTimeoutAndAuthFixture;
+        impl Transport for SiblingTimeoutAndAuthFixture {
+            fn request<'a>(
+                &'a self,
+                account: &'a AccountScope,
+                _request: ApiRequest,
+            ) -> super::super::transport::ApiFuture<'a> {
+                Box::pin(async move {
+                    if account.organization() == "org-a" {
+                        Err(GitHubError::Timeout)
+                    } else {
+                        Err(GitHubError::Authentication)
+                    }
+                })
+            }
+        }
+        let err = GitHubClients::with_transport(Arc::new(SiblingTimeoutAndAuthFixture))
+            .pull_requests_all_at(
+                &[org_a.clone(), org_b.clone()],
+                PrMode::MyPrs,
+                7,
+                Date::constant(2026, 10, 15),
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.error, GitHubError::Authentication);
+        assert_eq!(err.revoked_accounts, vec![org_a, org_b]);
     }
 }

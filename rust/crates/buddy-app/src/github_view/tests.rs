@@ -1625,5 +1625,42 @@ fn leaving_github_mid_refresh_after_auth_failure_clears_retained_rows_on_return(
         let data = view.read(cx).data.as_ref().expect("reloaded list shown");
         assert_eq!(data.rows.len(), 1);
         assert_eq!(data.rows[0].title, "#2 Second PR");
+        assert!(!view.read(cx).loading);
+    });
+
+    // Also verify reopening via set_active(true) while already active and loading
+    // after a mid-refresh revocation cancels the old read and never sticks loading.
+    let (second_tx2, second_rx2) = futures::channel::oneshot::channel();
+    let (first_failed_tx2, first_failed_rx2) = futures::channel::oneshot::channel();
+    *transport.second_gate.lock().unwrap() = Some(second_rx2);
+    *transport.first_failed_tx.lock().unwrap() = Some(first_failed_tx2);
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.load(true, false, cx);
+        });
+    });
+    cx.foreground_executor()
+        .clone()
+        .block_test(first_failed_rx2)
+        .unwrap();
+    cx.run_until_parked();
+    drop(second_tx2);
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            assert!(view.active && view.loading);
+            view.set_active(true, cx);
+            assert!(view.loading, "replacement load should start cleanly");
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let view_ref = view.read(cx);
+        assert!(
+            !view_ref.loading,
+            "reopening active list during revocation must never stick loading=true"
+        );
+        let data = view_ref.data.as_ref().expect("replacement load completed");
+        assert_eq!(data.rows.len(), 1);
+        assert_eq!(data.rows[0].title, "#2 Second PR");
     });
 }
