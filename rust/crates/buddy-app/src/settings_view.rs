@@ -1059,12 +1059,14 @@ impl SettingsView {
                     && self
                         .active_cli_account
                         .as_deref()
-                        .is_some_and(|active| !active.eq_ignore_ascii_case(&resolved_account))
+                        .is_none_or(|active| !active.eq_ignore_ascii_case(&resolved_account))
                 {
-                    // A newer CLI login probe already resolved a different account;
-                    // drop this stale catalog and reload for the newer login.
+                    // A newer CLI login probe resolved a different account (or
+                    // signed out); drop this stale catalog and reload if needed.
                     self.forget_models();
-                    self.maybe_auto_load_models(cx);
+                    if self.active_cli_account.is_some() {
+                        self.maybe_auto_load_models(cx);
+                    }
                     return;
                 }
                 if can_sync_cli {

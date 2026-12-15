@@ -278,7 +278,7 @@ impl SettingsView {
         id: String,
         cx: &mut Context<Self>,
     ) {
-        if self.busy || self.must_reload || self.snapshot.is_none() {
+        if self.busy || self.models_loading || self.must_reload || self.snapshot.is_none() {
             self.pending_model_selects = true;
             cx.notify();
             return;
@@ -456,7 +456,8 @@ impl SettingsView {
                                 .debug_selector(|| "copilot-default-model-select".into())
                                 .child(
                                     Select::new(&self.default_model_select)
-                                        .disabled(disabled)
+                                        .accessibility_label("Default Model")
+                                        .disabled(disabled || self.models_loading)
                                         .search_placeholder("Search models…"),
                                 ),
                         )
@@ -482,7 +483,8 @@ impl SettingsView {
                                 .debug_selector(|| "copilot-premium-model-select".into())
                                 .child(
                                     Select::new(&self.premium_model_select)
-                                        .disabled(disabled)
+                                        .accessibility_label("Premium Model")
+                                        .disabled(disabled || self.models_loading)
                                         .search_placeholder("Search models…"),
                                 ),
                         )

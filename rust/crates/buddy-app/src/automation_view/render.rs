@@ -175,7 +175,6 @@ impl AutomationView {
         cx: &mut Context<Self>,
     ) {
         self.form = Some(Form::new_job(job.as_ref(), duplicate, window, cx));
-        crate::view_activity::record(cx);
         self.cleanup_confirm = false;
         self.dismiss_notice();
         self.error = None;
@@ -197,7 +196,6 @@ impl AutomationView {
             window,
             cx,
         ));
-        crate::view_activity::record(cx);
         self.cleanup_confirm = false;
         self.dismiss_notice();
         self.error = None;

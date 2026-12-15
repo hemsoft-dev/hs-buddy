@@ -2993,21 +2993,22 @@ mod tests {
             return;
         }
         use gpui_kit::test::TestWindowExt as _;
-        let mut config = buddy_core::config::AppConfig::default();
-        for card in buddy_core::dashboard::DASHBOARD_CARDS {
-            config.ui.dashboard_cards.insert(card.key().into(), false);
-        }
-        let (window, shell) = test_shell(cx, config, Default::default(), Some(Section::GitHub));
+        let (window, shell) = status_click_shell(cx);
         let opens = Rc::new(Cell::new(0));
         let count = opens.clone();
         cx.update(|cx| {
-            cx.set_global(crate::runtime::Runtime::start());
             cx.set_global(crate::view_activity::ViewOpens(Rc::new(move |_| {
                 count.set(count.get() + 1)
             })))
         });
         let mut visual = gpui_kit::VisualTestContext::from_window(window, cx);
         visual.update(|window, cx| {
+            // Keep dashboard background I/O suppressed so this GPUI test stays
+            // single-threaded and deterministic under the test scheduler.
+            shell.update(cx, |app, cx| {
+                app.dashboard
+                    .update(cx, |dashboard, _| dashboard.suppress_io_for_test())
+            });
             // Activity-bar direct views (Dashboard, Bookmarks, Ralph, Terminal, Tempo)
             // each count on open and on repeat.
             for section in [
@@ -3063,10 +3064,14 @@ mod tests {
             window.render_frame(cx);
             assert_eq!(opens.get(), 12);
 
-            let first_tab_restore = shell.read_with(cx, |app, _| {
-                app.tabs.items.first().map(|tab| tab.restore.clone())
+            let retained_tab_restore = shell.read_with(cx, |app, _| {
+                app.tabs
+                    .items
+                    .iter()
+                    .find(|tab| tab.section.is_some())
+                    .map(|tab| tab.restore.clone())
             });
-            if let Some(restore) = first_tab_restore {
+            if let Some(restore) = retained_tab_restore {
                 restore(window, cx);
             }
             BuddyApp::toggle_assistant(cx);
