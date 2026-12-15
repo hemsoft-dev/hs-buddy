@@ -997,6 +997,19 @@ impl DataCache {
         disk_epoch
     }
 
+    /// Whether this cache is backed by a file on disk (`false` for memory-only
+    /// caches such as fixture runs without `BUDDY_CACHE_DIR`).
+    pub fn is_persistent(&self) -> bool {
+        self.path.is_some()
+    }
+
+    /// Current cross-process disk epoch observed from `.native-data-cache.epoch`
+    /// (`0` for memory-only caches).
+    pub fn disk_epoch(&self) -> u64 {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        self.sync_disk_epoch(&mut state, None)
+    }
+
     /// Monotonic generation bumped on every [`clear`](Self::clear) or
     /// [`invalidate_account`](Self::invalidate_account) and combined with the
     /// cross-process clear epoch on disk. Callers capture this before starting

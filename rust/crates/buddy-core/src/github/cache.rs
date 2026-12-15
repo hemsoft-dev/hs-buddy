@@ -98,6 +98,7 @@ pub struct GitHubClients {
     transport: Arc<dyn Transport>,
     cache: Arc<Mutex<Cache>>,
     data_cache: Option<Arc<crate::data_cache::DataCache>>,
+    seen_disk_epoch: Arc<AtomicU64>,
     revocation_generation: Arc<AtomicU64>,
     revoked_at: Arc<Mutex<HashMap<String, u64>>>,
 }
@@ -114,6 +115,7 @@ impl GitHubClients {
             transport,
             cache: Arc::new(Mutex::new(Cache::default())),
             data_cache: None,
+            seen_disk_epoch: Arc::new(AtomicU64::new(0)),
             revocation_generation: Arc::new(AtomicU64::new(0)),
             revoked_at: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -158,6 +160,8 @@ impl GitHubClients {
     /// Attach the process-wide disk data cache so write invalidations clear
     /// persisted read models for the written account as well.
     pub fn with_data_cache(mut self, data_cache: Arc<crate::data_cache::DataCache>) -> Self {
+        self.seen_disk_epoch
+            .store(data_cache.disk_epoch(), Ordering::Release);
         self.data_cache = Some(data_cache);
         self
     }
@@ -170,9 +174,26 @@ impl GitHubClients {
     }
 
     pub fn clear(&self) {
+        if let Some(data_cache) = &self.data_cache {
+            self.seen_disk_epoch
+                .store(data_cache.disk_epoch(), Ordering::Release);
+        }
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
         cache.entries.clear();
         cache.pending.clear();
+    }
+
+    fn sync_cross_process_epoch(&self) {
+        let Some(data_cache) = &self.data_cache else {
+            return;
+        };
+        let disk_epoch = data_cache.disk_epoch();
+        let previous = self.seen_disk_epoch.swap(disk_epoch, Ordering::AcqRel);
+        if disk_epoch != previous {
+            let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            cache.entries.clear();
+            cache.pending.clear();
+        }
     }
 
     /// Every cached and in-flight request, as `cached account path` and
@@ -225,7 +246,11 @@ impl GitHubClient {
     pub fn invalidate(&self) {
         self.invalidate_memory();
         if let Some(data_cache) = &self.shared.data_cache {
+            self.shared.sync_cross_process_epoch();
             data_cache.invalidate_account_sync(&self.account.key());
+            self.shared
+                .seen_disk_epoch
+                .store(data_cache.disk_epoch(), Ordering::Release);
         }
     }
 
@@ -234,7 +259,11 @@ impl GitHubClient {
     fn invalidate_for_write(&self) {
         self.invalidate_memory();
         if let Some(data_cache) = &self.shared.data_cache {
+            self.shared.sync_cross_process_epoch();
             data_cache.invalidate_account_data_sync(&self.account.key());
+            self.shared
+                .seen_disk_epoch
+                .store(data_cache.disk_epoch(), Ordering::Release);
         }
     }
 
@@ -256,7 +285,11 @@ impl GitHubClient {
             });
         }
         if let Some(data_cache) = &self.shared.data_cache {
+            self.shared.sync_cross_process_epoch();
             data_cache.invalidate_login_sync(self.account.username());
+            self.shared
+                .seen_disk_epoch
+                .store(data_cache.disk_epoch(), Ordering::Release);
         }
     }
 
@@ -275,6 +308,7 @@ impl GitHubClient {
             // unread indicators remain intact across ordinary writes.
             self.invalidate_for_write();
         } else if !force {
+            self.shared.sync_cross_process_epoch();
             let cached = self
                 .shared
                 .cache
@@ -695,5 +729,70 @@ mod tests {
                 .get::<serde_json::Value>("org-repos:team/second", now_ms + 10)
                 .is_some()
         );
+    }
+
+    #[tokio::test]
+    async fn cross_process_disk_eviction_clears_other_process_http_cache() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingTransport {
+            calls: AtomicUsize,
+        }
+        impl Transport for CountingTransport {
+            fn request<'a>(
+                &'a self,
+                account: &'a AccountScope,
+                request: ApiRequest,
+            ) -> super::super::transport::ApiFuture<'a> {
+                Box::pin(async move {
+                    self.calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(ApiResponse {
+                        status: 200,
+                        headers: Default::default(),
+                        body: json!({"account": account.key(), "path": request.path}),
+                    })
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let disk_path = dir.path().join(crate::data_cache::FILE_NAME);
+        let now_ms = 1_760_000_000_000i64;
+        let cache_b = Arc::new(crate::data_cache::DataCache::open(
+            Some(disk_path.clone()),
+            now_ms,
+        ));
+        let transport = Arc::new(CountingTransport {
+            calls: AtomicUsize::new(0),
+        });
+        let clients_b = GitHubClients::with_transport(transport.clone()).with_data_cache(cache_b);
+        let client_b = clients_b.for_account(AccountScope::new("first", "team").unwrap());
+        let req = ApiRequest::get("/orgs/team/repos");
+
+        assert!(
+            !client_b
+                .request(req.clone(), false)
+                .await
+                .unwrap()
+                .from_cache
+        );
+        assert!(
+            client_b
+                .request(req.clone(), false)
+                .await
+                .unwrap()
+                .from_cache
+        );
+
+        // Process A revokes first on the shared disk cache.
+        let cache_a = crate::data_cache::DataCache::open(Some(disk_path), now_ms + 5);
+        cache_a.invalidate_account_sync("team/first");
+
+        // Process B's next non-forced request must bypass the pre-revocation 60s HTTP cache.
+        assert!(
+            !client_b.request(req, false).await.unwrap().from_cache,
+            "cross-process revocation must invalidate another process's 60s HTTP cache"
+        );
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 2);
     }
 }

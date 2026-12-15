@@ -92,6 +92,7 @@ pub(crate) struct GitHubPrefetch {
     in_flight_repos: HashSet<AccountScope>,
     foreground_repos: HashSet<AccountScope>,
     repo_generation: HashMap<AccountScope, u64>,
+    repo_commit_seq: HashMap<AccountScope, u64>,
     org_repos_fetched_at: HashMap<AccountScope, i64>,
     active_prs_total: Option<u64>,
     active_prs_error: Option<String>,
@@ -178,6 +179,7 @@ impl GitHubPrefetch {
             in_flight_repos: HashSet::new(),
             foreground_repos: HashSet::new(),
             repo_generation: HashMap::new(),
+            repo_commit_seq: HashMap::new(),
             org_repos_fetched_at: HashMap::new(),
             active_prs_total: None,
             active_prs_error: None,
@@ -218,6 +220,7 @@ impl GitHubPrefetch {
             in_flight_repos: HashSet::new(),
             foreground_repos: HashSet::new(),
             repo_generation: HashMap::new(),
+            repo_commit_seq: HashMap::new(),
             org_repos_fetched_at: HashMap::new(),
             active_prs_total: None,
             active_prs_error: None,
@@ -674,13 +677,14 @@ impl GitHubPrefetch {
                                     })
                                 );
                             if let (Some(cache), Some(cached)) = (&cache_clone, cached_route) {
-                                let Some(write) =
-                                    cache.put(clear_gen, cache_key, &cached, completed_ms)
-                                else {
+                                let write = cache.put(clear_gen, cache_key, &cached, completed_ms);
+                                if (cache.is_persistent() && write.is_none())
+                                    || cache.clear_generation() != clear_gen
+                                {
                                     cx.emit(GitHubPrefetchEvent::Updated);
                                     return;
-                                };
-                                crate::data_cache::persist(Some(write), cx);
+                                }
+                                crate::data_cache::persist(write, cx);
                             }
                             let urls =
                                 canonical_sorted_urls(page_data.rows.iter().filter_map(|row| {
@@ -842,15 +846,18 @@ impl GitHubPrefetch {
                         Ok((_, Some(cached))) => {
                             let completed_ms = now_epoch_ms();
                             if let Some(cache) = &cache_clone {
-                                let Some(write) =
-                                    cache.put(clear_gen, repo_key, &cached, completed_ms)
-                                else {
+                                let write = cache.put(clear_gen, repo_key, &cached, completed_ms);
+                                if (cache.is_persistent() && write.is_none())
+                                    || cache.clear_generation() != clear_gen
+                                {
                                     cx.emit(GitHubPrefetchEvent::Updated);
                                     return;
-                                };
-                                crate::data_cache::persist(Some(write), cx);
+                                }
+                                crate::data_cache::persist(write, cx);
                             }
                             this.repo_errors.remove(&acct_for_cb);
+                            let seq = this.repo_commit_seq.entry(acct_for_cb.clone()).or_insert(0);
+                            *seq = seq.wrapping_add(1);
                             this.org_repos_fetched_at.insert(acct_for_cb, completed_ms);
                         }
                         Ok((_, None)) => {
@@ -870,7 +877,6 @@ impl GitHubPrefetch {
     fn purge_after_revocation(&mut self, cx: &mut Context<Self>) {
         self.config_generation = self.config_generation.wrapping_add(1);
         self.modes.clear();
-        self.mode_attempted_at.clear();
         self.seen.clear();
         self.unseen_urls.clear();
         self.pending_seen_marks.clear();
@@ -878,7 +884,6 @@ impl GitHubPrefetch {
         self.mode_generation.clear();
         self.in_flight_repos.clear();
         self.repo_generation.clear();
-        self.repo_attempted_at.clear();
         self.org_repos_fetched_at.clear();
         self.active_prs_total = None;
         cx.emit(GitHubPrefetchEvent::Revoked);
@@ -968,10 +973,12 @@ impl GitHubPrefetch {
                 return false;
             }
             let seen_key = seen_prs_cache_key(&account_keys(accounts), mode.key());
-            let Some(write) = cache.put(target_gen, seen_key, &urls, now_ms) else {
+            let write = cache.put(target_gen, seen_key, &urls, now_ms);
+            if (cache.is_persistent() && write.is_none()) || cache.clear_generation() != target_gen
+            {
                 return false;
-            };
-            crate::data_cache::persist(Some(write), cx);
+            }
+            crate::data_cache::persist(write, cx);
         }
         self.seen
             .insert(mode, urls.iter().cloned().collect::<HashSet<_>>());
@@ -1015,7 +1022,6 @@ impl GitHubPrefetch {
     pub(crate) fn record_revocation(&mut self, cx: &mut Context<Self>) {
         self.config_generation = self.config_generation.wrapping_add(1);
         self.modes.clear();
-        self.mode_attempted_at.clear();
         self.seen.clear();
         self.unseen_urls.clear();
         self.pending_seen_marks.clear();
@@ -1025,7 +1031,6 @@ impl GitHubPrefetch {
         self.in_flight_repos.clear();
         self.foreground_repos.clear();
         self.repo_generation.clear();
-        self.repo_attempted_at.clear();
         self.org_repos_fetched_at.clear();
         self.active_prs_total = None;
         cx.emit(GitHubPrefetchEvent::Updated);
@@ -1087,6 +1092,10 @@ impl GitHubPrefetch {
 
     pub(crate) fn mode_is_complete(&self, mode: PrMode) -> bool {
         self.modes.get(&mode).is_some_and(|m| m.complete)
+    }
+
+    pub(crate) fn org_repos_commit_seq(&self, account: &AccountScope) -> u64 {
+        self.repo_commit_seq.get(account).copied().unwrap_or(0)
     }
 
     /// Record a foreground PR list completion from `GitHubView` so sidebar
@@ -1180,9 +1189,10 @@ impl GitHubPrefetch {
                 cx.emit(GitHubPrefetchEvent::Updated);
             } else {
                 // Another process cleared/evicted the cache or invalidated this
-                // snapshot's generation: drop the stale snapshot instead of
-                // restoring potentially revoked URLs, and queue mark-as-seen
-                // for the next fresh complete load.
+                // snapshot's generation: drop the stale snapshot and clear the
+                // 60s HTTP cache so the next read fetches live instead of
+                // restoring potentially revoked URLs, and queue mark-as-seen.
+                self.clients.clear();
                 self.modes.remove(&mode);
                 self.unseen_urls.remove(&mode);
                 self.pending_seen_marks.insert(mode);
@@ -1951,5 +1961,107 @@ mod tests {
             assert!(state.active_prs_total().is_none());
             assert!(state.seen.is_empty());
         });
+    }
+
+    #[gpui_kit::test]
+    fn memory_only_cache_publishes_prefetch_badges_totals_and_mark_as_seen(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let cache = Arc::new(DataCache::open(None, now_epoch_ms()));
+        assert!(!cache.is_persistent());
+        let fixture = Arc::new(PrefetchFixture::new(vec![1]));
+        let clients = GitHubClients::with_transport(fixture.clone()).with_data_cache(cache.clone());
+
+        let prefetch = cx.update(|cx| {
+            cx.set_global(Settings::new(config_with_accounts(
+                &[("alice", "team")],
+                true,
+            )));
+            cx.set_global(Runtime::for_test(cx.background_executor().clone()));
+            let entity = cx.new(|cx| {
+                GitHubPrefetch::with_test_deps(clients.clone(), Some(cache.clone()), false, cx)
+            });
+            entity.update(cx, |this, cx| this.refresh(false, cx));
+            entity
+        });
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            let state = prefetch.read(cx);
+            assert_eq!(state.mode_badge(PrMode::MyPrs).unwrap().count, 1);
+            assert_eq!(state.mode_badge(PrMode::MyPrs).unwrap().unseen, 0);
+            assert!(state.active_prs_total().is_some());
+            assert!(
+                cache
+                    .get::<CachedGitHubRoute>("org-repos:team/alice", now_epoch_ms())
+                    .is_some()
+            );
+        });
+
+        // A second PR arrives; unseen badge appears and mark_as_seen clears it.
+        *fixture.pr_numbers.lock().unwrap() = vec![1, 2];
+        cx.update(|cx| {
+            prefetch.update(cx, |this, cx| this.refresh(true, cx));
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(
+                prefetch.read(cx).mode_badge(PrMode::MyPrs).unwrap().unseen,
+                1
+            );
+            let unseen = prefetch.update(cx, |this, cx| this.mark_as_seen(PrMode::MyPrs, cx));
+            assert_eq!(unseen.len(), 1);
+            assert_eq!(
+                prefetch.read(cx).mode_badge(PrMode::MyPrs).unwrap().unseen,
+                0
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn persistent_auth_failure_respects_refresh_interval_on_periodic_poll(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(DataCache::open(
+            Some(dir.path().join(buddy_core::data_cache::FILE_NAME)),
+            now_epoch_ms(),
+        ));
+        let fixture = Arc::new(PrefetchFixture::new(vec![1]));
+        fixture.fail_auth.store(true, Ordering::SeqCst);
+        let clients = GitHubClients::with_transport(fixture.clone()).with_data_cache(cache.clone());
+
+        let prefetch = cx.update(|cx| {
+            cx.set_global(Settings::new(config_with_accounts(
+                &[("alice", "team")],
+                true,
+            )));
+            cx.set_global(Runtime::for_test(cx.background_executor().clone()));
+            let entity = cx.new(|cx| {
+                GitHubPrefetch::with_test_deps(clients.clone(), Some(cache.clone()), false, cx)
+            });
+            entity.update(cx, |this, cx| this.refresh(false, cx));
+            entity
+        });
+        cx.run_until_parked();
+
+        let search_after_fail = fixture.search_calls.load(Ordering::SeqCst);
+        let repo_after_fail = fixture.repo_calls.load(Ordering::SeqCst);
+
+        // Next 30-second periodic poll while still inside refresh_interval must not retry.
+        cx.update(|cx| {
+            prefetch.update(cx, |this, cx| this.prefetch_if_stale(false, true, cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            fixture.search_calls.load(Ordering::SeqCst),
+            search_after_fail,
+            "persistent auth failures must respect refresh_interval on 30s polls"
+        );
+        assert_eq!(
+            fixture.repo_calls.load(Ordering::SeqCst),
+            repo_after_fail,
+            "persistent auth failures on org repos must respect refresh_interval on 30s polls"
+        );
     }
 }

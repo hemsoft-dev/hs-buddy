@@ -183,6 +183,7 @@ pub struct GitHubView {
     pub(crate) shell_navigation: bool,
     prefetch: Option<Entity<crate::github_prefetch::GitHubPrefetch>>,
     coalesced_route: Option<Route>,
+    coalesced_repo_commit_seq: Option<u64>,
     foreground_sync: Option<ForegroundSync>,
     active_unseen: Option<(PrMode, HashSet<String>)>,
     mode_badges: BTreeMap<String, (usize, Instant)>,
@@ -341,6 +342,7 @@ impl GitHubView {
             shell_navigation: false,
             prefetch: None,
             coalesced_route: None,
+            coalesced_repo_commit_seq: None,
             foreground_sync: None,
             active_unseen: None,
             mode_badges: BTreeMap::new(),
@@ -464,6 +466,7 @@ impl GitHubView {
             Route::Repositories => {
                 let Some(account) = self.account.clone() else {
                     self.coalesced_route = None;
+                    self.coalesced_repo_commit_seq = None;
                     self.loading = false;
                     return;
                 };
@@ -471,20 +474,25 @@ impl GitHubView {
                     return;
                 }
                 self.coalesced_route = None;
+                let prev_seq = self.coalesced_repo_commit_seq.take();
                 if let Some(err) = prefetch.read(cx).repo_error(&account).map(str::to_string) {
                     self.loading = false;
                     self.error = Some(err);
                     return;
                 }
-                self.data = None;
-                self.hydrate_from_cache_inner(true, cx);
-                if self.data.is_some() {
-                    self.data_from_disk_cache = false;
-                    self.loading = false;
-                } else {
-                    self.loading = false;
-                    self.load(false, false, cx);
+                let committed_fresh = prev_seq
+                    .is_some_and(|prev| prefetch.read(cx).org_repos_commit_seq(&account) != prev);
+                if committed_fresh {
+                    self.data = None;
+                    self.hydrate_from_cache_inner(true, cx);
+                    if self.data.is_some() {
+                        self.data_from_disk_cache = false;
+                        self.loading = false;
+                        return;
+                    }
                 }
+                self.loading = false;
+                self.load(false, false, cx);
             }
             _ => {
                 self.coalesced_route = None;
@@ -852,6 +860,7 @@ impl GitHubView {
             abort.abort();
         }
         self.coalesced_route = None;
+        self.coalesced_repo_commit_seq = None;
         if let Some(sync) = self.foreground_sync.take()
             && let Some(prefetch) = self.prefetch.clone()
         {
@@ -1137,6 +1146,8 @@ impl GitHubView {
                         .is_background_repo_in_flight(&ticket.account) =>
                 {
                     self.coalesced_route = Some(Route::Repositories);
+                    self.coalesced_repo_commit_seq =
+                        Some(prefetch.read(cx).org_repos_commit_seq(&ticket.account));
                     self.loading = true;
                     self.error = None;
                     cx.notify();
