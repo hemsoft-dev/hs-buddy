@@ -1460,3 +1460,170 @@ fn github_view_hydrates_cached_pulls_synchronously_and_write_invalidates_account
         }))
         .unwrap();
 }
+
+#[gpui_kit::test]
+fn leaving_github_mid_refresh_after_auth_failure_clears_retained_rows_on_return(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct MidRefreshAuthFixture {
+        fail_first: AtomicBool,
+        second_gate: Mutex<Option<futures::channel::oneshot::Receiver<()>>>,
+        first_failed_tx: Mutex<Option<futures::channel::oneshot::Sender<()>>>,
+    }
+
+    impl github::Transport for MidRefreshAuthFixture {
+        fn request<'a>(
+            &'a self,
+            account: &'a AccountScope,
+            request: github::ApiRequest,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<github::ApiResponse, GitHubError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                if account.username() == "First" && self.fail_first.load(Ordering::SeqCst) {
+                    if let Some(tx) = self.first_failed_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    return Err(GitHubError::Authentication);
+                }
+                if account.username() == "Second" && self.fail_first.load(Ordering::SeqCst) {
+                    let rx = self.second_gate.lock().unwrap().take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                }
+                if request.path.starts_with("/users/") {
+                    return Ok(github::ApiResponse {
+                        status: 200,
+                        headers: std::collections::BTreeMap::new(),
+                        body: serde_json::json!({"type": "Organization"}),
+                    });
+                }
+                let (repo, number, title) = if account.username() == "First" {
+                    ("team/first-private", 1, "First private PR")
+                } else {
+                    ("team/second-public", 2, "Second PR")
+                };
+                Ok(github::ApiResponse {
+                    status: 200,
+                    headers: std::collections::BTreeMap::new(),
+                    body: serde_json::json!({
+                        "data": {
+                            "search": {
+                                "issueCount": 1,
+                                "pageInfo": {"hasNextPage": false, "endCursor": null},
+                                "nodes": [{
+                                    "number": number,
+                                    "title": title,
+                                    "state": "OPEN",
+                                    "createdAt": "2026-10-15T12:00:00Z",
+                                    "updatedAt": format!("2026-10-15T12:0{number}:00Z"),
+                                    "mergedAt": null,
+                                    "headRefName": "feature",
+                                    "baseRefName": "main",
+                                    "headRefOid": "1111111111111111111111111111111111111111",
+                                    "changedFiles": 1,
+                                    "isDraft": false,
+                                    "reviewDecision": null,
+                                    "author": {"login": "fixture-author"},
+                                    "repository": {"nameWithOwner": repo, "databaseId": 100 + number},
+                                    "latestOpinion": {"nodes": []},
+                                    "reviewThreads": {"totalCount": 0}
+                                }]
+                            }
+                        }
+                    }),
+                })
+            })
+        }
+    }
+
+    let (second_tx, second_rx) = futures::channel::oneshot::channel();
+    let (first_failed_tx, first_failed_rx) = futures::channel::oneshot::channel();
+    let transport = Arc::new(MidRefreshAuthFixture {
+        fail_first: AtomicBool::new(false),
+        second_gate: Mutex::new(Some(second_rx)),
+        first_failed_tx: Mutex::new(Some(first_failed_tx)),
+    });
+    let fixture = transport.clone();
+
+    let (_, view) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            setup(cx);
+            let mut config = Settings::global(cx).config.clone();
+            config.pr.auto_refresh = false;
+            Settings::replace(cx, config);
+            cx.set_global(crate::runtime::Runtime::for_test(
+                cx.background_executor().clone(),
+            ));
+            gpui_kit::open_window(Default::default(), cx, move |window, cx| {
+                cx.new(|cx| {
+                    let mut view = GitHubView::new(window, cx);
+                    view.skip_preference_sync = true;
+                    view.clients = GitHubClients::with_transport(fixture);
+                    view.set_active(true, cx);
+                    view
+                })
+            })
+        }))
+        .unwrap();
+
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let rows = &view.read(cx).data.as_ref().unwrap().rows;
+        assert_eq!(rows.len(), 2, "initial load shows both accounts");
+    });
+
+    // Now First loses auth while Second stalls during refresh, and the user leaves GitHub.
+    transport.fail_first.store(true, Ordering::SeqCst);
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.load(true, false, cx);
+        });
+    });
+    cx.foreground_executor()
+        .clone()
+        .block_test(first_failed_rx)
+        .unwrap();
+    cx.run_until_parked();
+
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            // Abort the in-flight batch before Second responds.
+            view.set_active(false, cx);
+            assert!(
+                view.clients.revocation_generation() > view.seen_revocation_generation,
+                "client must have recorded First's mid-refresh revocation"
+            );
+        });
+    });
+    drop(second_tx);
+
+    // Returning to GitHub must immediately drop stale rows and force a clean reload.
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.set_active(true, cx);
+            assert!(
+                view.data.is_none(),
+                "stale rows must be cleared immediately when returning after a mid-refresh revocation"
+            );
+            assert!(view.loading);
+        });
+    });
+    cx.run_until_parked();
+
+    cx.update(|cx| {
+        let data = view.read(cx).data.as_ref().expect("reloaded list shown");
+        assert_eq!(data.rows.len(), 1);
+        assert_eq!(data.rows[0].title, "#2 Second PR");
+    });
+}

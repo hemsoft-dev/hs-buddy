@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -97,6 +98,7 @@ pub struct GitHubClients {
     transport: Arc<dyn Transport>,
     cache: Arc<Mutex<Cache>>,
     data_cache: Option<Arc<crate::data_cache::DataCache>>,
+    revocation_generation: Arc<AtomicU64>,
 }
 
 impl Default for GitHubClients {
@@ -111,7 +113,18 @@ impl GitHubClients {
             transport,
             cache: Arc::new(Mutex::new(Cache::default())),
             data_cache: None,
+            revocation_generation: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Monotonic counter incremented whenever any client observes credential or
+    /// access revocation, even if the originating UI task is later cancelled.
+    pub fn revocation_generation(&self) -> u64 {
+        self.revocation_generation.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn record_revocation(&self) {
+        self.revocation_generation.fetch_add(1, Ordering::Release);
     }
 
     /// Attach the process-wide disk data cache so write invalidations clear
@@ -188,6 +201,45 @@ impl GitHubClient {
         }
     }
 
+    /// Evict in-memory and disk cache entries for every configured organization
+    /// sharing this client's GitHub username (since `gh` CLI credentials are
+    /// scoped by login).
+    pub(crate) fn invalidate_login(&self) {
+        let evicted_keys: Vec<String> = {
+            let mut cache = self.shared.cache.lock().unwrap_or_else(|p| p.into_inner());
+            let mut keys: Vec<String> = cache
+                .entries
+                .keys()
+                .chain(cache.pending.keys())
+                .filter(|key| {
+                    key.account
+                        .username()
+                        .eq_ignore_ascii_case(self.account.username())
+                })
+                .map(|key| key.account.key())
+                .collect();
+            keys.push(self.account.key());
+            keys.sort();
+            keys.dedup();
+            cache.entries.retain(|key, _| {
+                !key.account
+                    .username()
+                    .eq_ignore_ascii_case(self.account.username())
+            });
+            cache.pending.retain(|key, _| {
+                !key.account
+                    .username()
+                    .eq_ignore_ascii_case(self.account.username())
+            });
+            keys
+        };
+        if let Some(data_cache) = &self.shared.data_cache {
+            for account_key in evicted_keys {
+                data_cache.invalidate_account_sync(&account_key);
+            }
+        }
+    }
+
     pub async fn request(
         &self,
         request: ApiRequest,
@@ -232,11 +284,17 @@ impl GitHubClient {
             None
         };
         let result = self.send(request).await;
-        let access_revoked = matches!(
+        let login_revoked = matches!(
             result,
-            Err(GitHubError::Authentication | GitHubError::Denied | GitHubError::CliUnavailable)
+            Err(GitHubError::Authentication | GitHubError::CliUnavailable)
         );
-        if is_write || access_revoked {
+        let access_revoked = login_revoked || matches!(result, Err(GitHubError::Denied));
+        if access_revoked {
+            self.shared.record_revocation();
+        }
+        if login_revoked {
+            self.invalidate_login();
+        } else if is_write || access_revoked {
             // Reads begun during a write or before credentials were revoked
             // must not stay cached in memory or on disk.
             self.invalidate();

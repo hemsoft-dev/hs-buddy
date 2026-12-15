@@ -216,6 +216,7 @@ pub struct GitHubView {
     must_reload: bool,
     view_mode: ViewMode,
     sync_generation: u64,
+    seen_revocation_generation: u64,
     backend_warning: Option<String>,
     write_locks: BTreeMap<String, Route>,
     bookmarks: Option<Vec<github::backend::Bookmark>>,
@@ -353,6 +354,7 @@ impl GitHubView {
             must_reload: false,
             view_mode: ViewMode::Card,
             sync_generation: 0,
+            seen_revocation_generation: 0,
             backend_warning: None,
             write_locks: BTreeMap::new(),
             bookmarks: None,
@@ -464,10 +466,21 @@ impl GitHubView {
         let entering = active && !self.active;
         self.active = active;
         if active {
+            let revocation_generation = self.clients.revocation_generation();
+            let revoked_while_away = revocation_generation != self.seen_revocation_generation;
+            if revoked_while_away {
+                self.seen_revocation_generation = revocation_generation;
+                self.data = None;
+                self.data_from_disk_cache = false;
+                self.mode_badges.clear();
+                self.selection.invalidate();
+            }
             self.reconcile(cx);
-            self.hydrate_from_cache(cx);
+            if !revoked_while_away {
+                self.hydrate_from_cache(cx);
+            }
             if (self.data.is_none() || self.data_from_disk_cache) && !self.loading {
-                self.load(false, false, cx);
+                self.load(revoked_while_away, false, cx);
             }
             if entering {
                 self.sync_preferences(cx);
@@ -954,7 +967,11 @@ impl GitHubView {
                         Ok((data, cached, revoked)) => (Ok(data), cached, revoked),
                         Err(err) => (Err(err.error), None, err.revoked_accounts),
                     };
+                    let post_load_revocation_generation = this.clients.revocation_generation();
                     let accepted_ticket = this.selection.accepts(&ticket);
+                    if accepted_ticket {
+                        this.seen_revocation_generation = post_load_revocation_generation;
+                    }
                     let access_revoked = accepted_ticket
                         && matches!(
                             result,

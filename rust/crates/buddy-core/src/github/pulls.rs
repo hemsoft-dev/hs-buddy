@@ -265,6 +265,36 @@ impl GitHubClients {
             .collect()
             .await;
 
+        let mut revoked_logins: BTreeMap<String, GitHubError> = BTreeMap::new();
+        for (account, outcome) in &outcomes {
+            let login_error = match outcome {
+                Err(error)
+                    if matches!(
+                        error,
+                        GitHubError::Authentication | GitHubError::CliUnavailable
+                    ) =>
+                {
+                    Some(error.clone())
+                }
+                Ok(result) => result
+                    .warnings
+                    .iter()
+                    .find(|warning| {
+                        matches!(
+                            warning,
+                            GitHubError::Authentication | GitHubError::CliUnavailable
+                        )
+                    })
+                    .cloned(),
+                _ => None,
+            };
+            if let Some(error) = login_error {
+                revoked_logins
+                    .entry(account.username().to_ascii_lowercase())
+                    .or_insert(error);
+            }
+        }
+
         let mut successful_accounts = 0usize;
         let mut auth_errors = 0usize;
         let mut first_error: Option<GitHubError> = None;
@@ -278,14 +308,19 @@ impl GitHubClients {
         for (account, outcome) in outcomes {
             match outcome {
                 Ok(result) => {
-                    if let Some(revoked) = result
+                    let sibling_login_error = revoked_logins
+                        .get(&account.username().to_ascii_lowercase())
+                        .cloned();
+                    let warning_revoked = result
                         .warnings
                         .iter()
                         .find(|warning| is_access_revoked(warning))
-                    {
+                        .cloned();
+                    if let Some(revoked) = sibling_login_error.or(warning_revoked) {
                         if matches!(revoked, GitHubError::Authentication) {
                             auth_errors += 1;
                         }
+                        self.record_revocation();
                         self.for_account(account.clone()).invalidate_memory();
                         revoked_accounts.push(account.clone());
                         if first_revoked_error.is_none() {
@@ -328,6 +363,7 @@ impl GitHubClients {
                         auth_errors += 1;
                     }
                     if is_access_revoked(&error) {
+                        self.record_revocation();
                         self.for_account(account.clone()).invalidate_memory();
                         revoked_accounts.push(account.clone());
                         if first_revoked_error.is_none() {
@@ -1193,5 +1229,93 @@ mod tests {
             assert_eq!(partial_revoked.items[0].account, second);
             assert_eq!(partial_revoked.items[0].pull.target.number, 22);
         }
+    }
+
+    #[tokio::test]
+    async fn same_login_auth_failure_drops_cached_sibling_organization_rows() {
+        struct SiblingOrgAuthFixture {
+            fail_org_b: std::sync::atomic::AtomicBool,
+        }
+        impl Transport for SiblingOrgAuthFixture {
+            fn request<'a>(
+                &'a self,
+                account: &'a AccountScope,
+                request: ApiRequest,
+            ) -> super::super::transport::ApiFuture<'a> {
+                Box::pin(async move {
+                    if account.organization() == "org-b"
+                        && self.fail_org_b.load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        return Err(GitHubError::Authentication);
+                    }
+                    if request.path.starts_with("/users/") {
+                        return Ok(ApiResponse {
+                            status: 200,
+                            headers: BTreeMap::new(),
+                            body: json!({"type": "Organization"}),
+                        });
+                    }
+                    let repo = format!("{}/repo", account.organization());
+                    let number = if account.organization() == "org-a" {
+                        1
+                    } else {
+                        2
+                    };
+                    Ok(ApiResponse {
+                        status: 200,
+                        headers: BTreeMap::new(),
+                        body: json!({
+                            "data": {
+                                "search": {
+                                    "issueCount": 1,
+                                    "pageInfo": {"hasNextPage": false, "endCursor": null},
+                                    "nodes": [pr_node(
+                                        &repo,
+                                        number,
+                                        "Private PR",
+                                        "2026-10-14T00:00:00Z",
+                                        None,
+                                        false
+                                    )]
+                                }
+                            }
+                        }),
+                    })
+                })
+            }
+        }
+
+        let org_a = AccountScope::new("alice", "org-a").unwrap();
+        let org_b = AccountScope::new("alice", "org-b").unwrap();
+        let transport = Arc::new(SiblingOrgAuthFixture {
+            fail_org_b: std::sync::atomic::AtomicBool::new(false),
+        });
+        let clients = GitHubClients::with_transport(transport.clone());
+
+        // Prime org-a's 60s in-memory response cache while org-b has not been fetched yet.
+        let initial = clients
+            .for_account(org_a.clone())
+            .pull_requests_at(PrMode::MyPrs, 7, Date::constant(2026, 10, 15), false)
+            .await
+            .unwrap();
+        assert_eq!(initial.items.len(), 1);
+
+        // Now alice's shared gh login loses authentication; org-a hits cache, org-b fails 401.
+        transport
+            .fail_org_b
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = clients
+            .pull_requests_all_at(
+                &[org_a.clone(), org_b.clone()],
+                PrMode::MyPrs,
+                7,
+                Date::constant(2026, 10, 15),
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.error, GitHubError::Authentication);
+        assert_eq!(err.revoked_accounts, vec![org_a, org_b]);
+        assert!(clients.cache_contents().is_empty());
     }
 }
