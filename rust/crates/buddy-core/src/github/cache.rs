@@ -311,6 +311,26 @@ impl GitHubClient {
         request: ApiRequest,
         force: bool,
     ) -> Result<Loaded<ApiResponse>, GitHubError> {
+        self.request_inner(request, force, true).await
+    }
+
+    /// Sends an optional/best-effort read (such as org Copilot seat or enterprise
+    /// billing endpoints) where a `403` indicates missing optional scope rather
+    /// than account-wide credential revocation.
+    pub(super) async fn request_optional(
+        &self,
+        request: ApiRequest,
+        force: bool,
+    ) -> Result<Loaded<ApiResponse>, GitHubError> {
+        self.request_inner(request, force, false).await
+    }
+
+    async fn request_inner(
+        &self,
+        request: ApiRequest,
+        force: bool,
+        revoke_on_denied: bool,
+    ) -> Result<Loaded<ApiResponse>, GitHubError> {
         let key = CacheKey {
             account: self.account.clone(),
             request: request.cache_key(),
@@ -356,7 +376,8 @@ impl GitHubClient {
             result,
             Err(GitHubError::Authentication | GitHubError::CliUnavailable)
         );
-        let access_revoked = login_revoked || matches!(result, Err(GitHubError::Denied));
+        let access_revoked =
+            login_revoked || (revoke_on_denied && matches!(result, Err(GitHubError::Denied)));
         if access_revoked {
             self.shared
                 .record_account_revocation(&self.account, login_revoked);

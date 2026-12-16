@@ -48,9 +48,7 @@ impl GitHubView {
             ),
             Ok(github::ReviewProgress::Completed { .. }) => {
                 completed = self.review_watches.remove(&key).is_some();
-                format!(
-                    "{kind}: a new or updated review is available. Refresh Conversation or Reviews to read it."
-                )
+                format!("{kind}: a new or updated review is available. Reloading PR data.")
             }
             Err(error) => format!(
                 "{kind} review monitoring: {error} The submitted request will not be repeated."
@@ -131,10 +129,18 @@ impl GitHubView {
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(results)) = rx.await {
                 this.update(cx, |this, cx| {
+                    let watches_before = this.review_watches.len();
                     for path in this.complete_review_poll(&ticket, results, cx) {
                         // The existing worker bounds file size and playback
                         // duration and cancels the preceding sound on reuse.
                         drop(this.review_sound.start(path));
+                    }
+                    if this.review_watches.len() < watches_before
+                        && this.active
+                        && !this.write_busy
+                        && this.pending.is_none()
+                    {
+                        this.load(true, false, cx);
                     }
                     cx.notify();
                 })
