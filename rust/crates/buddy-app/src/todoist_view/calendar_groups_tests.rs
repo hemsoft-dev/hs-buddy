@@ -187,7 +187,7 @@ fn calendar_groups_filter_counts_and_restore_controls_survive_hidden_rows(
             .label()
             .unwrap()
             .to_owned();
-        assert!(label.starts_with("Collapse Sun, Nov 1, 2026"));
+        assert!(label.starts_with("Collapse Today · Sun, Nov 1, 2026"));
         assert!(label.ends_with("(1)"));
         assert!(window.try_find(("todoist-calendar-day", 1usize)).is_none());
         window.click(("todoist-calendar-day", 0usize), cx);
@@ -299,6 +299,46 @@ fn calendar_groups_keep_account_project_and_failed_operation_state_separate(
         });
         window.render_frame(cx);
         assert!(window.try_find(("todoist-calendar-day", 0usize)).is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn upcoming_renders_all_seven_day_sections_with_today_tomorrow_and_empty_days(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (handle, _view) = setup(cx, dataset("account-a", 1));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        // Overdue + 7 Upcoming days = 8 calendar-day buttons.
+        assert_eq!(
+            window.find(("todoist-calendar-day", 0usize)).label(),
+            Some("Collapse Overdue (1)")
+        );
+        assert!(
+            window
+                .find(("todoist-calendar-day", 1usize))
+                .label()
+                .unwrap()
+                .starts_with("Collapse Today · Sun, Nov 1, 2026 (1)")
+        );
+        assert!(
+            window
+                .find(("todoist-calendar-day", 2usize))
+                .label()
+                .unwrap()
+                .starts_with("Collapse Tomorrow · Mon, Nov 2, 2026 (1)")
+        );
+        // Empty day sections (+2..+6) are present with count (0) and inline '+' buttons.
+        assert!(
+            window
+                .find(("todoist-calendar-day", 7usize))
+                .label()
+                .unwrap()
+                .ends_with("(0)")
+        );
+        assert!(window.try_find("todoist-day-add-2026-11-01").is_some());
+        assert!(window.try_find("todoist-day-add-2026-11-07").is_some());
     })
     .unwrap();
 }

@@ -57,11 +57,16 @@ pub struct TodoistView {
     task_page: usize,
     project_page: usize,
     editor: Option<editor::Editor>,
+    /// Inline day-section quick-add input (`+` button on Today / Upcoming day headers).
+    inline_add: Option<(jiff::civil::Date, Entity<InputState>)>,
     delete_target: Option<Id>,
     /// A task hidden from the list while its completion is in flight.
     completing: Option<Id>,
     clear_token: bool,
     initialized: bool,
+    active: bool,
+    /// Counts 30-second ticks so periodic task refresh runs every 60 seconds while active.
+    periodic_refresh_ticks: u8,
     busy: bool,
     generation: uuid::Uuid,
     connection_form: bool,
@@ -90,7 +95,7 @@ impl TodoistView {
                     .timer(std::time::Duration::from_secs(30))
                     .await;
                 if this
-                    .update(cx, |this, cx| this.check_day_rollover(cx))
+                    .update(cx, |this, cx| this.on_refresh_tick(cx))
                     .is_err()
                 {
                     break;
@@ -110,10 +115,13 @@ impl TodoistView {
             task_page: 0,
             project_page: 0,
             editor: None,
+            inline_add: None,
             delete_target: None,
             completing: None,
             clear_token: false,
             initialized: false,
+            active: false,
+            periodic_refresh_ticks: 0,
             busy: false,
             generation: uuid::Uuid::new_v4(),
             connection_form: true,
@@ -125,16 +133,123 @@ impl TodoistView {
     }
 
     pub fn activate(&mut self, cx: &mut Context<Self>) {
+        self.active = true;
         if !self.initialized && cx.has_global::<Runtime>() {
             self.connect(None, cx);
         }
+    }
+
+    pub fn set_active(&mut self, active: bool) {
+        self.active = active;
+        if !active {
+            self.periodic_refresh_ticks = 0;
+        }
+    }
+
+    fn should_periodic_refresh(&self) -> bool {
+        if !self.active
+            || self.busy
+            || self.editor.is_some()
+            || self.inline_add.is_some()
+            || self.connection_form
+            || self.delete_target.is_some()
+            || self.error.is_some()
+        {
+            return false;
+        }
+        let Some(data) = &self.data else {
+            return false;
+        };
+        if data.fixed_now.is_some() {
+            return false;
+        }
+        self.planner
+            .as_ref()
+            .is_some_and(|planner| planner.pending().is_none() && !planner.recovery_blocked())
+    }
+
+    fn on_refresh_tick(&mut self, cx: &mut Context<Self>) {
+        if self.check_day_rollover(cx) {
+            self.periodic_refresh_ticks = 0;
+            return;
+        }
+        if !self.active {
+            self.periodic_refresh_ticks = 0;
+            return;
+        }
+        self.periodic_refresh_ticks = self.periodic_refresh_ticks.saturating_add(1);
+        if self.periodic_refresh_ticks >= 2 {
+            self.periodic_refresh_ticks = 0;
+            if cx.has_global::<Runtime>() && self.should_periodic_refresh() {
+                self.operate(Operation::Refresh, cx);
+            }
+        }
+    }
+
+    pub(super) fn open_inline_add(
+        &mut self,
+        day: jiff::civil::Date,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_create() || self.editor.is_some() {
+            return;
+        }
+        self.delete_target = None;
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Task name…"));
+        let target_day = day;
+        cx.subscribe(&input, move |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.submit_inline_add(target_day, cx);
+            }
+            cx.notify();
+        })
+        .detach();
+        input.update(cx, |state, cx| state.focus(window, cx));
+        self.inline_add = Some((day, input));
+        cx.notify();
+    }
+
+    pub(super) fn cancel_inline_add(&mut self, cx: &mut Context<Self>) {
+        self.inline_add = None;
+        cx.notify();
+    }
+
+    pub(super) fn submit_inline_add(&mut self, day: jiff::civil::Date, cx: &mut Context<Self>) {
+        if !self.can_create() {
+            return;
+        }
+        let Some((active_day, input)) = &self.inline_add else {
+            return;
+        };
+        if *active_day != day {
+            return;
+        }
+        let content = input.read(cx).value().trim().to_string();
+        if content.is_empty() {
+            self.error = Some("Enter a task name before adding.".into());
+            cx.notify();
+            return;
+        }
+        self.inline_add = None;
+        self.error = None;
+        self.operate(
+            Operation::Submit(TaskChange::Create(buddy_core::todoist::CreateDraft {
+                content,
+                description: String::new(),
+                project: None,
+                priority: buddy_core::todoist::Priority::from_api(1).expect("P4"),
+                due: Some(day),
+            })),
+            cx,
+        );
     }
 
     fn rollover_key_at(
         &self,
         now: jiff::Timestamp,
     ) -> Result<Option<(Id, jiff::civil::Date)>, buddy_core::todoist::Error> {
-        if self.busy || self.editor.is_some() || self.connection_form {
+        if self.busy || self.editor.is_some() || self.inline_add.is_some() || self.connection_form {
             return Ok(None);
         }
         let Some(data) = &self.data else {
@@ -147,12 +262,12 @@ impl TodoistView {
         Ok((self.day_refresh_attempted.as_ref() != Some(&key)).then_some(key))
     }
 
-    fn check_day_rollover(&mut self, cx: &mut Context<Self>) {
+    fn check_day_rollover(&mut self, cx: &mut Context<Self>) -> bool {
         if !cx.has_global::<Runtime>() || self.planner.is_none() {
-            return;
+            return false;
         }
         let Some(now) = self.data.as_ref().map(|data| data.now()) else {
-            return;
+            return false;
         };
         match self.rollover_key_at(now) {
             Ok(Some(key)) => {
@@ -161,11 +276,13 @@ impl TodoistView {
                 self.day_refresh_attempted = Some(key);
                 self.delete_target = None;
                 self.operate(Operation::DayRefresh(now), cx);
+                true
             }
-            Ok(None) => {}
+            Ok(None) => false,
             Err(error) => {
                 self.error = Some(error.to_string());
                 cx.notify();
+                false
             }
         }
     }

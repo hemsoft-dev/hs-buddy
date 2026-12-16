@@ -628,6 +628,9 @@ impl BuddyApp {
     }
 
     fn show_section(&mut self, section: Option<Section>, cx: &mut Context<Self>) {
+        self.todoist_view.update(cx, |view, _| {
+            view.set_active(section == Some(Section::Tasks))
+        });
         if section == Some(Section::Tasks) {
             self.todoist_view.update(cx, |view, cx| view.activate(cx));
         }

@@ -228,38 +228,15 @@ impl TodoistView {
         {
             body = body.child(div().whitespace_normal().child(notice));
         }
-        let mut rows: Vec<(String, Task)> = Vec::new();
-        if self.pane == Pane::Projects {
-            if let Some(project) = &self.project {
-                rows = project_tasks(&data.tasks, project)
-                    .into_iter()
-                    .map(|task| ("Project tasks".to_owned(), task))
-                    .collect();
-            }
-        } else {
-            match data.calendar.schedule(
-                &data.tasks,
-                data.now(),
-                if self.pane == Pane::Today { 1 } else { 7 },
-            ) {
-                Ok(groups) => {
-                    for group in groups {
-                        let label = match group.kind {
-                            DayKind::Overdue => "Overdue".to_owned(),
-                            DayKind::Date(day) => day.strftime("%a, %b %-d, %Y").to_string(),
-                        };
-                        rows.extend(group.tasks.into_iter().map(|task| (label.clone(), task)));
-                    }
-                }
-                Err(error) => {
-                    return body
-                        .child(div().child(error.to_string()))
-                        .into_any_element();
-                }
-            }
+        struct SectionGroup {
+            collapse_key: String,
+            heading: String,
+            date: Option<jiff::civil::Date>,
+            tasks: Vec<Task>,
         }
+
         let needle = self.filter.read(cx).value().to_lowercase();
-        rows.retain(|(_, task)| {
+        let matches_filter = |task: &Task| -> bool {
             // Electron hides a task as soon as Complete is clicked.
             self.completing.as_ref() != Some(&task.id)
                 && (task.content.to_lowercase().contains(&needle)
@@ -271,28 +248,91 @@ impl TodoistView {
                     || project_by_id
                         .get(&task.project_id)
                         .is_some_and(|project| project.name.to_lowercase().contains(&needle)))
-        });
-        let matching_tasks = !rows.is_empty();
-        if self.pane != Pane::Projects {
-            let mut groups: Vec<(String, usize)> = Vec::new();
-            for (group, _) in &rows {
-                if let Some((last, count)) = groups.last_mut()
-                    && last == group
-                {
-                    *count += 1;
-                } else {
-                    groups.push((group.clone(), 1));
+        };
+
+        let mut sections: Vec<SectionGroup> = Vec::new();
+        if self.pane == Pane::Projects {
+            if let Some(project) = &self.project {
+                let tasks: Vec<Task> = project_tasks(&data.tasks, project)
+                    .into_iter()
+                    .filter(&matches_filter)
+                    .collect();
+                if !tasks.is_empty() {
+                    sections.push(SectionGroup {
+                        collapse_key: "Project tasks".to_owned(),
+                        heading: "Project tasks".to_owned(),
+                        date: None,
+                        tasks,
+                    });
                 }
             }
+        } else {
+            let today = match data.calendar.today_at(data.now()) {
+                Ok(day) => day,
+                Err(error) => {
+                    return body
+                        .child(div().child(error.to_string()))
+                        .into_any_element();
+                }
+            };
+            let tomorrow = today.tomorrow().ok();
+            match data.calendar.schedule(
+                &data.tasks,
+                data.now(),
+                if self.pane == Pane::Today { 1 } else { 7 },
+            ) {
+                Ok(groups) => {
+                    for group in groups {
+                        let (collapse_key, heading, date) = match group.kind {
+                            DayKind::Overdue => ("Overdue".to_owned(), "Overdue".to_owned(), None),
+                            DayKind::Date(day) => {
+                                let formatted = day.strftime("%a, %b %-d, %Y").to_string();
+                                let heading = if day == today {
+                                    format!("Today · {formatted}")
+                                } else if tomorrow == Some(day) {
+                                    format!("Tomorrow · {formatted}")
+                                } else {
+                                    formatted.clone()
+                                };
+                                (formatted, heading, Some(day))
+                            }
+                        };
+                        let tasks: Vec<Task> =
+                            group.tasks.into_iter().filter(&matches_filter).collect();
+                        let keep_empty =
+                            self.pane == Pane::Upcoming && needle.is_empty() && date.is_some();
+                        if !tasks.is_empty() || keep_empty {
+                            sections.push(SectionGroup {
+                                collapse_key,
+                                heading,
+                                date,
+                                tasks,
+                            });
+                        }
+                    }
+                }
+                Err(error) => {
+                    return body
+                        .child(div().child(error.to_string()))
+                        .into_any_element();
+                }
+            }
+        }
+
+        let matching_tasks = sections.iter().any(|section| !section.tasks.is_empty());
+        if self.pane != Pane::Projects {
             let mut controls = h_flex().flex_wrap().gap_2();
-            for (index, (group, count)) in groups.into_iter().enumerate() {
+            for (index, section) in sections.iter().enumerate() {
                 let account = data.account.clone();
+                let group = section.collapse_key.clone();
                 let collapsed = self
                     .collapsed_days
                     .contains(&format!("{}:{group}", account.as_str()));
                 let label = format!(
-                    "{} {group} ({count})",
-                    if collapsed { "Expand" } else { "Collapse" }
+                    "{} {} ({})",
+                    if collapsed { "Expand" } else { "Collapse" },
+                    section.heading,
+                    section.tasks.len()
                 );
                 controls = controls.child(
                     Button::new(("todoist-calendar-day", index))
@@ -306,13 +346,19 @@ impl TodoistView {
                 );
             }
             body = body.child(controls);
-            rows.retain(|(group, _)| {
-                !self
-                    .collapsed_days
-                    .contains(&format!("{}:{group}", data.account.as_str()))
+            sections.retain(|section| {
+                !self.collapsed_days.contains(&format!(
+                    "{}:{}",
+                    data.account.as_str(),
+                    section.collapse_key
+                ))
             });
         }
-        let page = self.task_page.min(rows.len().saturating_sub(1) / PAGE);
+
+        let total_rows: usize = sections.iter().map(|section| section.tasks.len()).sum();
+        let page = self.task_page.min(total_rows.saturating_sub(1) / PAGE);
+        let page_start = page * PAGE;
+        let page_end = page_start + PAGE;
         let mut list = v_flex()
             .gap_3()
             // Each task scope starts at its own first row. A stable shared ID
@@ -331,116 +377,201 @@ impl TodoistView {
             .flex_1()
             .min_h_0()
             .w_full();
-        let mut previous_group = String::new();
-        for (index, (group, task)) in rows.iter().skip(page * PAGE).take(PAGE).enumerate() {
-            if group != &previous_group {
-                list = list.child(div().text_lg().child(group.clone()));
-                previous_group = group.clone();
+
+        let mut seen_tasks = 0usize;
+        let mut rendered_row_index = 0usize;
+        let mut rendered_any_section = false;
+        for section in &sections {
+            let section_start = seen_tasks;
+            let section_end = section_start + section.tasks.len();
+            seen_tasks = section_end;
+
+            let show_empty_section = section.tasks.is_empty()
+                && ((section_start >= page_start && section_start < page_end)
+                    || (total_rows <= page_end && section_start == total_rows));
+            let slice_start = page_start.saturating_sub(section_start);
+            let slice_end = page_end
+                .saturating_sub(section_start)
+                .min(section.tasks.len());
+            let has_visible_tasks = slice_start < slice_end;
+
+            if !has_visible_tasks && !show_empty_section {
+                continue;
             }
-            let project = project_by_id
-                .get(&task.project_id)
-                .map(|project| project.name.as_str())
-                .unwrap_or("Unknown project");
-            let due = task
-                .due
-                .as_ref()
-                .map(|due| {
-                    format!(
-                        "{}{}",
-                        due.source_datetime.as_deref().unwrap_or(&due.source_date),
-                        if due.recurring { " · recurring" } else { "" }
-                    )
-                })
-                .unwrap_or_else(|| "No due date".into());
-            let edit = task.clone();
-            let complete = task.id.clone();
-            let delete = task.id.clone();
-            let mut row = v_flex()
-                .debug_selector(move || format!("todoist-task-row-{index}"))
-                .gap_2()
-                .pb_3()
-                .border_b_1()
-                .border_color(cx.theme().border)
-                .child(div().whitespace_normal().child(task.content.clone()))
-                .child(
-                    div()
-                        .whitespace_normal()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(format!("{} · {project} · {due}", task.priority.label())),
-                );
-            if !task.labels.is_empty() {
-                row = row.child(
-                    div()
-                        .whitespace_normal()
-                        .child(format!("Labels: {}", task.labels.join(", "))),
-                );
-            }
-            row = row.child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
-                        Button::new(format!("todoist-complete-{}", task.id.as_str()))
-                            .label("Complete")
-                            .disabled(!self.can_task(&task.id, WriteKind::Complete))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.complete_task(complete.clone(), cx)
-                            })),
-                    )
-                    .child(
-                        Button::new(format!("todoist-edit-{}", task.id.as_str()))
-                            .label("Edit")
-                            .disabled(!self.can_task(&task.id, WriteKind::Edit))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_editor(Some(edit.clone()), window, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new(format!("todoist-delete-{}", task.id.as_str()))
-                            .label("Delete")
-                            .disabled(!self.can_task(&task.id, WriteKind::Delete))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.delete_target = Some(delete.clone());
-                                cx.notify();
-                            })),
-                    ),
+            rendered_any_section = true;
+
+            let mut header_row = h_flex().items_center().justify_between().gap_2().child(
+                div()
+                    .text_lg()
+                    .child(format!("{} ({})", section.heading, section.tasks.len())),
             );
-            if self.delete_target.as_ref() == Some(&task.id) {
-                let target = task.id.clone();
-                row = row
+            if let Some(day) = section.date {
+                let day_str = day.to_string();
+                header_row = header_row.child(
+                    Button::new(format!("todoist-day-add-{day_str}"))
+                        .label("+")
+                        .accessibility_label(format!("Add task for {day_str}"))
+                        .disabled(!self.can_create() || self.editor.is_some())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_inline_add(day, window, cx);
+                        })),
+                );
+            }
+            list = list.child(header_row);
+
+            if let Some((active_day, input)) = &self.inline_add
+                && section.date == Some(*active_day)
+            {
+                let submit_day = *active_day;
+                list = list.child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .pb_2()
+                        .on_key_down(cx.listener(|this, event: &gpui_kit::KeyDownEvent, _, cx| {
+                            if event.keystroke.key == "escape" {
+                                this.cancel_inline_add(cx);
+                            }
+                        }))
+                        .child(div().flex_1().child(Input::new(input)))
+                        .child(
+                            Button::new("todoist-inline-add-submit")
+                                .label("Add")
+                                .disabled(!self.can_create())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.submit_inline_add(submit_day, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("todoist-inline-add-cancel")
+                                .label("Cancel")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cancel_inline_add(cx);
+                                })),
+                        ),
+                );
+            }
+
+            if section.tasks.is_empty() {
+                list = list.child(
+                    div()
+                        .text_color(cx.theme().muted_foreground)
+                        .pb_2()
+                        .child("No tasks"),
+                );
+                continue;
+            }
+
+            for task in &section.tasks[slice_start..slice_end] {
+                let index = rendered_row_index;
+                rendered_row_index += 1;
+                let project = project_by_id
+                    .get(&task.project_id)
+                    .map(|project| project.name.as_str())
+                    .unwrap_or("Unknown project");
+                let due = task
+                    .due
+                    .as_ref()
+                    .map(|due| {
+                        format!(
+                            "{}{}",
+                            due.source_datetime.as_deref().unwrap_or(&due.source_date),
+                            if due.recurring { " · recurring" } else { "" }
+                        )
+                    })
+                    .unwrap_or_else(|| "No due date".into());
+                let edit = task.clone();
+                let complete = task.id.clone();
+                let delete = task.id.clone();
+                let mut row = v_flex()
+                    .debug_selector(move || format!("todoist-task-row-{index}"))
+                    .gap_2()
+                    .pb_3()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(div().whitespace_normal().child(task.content.clone()))
                     .child(
                         div()
                             .whitespace_normal()
-                            .child("Delete this task from Todoist? This cannot be undone."),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                Button::new("todoist-confirm-delete")
-                                    .label("Confirm deletion")
-                                    .disabled(!self.can_task(&task.id, WriteKind::Delete))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.delete_target = None;
-                                        this.operate(
-                                            Operation::Submit(TaskChange::Delete(target.clone())),
-                                            cx,
-                                        );
-                                    })),
-                            )
-                            .child(
-                                Button::new("todoist-cancel-delete")
-                                    .label("Keep task")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.delete_target = None;
-                                        cx.notify();
-                                    })),
-                            ),
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("{} · {project} · {due}", task.priority.label())),
                     );
+                if !task.labels.is_empty() {
+                    row = row.child(
+                        div()
+                            .whitespace_normal()
+                            .child(format!("Labels: {}", task.labels.join(", "))),
+                    );
+                }
+                row = row.child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            Button::new(format!("todoist-complete-{}", task.id.as_str()))
+                                .label("Complete")
+                                .disabled(!self.can_task(&task.id, WriteKind::Complete))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.complete_task(complete.clone(), cx)
+                                })),
+                        )
+                        .child(
+                            Button::new(format!("todoist-edit-{}", task.id.as_str()))
+                                .label("Edit")
+                                .disabled(!self.can_task(&task.id, WriteKind::Edit))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_editor(Some(edit.clone()), window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new(format!("todoist-delete-{}", task.id.as_str()))
+                                .label("Delete")
+                                .disabled(!self.can_task(&task.id, WriteKind::Delete))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.delete_target = Some(delete.clone());
+                                    cx.notify();
+                                })),
+                        ),
+                );
+                if self.delete_target.as_ref() == Some(&task.id) {
+                    let target = task.id.clone();
+                    row = row
+                        .child(
+                            div()
+                                .whitespace_normal()
+                                .child("Delete this task from Todoist? This cannot be undone."),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Button::new("todoist-confirm-delete")
+                                        .label("Confirm deletion")
+                                        .disabled(!self.can_task(&task.id, WriteKind::Delete))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.delete_target = None;
+                                            this.operate(
+                                                Operation::Submit(TaskChange::Delete(
+                                                    target.clone(),
+                                                )),
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new("todoist-cancel-delete")
+                                        .label("Keep task")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.delete_target = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        );
+                }
+                list = list.child(row);
             }
-            list = list.child(row);
         }
-        if rows.is_empty() {
+        if total_rows == 0 && !rendered_any_section {
             list = list.child(div().child(if matching_tasks {
                 "All matching tasks are in collapsed days."
             } else if needle.is_empty() {
@@ -464,11 +595,11 @@ impl TodoistView {
                                 cx.notify();
                             })),
                     )
-                    .child(div().child(format!("{} tasks · page {}", rows.len(), page + 1)))
+                    .child(div().child(format!("{total_rows} tasks · page {}", page + 1)))
                     .child(
                         Button::new("todoist-task-next")
                             .label("Next tasks")
-                            .disabled((page + 1) * PAGE >= rows.len())
+                            .disabled((page + 1) * PAGE >= total_rows)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.task_page += 1;
                                 this.delete_target = None;
