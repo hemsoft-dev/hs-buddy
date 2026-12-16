@@ -402,7 +402,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Electron binary install failed' }
           bun x vite build
           if ($LASTEXITCODE -ne 0) { throw 'Electron renderer build failed' }
-          bun x electron-builder --win nsis --x64 --publish never -c.npmRebuild=false
+          bun x electron-builder --win nsis --x64 --publish never '--config.npmRebuild=false'
           if ($LASTEXITCODE -ne 0) { throw 'Electron rollback installer build failed' }
           $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
           $electronInstaller = Join-Path (Join-Path (Join-Path (Get-Location) 'release') $version) "Buddy-$version-Setup.exe"
@@ -410,7 +410,7 @@ jobs:
             -NativePackageDirectory $env:PACKAGE_DIRECTORY `
             -ElectronInstaller $electronInstaller `
             -Output "$env:RUNNER_TEMP/native-evidence/windows-lifecycle"
-          $rollbackDir = Join-Path (Join-Path (Get-Location) 'release') 'native\rollback'
+          $rollbackDir = Join-Path (Join-Path (Join-Path (Get-Location) 'release') 'native') 'rollback'
           New-Item -ItemType Directory -Force -Path $rollbackDir | Out-Null
           $rollbackName = "Buddy-$version-Electron-Setup.exe"
           $rollbackTarget = Join-Path $rollbackDir $rollbackName
