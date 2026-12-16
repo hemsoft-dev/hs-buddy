@@ -2184,16 +2184,17 @@ impl Render for GitHubView {
             for warning in &data.warnings {
                 body = body.child(div().child(warning.clone()));
             }
-            if matches!(self.route, Route::Pull(_, PullTab::Conversation))
-                && let Some(pull) = &data.pull
-            {
-                body = body.child(self.render_pr_overview(pull, cx));
-            } else if !matches!(self.route, Route::Pull(_, _))
+            if !matches!(self.route, Route::Pull(_, _))
                 && let Some(description) = &data.description
             {
                 body = body.child(div().whitespace_normal().child(description.clone()));
             }
             body = body.child(self.actions(cx));
+            if matches!(self.route, Route::Pull(_, PullTab::Conversation))
+                && let Some(pull) = &data.pull
+            {
+                body = body.child(self.render_pr_overview(pull, cx));
+            }
             if let Some(reviews) = self.ai_reviews(cx) {
                 body = body.child(reviews);
             }
