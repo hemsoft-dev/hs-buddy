@@ -91,6 +91,10 @@ pub struct Launch {
     /// `gh pr merge --squash --delete-branch` without `--admin`, so GitHub still enforces the
     /// base branch's protection. Merging changes the repository, so it is off unless chosen.
     pub merge: bool,
+    /// Ralph PR: pass `-AutoApprove` when reviews pass without requiring a merge (`-RequireMerge`).
+    /// The launch form turns this on by default for Ralph PR, matching Electron.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_approve: bool,
     /// The GitHub account the loop works as: the host gives the loop that account's
     /// `gh auth token` as `GH_TOKEN`. `None` leaves gh's active account in charge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -132,6 +136,7 @@ impl Default for Launch {
             labels: String::new(),
             dry_run: false,
             merge: false,
+            auto_approve: false,
             account: None,
             work_until: String::new(),
             skip_review: false,
@@ -913,7 +918,8 @@ impl Launch {
         if self.skip_review {
             add("SkipReview", None);
         }
-        // ralph-pr.ps1 merges with -AutoApprove; ralph.ps1 passes -MergeWhenClean on as that.
+        // ralph-pr.ps1 supports standalone -AutoApprove as well as -AutoApprove -RequireMerge;
+        // ralph.ps1 merges through -MergeWhenClean.
         if self.merge {
             match self.script {
                 Script::Pr => {
@@ -924,6 +930,8 @@ impl Launch {
                 Script::Ralph => add("MergeWhenClean", None),
                 _ => {}
             }
+        } else if self.auto_approve && self.script == Script::Pr {
+            add("AutoApprove", None);
         }
         // Electron appends -NoPR last; validation keeps it away from merging and cycles.
         if self.no_pr {
@@ -1403,6 +1411,18 @@ mod tests {
                 .arguments(&declared, None)
                 .contains(&"-AutoApprove".into())
         );
+        // Standalone auto-approve for Ralph PR passes -AutoApprove without forcing -RequireMerge.
+        let pr_declared: BTreeSet<String> =
+            ["AutoApprove".to_string(), "RequireMerge".to_string()].into();
+        let approve_only = Launch {
+            script: Script::Pr,
+            auto_approve: true,
+            merge: false,
+            ..Launch::default()
+        };
+        let approve_args = approve_only.arguments(&pr_declared, None);
+        assert!(approve_args.contains(&"-AutoApprove".into()));
+        assert!(!approve_args.contains(&"-RequireMerge".into()));
         // A Ralph Loop merges through ralph.ps1's own switch, never -AutoApprove.
         let declared: BTreeSet<String> =
             ["AutoApprove".to_string(), "MergeWhenClean".to_string()].into();

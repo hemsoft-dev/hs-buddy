@@ -152,6 +152,43 @@ impl ResultsView {
         if !self.initialized {
             self.load(true, cx);
         }
+        self.schedule_live_refresh(cx);
+    }
+
+    fn has_active_results(&self) -> bool {
+        self.selected
+            .as_ref()
+            .is_some_and(|r| matches!(r.status, Status::Pending | Status::Running))
+            || self
+                .rows
+                .iter()
+                .any(|row| matches!(row.status, Status::Pending | Status::Running))
+    }
+
+    fn schedule_live_refresh(&self, cx: &mut Context<Self>) {
+        if !cx.has_global::<Runtime>() || !self.has_active_results() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(3))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.busy() && this.has_active_results() {
+                    if let Some(id) = this.selected_id.clone()
+                        && this
+                            .selected
+                            .as_ref()
+                            .is_some_and(|r| matches!(r.status, Status::Pending | Status::Running))
+                    {
+                        this.open(id, cx);
+                    } else {
+                        this.load(true, cx);
+                    }
+                }
+            });
+        })
+        .detach();
     }
     /// The result shown in the detail, if any.
     pub(super) fn selected_id(&self) -> Option<&str> {
@@ -258,6 +295,7 @@ impl ResultsView {
             _ => return,
         }
         self.flush_open(cx);
+        self.schedule_live_refresh(cx);
         cx.notify();
     }
     fn load(&mut self, newest: bool, cx: &mut Context<Self>) {
@@ -308,6 +346,7 @@ impl ResultsView {
                         this.selected_id = None;
                         this.detail_error = None;
                         this.delete_confirm = false;
+                        this.schedule_live_refresh(cx);
                     }
                     Err(error) => {
                         this.filter = this.shown_filter.clone();
@@ -413,6 +452,7 @@ impl ResultsView {
             Err(error) => self.detail_error = Some(error.to_string()),
         }
         self.flush_open(cx);
+        self.schedule_live_refresh(cx);
         cx.notify();
     }
     fn remove(&mut self, cx: &mut Context<Self>) {
@@ -456,6 +496,7 @@ impl ResultsView {
             }
         }
         self.flush_open(cx);
+        self.schedule_live_refresh(cx);
         cx.notify();
     }
     fn detail(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -496,10 +537,41 @@ impl ResultsView {
                 )
                 .into_any_element();
         };
+        let title = if result.category.as_deref()
+            == Some(buddy_core::copilot_results::REVIEW_CATEGORY)
+            && let Some(pr_title) = result
+                .metadata
+                .as_ref()
+                .and_then(|meta| meta.get("prTitle"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|t| !t.trim().is_empty())
+        {
+            format!("PR Review: {pr_title}")
+        } else {
+            result.prompt_preview()
+        };
+        let created = jiff::Timestamp::from_millisecond(result.created_at as i64)
+            .map(|ts| {
+                ts.to_zoned(jiff::tz::TimeZone::system())
+                    .strftime("%Y-%m-%d %H:%M:%S")
+                    .to_string()
+            })
+            .unwrap_or_else(|_| "Unknown".into());
+        let duration_text = result
+            .duration
+            .filter(|ms| ms.is_finite() && *ms >= 0.0)
+            .map(|ms| format!(" · {}", buddy_core::format::duration(ms)))
+            .unwrap_or_default();
+        let category_text = result
+            .category
+            .as_deref()
+            .filter(|c| !c.is_empty())
+            .map(|c| format!(" · {c}"))
+            .unwrap_or_default();
         detail = detail
-            .child(div().text_lg().child(result.prompt_preview()))
+            .child(div().text_lg().child(title))
             .child(div().text_color(muted).child(format!(
-                "{} · {}",
+                "{} · {}{category_text}{duration_text} · Created {created}",
                 status_label(result.status),
                 result.model.as_deref().unwrap_or("Unknown model")
             )));
@@ -730,22 +802,50 @@ impl Render for ResultsView {
         }
         for (index, row) in self.rows.iter().enumerate() {
             let id = row.id.clone();
-            let mut line = h_flex().w_full().gap_1().child(
-                div().flex_1().min_w_0().child(
-                    Button::new(("copilot-saved-row", index))
-                        .label(format!(
-                            "{}: {}",
-                            status_label(row.status),
-                            row.prompt_preview
-                        ))
-                        .w_full()
-                        .selected(self.selected_id.as_deref() == Some(&row.id))
-                        .disabled(self.busy())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            crate::view_activity::record(cx);
-                            this.open(id.clone(), cx);
-                        })),
-                ),
+            let row_title = match row.review_title() {
+                Some(title) if !title.trim().is_empty() => format!("PR Review: {title}"),
+                _ => row.prompt_preview.clone(),
+            };
+            let mut meta_parts = Vec::new();
+            if let Some(category) = row.category_label.as_deref().filter(|c| !c.is_empty()) {
+                meta_parts.push(category.to_owned());
+            }
+            if let Some(model) = row.model_label.as_deref().filter(|m| !m.is_empty()) {
+                meta_parts.push(model.to_owned());
+            }
+            if let Some(ms) = row.duration.filter(|ms| ms.is_finite() && *ms >= 0.0) {
+                meta_parts.push(buddy_core::format::duration(ms));
+            }
+            if let Ok(ts) = jiff::Timestamp::from_millisecond(row.created_at as i64) {
+                meta_parts.push(
+                    ts.to_zoned(jiff::tz::TimeZone::system())
+                        .strftime("%m-%d %H:%M")
+                        .to_string(),
+                );
+            }
+            let mut line = h_flex().w_full().items_start().gap_1().child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(
+                        Button::new(("copilot-saved-row", index))
+                            .label(format!("{}: {row_title}", status_label(row.status)))
+                            .w_full()
+                            .selected(self.selected_id.as_deref() == Some(&row.id))
+                            .disabled(self.busy())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                crate::view_activity::record(cx);
+                                this.open(id.clone(), cx);
+                            })),
+                    )
+                    .children((!meta_parts.is_empty()).then(|| {
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .pl_1()
+                            .child(meta_parts.join(" · "))
+                    })),
             );
             if let Some(url) = row.pull_request_url() {
                 // Electron's row action: an external-link icon titled "Open PR".

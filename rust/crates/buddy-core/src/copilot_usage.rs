@@ -432,12 +432,25 @@ async fn fetch_billing_usage_body(
 #[derive(Debug, Clone)]
 pub struct BillingSnapshot {
     pub usage: ParsedBillingUsage,
+    /// Personal per-user credits used within an organization when available.
+    pub personal_used: Option<f64>,
     pub budget_amount: Option<f64>,
     pub budget_unavailable: bool,
     pub prevent_further_usage: bool,
     pub fetched_at: Timestamp,
     pub year: i32,
     pub month: u32,
+}
+
+impl BillingSnapshot {
+    /// Percentage of the organization's total credits attributable to this account holder.
+    pub fn share_of_org_percent(&self, org_total_used: f64) -> Option<f64> {
+        let personal = self.personal_used?;
+        if !personal.is_finite() || !org_total_used.is_finite() || org_total_used <= 0.0 {
+            return None;
+        }
+        Some(((personal / org_total_used) * 100.0).clamp(0.0, 100.0))
+    }
 }
 
 pub async fn fetch_billing(
@@ -493,8 +506,35 @@ async fn fetch_billing_inner(
     let response: BillingUsageResponse = serde_json::from_str(&body)
         .map_err(|_| "The billing usage response is invalid.".to_string())?;
     let (budget, budget_unavailable) = budget::fetch(&account.org, enterprise, &reader).await;
+    // Best-effort personal credits within an enterprise/org (enterprise premium-request usage).
+    let personal_used = if !account.org.eq_ignore_ascii_case(&account.username)
+        && let Some(ent) = enterprise.map(str::trim).filter(|s| !s.is_empty())
+        && gh::assert_valid_slug(ent).is_ok()
+    {
+        let query = format!(
+            "/enterprises/{ent}/settings/billing/premium_request/usage?year={year}&month={month}&user={}&product=Copilot",
+            account.username
+        );
+        reader
+            .api(&query, &["X-GitHub-Api-Version: 2022-11-28"])
+            .await
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|val| val.get("usageItems").and_then(|v| v.as_array()).cloned())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.get("grossQuantity").and_then(|v| v.as_f64()))
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .sum::<f64>()
+            })
+            .filter(|used| used.is_finite() && *used > 0.0)
+    } else {
+        None
+    };
     Ok(BillingSnapshot {
         usage: parse_billing_usage(&response.usage_items, year, month),
+        personal_used,
         budget_amount: budget.as_ref().map(|budget| budget.amount),
         budget_unavailable,
         prevent_further_usage: budget.as_ref().is_some_and(|budget| budget.blocked),
