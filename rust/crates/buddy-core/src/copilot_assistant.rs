@@ -91,6 +91,7 @@ struct Shared {
     updates: watch::Sender<()>,
     request: Option<Arc<NativeRequest>>,
     backend: Option<CopilotBackend>,
+    allow_tools: bool,
 }
 
 struct OwnedRuntime {
@@ -267,6 +268,16 @@ pub fn start_with(
     options: RunOptions,
     record: RecordOptions,
 ) -> Result<(RunHandle, impl Future<Output = ()> + Send), Failure> {
+    start_with_tools(options, record, false)
+}
+
+/// Like [`start_with`], with explicit control over Copilot SDK tool permissions
+/// (`ApproveAllHandler` when `allow_tools` is true and no read-only PR capture is active).
+pub fn start_with_tools(
+    options: RunOptions,
+    record: RecordOptions,
+    allow_tools: bool,
+) -> Result<(RunHandle, impl Future<Output = ()> + Send), Failure> {
     if !options.saved && record != RecordOptions::default() {
         return Err(Failure::InvalidContext);
     }
@@ -320,6 +331,7 @@ pub fn start_with(
         updates,
         request,
         backend: options.backend,
+        allow_tools: allow_tools && options.review.is_none(),
     });
     let (abort, registration) = AbortHandle::new_pair();
     let handle = RunHandle {
@@ -528,7 +540,7 @@ async fn run_transport(
     let session = tokio::select! {
         biased;
         _=cancelled(cancel)=>{shared.confirm_cancel();return Ok(());}
-        result=runtime.create_session(&send.context.account,&send.context.model)=>result?,
+        result=runtime.create_session_with_tools(&send.context.account,&send.context.model,shared.allow_tools)=>result?,
     };
     let mut events = session.subscribe();
     dispatch(shared);

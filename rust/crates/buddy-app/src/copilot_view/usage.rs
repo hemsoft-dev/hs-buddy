@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use crate::runtime::Runtime;
 use crate::settings::Settings;
 use crate::zoom::zpx;
@@ -30,6 +32,13 @@ type RefreshReply = (
     Option<Result<(), String>>,
 );
 
+#[derive(Clone)]
+struct CachedAccountUsage {
+    pool: Option<UsagePool>,
+    billing: Option<BillingSnapshot>,
+    codex: Option<UsageSnapshot>,
+}
+
 pub(super) struct UsageView {
     enterprise: Entity<super::enterprise::EnterpriseView>,
     config: GitHubConfig,
@@ -37,6 +46,11 @@ pub(super) struct UsageView {
     pool: Option<UsagePool>,
     billing: Option<BillingSnapshot>,
     codex: Option<UsageSnapshot>,
+    /// Retained last-successful Codex snapshot for warning fallback when a refresh fails.
+    last_codex: Option<UsageSnapshot>,
+    /// Per-account snapshots for cross-account totals and the all-accounts overview grid.
+    account_snapshots: BTreeMap<usize, CachedAccountUsage>,
+    last_period: (i32, u32),
     history: Option<Page>,
     history_period: Option<(i32, u32)>,
     year: Entity<InputState>,
@@ -63,6 +77,29 @@ impl UsageView {
             cx.subscribe(input, |_, _, _: &InputEvent, cx| cx.notify())
                 .detach();
         }
+        // 5-minute month-rollover check (only refreshes when UTC year/month changes).
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(300))
+                    .await;
+                if this
+                    .update(cx, |this, cx| {
+                        let current = copilot_usage::utc_year_month(Timestamp::now());
+                        if current != this.last_period {
+                            this.last_period = current;
+                            if !this.busy && this.account().is_some() {
+                                this.refresh(cx);
+                            }
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
         Self {
             enterprise: cx.new(|cx| super::enterprise::EnterpriseView::new(window, cx)),
             config: GitHubConfig::default(),
@@ -70,6 +107,9 @@ impl UsageView {
             pool: None,
             billing: None,
             codex: None,
+            last_codex: None,
+            account_snapshots: BTreeMap::new(),
+            last_period: (now_year, now_month),
             history: None,
             history_period: None,
             year,
@@ -88,6 +128,7 @@ impl UsageView {
         if config != self.config {
             self.config = config;
             self.selected = 0;
+            self.account_snapshots.clear();
             self.clear();
         }
     }
@@ -95,11 +136,82 @@ impl UsageView {
         self.pool = None;
         self.billing = None;
         self.codex = None;
+        self.last_codex = None;
         self.history = None;
         self.history_period = None;
         self.error = None;
         self.history_error = None;
         self.notice = None;
+    }
+
+    fn refresh_all(&mut self, cx: &mut Context<Self>) {
+        if self.busy || !cx.has_global::<Runtime>() || self.config.accounts.is_empty() {
+            return;
+        }
+        let accounts = self.config.accounts.clone();
+        let config = self.config.clone();
+        let enterprise = Settings::global(cx).config.ui.enterprise_slug.clone();
+        self.busy = true;
+        self.error = None;
+        self.notice = None;
+        let rx = Runtime::global(cx).spawn(async move {
+            let now = Timestamp::now();
+            let mut results = Vec::new();
+            for (index, account) in accounts.into_iter().enumerate() {
+                let is_codex =
+                    config.effective_usage_provider(&account) == Some(UsageProvider::Codex);
+                if is_codex {
+                    let codex = codex_usage::fetch().await.ok();
+                    results.push((
+                        index,
+                        CachedAccountUsage {
+                            pool: None,
+                            billing: None,
+                            codex,
+                        },
+                    ));
+                } else {
+                    let (pool, billing) = futures::join!(
+                        copilot_usage::fetch_account_pool(&account, now),
+                        copilot_usage::fetch_billing(&account, now, Some(&enterprise))
+                    );
+                    results.push((
+                        index,
+                        CachedAccountUsage {
+                            pool: pool.ok(),
+                            billing: billing.ok(),
+                            codex: None,
+                        },
+                    ));
+                }
+            }
+            results
+        });
+        cx.spawn(async move |this, cx| {
+            let result = rx.await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                if let Ok(entries) = result {
+                    for (idx, cached) in entries {
+                        if let Some(codex) = &cached.codex {
+                            this.last_codex = Some(codex.clone());
+                        }
+                        if idx == this.selected {
+                            this.pool = cached.pool.clone();
+                            this.billing = cached.billing.clone();
+                            this.codex = cached.codex.clone();
+                        }
+                        this.account_snapshots.insert(idx, cached);
+                    }
+                    this.notice = Some("Refreshed all configured accounts.".into());
+                } else {
+                    this.error = Some("The usage refresh stopped. Try again.".into());
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
     fn account(&self) -> Option<GitHubAccount> {
         self.config.accounts.get(self.selected).cloned()
@@ -169,7 +281,10 @@ impl UsageView {
                 let mut errors = Vec::new();
                 if let Some(result) = codex {
                     self.codex = match result {
-                        Ok(data) => Some(data),
+                        Ok(data) => {
+                            self.last_codex = Some(data.clone());
+                            Some(data)
+                        }
                         Err(error) => {
                             errors.push(error.to_string());
                             None
@@ -193,6 +308,16 @@ impl UsageView {
                             None
                         }
                     };
+                }
+                if self.pool.is_some() || self.billing.is_some() || self.codex.is_some() {
+                    self.account_snapshots.insert(
+                        self.selected,
+                        CachedAccountUsage {
+                            pool: self.pool.clone(),
+                            billing: self.billing.clone(),
+                            codex: self.codex.clone(),
+                        },
+                    );
                 }
                 if let Some(result) = save {
                     self.notice = Some(match result {
@@ -321,6 +446,12 @@ impl Render for UsageView {
                             .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
                     )
                     .child(
+                        Button::new("copilot-usage-refresh-all")
+                            .label("Refresh all accounts")
+                            .disabled(self.busy || self.config.accounts.is_empty())
+                            .on_click(cx.listener(|this, _, _, cx| this.refresh_all(cx))),
+                    )
+                    .child(
                         Button::new("copilot-usage-reload-accounts")
                             .label("Reload accounts from Settings")
                             .disabled(self.busy)
@@ -330,19 +461,92 @@ impl Render for UsageView {
                             })),
                     ),
             );
+        if !self.account_snapshots.is_empty() {
+            let mut total_used = 0i64;
+            let mut total_overage = 0.0f64;
+            let mut total_spend = 0.0f64;
+            let mut total_projected_spend = 0.0f64;
+            let mut total_projected_credits = 0i64;
+            let mut total_est_overage = 0.0f64;
+            let now = Timestamp::now();
+            for cached in self.account_snapshots.values() {
+                if let Some(pool) = &cached.pool {
+                    total_used += pool.used;
+                    total_overage += pool.overage_cost();
+                    if let Some(proj) = copilot_usage::compute_projection(pool, now) {
+                        total_projected_credits += proj.projected_total;
+                        total_est_overage += proj.projected_overage_cost;
+                    }
+                }
+                if let Some(billing) = &cached.billing {
+                    total_spend += billing.usage.net_cost;
+                    if let Some(proj) = copilot_usage::budget::projected_spend(
+                        billing.usage.net_cost,
+                        billing.year,
+                        billing.month,
+                        billing.fetched_at,
+                    ) {
+                        total_projected_spend += proj;
+                    }
+                }
+            }
+            view = view.child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_3()
+                    .p_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme.border)
+                    .child(format!("Total Used: {total_used}"))
+                    .child(format!("Total Overage: ${total_overage:.2}"))
+                    .child(format!("Total Spend: ${total_spend:.2}"))
+                    .child(format!("Proj. Spend: ${total_projected_spend:.2}"))
+                    .child(format!("Projected: {total_projected_credits}"))
+                    .child(format!("Est. Overage: ${total_est_overage:.2}")),
+            );
+        }
         if self.config.accounts.is_empty() {
             view = view.child(div().text_color(muted).child(
                 "Add GitHub accounts and choose their usage provider in Settings → Accounts.",
             ));
         }
         if let Some(pool) = &self.pool {
+            let remaining = (pool.allotment - pool.used).max(0);
+            let pct = if pool.allotment > 0 {
+                ((pool.used as f64 / pool.allotment as f64) * 100.0).clamp(0.0, 100.0)
+            } else {
+                0.0
+            };
+            let bar_color = if pct >= 90.0 {
+                theme.danger
+            } else if pct >= 70.0 {
+                theme.warning
+            } else {
+                theme.success
+            };
             view = view
                 .child(format!(
-                    "AI Credits: {} used / {} included · Estimated overage: ${:.2}",
+                    "AI Credits: {} used / {} included · {} remaining ({pct:.0}%) · Estimated overage: ${:.2}",
                     pool.used,
                     pool.allotment,
+                    remaining,
                     pool.overage_cost()
                 ))
+                .child(
+                    div()
+                        .w(zpx(320.))
+                        .h(zpx(8.))
+                        .rounded_sm()
+                        .bg(theme.muted)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(zpx((320.0 * (pct / 100.0)) as f32))
+                                .bg(bar_color),
+                        ),
+                )
                 .child(div().text_color(muted).child(format!(
                     "Resets {}",
                     pool.reset_at.strftime("%Y-%m-%d %H:%M UTC")
@@ -364,6 +568,32 @@ impl Render for UsageView {
             }
         }
         if let Some(billing) = &self.billing {
+            if let Some(personal) = billing.personal_used {
+                let org_total = self
+                    .pool
+                    .as_ref()
+                    .map(|p| p.used as f64)
+                    .unwrap_or(billing.usage.premium_requests as f64);
+                let share = billing.share_of_org_percent(org_total).unwrap_or(0.0);
+                view = view
+                    .child(format!(
+                        "Personal credits: {personal:.0} · Share of org: {share:.1}%"
+                    ))
+                    .child(
+                        div()
+                            .w(zpx(320.))
+                            .h(zpx(6.))
+                            .rounded_sm()
+                            .bg(theme.muted)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(zpx((320.0 * (share / 100.0)) as f32))
+                                    .bg(theme.info),
+                            ),
+                    );
+            }
             if let Some(projection) = copilot_usage::budget::projected_spend(
                 billing.usage.net_cost,
                 billing.year,
@@ -371,12 +601,43 @@ impl Render for UsageView {
                 billing.fetched_at,
             ) {
                 view = view.child(format!("Projected period spend: ${projection:.2}"));
+                if let Some(budget) = billing.budget_amount
+                    && projection > budget
+                {
+                    view = view.child(div().text_color(theme.warning).child(format!(
+                        "Projected over budget by ${:.2}",
+                        projection - budget
+                    )));
+                }
             }
             if billing.prevent_further_usage {
                 view = view.child(
                     div()
                         .text_color(muted)
                         .child("This budget prevents further usage when its limit is reached."),
+                );
+            }
+            if let Some(budget) = billing.budget_amount
+                && budget > 0.0
+            {
+                let spent_pct = ((billing.usage.net_cost / budget) * 100.0).clamp(0.0, 100.0);
+                view = view.child(
+                    div()
+                        .w(zpx(320.))
+                        .h(zpx(8.))
+                        .rounded_sm()
+                        .bg(theme.muted)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(zpx((320.0 * (spent_pct / 100.0)) as f32))
+                                .bg(if spent_pct >= 90.0 {
+                                    theme.danger
+                                } else {
+                                    theme.info
+                                }),
+                        ),
                 );
             }
             // An empty floating-point sum can be negative zero. Normalize its
@@ -390,14 +651,31 @@ impl Render for UsageView {
                 codex.plan_type.as_deref().unwrap_or("Unknown")
             ));
             for window in &codex.windows {
-                view = view.child(format!(
-                    "{}: {:.1}% used · {:.1}% remaining · Projected {:.1}% · Resets {}",
-                    window.label,
-                    window.used_percent,
-                    window.remaining_percent,
-                    window.projected_percent,
-                    window.reset_at
-                ));
+                let pct = window.used_percent.clamp(0.0, 100.0);
+                view = view
+                    .child(format!(
+                        "{}: {:.1}% used · {:.1}% remaining · Projected {:.1}% · Resets {}",
+                        window.label,
+                        window.used_percent,
+                        window.remaining_percent,
+                        window.projected_percent,
+                        window.reset_at
+                    ))
+                    .child(
+                        div()
+                            .w(zpx(320.))
+                            .h(zpx(6.))
+                            .rounded_sm()
+                            .bg(theme.muted)
+                            .overflow_hidden()
+                            .child(div().h_full().w(zpx((320.0 * (pct / 100.0)) as f32)).bg(
+                                if pct >= 85.0 {
+                                    theme.danger
+                                } else {
+                                    theme.success
+                                },
+                            )),
+                    );
             }
             view = view.child(
                 h_flex().child(
@@ -407,6 +685,20 @@ impl Render for UsageView {
                         .on_click(|_, _, cx| cx.open_url(CODEX_USAGE_SETTINGS_URL)),
                 ),
             );
+        } else if let Some(stale) = &self.last_codex
+            && self.error.is_some()
+        {
+            view = view.child(
+                div()
+                    .text_color(theme.warning)
+                    .child("Showing last successful Codex usage (refresh failed):"),
+            );
+            for window in &stale.windows {
+                view = view.child(div().text_color(muted).child(format!(
+                    "{}: {:.1}% used · {:.1}% remaining · Resets {}",
+                    window.label, window.used_percent, window.remaining_percent, window.reset_at
+                )));
+            }
         }
         if let Some(error) = &self.error {
             view = view.child(div().text_color(danger).child(error.clone()));

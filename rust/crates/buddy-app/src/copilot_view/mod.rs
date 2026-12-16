@@ -132,6 +132,10 @@ impl CopilotView {
         if active && self.pane == Pane::Usage {
             self.usage.update(cx, |usage, cx| usage.activate(cx));
         }
+        if active && self.pane == Pane::Sessions {
+            self.sessions
+                .update(cx, |sessions, cx| sessions.activate(cx));
+        }
     }
     #[cfg(test)]
     pub(crate) fn showing_usage(&self) -> bool {

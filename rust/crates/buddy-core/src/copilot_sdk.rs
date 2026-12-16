@@ -5,7 +5,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::time::Duration;
 
-use github_copilot_sdk::handler::DenyAllHandler;
+use github_copilot_sdk::handler::{ApproveAllHandler, DenyAllHandler};
 use github_copilot_sdk::session::Session;
 use github_copilot_sdk::types::{SessionConfig, SessionEvent};
 use github_copilot_sdk::{CliProgram, Client, ClientMode, ClientOptions, LogLevel, Transport};
@@ -55,12 +55,23 @@ impl AssistantRuntime {
     }
 
     /// Never silently use a different logged-in account. No model request is
-    /// sent by session creation. The session has no advertised or approved tools.
+    /// sent by session creation. By default the session has no advertised or
+    /// approved tools; `create_session_with_tools` lets interactive chat and
+    /// assistant sessions opt into `ApproveAllHandler` like Electron.
     pub async fn create_session(&self, account: &str, model: &str) -> Result<Session, Failure> {
+        self.create_session_with_tools(account, model, false).await
+    }
+
+    pub async fn create_session_with_tools(
+        &self,
+        account: &str,
+        model: &str,
+        allow_tools: bool,
+    ) -> Result<Session, Failure> {
         if !crate::copilot_runs::account_slug(account) {
             return Err(Failure::InvalidContext);
         }
-        let mut config = session_config(model)?;
+        let mut config = session_config_with_tools(model, allow_tools)?;
         if let Some(fixture) = &self.fixture {
             fixture.identity(account, Some(model))?;
             config.provider = Some(fixture.provider());
@@ -306,18 +317,27 @@ pub fn client_options(
     Ok(options)
 }
 
-/// Chat sessions receive no filesystem, terminal, network or custom tools.
-/// Both the advertised tool list and permission handler enforce this boundary.
+/// Default read-only chat session configuration with no filesystem, terminal,
+/// network or custom tools (`DenyAllHandler`, empty tool list).
 pub fn session_config(model: &str) -> Result<SessionConfig, Failure> {
+    session_config_with_tools(model, false)
+}
+
+/// Session configuration supporting Electron's `ApproveAllHandler` tool mode when
+/// `allow_tools` is enabled, or read-only `DenyAllHandler` when disabled.
+pub fn session_config_with_tools(model: &str, allow_tools: bool) -> Result<SessionConfig, Failure> {
     if model.is_empty() || model.len() > 256 || model.chars().any(char::is_control) {
         return Err(Failure::InvalidContext);
     }
-    let mut config =
-        SessionConfig::default().with_permission_handler(std::sync::Arc::new(DenyAllHandler));
+    let mut config = if allow_tools {
+        SessionConfig::default().with_permission_handler(std::sync::Arc::new(ApproveAllHandler))
+    } else {
+        SessionConfig::default().with_permission_handler(std::sync::Arc::new(DenyAllHandler))
+    };
     config.model = Some(model.to_owned());
     config.allowed_models = Some(vec![model.to_owned()]);
     config.streaming = Some(true);
-    config.available_tools = Some(vec![]);
+    config.available_tools = if allow_tools { None } else { Some(vec![]) };
     Ok(config)
 }
 

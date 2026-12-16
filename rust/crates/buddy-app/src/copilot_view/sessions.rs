@@ -41,6 +41,7 @@ pub(super) struct SessionsView {
     navigation_generation: u64,
     error: Option<String>,
     groups: groups::Groups,
+    auto_scanned: bool,
 }
 impl SessionsView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -79,6 +80,19 @@ impl SessionsView {
             navigation_generation: 0,
             error: None,
             groups: groups::Groups::default(),
+            auto_scanned: false,
+        }
+    }
+
+    /// Scans the first existing standard VS Code User directory once on open.
+    pub(super) fn activate(&mut self, cx: &mut Context<Self>) {
+        if self.auto_scanned || self.busy || self.loaded_source.is_some() {
+            return;
+        }
+        self.auto_scanned = true;
+        if let Some(source) = self.sources.iter().find(|s| s.user_directory.is_dir()) {
+            let path = source.user_directory.clone();
+            self.load(path, cx);
         }
     }
     fn choose(&mut self, cx: &mut Context<Self>) {
@@ -288,18 +302,38 @@ impl Render for SessionsView {
             } else {
                 format!("Session {}", session.session_id)
             };
+            let modified = jiff::Timestamp::from_millisecond(session.modified_at as i64)
+                .map(|ts| {
+                    ts.to_zoned(jiff::tz::TimeZone::system())
+                        .strftime("%Y-%m-%d %H:%M")
+                        .to_string()
+                })
+                .unwrap_or_default();
+            let req_label = if session.preview_partial {
+                format!("{}+ req", session.preview_request_count)
+            } else {
+                format!("{} req", session.preview_request_count)
+            };
+            let meta_line = format!(
+                "{modified} · {req_label} · {}",
+                buddy_core::data_cache::format_bytes(session.size_bytes)
+            );
             list = list.child(
-                div().pl(zpx(10.0)).child(
-                    Button::new(("copilot-session-row", index))
-                        .label(title)
-                        .w_full()
-                        .selected(self.selected == Some(index))
-                        .disabled(self.busy)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            crate::view_activity::record(cx);
-                            this.open(index, cx);
-                        })),
-                ),
+                v_flex()
+                    .pl(zpx(10.0))
+                    .gap_0p5()
+                    .child(
+                        Button::new(("copilot-session-row", index))
+                            .label(title)
+                            .w_full()
+                            .selected(self.selected == Some(index))
+                            .disabled(self.busy)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                crate::view_activity::record(cx);
+                                this.open(index, cx);
+                            })),
+                    )
+                    .child(div().text_xs().text_color(muted).pl_1().child(meta_line)),
             );
         }
         let mut detail = v_flex()
@@ -312,11 +346,76 @@ impl Render for SessionsView {
             .overflow_y_scroll();
         let mut request_paging = None;
         if let (Some(session), Some(digest)) = (&self.detail, &self.digest) {
-            detail=detail.child(div().text_lg().child(if session.title.is_empty() {"Session details".into()} else {session.title.clone()}))
-                .child(format!("{} requests · {} prompt tokens · {} output tokens · {} tool calls · {:.1}s",digest.request_count,digest.total_prompt_tokens,digest.total_output_tokens,digest.total_tool_calls,digest.total_duration_ms/1000.0))
-                .child(div().text_color(muted).child(format!("{} · {}",digest.workspace_name,digest.model)))
-                .child(format!("Output / prompt tokens: {:.2} · Tools per request: {:.2} · Requests using search: {}",digest.token_efficiency,digest.tool_density,digest.search_churn))
-                .child(div().text_color(muted).child(format!("Legacy cost estimate: ${:.4}. This approximation is not a provider invoice or current token price.",digest.estimated_cost)));
+            let totals = session.totals();
+            let started = jiff::Timestamp::from_millisecond(session.start_time)
+                .map(|ts| {
+                    ts.to_zoned(jiff::tz::TimeZone::system())
+                        .strftime("%Y-%m-%d %H:%M")
+                        .to_string()
+                })
+                .unwrap_or_else(|_| "Unknown".into());
+            let model_display = match &session.model {
+                Some(m) if !m.multiplier.is_empty() => {
+                    format!("{} ({})", digest.model, m.multiplier)
+                }
+                _ => digest.model.clone(),
+            };
+            detail = detail
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(div().text_lg().child(if session.title.is_empty() {
+                            "Session details".into()
+                        } else {
+                            session.title.clone()
+                        }))
+                        .child(
+                            Button::new("copilot-session-back")
+                                .label("Back to Sessions")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.selected = None;
+                                    this.detail = None;
+                                    this.digest = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(format!(
+                    "{} requests · {} prompt tokens · {} output tokens · {} tool calls · {:.1}s",
+                    digest.request_count,
+                    digest.total_prompt_tokens,
+                    digest.total_output_tokens,
+                    digest.total_tool_calls,
+                    digest.total_duration_ms / 1000.0
+                ))
+                .child(div().text_color(muted).child(format!(
+                    "{} · {model_display} · Started {started}",
+                    digest.workspace_name
+                )))
+                .child(format!(
+                    "Output / prompt tokens: {:.2} · Tools per request: {:.2} · Requests using search: {}",
+                    digest.token_efficiency, digest.tool_density, digest.search_churn
+                ))
+                .child(div().text_color(muted).child(format!(
+                    "Legacy cost estimate: ${:.4}. This approximation is not a provider invoice or current token price.",
+                    digest.estimated_cost
+                )));
+            if !digest.dominant_tools.is_empty() {
+                detail = detail.child(div().text_sm().text_color(muted).child(format!(
+                    "Dominant tools: {}",
+                    digest.dominant_tools.join(", ")
+                )));
+            }
+            if !totals.tools_used.is_empty() {
+                detail = detail.child(
+                    div()
+                        .text_sm()
+                        .text_color(muted)
+                        .child(format!("Tools Used: {}", totals.tools_used.join(", "))),
+                );
+            }
             if digest.partial {
                 detail=detail.child(div().text_color(danger).child("Some session records could not be parsed. These metrics describe the readable portion."));
             }
@@ -430,10 +529,12 @@ impl Render for SessionsView {
             .child(div().text_color(muted).child(if self.busy {
                 "Reading session files…".into()
             } else {
+                let total_bytes: u64 = self.scan.sessions.iter().map(|s| s.size_bytes).sum();
                 format!(
-                    "{} sessions in {} workspaces · {} skipped{}",
+                    "{} sessions in {} workspaces · Total size {} · {} skipped{}",
                     self.scan.sessions.len(),
                     self.groups.groups.len(),
+                    buddy_core::data_cache::format_bytes(total_bytes),
                     self.scan.skipped,
                     if self.scan.truncated {
                         " · Scan limit reached; the list is incomplete"
