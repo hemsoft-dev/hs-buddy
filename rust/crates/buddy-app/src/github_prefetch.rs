@@ -835,7 +835,7 @@ impl GitHubPrefetch {
             let cache_clone = cache.clone();
             let acct_for_cb = account.clone();
             let rx = Runtime::global(cx).spawn(async move {
-                data::load_with_cache(client, Route::Repositories, None, force, days).await
+                data::load_with_cache(client, Route::Repositories, None, force, days, None).await
             });
             cx.spawn(async move |this, cx| {
                 let Ok(outcome) = rx.await else {

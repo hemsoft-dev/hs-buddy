@@ -25,6 +25,11 @@ fragment NativePullList on PullRequest {
 pub(crate) const PULL_FRAGMENT: &str = r#"
 fragment NativePullSummary on PullRequest {
  ...NativePullList body
+ assigneeList:assignees(first:20) {nodes {login}}
+ reviewRequests(first:20) {nodes {requestedReviewer {__typename ... on User {login} ... on Team {name slug}}}}
+ commits {totalCount}
+ comments {totalCount}
+ closingIssuesReferences(first:5) {nodes {number title url state repository {nameWithOwner}}}
 }
 "#;
 const SEARCH_QUERY: &str = r#"
@@ -35,6 +40,20 @@ query NativePullRequests($query:String!,$reviewer:String!,$after:String) {
  }
 }
 "#;
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LinkedIssue {
+    pub repository: RepositoryRef,
+    pub number: u64,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+    pub url: String,
+    /// True when confirmed by GitHub `closingIssuesReferences`; false when inferred from branch name.
+    #[serde(default)]
+    pub confirmed: bool,
+}
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PullSummary {
@@ -75,6 +94,24 @@ pub struct PullSummary {
     #[serde(default)]
     pub threads_unresolved: Option<u64>,
     pub changed_files: u64,
+    /// Assigned logins loaded on PR detail (`assigneeList`).
+    #[serde(default)]
+    pub assignees: Vec<String>,
+    /// Requested user or team reviewers loaded on PR detail (`reviewRequests`).
+    #[serde(default)]
+    pub requested_reviewers: Vec<String>,
+    /// Latest review state per reviewer login from `recentReviews` (for detail history summary).
+    #[serde(default)]
+    pub latest_reviews: Vec<(String, String)>,
+    /// Total commit count loaded on PR detail.
+    #[serde(default)]
+    pub commit_count: Option<u64>,
+    /// Total PR comment count loaded on PR detail.
+    #[serde(default)]
+    pub comment_count: Option<u64>,
+    /// Confirmed closing issues loaded on PR detail (`closingIssuesReferences`).
+    #[serde(default)]
+    pub closing_issues: Vec<LinkedIssue>,
 }
 
 impl PullSummary {
@@ -93,6 +130,24 @@ impl PullSummary {
             .any(|value| value.to_lowercase().contains(&text))
     }
 
+    /// Return the primary linked issue: prefers the first GitHub-confirmed
+    /// `closingIssuesReferences` entry, falling back to Electron's `issue-<N>`
+    /// branch name convention (marked `confirmed: false`).
+    pub fn linked_issue(&self) -> Option<LinkedIssue> {
+        if let Some(first) = self.closing_issues.first() {
+            return Some(first.clone());
+        }
+        let number = parse_branch_issue_number(&self.head_branch)?;
+        Some(LinkedIssue {
+            repository: self.target.repository.clone(),
+            number,
+            title: None,
+            state: None,
+            url: format!("{}/issues/{number}", self.target.repository.web_url()),
+            confirmed: false,
+        })
+    }
+
     pub(crate) fn from_graphql(value: &Value) -> Result<Self, GitHubError> {
         let raw_full_name = text(&value["repository"], "nameWithOwner")?;
         let repository = RepositoryRef::parse(raw_full_name)?;
@@ -107,7 +162,9 @@ impl PullSummary {
             .as_array()
             .ok_or(GitHubError::InvalidData)?;
         let i_approved = opinions.last().is_some_and(|v| v["state"] == "APPROVED");
-        let approval_count = approval_count(value.get("recentReviews"))?;
+        let recent = parse_recent_reviews(value.get("recentReviews"))?;
+        let approval_count = recent.approval_count;
+        let latest_reviews = recent.latest_reviews;
         let assignee_count = value
             .get("assignees")
             .and_then(|v| v.get("totalCount"))
@@ -118,6 +175,17 @@ impl PullSummary {
             .ok_or(GitHubError::InvalidData)?;
         let (threads_resolved, threads_unresolved) =
             parse_thread_counts(value.get("reviewThreads"))?;
+        let assignees = parse_assignee_logins(value.get("assigneeList"));
+        let requested_reviewers = parse_requested_reviewers(value.get("reviewRequests"));
+        let commit_count = value
+            .get("commits")
+            .and_then(|v| v.get("totalCount"))
+            .and_then(Value::as_u64);
+        let comment_count = value
+            .get("comments")
+            .and_then(|v| v.get("totalCount"))
+            .and_then(Value::as_u64);
+        let closing_issues = parse_closing_issues(value.get("closingIssuesReferences"));
         Ok(Self {
             target,
             repo_full_name: Some(raw_full_name.to_string()),
@@ -154,6 +222,12 @@ impl PullSummary {
             changed_files: value["changedFiles"]
                 .as_u64()
                 .ok_or(GitHubError::InvalidData)?,
+            assignees,
+            requested_reviewers,
+            latest_reviews,
+            commit_count,
+            comment_count,
+            closing_issues,
         })
     }
 }
@@ -209,9 +283,151 @@ fn parse_thread_counts(
     Ok((Some(resolved), Some(unresolved)))
 }
 
-fn approval_count(connection: Option<&Value>) -> Result<Option<usize>, GitHubError> {
+fn parse_branch_issue_number(branch: &str) -> Option<u64> {
+    let lower = branch.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let needle = b"issue-";
+    let mut offset = 0;
+    while offset + needle.len() < bytes.len() {
+        let Some(pos) = lower[offset..].find("issue-") else {
+            break;
+        };
+        let start = offset + pos;
+        let boundary_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let digits_start = start + needle.len();
+        if boundary_ok {
+            let digits_end = bytes[digits_start..]
+                .iter()
+                .take_while(|b| b.is_ascii_digit())
+                .count()
+                + digits_start;
+            if digits_end > digits_start {
+                let end_ok =
+                    digits_end == bytes.len() || !bytes[digits_end].is_ascii_alphanumeric();
+                if end_ok
+                    && let Ok(num) = lower[digits_start..digits_end].parse::<u64>()
+                    && num > 0
+                    && num <= i32::MAX as u64
+                {
+                    return Some(num);
+                }
+            }
+        }
+        offset = digits_start;
+    }
+    None
+}
+
+fn parse_assignee_logins(connection: Option<&Value>) -> Vec<String> {
+    let Some(nodes) = connection
+        .and_then(|c| c.get("nodes"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let mut logins = Vec::new();
+    for node in nodes {
+        if let Some(login) = node.get("login").and_then(Value::as_str)
+            && !login.is_empty()
+            && seen.insert(login.to_ascii_lowercase())
+        {
+            logins.push(login.to_string());
+        }
+    }
+    logins
+}
+
+fn parse_requested_reviewers(connection: Option<&Value>) -> Vec<String> {
+    let Some(nodes) = connection
+        .and_then(|c| c.get("nodes"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let mut reviewers = Vec::new();
+    for node in nodes {
+        let Some(reviewer) = node.get("requestedReviewer") else {
+            continue;
+        };
+        let label = reviewer
+            .get("login")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| {
+                reviewer
+                    .get("slug")
+                    .and_then(Value::as_str)
+                    .or_else(|| reviewer.get("name").and_then(Value::as_str))
+                    .map(|team| format!("team:{team}"))
+            });
+        if let Some(label) = label
+            && !label.is_empty()
+            && seen.insert(label.to_ascii_lowercase())
+        {
+            reviewers.push(label);
+        }
+    }
+    reviewers
+}
+
+fn parse_closing_issues(connection: Option<&Value>) -> Vec<LinkedIssue> {
+    let Some(nodes) = connection
+        .and_then(|c| c.get("nodes"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut issues = Vec::new();
+    for node in nodes {
+        if node.is_null() {
+            continue;
+        }
+        let Some(number) = node
+            .get("number")
+            .and_then(Value::as_u64)
+            .filter(|&n| n > 0 && n <= i32::MAX as u64)
+        else {
+            continue;
+        };
+        let Some(repo) = node
+            .get("repository")
+            .and_then(|r| r.get("nameWithOwner"))
+            .and_then(Value::as_str)
+            .and_then(|full| RepositoryRef::parse(full).ok())
+        else {
+            continue;
+        };
+        let url = node
+            .get("url")
+            .and_then(Value::as_str)
+            .filter(|raw| super::details::is_safe_web_url(raw))
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{}/issues/{number}", repo.web_url()));
+        issues.push(LinkedIssue {
+            repository: repo,
+            number,
+            title: node.get("title").and_then(Value::as_str).map(Into::into),
+            state: node.get("state").and_then(Value::as_str).map(Into::into),
+            url,
+            confirmed: true,
+        });
+    }
+    issues
+}
+
+struct RecentReviewsSummary {
+    approval_count: Option<usize>,
+    latest_reviews: Vec<(String, String)>,
+}
+
+fn parse_recent_reviews(connection: Option<&Value>) -> Result<RecentReviewsSummary, GitHubError> {
     let Some(connection) = connection else {
-        return Ok(None);
+        return Ok(RecentReviewsSummary {
+            approval_count: None,
+            latest_reviews: Vec::new(),
+        });
     };
     let reviews = connection["nodes"]
         .as_array()
@@ -219,21 +435,28 @@ fn approval_count(connection: Option<&Value>) -> Result<Option<usize>, GitHubErr
     let previous = connection["pageInfo"]["hasPreviousPage"]
         .as_bool()
         .ok_or(GitHubError::InvalidData)?;
-    if previous {
-        return Ok(None);
-    }
-    let mut latest = BTreeMap::new();
+    let mut latest: BTreeMap<String, (String, String)> = BTreeMap::new();
     for review in reviews {
         if let Some(author) = review["author"]["login"].as_str() {
-            latest.insert(author.to_ascii_lowercase(), text(review, "state")?);
+            let state = text(review, "state")?.to_string();
+            latest.insert(author.to_ascii_lowercase(), (author.to_string(), state));
         }
     }
-    Ok(Some(
-        latest
-            .values()
-            .filter(|state| **state == "APPROVED")
-            .count(),
-    ))
+    let latest_reviews = latest.into_values().collect::<Vec<_>>();
+    let approval_count = if previous {
+        None
+    } else {
+        Some(
+            latest_reviews
+                .iter()
+                .filter(|(_, state)| state == "APPROVED")
+                .count(),
+        )
+    };
+    Ok(RecentReviewsSummary {
+        approval_count,
+        latest_reviews,
+    })
 }
 
 pub(crate) fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str, GitHubError> {
@@ -1475,5 +1698,72 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.error, GitHubError::Authentication);
         assert_eq!(err.revoked_accounts, vec![org_a, org_b]);
+    }
+
+    #[test]
+    fn detail_fields_parse_confirmed_and_inferred_linked_issues_and_reviewers() {
+        let confirmed_node = json!({
+            "number": 42,
+            "title": "PR detail metadata",
+            "state": "OPEN",
+            "body": "Body markdown",
+            "createdAt": "2026-10-10T10:00:00Z",
+            "updatedAt": "2026-10-15T12:00:00Z",
+            "mergedAt": null,
+            "headRefName": "fix/issue-99",
+            "baseRefName": "main",
+            "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "changedFiles": 3,
+            "isDraft": false,
+            "reviewDecision": "REVIEW_REQUIRED",
+            "author": {"login": "alice"},
+            "repository": {"nameWithOwner": "TeamOrg/DemoRepo", "databaseId": 7},
+            "assignees": {"totalCount": 2},
+            "assigneeList": {"nodes": [{"login": "bob"}, {"login": "carol"}]},
+            "reviewRequests": {"nodes": [
+                {"requestedReviewer": {"__typename": "User", "login": "dave"}},
+                {"requestedReviewer": {"__typename": "Team", "name": "Core", "slug": "core-team"}}
+            ]},
+            "commits": {"totalCount": 5},
+            "comments": {"totalCount": 4},
+            "closingIssuesReferences": {"nodes": [{
+                "number": 123,
+                "title": "Fix layout",
+                "url": "https://github.com/TeamOrg/DemoRepo/issues/123",
+                "state": "OPEN",
+                "repository": {"nameWithOwner": "TeamOrg/DemoRepo"}
+            }]},
+            "labels": {"nodes": []},
+            "latestOpinion": {"nodes": [{"state": "APPROVED"}]},
+            "recentReviews": {"nodes": [
+                {"state": "COMMENTED", "author": {"login": "bob"}},
+                {"state": "APPROVED", "author": {"login": "bob"}}
+            ], "pageInfo": {"hasPreviousPage": false}},
+            "reviewThreads": {"totalCount": 1, "nodes": [{"isResolved": false}], "pageInfo": {"hasNextPage": false}}
+        });
+        let summary = PullSummary::from_graphql(&confirmed_node).unwrap();
+        assert_eq!(summary.assignees, vec!["bob", "carol"]);
+        assert_eq!(summary.requested_reviewers, vec!["dave", "team:core-team"]);
+        assert_eq!(summary.commit_count, Some(5));
+        assert_eq!(summary.comment_count, Some(4));
+        assert_eq!(
+            summary.latest_reviews,
+            vec![("bob".to_string(), "APPROVED".to_string())]
+        );
+        let linked = summary.linked_issue().unwrap();
+        assert_eq!(linked.number, 123);
+        assert!(linked.confirmed);
+        assert_eq!(linked.title.as_deref(), Some("Fix layout"));
+
+        // Without closingIssuesReferences, fall back to branch issue-<N> as inferred.
+        let mut inferred_node = confirmed_node.clone();
+        inferred_node["closingIssuesReferences"] = json!({"nodes": []});
+        let inferred = PullSummary::from_graphql(&inferred_node)
+            .unwrap()
+            .linked_issue()
+            .unwrap();
+        assert_eq!(inferred.number, 99);
+        assert!(!inferred.confirmed);
+        assert_eq!(inferred.repository, summary.target.repository);
     }
 }

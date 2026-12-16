@@ -25,6 +25,7 @@ use gpui_kit::{
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pane {
     Chat,
+    Review,
     Results,
     Sessions,
     Usage,
@@ -33,6 +34,8 @@ enum Pane {
 pub struct CopilotView {
     pane: Pane,
     chat: Entity<chat::ChatView>,
+    review: Entity<chat::ChatView>,
+    review_opened: bool,
     results: Entity<results::ResultsView>,
     sessions: Entity<sessions::SessionsView>,
     usage: Entity<usage::UsageView>,
@@ -46,6 +49,18 @@ impl CopilotView {
             chat::ChatEvent::OpenResult(id) => this.open_result(id.clone(), cx),
             chat::ChatEvent::RecentChanged => cx.notify(),
         })
+        .detach();
+        let review = cx.new(|cx| chat::ChatView::new(window, cx));
+        cx.subscribe(
+            &review,
+            |this, _, event: &chat::ChatEvent, cx| match event {
+                chat::ChatEvent::OpenResult(id) => this.open_result(id.clone(), cx),
+                chat::ChatEvent::RecentChanged => {
+                    this.chat.update(cx, |chat, cx| chat.refresh_recent(cx));
+                    cx.notify();
+                }
+            },
+        )
         .detach();
         let results = cx.new(|cx| results::ResultsView::new(window, cx));
         cx.subscribe(&results, |this, _, event: &results::ResultsEvent, cx| {
@@ -65,6 +80,8 @@ impl CopilotView {
         Self {
             pane: Pane::Chat,
             chat,
+            review,
+            review_opened: false,
             results,
             sessions,
             usage: cx.new(|cx| usage::UsageView::new(window, cx)),
@@ -81,7 +98,9 @@ impl CopilotView {
     }
     pub fn set_default_account(&mut self, account: Option<String>, cx: &mut Context<Self>) {
         self.chat
-            .update(cx, |chat, cx| chat.set_default_account(account, cx));
+            .update(cx, |chat, cx| chat.set_default_account(account.clone(), cx));
+        self.review
+            .update(cx, |review, cx| review.set_default_account(account, cx));
     }
     pub fn prepare_review(
         &mut self,
@@ -91,8 +110,8 @@ impl CopilotView {
     ) {
         self.prepare_review_with(client, pull, None, cx);
     }
-    /// The PR's review preparation; a re-review also captures the changes
-    /// since its reviewed head and pre-fills Electron's prompt.
+    /// The PR's review preparation opens in a dedicated Review PR pane so an
+    /// active Chat conversation is never disrupted or refused.
     pub fn prepare_review_with(
         &mut self,
         client: buddy_core::github::GitHubClient,
@@ -100,9 +119,10 @@ impl CopilotView {
         re_review: Option<chat::review_since::ReReview>,
         cx: &mut Context<Self>,
     ) {
-        self.select(Pane::Chat, cx);
-        self.chat.update(cx, |chat, cx| {
-            chat.prepare_review_with(client, pull, re_review, cx)
+        self.review_opened = true;
+        self.select(Pane::Review, cx);
+        self.review.update(cx, |review, cx| {
+            review.prepare_review_with(client, pull, re_review, cx)
         });
     }
     /// A PR page's AI review run: its saved result, and with `publish` (the
@@ -125,6 +145,9 @@ impl CopilotView {
             if active && self.pane != Pane::Chat {
                 chat.refresh_recent(cx);
             }
+        });
+        self.review.update(cx, |review, cx| {
+            review.set_active(active && self.pane == Pane::Review, cx);
         });
         if active && self.pane == Pane::Results {
             self.results.update(cx, |results, cx| results.activate(cx));
@@ -156,15 +179,16 @@ impl CopilotView {
 impl Render for CopilotView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut tabs = h_flex().flex_wrap().gap_2();
-        for (index, (name, pane)) in [
-            ("Chat", Pane::Chat),
+        let mut entries = vec![("Chat", Pane::Chat)];
+        if self.review_opened || self.pane == Pane::Review {
+            entries.push(("Review PR", Pane::Review));
+        }
+        entries.extend([
             ("Saved results", Pane::Results),
             ("Usage", Pane::Usage),
             ("Sessions", Pane::Sessions),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        ]);
+        for (index, (name, pane)) in entries.into_iter().enumerate() {
             tabs = tabs.child(
                 Button::new(("copilot-pane", index))
                     .label(name)
@@ -178,6 +202,7 @@ impl Render for CopilotView {
         let body = div().flex_1().min_h_0().w_full();
         let body = match self.pane {
             Pane::Chat => body.child(self.chat.clone()),
+            Pane::Review => body.child(self.review.clone()),
             Pane::Results => body.child(self.results.clone()),
             Pane::Sessions => body.child(self.sessions.clone()),
             Pane::Usage => body.child(self.usage.clone()),

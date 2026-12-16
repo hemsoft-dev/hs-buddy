@@ -238,6 +238,8 @@ pub struct Row {
     pub assignees: Vec<String>,
     /// Optional repository target and exact-case `owner/repo` for bookmarking from repo rows.
     pub repo_bookmark: Option<(RepositoryRef, String)>,
+    /// Optional unified diff hunk for review thread comments (`Route::Thread`).
+    pub diff_hunk: Option<String>,
     /// Structured PR list metadata for card badges and table columns.
     pub pull_meta: Option<PullRowMeta>,
     /// Structured issue list metadata for card badges and table columns.
@@ -350,6 +352,7 @@ impl Row {
             labels: Vec::new(),
             assignees: Vec::new(),
             repo_bookmark: None,
+            diff_hunk: None,
             pull_meta: None,
             issue_meta: None,
         }
@@ -389,6 +392,16 @@ pub struct PageData {
     pub commit_meta: Option<CommitMeta>,
     /// Issue detail metadata (colored labels, assignees, milestone, dates) for `Route::Issue`.
     pub issue_meta: Option<IssueDetailMeta>,
+    /// Merged PR Conversation data (comments, review summaries, review threads) for `PullTab::Conversation`.
+    pub pr_conversation: Option<super::pr_detail::PrConversationData>,
+    /// Grouped PR Checks rollup (runs + statuses with counts) for `PullTab::Checks`.
+    pub pr_checks: Option<buddy_core::github::CheckRollup>,
+    /// Typed PR changed files for expandable per-file diffs on `PullTab::Files`.
+    pub pr_files: Option<Vec<buddy_core::github::FileDiff>>,
+    /// Organization overview metrics, top contributors, and member roster for `Route::Organization`.
+    pub org_overview: Option<super::org_user::OrgOverviewMeta>,
+    /// User overview metrics, active repos, and Copilot seat/usage for `Route::User(_, UserTab::Overview)`.
+    pub user_overview: Option<super::org_user::UserOverviewMeta>,
 }
 impl PageData {
     fn paged<T>(&mut self, page: Page<T>, map: impl Fn(T) -> Row) {
@@ -524,10 +537,8 @@ fn comment_row(comment: Comment) -> Row {
         format!("{} · updated {}", comment.created_at, comment.updated_at),
     );
     row.author = Some(comment.author);
-    row.body = Some(match comment.diff_hunk {
-        Some(hunk) => format!("{hunk}\n\n{}", comment.body),
-        None => comment.body,
-    });
+    row.diff_hunk = comment.diff_hunk;
+    row.body = Some(comment.body);
     row.url = comment.url;
     row.detail.push_str(
         &comment
@@ -615,6 +626,7 @@ pub async fn load_with_cache(
     cursor: Option<PageCursor>,
     force: bool,
     merged_days: u32,
+    enterprise_slug: Option<String>,
 ) -> Result<(PageData, Option<CachedRoute>), GitHubError> {
     let mut data = PageData::default();
     let mut cached = None;
@@ -681,8 +693,13 @@ pub async fn load_with_cache(
                 org.open_items,
                 org.last_push.as_deref().unwrap_or("unknown")
             ));
-            // The quota gauge and workbench are read on their own, so they
-            // can never delay or fail the repository list.
+            // The quota gauge, workbench, and supplementary org insights are read
+            // on their own, so they never delay or fail the repository list.
+            data.org_overview = Some(super::org_user::OrgOverviewMeta {
+                repo_count: org.repositories.len(),
+                stars: org.stars,
+                insights: Default::default(),
+            });
             data.rows = org
                 .repositories
                 .iter()
@@ -815,10 +832,50 @@ pub async fn load_with_cache(
             match tab {
                 // The Last AI review banner is read after the page is shown
                 // (`GitHubView::ensure_reviews`), so it never holds it back.
-                PullTab::Conversation => data.paged(
-                    client.pull_comments(&pull, after, force).await?,
-                    comment_row,
-                ),
+                PullTab::Conversation => {
+                    if after.is_none() {
+                        let (comments_res, reviews_res, threads_res) = tokio::join!(
+                            client.pull_comments(&pull, None, force),
+                            client.pull_reviews(&pull, None, force),
+                            client.pull_threads(&pull, None, force),
+                        );
+                        let comments_page = comments_res?;
+                        let is_revocation = |err: &GitHubError| {
+                            matches!(
+                                err,
+                                GitHubError::Authentication
+                                    | GitHubError::Denied
+                                    | GitHubError::CliUnavailable
+                            )
+                        };
+                        let (reviews, reviews_next) = match reviews_res {
+                            Ok(page) => (page.items, page.next),
+                            Err(err) if is_revocation(&err) => return Err(err),
+                            Err(_) => (Vec::new(), None),
+                        };
+                        let (threads, threads_next) = match threads_res {
+                            Ok(page) => (page.items, page.next),
+                            Err(err) if is_revocation(&err) => return Err(err),
+                            Err(_) => (Vec::new(), None),
+                        };
+                        let conv_comments = comments_page.items.clone();
+                        let comments_next = comments_page.next.clone();
+                        data.paged(comments_page, comment_row);
+                        data.pr_conversation = Some(super::pr_detail::PrConversationData {
+                            comments: conv_comments,
+                            comments_next,
+                            reviews,
+                            reviews_next,
+                            threads,
+                            threads_next,
+                        });
+                    } else {
+                        data.paged(
+                            client.pull_comments(&pull, after, force).await?,
+                            comment_row,
+                        );
+                    }
+                }
                 // The AI Reviews tab's runs are read after the page, in the
                 // review state it shares with the banner (`ensure_reviews`).
                 PullTab::AiReviews => {}
@@ -842,7 +899,9 @@ pub async fn load_with_cache(
                     data.paged(client.pull_commits(&pull, after, force).await?, commit_row)
                 }
                 PullTab::Files => {
-                    data.paged(client.pull_files(&pull, after, force).await?, file_row)
+                    let page = client.pull_files(&pull, after, force).await?;
+                    data.pr_files = Some(page.items.clone());
+                    data.paged(page, file_row);
                 }
                 PullTab::Threads => {
                     data.paged(client.pull_threads(&pull, after, force).await?, |thread| {
@@ -862,12 +921,17 @@ pub async fn load_with_cache(
                                 if thread.outdated { " · outdated" } else { "" }
                             ),
                         );
+                        row.diff_hunk = thread
+                            .comments
+                            .items
+                            .first()
+                            .and_then(|c| c.diff_hunk.clone());
                         row.body = Some(
                             thread
                                 .comments
                                 .items
                                 .iter()
-                                .map(|comment| format!("{}: {}", comment.author, comment.body))
+                                .map(|comment| format!("**@{}**: {}", comment.author, comment.body))
                                 .collect::<Vec<_>>()
                                 .join("\n\n"),
                         );
@@ -893,19 +957,20 @@ pub async fn load_with_cache(
                             "Some check pages were unavailable. This is a partial result.".into(),
                         );
                     }
-                    for check in checks.checks {
+                    for check in &checks.checks {
                         let mut row = Row::text(
-                            check.name,
+                            check.name.clone(),
                             format!(
                                 "{} · {} · {}",
-                                check.app.unwrap_or("Unknown provider".into()),
+                                check.app.clone().unwrap_or("Unknown provider".into()),
                                 check.state,
-                                check.conclusion.unwrap_or("pending".into())
+                                check.conclusion.clone().unwrap_or("pending".into())
                             ),
                         );
-                        row.url = check.url;
+                        row.url = check.url.clone();
                         data.rows.push(row);
                     }
+                    data.pr_checks = Some(checks);
                 }
                 PullTab::History => {
                     data.paged(client.pull_history(&pull, after, force).await?, |event| {
@@ -1020,8 +1085,32 @@ pub async fn load_with_cache(
                         profile.location.unwrap_or_default(),
                         profile.email.unwrap_or_default()
                     ));
-                    match client.user_contributions(&login, force).await {
+                    let (contrib_res, role_res, prs_res, events_res, seat_res, usage_res) = tokio::join!(
+                        client.user_contributions(&login, force),
+                        client.user_org_role(&login, force),
+                        client.user_pull_requests(&login, false, force),
+                        client.user_events(&login, None, force),
+                        client.user_copilot_seat(&login, force),
+                        client.user_copilot_premium_usage(
+                            &login,
+                            enterprise_slug.as_deref(),
+                            force,
+                        ),
+                    );
+                    let mut commits_today = 0u64;
+                    match contrib_res {
                         Ok(calendar) => {
+                            let today = jiff::tz::Offset::UTC
+                                .to_datetime(jiff::Timestamp::now())
+                                .date()
+                                .to_string();
+                            commits_today = calendar
+                                .days
+                                .iter()
+                                .find(|d| d.date == today)
+                                .or_else(|| calendar.days.last())
+                                .map(|d| d.count)
+                                .unwrap_or(0);
                             data.rows.push(Row::text(
                                 "Contributions",
                                 format!(
@@ -1035,11 +1124,53 @@ pub async fn load_with_cache(
                         }
                         Err(error) => data.warnings.push(error.to_string()),
                     }
-                    match client.user_org_role(&login, force).await {
-                        Ok(Some(role)) => data.rows.push(Row::text("Organization role", role)),
-                        Ok(None) => {}
-                        Err(error) => data.warnings.push(error.to_string()),
+                    let role = match role_res {
+                        Ok(Some(role)) => {
+                            data.rows.push(Row::text("Organization role", role.clone()));
+                            Some(role)
+                        }
+                        Ok(None) => None,
+                        Err(error) => {
+                            data.warnings.push(error.to_string());
+                            None
+                        }
+                    };
+                    let mut open_prs = 0usize;
+                    let mut merged_90d = 0usize;
+                    let mut active_repos: Vec<RepositoryRef> = Vec::new();
+                    let mut seen_repos = std::collections::HashSet::new();
+                    if let Ok(prs) = prs_res {
+                        for pr in &prs.items {
+                            if pr.state == "OPEN" {
+                                open_prs += 1;
+                            } else if pr.merged_at.is_some() {
+                                merged_90d += 1;
+                            }
+                            if seen_repos.insert(pr.target.repository.full_name()) {
+                                active_repos.push(pr.target.repository.clone());
+                            }
+                        }
                     }
+                    if let Ok(events) = events_res {
+                        for event in &events.items {
+                            if seen_repos.insert(event.repository.full_name()) {
+                                active_repos.push(event.repository.clone());
+                            }
+                        }
+                    }
+                    let copilot_seat = seat_res.ok().flatten();
+                    let copilot_usage = usage_res.ok().flatten();
+                    data.user_overview = Some(super::org_user::UserOverviewMeta {
+                        login: login.clone(),
+                        org: client.account.organization().to_string(),
+                        role,
+                        commits_today,
+                        open_prs,
+                        merged_90d,
+                        active_repos,
+                        copilot_seat,
+                        copilot_usage,
+                    });
                 }
                 UserTab::Authored | UserTab::Reviewed => {
                     let result = client

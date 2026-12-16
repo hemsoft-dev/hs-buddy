@@ -39,6 +39,12 @@ fn summary(state: &str, i_approved: bool) -> PullSummary {
         threads_resolved: Some(0),
         threads_unresolved: Some(0),
         changed_files: 1,
+        assignees: Vec::new(),
+        requested_reviewers: Vec::new(),
+        latest_reviews: Vec::new(),
+        commit_count: None,
+        comment_count: None,
+        closing_issues: Vec::new(),
     }
 }
 
