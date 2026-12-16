@@ -17,6 +17,7 @@ fn target() -> PullRef {
 fn summary(state: &str, i_approved: bool) -> PullSummary {
     PullSummary {
         target: target(),
+        repo_full_name: Some("team/private".into()),
         repository_id: Some(101),
         title: "Listed fixture review".into(),
         author: "fixture-author".into(),
@@ -31,8 +32,12 @@ fn summary(state: &str, i_approved: bool) -> PullSummary {
         draft: false,
         i_approved,
         approval_count: Some(0),
+        assignee_count: Some(0),
+        labels: Vec::new(),
         review_decision: None,
         thread_count: 0,
+        threads_resolved: Some(0),
+        threads_unresolved: Some(0),
         changed_files: 1,
     }
 }

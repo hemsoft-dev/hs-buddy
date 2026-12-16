@@ -3,7 +3,9 @@ use serde_json::{Value, json};
 use super::browsing::number;
 use super::details::{actor, web_url};
 use super::pulls::text;
-use super::{ApiRequest, GitHubClient, GitHubError, Page, PageCursor, PullRef, RepositoryRef};
+use super::{
+    ApiRequest, GitHubClient, GitHubError, GitHubLabel, Page, PageCursor, PullRef, RepositoryRef,
+};
 
 #[derive(Debug, Clone)]
 pub struct IssueSummary {
@@ -17,6 +19,7 @@ pub struct IssueSummary {
     pub created_at: String,
     pub updated_at: String,
     pub labels: Vec<String>,
+    pub label_details: Vec<GitHubLabel>,
     pub assignees: Vec<String>,
     pub comment_count: u64,
 }
@@ -53,6 +56,21 @@ impl IssueSummary {
     fn parse(repository: &RepositoryRef, value: &Value) -> Result<Self, GitHubError> {
         let issue_number = number(value, "number")?;
         PullRef::new(repository.clone(), issue_number)?;
+        let label_details: Vec<GitHubLabel> = value["labels"]
+            .as_array()
+            .ok_or(GitHubError::InvalidData)?
+            .iter()
+            .map(|value| {
+                if let Some(name) = value.as_str() {
+                    Ok(GitHubLabel::new(name, None))
+                } else if let Some(name) = value["name"].as_str() {
+                    Ok(GitHubLabel::new(name, value["color"].as_str()))
+                } else {
+                    Err(GitHubError::InvalidData)
+                }
+            })
+            .collect::<Result<_, _>>()?;
+        let labels = label_details.iter().map(|l| l.name.clone()).collect();
         Ok(Self {
             id: value["id"].as_u64().filter(|&id| id > 0),
             repository: repository.clone(),
@@ -62,18 +80,8 @@ impl IssueSummary {
             author: actor(value),
             created_at: text(value, "created_at")?.into(),
             updated_at: text(value, "updated_at")?.into(),
-            labels: value["labels"]
-                .as_array()
-                .ok_or(GitHubError::InvalidData)?
-                .iter()
-                .map(|value| {
-                    value
-                        .as_str()
-                        .or_else(|| value["name"].as_str())
-                        .map(str::to_string)
-                        .ok_or(GitHubError::InvalidData)
-                })
-                .collect::<Result<_, _>>()?,
+            labels,
+            label_details,
             assignees: value["assignees"]
                 .as_array()
                 .ok_or(GitHubError::InvalidData)?

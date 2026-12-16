@@ -27,6 +27,7 @@ pub(super) fn target() -> PullRef {
 pub(super) fn summary(threads: u64) -> PullSummary {
     PullSummary {
         target: target(),
+        repo_full_name: Some("team/private".into()),
         repository_id: Some(101),
         title: "Listed fixture review".into(),
         author: "fixture-author".into(),
@@ -41,8 +42,12 @@ pub(super) fn summary(threads: u64) -> PullSummary {
         draft: false,
         i_approved: false,
         approval_count: Some(0),
+        assignee_count: Some(0),
+        labels: Vec::new(),
         review_decision: None,
         thread_count: threads,
+        threads_resolved: Some(0),
+        threads_unresolved: Some(threads),
         changed_files: 1,
     }
 }

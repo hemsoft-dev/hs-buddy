@@ -36,6 +36,8 @@ def run(*args, **kwargs):
     # This includes the outer PowerShell driver for a never-shown desktop.
     if os.name == "nt":
         kwargs["creationflags"] = kwargs.get("creationflags", 0) | subprocess.CREATE_NO_WINDOW
+    kwargs.setdefault("encoding", "utf-8")
+    kwargs.setdefault("errors", "replace")
     try:
         return subprocess.run(
             [str(arg) for arg in args], check=True, capture_output=True,

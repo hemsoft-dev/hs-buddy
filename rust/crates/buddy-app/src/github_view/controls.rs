@@ -1,6 +1,121 @@
 use super::*;
-use buddy_core::github::{Reaction, RepositoryRef};
+use buddy_core::github::{BookmarkTarget, GitHubLabel, Reaction, RepositoryRef};
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+
+const LIST_COL_AUTHOR: f32 = 135.0;
+const LIST_COL_REPO: f32 = 145.0;
+const LIST_COL_UPDATED: f32 = 80.0;
+const LIST_COL_STATUS: f32 = 70.0;
+const LIST_COL_REVIEWS: f32 = 60.0;
+const LIST_COL_LABELS: f32 = 170.0;
+
+fn initials_for(name: &str) -> String {
+    let mut chars = name
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .take(2)
+        .map(|ch| ch.to_ascii_uppercase());
+    let text: String = chars.by_ref().collect();
+    if text.is_empty() { "?".into() } else { text }
+}
+
+fn initials_badge(name: &str, cx: &App) -> gpui_kit::Div {
+    div()
+        .px(zpx(5.0))
+        .py(zpx(1.0))
+        .rounded(zpx(999.0))
+        .bg(cx.theme().secondary)
+        .border_1()
+        .border_color(cx.theme().border)
+        .text_color(cx.theme().secondary_foreground)
+        .text_size(zpx(10.0))
+        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+        .child(initials_for(name))
+}
+
+fn parse_rgb_hex(hex: &str) -> Option<(u32, bool)> {
+    if hex.len() != 6 {
+        return None;
+    }
+    let value = u32::from_str_radix(hex, 16).ok()?;
+    let r = ((value >> 16) & 0xff) as f32;
+    let g = ((value >> 8) & 0xff) as f32;
+    let b = (value & 0xff) as f32;
+    let luminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
+    Some((value, luminance > 0.58))
+}
+
+fn label_chip(label: &GitHubLabel, cx: &App) -> gpui_kit::Div {
+    let chip = div()
+        .px(zpx(6.0))
+        .py(zpx(1.0))
+        .rounded(zpx(999.0))
+        .text_size(zpx(11.0))
+        .font_weight(gpui_kit::FontWeight::MEDIUM);
+    if let Some((rgb_val, light_bg)) = label.color.as_deref().and_then(parse_rgb_hex) {
+        chip.bg(gpui_kit::rgb(rgb_val))
+            .text_color(if light_bg {
+                gpui_kit::rgb(0x111827)
+            } else {
+                gpui_kit::rgb(0xf9fafb)
+            })
+            .child(label.name.clone())
+    } else {
+        chip.bg(cx.theme().secondary)
+            .border_1()
+            .border_color(cx.theme().border)
+            .text_color(cx.theme().secondary_foreground)
+            .child(label.name.clone())
+    }
+}
+
+fn pill_badge(label: impl Into<String>, highlight: bool, cx: &App) -> gpui_kit::Div {
+    let badge = div()
+        .px(zpx(6.0))
+        .py(zpx(1.0))
+        .rounded(zpx(6.0))
+        .text_size(zpx(11.0))
+        .font_weight(gpui_kit::FontWeight::MEDIUM);
+    if highlight {
+        badge
+            .bg(cx.theme().primary)
+            .text_color(cx.theme().primary_foreground)
+            .child(label.into())
+    } else {
+        badge
+            .bg(cx.theme().secondary)
+            .border_1()
+            .border_color(cx.theme().border)
+            .text_color(cx.theme().secondary_foreground)
+            .child(label.into())
+    }
+}
+
+fn short_date(iso: &str) -> &str {
+    iso.get(..10).unwrap_or(iso)
+}
+
+fn approval_summary(meta: &data::PullRowMeta) -> Option<String> {
+    let count = meta.approval_count?;
+    let denom = match meta.assignee_count {
+        Some(n) if n > 0 => n.to_string(),
+        _ => "?".into(),
+    };
+    let prefix = if meta.i_approved { "✓ " } else { "" };
+    Some(format!("{prefix}{count}/{denom} approvals"))
+}
+
+fn thread_summary(meta: &data::PullRowMeta) -> Option<String> {
+    match (meta.threads_resolved, meta.threads_unresolved) {
+        (Some(resolved), Some(unresolved)) => {
+            Some(format!("✓ {resolved} resolved · {unresolved} unresolved"))
+        }
+        _ if meta.thread_count > 0 => Some(format!("{} threads", meta.thread_count)),
+        _ => None,
+    }
+}
 
 impl GitHubView {
     pub(super) fn route_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -59,25 +174,23 @@ impl GitHubView {
             )
     }
 
+    pub(super) fn view_mode_toggle(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        h_flex().gap_2().children(
+            [(ViewMode::Card, "Cards"), (ViewMode::List, "List")]
+                .into_iter()
+                .enumerate()
+                .map(|(index, (mode, label))| {
+                    Button::new(format!("github-view-{index}"))
+                        .small()
+                        .label(label)
+                        .selected(self.view_mode == mode)
+                        .on_click(cx.listener(move |this, _, _, cx| this.choose_view(mode, cx)))
+                }),
+        )
+    }
+
     pub(super) fn actions(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let mut actions = v_flex().gap_2();
-        if matches!(self.route, Route::Pulls(_)) {
-            actions = actions.child(
-                h_flex().gap_2().children(
-                    [(ViewMode::Card, "Cards"), (ViewMode::List, "List")]
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, (mode, label))| {
-                            Button::new(format!("github-view-{index}"))
-                                .label(label)
-                                .selected(self.view_mode == mode)
-                                .on_click(
-                                    cx.listener(move |this, _, _, cx| this.choose_view(mode, cx)),
-                                )
-                        }),
-                ),
-            );
-        }
         if let Some(data) = &self.data
             && let Some(pull) = &data.pull
         {
@@ -269,14 +382,25 @@ impl GitHubView {
             }
         }
         match &self.route {
-            Route::Repository(repo, _) => {
+            Route::Repository(repo, tab) => {
                 let target = repo.clone();
+                let display_name = self.current_repo_display_name().map(str::to_string);
+                let account_org = self.account.as_ref().map(|a| a.organization().to_string());
+                let payload = BookmarkTarget::from_validated(
+                    repo,
+                    display_name.as_deref(),
+                    account_org.as_deref(),
+                );
                 let bookmarked = self.bookmarks.as_ref().is_some_and(|items| {
-                    items
-                        .iter()
-                        .any(|item| item.target().ok().as_ref() == Some(repo))
+                    github::backend::Bookmark::find_match(
+                        items,
+                        repo,
+                        &payload.owner,
+                        &payload.repo,
+                    )
+                    .is_some()
                 });
-                let url = repo.web_url();
+                let url = payload.url.clone();
                 actions = actions.child(
                     h_flex()
                         .gap_2()
@@ -294,10 +418,45 @@ impl GitHubView {
                                 })
                                 .disabled(self.write_busy || self.bookmarks.is_none())
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.bookmark(target.clone(), cx)
+                                    this.bookmark_exact(
+                                        target.clone(),
+                                        display_name.clone(),
+                                        account_org.clone(),
+                                        cx,
+                                    )
                                 })),
                         ),
                 );
+                if *tab == RepoTab::Overview
+                    && let Some(facts) = self.data.as_ref().and_then(|d| d.repo_facts.as_ref())
+                {
+                    let mut meta_row = h_flex().flex_wrap().items_center().gap_2();
+                    if facts.fork {
+                        meta_row = meta_row.child(pill_badge("Fork", false, cx));
+                    }
+                    if facts.archived {
+                        meta_row = meta_row.child(pill_badge("Archived", false, cx));
+                    }
+                    let mut summary_parts = Vec::new();
+                    if let Some(license) = &facts.license {
+                        summary_parts.push(format!("License: {license}"));
+                    }
+                    summary_parts.push(format!("Size: {}", data::format_size_kb(facts.size_kb)));
+                    summary_parts.push(format!("Updated {}", short_date(&facts.updated_at)));
+                    if let Some(pushed) = &facts.pushed_at {
+                        summary_parts.push(format!("Pushed {}", short_date(pushed)));
+                    }
+                    meta_row = meta_row.child(
+                        div()
+                            .text_size(zpx(12.0))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(summary_parts.join(" · ")),
+                    );
+                    for topic in &facts.topics {
+                        meta_row = meta_row.child(pill_badge(topic.clone(), false, cx));
+                    }
+                    actions = actions.child(meta_row);
+                }
             }
             Route::Repositories => {
                 let filtered = Settings::global(cx).config.ui.show_bookmarked_only;
@@ -315,18 +474,22 @@ impl GitHubView {
             }
             Route::User(login, _) => {
                 let login = login.clone();
+                let org = self
+                    .account
+                    .as_ref()
+                    .map(|a| a.organization().to_string())
+                    .unwrap_or_default();
                 let url = format!("https://github.com/{login}");
                 actions = actions.child(
                     Button::new("github-open-user")
                         .label("Open profile on GitHub")
                         .on_click(move |_, _, cx| cx.open_url(&url)),
                 );
-                let favorite = Settings::global(cx)
-                    .config
-                    .ui
-                    .favorite_users
-                    .iter()
-                    .any(|user| user.eq_ignore_ascii_case(&login));
+                let favorite = github::is_favorite_user(
+                    &Settings::global(cx).config.ui.favorite_users,
+                    &org,
+                    &login,
+                );
                 actions = actions.child(
                     Button::new("github-favorite-user")
                         .label(if favorite {
@@ -334,21 +497,16 @@ impl GitHubView {
                         } else {
                             "Favorite user"
                         })
+                        .disabled(org.is_empty())
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            let org = org.clone();
+                            let login = login.clone();
                             if Settings::update(cx, |config| {
-                                if favorite {
-                                    config
-                                        .ui
-                                        .favorite_users
-                                        .retain(|user| !user.eq_ignore_ascii_case(&login));
-                                } else if !config
-                                    .ui
-                                    .favorite_users
-                                    .iter()
-                                    .any(|user| user.eq_ignore_ascii_case(&login))
-                                {
-                                    config.ui.favorite_users.push(login.clone());
-                                }
+                                github::toggle_favorite_user(
+                                    &mut config.ui.favorite_users,
+                                    &org,
+                                    &login,
+                                );
                             }) {
                                 this.status = Some("Favorite saved".into());
                             }
@@ -414,122 +572,330 @@ impl GitHubView {
                     );
                 }
                 actions = actions.child(row);
+                if let Some(meta) = self.data.as_ref().and_then(|d| d.issue_meta.as_ref()) {
+                    let mut facts = v_flex().gap_1();
+                    if !meta.labels.is_empty() {
+                        facts = facts.child(
+                            h_flex()
+                                .flex_wrap()
+                                .gap_1()
+                                .children(meta.labels.iter().map(|label| label_chip(label, cx))),
+                        );
+                    }
+                    let mut dates = vec![
+                        format!("Created {}", short_date(&meta.created_at)),
+                        format!("Updated {}", short_date(&meta.updated_at)),
+                    ];
+                    if let Some(closed) = &meta.closed_at {
+                        dates.push(format!("Closed {}", short_date(closed)));
+                    }
+                    if let Some(reason) = &meta.state_reason {
+                        dates.push(format!("Reason: {reason}"));
+                    }
+                    if let Some(milestone) = &meta.milestone {
+                        let due = meta
+                            .due_on
+                            .as_deref()
+                            .map(|d| format!(" (due {})", short_date(d)))
+                            .unwrap_or_default();
+                        dates.push(format!("Milestone: {milestone}{due}"));
+                    }
+                    facts = facts.child(
+                        div()
+                            .text_size(zpx(12.0))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(dates.join(" · ")),
+                    );
+                    if !meta.assignees.is_empty() {
+                        facts = facts.child(
+                            h_flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_size(zpx(12.0))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("Assignees:"),
+                                )
+                                .children(meta.assignees.iter().enumerate().map(|(idx, login)| {
+                                    let login = login.clone();
+                                    Button::new(format!("github-issue-assignee-{idx}"))
+                                        .label(format!("@{login}"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.open(
+                                                Route::User(login.clone(), UserTab::Overview),
+                                                cx,
+                                            )
+                                        }))
+                                })),
+                        );
+                    }
+                    actions = actions.child(facts);
+                }
             }
             Route::Commit(repo, sha) => {
                 let url = format!("{}/commit/{sha}", repo.web_url());
-                actions = actions.child(
+                let mut bar = h_flex().flex_wrap().items_center().gap_2().child(
                     Button::new("github-open-commit")
                         .label("Open commit on GitHub")
                         .on_click(move |_, _, cx| cx.open_url(&url)),
                 );
+                if let Some(data) = &self.data
+                    && let Some(meta) = &data.commit_meta
+                {
+                    let file_count = data.rows.len();
+                    let file_label = if data.next.is_some() {
+                        format!("{file_count}+ files loaded")
+                    } else if file_count == 1 {
+                        "1 file".into()
+                    } else {
+                        format!("{file_count} files")
+                    };
+                    bar = bar.child(
+                        div()
+                            .text_size(zpx(12.0))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!(
+                                "{file_label} · +{} −{} ({} total changes)",
+                                meta.additions, meta.deletions, meta.total_changes
+                            )),
+                    );
+                    for (idx, (parent_repo, parent_sha)) in meta.parents.iter().enumerate() {
+                        let short = parent_sha.get(..7).unwrap_or(parent_sha).to_string();
+                        let parent_repo = parent_repo.clone();
+                        let parent_sha = parent_sha.clone();
+                        bar = bar.child(
+                            Button::new(format!("github-commit-parent-{idx}"))
+                                .label(format!("Parent {short}"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open(
+                                        Route::Commit(parent_repo.clone(), parent_sha.clone()),
+                                        cx,
+                                    )
+                                })),
+                        );
+                    }
+                }
+                actions = actions.child(bar);
             }
             Route::Members => {
-                actions = actions.child(
-                    h_flex().flex_wrap().gap_2().children(
-                        Settings::global(cx)
-                            .config
-                            .ui
-                            .favorite_users
-                            .iter()
-                            .enumerate()
-                            .map(|(index, login)| {
-                                let login = login.clone();
-                                Button::new(format!("github-favorite-{index}"))
-                                    .label(format!("Favorite: @{login}"))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.open(Route::User(login.clone(), UserTab::Overview), cx)
-                                    }))
-                            }),
-                    ),
+                let org = self
+                    .account
+                    .as_ref()
+                    .map(|a| a.organization().to_string())
+                    .unwrap_or_default();
+                let favorites = github::favorite_logins_for_org(
+                    &Settings::global(cx).config.ui.favorite_users,
+                    &org,
                 );
+                actions = actions.child(h_flex().flex_wrap().gap_2().children(
+                    favorites.into_iter().enumerate().map(|(index, login)| {
+                        Button::new(format!("github-favorite-{index}"))
+                            .label(format!("Favorite: @{login}"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open(Route::User(login.clone(), UserTab::Overview), cx)
+                            }))
+                    }),
+                ));
             }
             _ => {}
         }
         actions
     }
 
-    pub(super) fn row(
+    pub(super) fn shows_table(&self) -> bool {
+        self.supports_view_mode() && self.view_mode == ViewMode::List
+    }
+
+    pub(super) fn table_header(&self, cx: &App) -> impl IntoElement + use<> {
+        let mut header = h_flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py(zpx(6.0))
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .text_size(zpx(12.0))
+            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+            .text_color(cx.theme().muted_foreground);
+        match self.route {
+            Route::Pulls(_) => {
+                header = header
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(zpx(240.0))
+                            .overflow_hidden()
+                            .child("Title"),
+                    )
+                    .child(
+                        div()
+                            .w(zpx(LIST_COL_AUTHOR))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .child("Author"),
+                    )
+                    .child(
+                        div()
+                            .w(zpx(LIST_COL_REPO))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .child("Repo"),
+                    )
+                    .child(
+                        div()
+                            .w(zpx(LIST_COL_UPDATED))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .child("Updated"),
+                    )
+                    .child(
+                        div()
+                            .w(zpx(LIST_COL_STATUS))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .child("Status"),
+                    )
+                    .child(
+                        div()
+                            .w(zpx(LIST_COL_REVIEWS))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .child("Reviews"),
+                    );
+            }
+            Route::Repository(_, RepoTab::Pulls | RepoTab::ClosedPulls) => {
+                header = header
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(zpx(240.0))
+                            .overflow_hidden()
+                            .child("Title"),
+                    )
+                    .child(
+                        div()
+                            .w(zpx(LIST_COL_AUTHOR))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .child("Author"),
+                    )
+                    .child(
+                        div()
+                            .w(zpx(LIST_COL_UPDATED))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .child("Updated"),
+                    )
+                    .child(
+                        div()
+                            .w(zpx(LIST_COL_STATUS))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .child("Status"),
+                    )
+                    .child(
+                        div()
+                            .w(zpx(LIST_COL_REVIEWS))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .child("Reviews"),
+                    );
+            }
+            Route::Repository(_, RepoTab::Issues | RepoTab::ClosedIssues) => {
+                header = header
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(zpx(240.0))
+                            .overflow_hidden()
+                            .child("Title"),
+                    )
+                    .child(
+                        div()
+                            .w(zpx(LIST_COL_AUTHOR))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .child("Author"),
+                    )
+                    .child(
+                        div()
+                            .w(zpx(LIST_COL_LABELS))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .child("Labels"),
+                    )
+                    .child(
+                        div()
+                            .w(zpx(LIST_COL_UPDATED))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .child("Updated"),
+                    );
+            }
+            _ => {}
+        }
+        header
+    }
+
+    pub(super) fn table_row(
         &self,
         index: usize,
         row: &data::Row,
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
-        let mut item = v_flex()
-            .gap_2()
-            .min_w_0()
-            .py_2()
-            .border_b_1()
-            .border_color(cx.theme().border);
-        let card = matches!(self.route, Route::Pulls(_)) && self.view_mode == ViewMode::Card;
-        if card {
-            item = item
-                .p_3()
-                .border_1()
-                .rounded(zpx(8.0))
-                .bg(cx.theme().secondary);
-        }
         let unseen = row
             .listed
             .as_ref()
             .is_some_and(|listed| self.is_pull_unseen(&listed.target.web_url(), cx));
+        let mut title_cell = h_flex()
+            .flex_1()
+            .min_w(zpx(240.0))
+            .overflow_hidden()
+            .items_center()
+            .gap_2();
         if let Some(route) = &row.route {
             let route = route.clone();
             let row_account = row.account.clone();
-            let title_button = Button::new(format!("github-item-{index}"))
-                .label(row.title.clone())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.open_in_account(row_account.clone(), route.clone(), cx)
-                }));
-            if unseen {
-                item = item.child(
-                    h_flex().items_center().gap_2().child(title_button).child(
-                        div()
-                            .px(zpx(6.0))
-                            .py(zpx(1.0))
-                            .rounded(zpx(6.0))
-                            .bg(cx.theme().primary)
-                            .text_color(cx.theme().primary_foreground)
-                            .text_size(zpx(10.0))
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .child("New"),
-                    ),
-                );
-            } else {
-                item = item.child(title_button);
-            }
+            title_cell = title_cell.child(
+                Button::new(format!("github-item-{index}"))
+                    .ghost()
+                    .small()
+                    .label(row.title.clone())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_in_account(row_account.clone(), route.clone(), cx)
+                    })),
+            );
         } else {
-            item = item.child(
+            title_cell = title_cell.child(
                 div()
+                    .min_w_0()
+                    .truncate()
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                     .child(row.title.clone()),
             );
         }
-        item = item.child(
-            div()
-                .text_color(if card {
-                    cx.theme().secondary_foreground.opacity(0.8)
-                } else {
-                    cx.theme().muted_foreground
-                })
-                .whitespace_normal()
-                .child(row.detail.clone()),
-        );
-        if let Some(body) = &row.body {
-            let mut text = div().whitespace_normal().child(body.clone());
-            if matches!(
-                self.route,
-                Route::Pull(_, PullTab::Files) | Route::Commit(_, _)
-            ) {
-                text = text.font_family(cx.theme().mono_font_family.clone());
-            }
-            item = item.child(text);
+        if unseen {
+            title_cell = title_cell.child(pill_badge("New", true, cx));
         }
-        let mut links = h_flex().flex_wrap().gap_2();
+        if row.pull_meta.as_ref().is_some_and(|m| m.draft) {
+            title_cell = title_cell.child(pill_badge("Draft", false, cx));
+        }
+
+        let mut author_cell = h_flex()
+            .w(zpx(LIST_COL_AUTHOR))
+            .flex_shrink_0()
+            .overflow_hidden()
+            .items_center()
+            .gap_1();
         if let Some(author) = &row.author {
             let login = author.clone();
             let row_account = row.account.clone();
-            links = links.child(
+            author_cell = author_cell.child(initials_badge(author, cx)).child(
                 Button::new(format!("github-item-author-{index}"))
+                    .ghost()
+                    .small()
                     .label(format!("@{login}"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_in_account(
@@ -540,10 +906,318 @@ impl GitHubView {
                     })),
             );
         }
+
+        let mut line = h_flex()
+            .items_center()
+            .gap_2()
+            .min_w_0()
+            .px_2()
+            .py(zpx(6.0))
+            .child(title_cell)
+            .child(author_cell);
+
+        match self.route {
+            Route::Pulls(_) | Route::Repository(_, RepoTab::Pulls | RepoTab::ClosedPulls) => {
+                if matches!(self.route, Route::Pulls(_)) {
+                    let repo_name = row
+                        .pull_meta
+                        .as_ref()
+                        .map(|m| m.repo_display.clone())
+                        .unwrap_or_default();
+                    line = line.child(
+                        div()
+                            .w(zpx(LIST_COL_REPO))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .truncate()
+                            .text_size(zpx(12.0))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(repo_name),
+                    );
+                }
+                let updated = row
+                    .pull_meta
+                    .as_ref()
+                    .map(|m| short_date(&m.updated_at).to_string())
+                    .unwrap_or_else(|| "—".into());
+                let status_text = row
+                    .pull_meta
+                    .as_ref()
+                    .map(|m| {
+                        let threads = match (m.threads_resolved, m.threads_unresolved) {
+                            (Some(_), Some(0)) => Some("✓ Clear".to_string()),
+                            (Some(_), Some(u)) => Some(format!("{u} open")),
+                            _ if m.thread_count > 0 => Some(format!("{} threads", m.thread_count)),
+                            _ => None,
+                        };
+                        if m.state != "OPEN" {
+                            match threads {
+                                Some(t) => format!("{} · {t}", m.state),
+                                None => m.state.clone(),
+                            }
+                        } else {
+                            threads.unwrap_or_else(|| m.state.clone())
+                        }
+                    })
+                    .unwrap_or_default();
+                let reviews_text = row
+                    .pull_meta
+                    .as_ref()
+                    .and_then(|m| {
+                        let count = m.approval_count?;
+                        if count == 0 && !m.i_approved {
+                            return None;
+                        }
+                        let mine = if m.i_approved { "✓ " } else { "" };
+                        Some(format!("{mine}{count}"))
+                    })
+                    .unwrap_or_else(|| "—".into());
+                line = line
+                    .child(
+                        div()
+                            .w(zpx(LIST_COL_UPDATED))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .truncate()
+                            .text_size(zpx(12.0))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(updated),
+                    )
+                    .child(
+                        div()
+                            .w(zpx(LIST_COL_STATUS))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .truncate()
+                            .text_size(zpx(12.0))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(status_text),
+                    )
+                    .child(
+                        div()
+                            .w(zpx(LIST_COL_REVIEWS))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .truncate()
+                            .text_size(zpx(12.0))
+                            .text_color(if row.pull_meta.as_ref().is_some_and(|m| m.i_approved) {
+                                cx.theme().primary
+                            } else {
+                                cx.theme().muted_foreground
+                            })
+                            .child(reviews_text),
+                    );
+            }
+            Route::Repository(_, RepoTab::Issues | RepoTab::ClosedIssues) => {
+                let mut labels_cell = h_flex()
+                    .w(zpx(LIST_COL_LABELS))
+                    .flex_shrink_0()
+                    .overflow_hidden()
+                    .flex_wrap()
+                    .gap_1();
+                for label in row.labels.iter().take(4) {
+                    labels_cell = labels_cell.child(label_chip(label, cx));
+                }
+                let updated = row
+                    .issue_meta
+                    .as_ref()
+                    .map(|m| short_date(&m.updated_at).to_string())
+                    .unwrap_or_else(|| "—".into());
+                line = line.child(labels_cell).child(
+                    div()
+                        .w(zpx(LIST_COL_UPDATED))
+                        .flex_shrink_0()
+                        .overflow_hidden()
+                        .truncate()
+                        .text_size(zpx(12.0))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(updated),
+                );
+            }
+            _ => {}
+        }
+
+        let item = v_flex()
+            .min_w_0()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(line);
+        let listed = self.listed(row).cloned();
+        self.wrap_row_menu(index, item, row, listed, cx)
+    }
+
+    pub(super) fn row(
+        &self,
+        index: usize,
+        row: &data::Row,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let mut item = v_flex()
+            .gap_1()
+            .min_w_0()
+            .py_2()
+            .border_b_1()
+            .border_color(cx.theme().border);
+        let card = self.supports_view_mode() && self.view_mode == ViewMode::Card;
+        if card {
+            item = item
+                .px_3()
+                .py_2()
+                .border_1()
+                .rounded(zpx(8.0))
+                .bg(cx.theme().secondary);
+        }
+        let unseen = row
+            .listed
+            .as_ref()
+            .is_some_and(|listed| self.is_pull_unseen(&listed.target.web_url(), cx));
+        let mut header_row = h_flex().flex_wrap().items_center().gap_2();
+        if let Some(meta) = &row.pull_meta
+            && let Some((org, _)) = meta.repo_display.split_once('/')
+        {
+            header_row = header_row.child(initials_badge(org, cx));
+        }
+        if let Some(route) = &row.route {
+            let route = route.clone();
+            let row_account = row.account.clone();
+            let title_button = Button::new(format!("github-item-{index}"))
+                .small()
+                .label(row.title.clone())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_in_account(row_account.clone(), route.clone(), cx)
+                }));
+            header_row = header_row.child(title_button);
+        } else {
+            header_row = header_row.child(
+                div()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child(row.title.clone()),
+            );
+        }
+        if unseen {
+            header_row = header_row.child(pill_badge("New", true, cx));
+        }
+        if row.pull_meta.as_ref().is_some_and(|m| m.draft) {
+            header_row = header_row.child(pill_badge("Draft", false, cx));
+        }
+        item = item.child(header_row);
+
+        let mut chips = h_flex().flex_wrap().items_center().gap_1();
+        let mut has_chips = false;
+        for label in &row.labels {
+            chips = chips.child(label_chip(label, cx));
+            has_chips = true;
+        }
+        if let Some(meta) = &row.pull_meta {
+            if let Some(approvals) = approval_summary(meta) {
+                chips = chips.child(pill_badge(approvals, meta.i_approved, cx));
+                has_chips = true;
+            }
+            if let Some(threads) = thread_summary(meta) {
+                chips = chips.child(pill_badge(threads, false, cx));
+                has_chips = true;
+            }
+        }
+        if has_chips {
+            item = item.child(chips);
+        }
+
+        item = item.child(
+            div()
+                .text_color(if card {
+                    cx.theme().secondary_foreground.opacity(0.8)
+                } else {
+                    cx.theme().muted_foreground
+                })
+                .whitespace_normal()
+                .child(row.detail.clone()),
+        );
+        if !row.assignees.is_empty() {
+            item = item.child(
+                h_flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(zpx(12.0))
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Assignees:"),
+                    )
+                    .children(
+                        row.assignees
+                            .iter()
+                            .map(|login| pill_badge(format!("@{login}"), false, cx)),
+                    ),
+            );
+        }
+        if let Some(body) = &row.body {
+            let mut text = div().whitespace_normal().child(body.clone());
+            if matches!(
+                self.route,
+                Route::Pull(_, PullTab::Files) | Route::Commit(_, _)
+            ) {
+                text = text.font_family(cx.theme().mono_font_family.clone());
+            }
+            item = item.child(text);
+        }
+        let mut links = h_flex().flex_wrap().items_center().gap_2();
+        if let Some(author) = &row.author {
+            let login = author.clone();
+            let row_account = row.account.clone();
+            if row.pull_meta.is_some() || row.issue_meta.is_some() {
+                links = links.child(initials_badge(author, cx));
+            }
+            links = links.child(
+                Button::new(format!("github-item-author-{index}"))
+                    .small()
+                    .label(format!("@{login}"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_in_account(
+                            row_account.clone(),
+                            Route::User(login.clone(), UserTab::Overview),
+                            cx,
+                        )
+                    })),
+            );
+        }
+        if let Some((repo_ref, display_name)) = &row.repo_bookmark {
+            let target = repo_ref.clone();
+            let display_name = display_name.clone();
+            let account_org = self.account.as_ref().map(|a| a.organization().to_string());
+            let payload = BookmarkTarget::from_validated(
+                &target,
+                Some(display_name.as_str()),
+                account_org.as_deref(),
+            );
+            let bookmarked = self.bookmarks.as_ref().is_some_and(|items| {
+                github::backend::Bookmark::find_match(items, &target, &payload.owner, &payload.repo)
+                    .is_some()
+            });
+            links = links.child(
+                Button::new(format!("github-item-bookmark-{index}"))
+                    .small()
+                    .label(if bookmarked {
+                        "Remove bookmark"
+                    } else {
+                        "Bookmark"
+                    })
+                    .disabled(self.write_busy || self.bookmarks.is_none())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.bookmark_exact(
+                            target.clone(),
+                            Some(display_name.clone()),
+                            account_org.clone(),
+                            cx,
+                        )
+                    })),
+            );
+        }
         if let Some(url) = &row.url {
             let url = url.clone();
             links = links.child(
                 Button::new(format!("github-item-url-{index}"))
+                    .small()
                     .label("Open link")
                     .on_click(move |_, _, cx| cx.open_url(&url)),
             );
@@ -555,6 +1229,7 @@ impl GitHubView {
         {
             links = links.child(
                 Button::new(format!("github-item-approve-{index}"))
+                    .small()
                     .label(label)
                     .disabled(!enabled)
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -600,6 +1275,17 @@ impl GitHubView {
             }
         }
         let item = item.child(links);
+        self.wrap_row_menu(index, item, row, listed, cx)
+    }
+
+    fn wrap_row_menu(
+        &self,
+        index: usize,
+        item: gpui_kit::Div,
+        row: &data::Row,
+        listed: Option<data::ListedPull>,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
         if let Some(issue) = self.listed_issue(row).cloned() {
             return self.issue_row_menu(index, item, issue, cx);
         }
@@ -653,20 +1339,28 @@ impl GitHubView {
             .into_any_element()
     }
 
-    pub(super) fn bookmark(&mut self, target: RepositoryRef, cx: &mut Context<Self>) {
+    pub(super) fn bookmark_exact(
+        &mut self,
+        target: RepositoryRef,
+        display_full_name: Option<String>,
+        account_org: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         if self.write_busy {
             return;
         }
         self.write_busy = true;
         let url = buddy_core::convex_data::convex_url();
-        let folder = target.owner().to_string();
+        let payload = BookmarkTarget::from_validated(
+            &target,
+            display_full_name.as_deref(),
+            account_org.as_deref(),
+        );
         let existing = self
             .bookmarks
             .as_ref()
             .and_then(|items| {
-                items
-                    .iter()
-                    .find(|item| item.target().ok().as_ref() == Some(&target))
+                github::backend::Bookmark::find_match(items, &target, &payload.owner, &payload.repo)
             })
             .map(|item| item.id.clone());
         let removed = existing.is_some();
@@ -676,7 +1370,7 @@ impl GitHubView {
                     .await
                     .map(|()| true)
             } else {
-                github::backend::add_bookmark(&url, &target, &folder)
+                github::backend::add_bookmark(&url, &payload)
                     .await
                     .map(|receipt| receipt.stats_updated)
             };
