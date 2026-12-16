@@ -38,6 +38,38 @@ pub struct UserContributions {
     pub status_emoji: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserCopilotSeat {
+    pub login: String,
+    pub plan_type: Option<String>,
+    pub created_at: Option<String>,
+    pub last_activity_at: Option<String>,
+    pub last_activity_editor: Option<String>,
+    pub pending_cancellation_date: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CopilotModelUsage {
+    pub model: String,
+    pub quantity: f64,
+    pub net_amount: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct UserCopilotUsage {
+    pub plan: Option<String>,
+    pub quota_reset_date: Option<String>,
+    pub entitlement: Option<i64>,
+    pub remaining: Option<i64>,
+    pub percent_remaining: Option<f64>,
+    pub unlimited: bool,
+    pub premium_requests: Option<f64>,
+    pub gross_amount: Option<f64>,
+    pub discount_amount: Option<f64>,
+    pub net_amount: Option<f64>,
+    pub top_models: Vec<CopilotModelUsage>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserEvent {
     pub id: String,
@@ -295,5 +327,238 @@ impl GitHubClient {
             next: page.next,
             truncated: page.truncated,
         })
+    }
+
+    /// Read a member's Copilot seat assignment for the selected organization.
+    /// Returns `Ok(None)` when the account lacks admin scope or the user has no seat.
+    pub async fn user_copilot_seat(
+        &self,
+        login: &str,
+        force: bool,
+    ) -> Result<Option<UserCopilotSeat>, GitHubError> {
+        valid_login(login)?;
+        if self.namespace_is_personal(force).await? {
+            return Ok(None);
+        }
+        let path = format!(
+            "/orgs/{}/members/{}/copilot",
+            self.account.organization(),
+            crate::http::encode_component(login)
+        );
+        match self.request(ApiRequest::get(path), force).await {
+            Ok(loaded) => {
+                let value = &loaded.value.body;
+                Ok(Some(UserCopilotSeat {
+                    login: value["assignee"]["login"]
+                        .as_str()
+                        .unwrap_or(login)
+                        .to_string(),
+                    plan_type: value["plan_type"].as_str().map(Into::into),
+                    created_at: value["created_at"].as_str().map(Into::into),
+                    last_activity_at: value["last_activity_at"].as_str().map(Into::into),
+                    last_activity_editor: value["last_activity_editor"].as_str().map(Into::into),
+                    pending_cancellation_date: value["pending_cancellation_date"]
+                        .as_str()
+                        .map(Into::into),
+                }))
+            }
+            Err(GitHubError::NotFound | GitHubError::Denied) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Read Copilot premium request usage for `login` through the selected account's
+    /// scoped transport: `/copilot_internal/user` for self, or enterprise billing
+    /// `/enterprises/{slug}/settings/billing/premium_request/usage?user={login}`
+    /// when a valid `enterprise_slug` is configured. Never invokes external CLIs.
+    pub async fn user_copilot_premium_usage(
+        &self,
+        login: &str,
+        enterprise_slug: Option<&str>,
+        force: bool,
+    ) -> Result<Option<UserCopilotUsage>, GitHubError> {
+        valid_login(login)?;
+        if login.eq_ignore_ascii_case(self.account.username()) {
+            match self
+                .request(ApiRequest::get("/copilot_internal/user"), force)
+                .await
+            {
+                Ok(loaded) => {
+                    let body = &loaded.value.body;
+                    let premium = &body["quota_snapshots"]["premium_interactions"];
+                    let entitlement = premium["entitlement"].as_i64();
+                    let remaining = premium["remaining"].as_i64();
+                    let used = match (entitlement, remaining) {
+                        (Some(e), Some(r)) => Some((e - r).max(0) as f64),
+                        _ => None,
+                    };
+                    return Ok(Some(UserCopilotUsage {
+                        plan: body["copilot_plan"].as_str().map(Into::into),
+                        quota_reset_date: body["quota_reset_date"].as_str().map(Into::into),
+                        entitlement,
+                        remaining,
+                        percent_remaining: premium["percent_remaining"].as_f64(),
+                        unlimited: premium["unlimited"].as_bool().unwrap_or(false),
+                        premium_requests: used,
+                        gross_amount: None,
+                        discount_amount: None,
+                        net_amount: None,
+                        top_models: Vec::new(),
+                    }));
+                }
+                Err(GitHubError::NotFound | GitHubError::Denied) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let Some(slug) = enterprise_slug
+            .map(str::trim)
+            .filter(|slug| !slug.is_empty() && crate::gh::is_valid_slug(slug))
+        else {
+            return Ok(None);
+        };
+        let path = format!(
+            "/enterprises/{slug}/settings/billing/premium_request/usage?user={}",
+            crate::http::encode_component(login)
+        );
+        match self.request(ApiRequest::get(path), force).await {
+            Ok(loaded) => {
+                let items = loaded.value.body["usageItems"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let mut total_qty = 0.0f64;
+                let mut total_gross = 0.0f64;
+                let mut total_discount = 0.0f64;
+                let mut total_net = 0.0f64;
+                let mut by_model: std::collections::BTreeMap<String, (f64, f64)> =
+                    std::collections::BTreeMap::new();
+                for item in items {
+                    let qty = item["grossQuantity"].as_f64().unwrap_or(0.0);
+                    let gross = item["grossAmount"].as_f64().unwrap_or(0.0);
+                    let discount = item["discountAmount"].as_f64().unwrap_or(0.0);
+                    let net = item["netAmount"].as_f64().unwrap_or(0.0);
+                    total_qty += qty;
+                    total_gross += gross;
+                    total_discount += discount;
+                    total_net += net;
+                    let model = item["model"].as_str().unwrap_or("Unknown").to_string();
+                    let entry = by_model.entry(model).or_insert((0.0, 0.0));
+                    entry.0 += qty;
+                    entry.1 += net;
+                }
+                let mut top_models: Vec<CopilotModelUsage> = by_model
+                    .into_iter()
+                    .map(|(model, (quantity, net_amount))| CopilotModelUsage {
+                        model,
+                        quantity,
+                        net_amount,
+                    })
+                    .collect();
+                top_models.sort_by(|a, b| {
+                    b.quantity
+                        .total_cmp(&a.quantity)
+                        .then_with(|| a.model.cmp(&b.model))
+                });
+                top_models.truncate(5);
+                Ok(Some(UserCopilotUsage {
+                    plan: None,
+                    quota_reset_date: None,
+                    entitlement: None,
+                    remaining: None,
+                    percent_remaining: None,
+                    unlimited: false,
+                    premium_requests: Some(total_qty),
+                    gross_amount: Some(total_gross),
+                    discount_amount: Some(total_discount),
+                    net_amount: Some(total_net),
+                    top_models,
+                }))
+            }
+            Err(GitHubError::NotFound | GitHubError::Denied) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{AccountScope, ApiRequest, ApiResponse, GitHubClients, Transport};
+    use super::*;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn user_copilot_seat_and_premium_usage_parse_self_and_enterprise_billing() {
+        struct CopilotFixture;
+        impl Transport for CopilotFixture {
+            fn request<'a>(
+                &'a self,
+                _: &'a AccountScope,
+                request: ApiRequest,
+            ) -> super::super::transport::ApiFuture<'a> {
+                Box::pin(async move {
+                    let body = if request.path == "/users/team" {
+                        json!({"login":"team","type":"Organization"})
+                    } else if request.path == "/orgs/team/members/bob/copilot" {
+                        json!({
+                            "assignee":{"login":"bob"},
+                            "plan_type":"enterprise",
+                            "created_at":"2026-01-01T00:00:00Z",
+                            "last_activity_at":"2026-10-15T11:00:00Z",
+                            "last_activity_editor":"vscode/1.99",
+                            "pending_cancellation_date":null
+                        })
+                    } else if request.path == "/copilot_internal/user" {
+                        json!({
+                            "copilot_plan":"enterprise",
+                            "quota_reset_date":"2026-11-01",
+                            "quota_snapshots":{"premium_interactions":{"entitlement":1000,"remaining":750,"percent_remaining":75.0,"unlimited":false}}
+                        })
+                    } else if request
+                        .path
+                        .starts_with("/enterprises/acme-ent/settings/billing/premium_request/usage")
+                    {
+                        json!({"usageItems":[
+                            {"model":"claude-sonnet-4","grossQuantity":40.0,"grossAmount":1.6,"discountAmount":1.6,"netAmount":0.0},
+                            {"model":"gpt-5","grossQuantity":10.0,"grossAmount":0.4,"discountAmount":0.0,"netAmount":0.4}
+                        ]})
+                    } else {
+                        return Err(GitHubError::NotFound);
+                    };
+                    Ok(ApiResponse {
+                        status: 200,
+                        headers: Default::default(),
+                        body,
+                    })
+                })
+            }
+        }
+        let client = GitHubClients::with_transport(Arc::new(CopilotFixture))
+            .for_account(AccountScope::new("alice", "team").unwrap());
+
+        let seat = client
+            .user_copilot_seat("bob", true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(seat.plan_type.as_deref(), Some("enterprise"));
+        assert_eq!(seat.last_activity_editor.as_deref(), Some("vscode/1.99"));
+
+        let self_usage = client
+            .user_copilot_premium_usage("alice", Some("acme-ent"), true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(self_usage.entitlement, Some(1000));
+        assert_eq!(self_usage.remaining, Some(750));
+        assert_eq!(self_usage.premium_requests, Some(250.0));
+
+        let member_usage = client
+            .user_copilot_premium_usage("bob", Some("acme-ent"), true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(member_usage.premium_requests, Some(50.0));
+        assert_eq!(member_usage.net_amount, Some(0.4));
+        assert_eq!(member_usage.top_models[0].model, "claude-sonnet-4");
     }
 }

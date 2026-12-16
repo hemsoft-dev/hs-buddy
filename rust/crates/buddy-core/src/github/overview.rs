@@ -47,6 +47,14 @@ pub struct OrganizationOverview {
     pub partial: bool,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct OrganizationInsights {
+    pub members: Vec<UserSummary>,
+    pub open_prs_count: Option<u64>,
+    pub commits_today: Option<u64>,
+    pub top_contributors: Vec<(String, u64)>,
+}
+
 impl GitHubClient {
     pub async fn repository_detail(
         &self,
@@ -201,6 +209,112 @@ impl GitHubClient {
             open_items,
             last_push,
             partial,
+        })
+    }
+
+    /// Supplementary organization overview insights (members, open PR total via
+    /// GraphQL search so REST search quota stays reserved for the workbench,
+    /// commits today, and top 10 contributors across the most active repos).
+    /// Non-revocation errors degrade gracefully to `None`/empty so the overview
+    /// repository list always loads.
+    pub async fn organization_insights(
+        &self,
+        repositories: &[RepositorySummary],
+        force: bool,
+    ) -> Result<OrganizationInsights, GitHubError> {
+        let personal = self.namespace_is_personal(force).await?;
+        let scope = if personal {
+            format!("user:{}", self.account.organization())
+        } else {
+            format!("org:{}", self.account.organization())
+        };
+        let today = jiff::tz::Offset::UTC
+            .to_datetime(jiff::Timestamp::now())
+            .date()
+            .to_string();
+        let pr_query = format!("is:pr is:open {scope}");
+        let commit_query = format!("{scope} committer-date:>={today}");
+
+        let members_fut = async {
+            if personal {
+                Ok(Vec::new())
+            } else {
+                self.organization_members(None, force)
+                    .await
+                    .map(|page| page.items)
+            }
+        };
+        let open_prs_fut = self.request(
+            ApiRequest::graphql(
+                "query NativeOrgOpenPrCount($query:String!) { search(query:$query, type:ISSUE, first:1) { issueCount } }",
+                serde_json::json!({ "query": pr_query }),
+                false,
+            ),
+            force,
+        );
+        let commits_today_fut = self.request(
+            ApiRequest::get(format!(
+                "/search/commits?q={}&per_page=1",
+                crate::http::encode_component(&commit_query)
+            )),
+            force,
+        );
+        let (members_res, open_prs_res, commits_today_res) =
+            futures::join!(members_fut, open_prs_fut, commits_today_fut);
+
+        let members = match members_res {
+            Ok(items) => items,
+            Err(err @ (GitHubError::Authentication | GitHubError::CliUnavailable)) => {
+                return Err(err);
+            }
+            Err(_) => Vec::new(),
+        };
+        let open_prs_count = match open_prs_res {
+            Ok(loaded) => loaded.value.body["data"]["search"]["issueCount"].as_u64(),
+            Err(err @ (GitHubError::Authentication | GitHubError::CliUnavailable)) => {
+                return Err(err);
+            }
+            Err(_) => None,
+        };
+        let commits_today = match commits_today_res {
+            Ok(loaded) => loaded.value.body["total_count"].as_u64(),
+            Err(err @ (GitHubError::Authentication | GitHubError::CliUnavailable)) => {
+                return Err(err);
+            }
+            Err(_) => None,
+        };
+
+        // Aggregate top contributors from up to 3 most-recently-pushed repos.
+        let mut active_repos: Vec<&RepositorySummary> =
+            repositories.iter().filter(|r| !r.archived).collect();
+        active_repos.sort_by(|a, b| b.pushed_at.cmp(&a.pushed_at));
+        active_repos.truncate(3);
+        let mut totals: BTreeMap<String, (String, u64)> = BTreeMap::new();
+        for repo in active_repos {
+            let path = format!("{}/contributors?per_page=10", repo.target.api_path());
+            if let Ok(loaded) = self.request(ApiRequest::get(path), force).await
+                && let Some(arr) = loaded.value.body.as_array()
+            {
+                for item in arr {
+                    if let (Some(login), Some(count)) =
+                        (item["login"].as_str(), item["contributions"].as_u64())
+                    {
+                        let key = login.to_ascii_lowercase();
+                        let entry = totals.entry(key).or_insert_with(|| (login.to_string(), 0));
+                        entry.1 = entry.1.saturating_add(count);
+                    }
+                }
+            }
+        }
+        let mut top_contributors: Vec<(String, u64)> = totals.into_values().collect();
+        top_contributors.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        top_contributors.truncate(10);
+
+        Ok(OrganizationInsights {
+            members,
+            open_prs_count,
+            commits_today,
+            top_contributors,
         })
     }
 }

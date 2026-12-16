@@ -8,6 +8,7 @@ pub(crate) mod data;
 mod issue_actions;
 mod list_actions;
 mod nudges;
+mod org_user;
 mod pr_detail;
 mod quota;
 mod reviews;
@@ -269,6 +270,10 @@ pub struct GitHubView {
     reply_target: Option<github::ThreadRef>,
     reply_draft: Entity<TextareaState>,
     clear_reply_draft: Option<String>,
+    /// Organization member roster filter, sort, and spotlight state (`Route::Organization`).
+    org_member_filter: Entity<InputState>,
+    org_roster_sort: org_user::RosterSort,
+    org_spotlight_member: Option<String>,
     /// Tests: entering the view does not read the Convex preferences, which
     /// need the app's I/O runtime.
     #[cfg(test)]
@@ -308,11 +313,13 @@ impl GitHubView {
             InputState::new(window, cx)
                 .placeholder("Author's Slack email; leave empty to use their public GitHub email")
         });
+        let org_member_filter =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter members"));
         for field in [&draft, &reply_draft] {
             cx.subscribe(field, |_, _, _: &InputEvent, cx| cx.notify())
                 .detach();
         }
-        for field in [&filter, &nudge_email] {
+        for field in [&filter, &nudge_email, &org_member_filter] {
             cx.subscribe(field, |_, _, _: &InputEvent, cx| cx.notify())
                 .detach();
         }
@@ -422,6 +429,9 @@ impl GitHubView {
             reply_target: None,
             reply_draft,
             clear_reply_draft: None,
+            org_member_filter,
+            org_roster_sort: org_user::RosterSort::NameAsc,
+            org_spotlight_member: None,
             #[cfg(test)]
             skip_preference_sync: false,
         }
@@ -1257,19 +1267,25 @@ impl GitHubView {
         };
         let clients = self.clients.clone();
         let client = self.clients.for_account(ticket.account.clone());
+        let enterprise_slug = {
+            let slug = Settings::global(cx).config.ui.enterprise_slug.trim();
+            (!slug.is_empty()).then(|| slug.to_string())
+        };
         let rx = Runtime::global(cx).spawn(Abortable::new(
             async move {
                 match route {
                     Route::Pulls(mode) => {
                         data::load_pulls_with_cache(clients, accounts, mode, force, days).await
                     }
-                    other => data::load_with_cache(client, other, cursor, force, days)
-                        .await
-                        .map(|(data, cached)| (data, cached, Vec::new()))
-                        .map_err(|error| github::MultiAccountPullError {
-                            error,
-                            revoked_accounts: Vec::new(),
-                        }),
+                    other => {
+                        data::load_with_cache(client, other, cursor, force, days, enterprise_slug)
+                            .await
+                            .map(|(data, cached)| (data, cached, Vec::new()))
+                            .map_err(|error| github::MultiAccountPullError {
+                                error,
+                                revoked_accounts: Vec::new(),
+                            })
+                    }
                 }
             },
             registration,
@@ -1471,8 +1487,11 @@ impl GitHubView {
                         prefetch.record_foreground_repos(&repo_account, clear_gen, cx);
                     });
                 }
-                // The workbench ranks activity against the shown list.
+                // The workbench ranks activity against the shown list, and org
+                // insights (members, open PRs, commits today, top contributors)
+                // load beside it without delaying the repository list.
                 if let Some(repositories) = shown {
+                    this.load_org_insights(repositories.clone(), force, cx);
                     this.load_workbench(repositories, force, cx);
                 }
                 // B1: the banner is read after the page is shown, on its own.
@@ -2181,8 +2200,17 @@ impl Render for GitHubView {
             if let Some(workbench) = self.workbench(cx) {
                 body = body.child(workbench);
             }
+            if let Some(org_overview) = &data.org_overview {
+                body = body.child(self.render_org_overview(org_overview, cx));
+            }
+            if let Some(user_overview) = &data.user_overview {
+                body = body.child(self.render_user_overview_top(user_overview, cx));
+            }
             if !data.contribution_days.is_empty() {
                 body = body.child(self.contributions(&data.contribution_days, cx));
+            }
+            if let Some(user_overview) = &data.user_overview {
+                body = body.child(self.render_user_copilot_section(user_overview, cx));
             }
             let query = self.filter.read(cx).value().to_lowercase();
             let repository_filter = self.repository_filter(cx);

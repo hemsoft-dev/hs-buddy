@@ -263,6 +263,10 @@ class GitHubBackend:
             return ok(user(route.rsplit("/",1)[-1]))
         if route.endswith("/memberships/fixture-author"):
             return ok(dict(role="member"))
+        if route.endswith("/copilot"):
+            return ok(dict(assignee=dict(login="fixture-author"), plan_type="enterprise", created_at=NOW, last_activity_at=NOW, last_activity_editor="vscode/1.99", pending_cancellation_date=None))
+        if route == "/copilot_internal/user":
+            return ok(dict(copilot_plan="enterprise", quota_reset_date="2026-11-01", quota_snapshots=dict(premium_interactions=dict(entitlement=1000, remaining=840, percent_remaining=84.0, unlimited=False))))
         if route.endswith("/members"):
             return ok([user()])
         if "/teams" in route:

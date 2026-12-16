@@ -398,6 +398,10 @@ pub struct PageData {
     pub pr_checks: Option<buddy_core::github::CheckRollup>,
     /// Typed PR changed files for expandable per-file diffs on `PullTab::Files`.
     pub pr_files: Option<Vec<buddy_core::github::FileDiff>>,
+    /// Organization overview metrics, top contributors, and member roster for `Route::Organization`.
+    pub org_overview: Option<super::org_user::OrgOverviewMeta>,
+    /// User overview metrics, active repos, and Copilot seat/usage for `Route::User(_, UserTab::Overview)`.
+    pub user_overview: Option<super::org_user::UserOverviewMeta>,
 }
 impl PageData {
     fn paged<T>(&mut self, page: Page<T>, map: impl Fn(T) -> Row) {
@@ -622,6 +626,7 @@ pub async fn load_with_cache(
     cursor: Option<PageCursor>,
     force: bool,
     merged_days: u32,
+    enterprise_slug: Option<String>,
 ) -> Result<(PageData, Option<CachedRoute>), GitHubError> {
     let mut data = PageData::default();
     let mut cached = None;
@@ -688,8 +693,13 @@ pub async fn load_with_cache(
                 org.open_items,
                 org.last_push.as_deref().unwrap_or("unknown")
             ));
-            // The quota gauge and workbench are read on their own, so they
-            // can never delay or fail the repository list.
+            // The quota gauge, workbench, and supplementary org insights are read
+            // on their own, so they never delay or fail the repository list.
+            data.org_overview = Some(super::org_user::OrgOverviewMeta {
+                repo_count: org.repositories.len(),
+                stars: org.stars,
+                insights: Default::default(),
+            });
             data.rows = org
                 .repositories
                 .iter()
@@ -1075,8 +1085,32 @@ pub async fn load_with_cache(
                         profile.location.unwrap_or_default(),
                         profile.email.unwrap_or_default()
                     ));
-                    match client.user_contributions(&login, force).await {
+                    let (contrib_res, role_res, prs_res, events_res, seat_res, usage_res) = tokio::join!(
+                        client.user_contributions(&login, force),
+                        client.user_org_role(&login, force),
+                        client.user_pull_requests(&login, false, force),
+                        client.user_events(&login, None, force),
+                        client.user_copilot_seat(&login, force),
+                        client.user_copilot_premium_usage(
+                            &login,
+                            enterprise_slug.as_deref(),
+                            force,
+                        ),
+                    );
+                    let mut commits_today = 0u64;
+                    match contrib_res {
                         Ok(calendar) => {
+                            let today = jiff::tz::Offset::UTC
+                                .to_datetime(jiff::Timestamp::now())
+                                .date()
+                                .to_string();
+                            commits_today = calendar
+                                .days
+                                .iter()
+                                .find(|d| d.date == today)
+                                .or_else(|| calendar.days.last())
+                                .map(|d| d.count)
+                                .unwrap_or(0);
                             data.rows.push(Row::text(
                                 "Contributions",
                                 format!(
@@ -1090,11 +1124,53 @@ pub async fn load_with_cache(
                         }
                         Err(error) => data.warnings.push(error.to_string()),
                     }
-                    match client.user_org_role(&login, force).await {
-                        Ok(Some(role)) => data.rows.push(Row::text("Organization role", role)),
-                        Ok(None) => {}
-                        Err(error) => data.warnings.push(error.to_string()),
+                    let role = match role_res {
+                        Ok(Some(role)) => {
+                            data.rows.push(Row::text("Organization role", role.clone()));
+                            Some(role)
+                        }
+                        Ok(None) => None,
+                        Err(error) => {
+                            data.warnings.push(error.to_string());
+                            None
+                        }
+                    };
+                    let mut open_prs = 0usize;
+                    let mut merged_90d = 0usize;
+                    let mut active_repos: Vec<RepositoryRef> = Vec::new();
+                    let mut seen_repos = std::collections::HashSet::new();
+                    if let Ok(prs) = prs_res {
+                        for pr in &prs.items {
+                            if pr.state == "OPEN" {
+                                open_prs += 1;
+                            } else if pr.merged_at.is_some() {
+                                merged_90d += 1;
+                            }
+                            if seen_repos.insert(pr.target.repository.full_name()) {
+                                active_repos.push(pr.target.repository.clone());
+                            }
+                        }
                     }
+                    if let Ok(events) = events_res {
+                        for event in &events.items {
+                            if seen_repos.insert(event.repository.full_name()) {
+                                active_repos.push(event.repository.clone());
+                            }
+                        }
+                    }
+                    let copilot_seat = seat_res.ok().flatten();
+                    let copilot_usage = usage_res.ok().flatten();
+                    data.user_overview = Some(super::org_user::UserOverviewMeta {
+                        login: login.clone(),
+                        org: client.account.organization().to_string(),
+                        role,
+                        commits_today,
+                        open_prs,
+                        merged_90d,
+                        active_repos,
+                        copilot_seat,
+                        copilot_usage,
+                    });
                 }
                 UserTab::Authored | UserTab::Reviewed => {
                     let result = client
