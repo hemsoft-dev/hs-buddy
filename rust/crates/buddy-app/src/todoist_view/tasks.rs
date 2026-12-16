@@ -1,5 +1,6 @@
 use super::*;
 use buddy_core::todoist::{DayKind, Task, WriteKind, project_tasks};
+use gpui_kit::component::Sizable as _;
 use gpui_kit::{AnyElement, InteractiveElement, StatefulInteractiveElement};
 
 const PAGE: usize = 30;
@@ -118,16 +119,36 @@ impl TodoistView {
         let mut body = v_flex().gap_3();
         if self.catalog.is_some() {
             let coverage = self.data.as_ref().map(|data| &data.coverage);
-            body = body.child(div().whitespace_normal().child(match coverage {
-                Some(Coverage::All) => "Loaded scope: all active tasks.",
-                Some(Coverage::Calendar) => "Loaded scope: overdue tasks and the next seven days. Open a project to include its undated tasks.",
-                Some(Coverage::Project(_)) => "Loaded scope: the selected project, including undated tasks.",
-                None => "Choose calendar tasks or a project to load a smaller scope. No partial task list was loaded.",
-            })).child(h_flex().flex_wrap().gap_2()
-                .child(Button::new("todoist-load-calendar").label("Load calendar tasks").disabled(self.busy)
-                    .on_click(cx.listener(|this,_,_,cx| this.operate(Operation::Load(Coverage::Calendar,Pane::Upcoming,None),cx))))
-                .child(Button::new("todoist-load-all").label("Load all tasks").disabled(self.busy)
-                    .on_click(cx.listener(|this,_,_,cx| this.operate(Operation::Load(Coverage::All,Pane::Today,None),cx)))));
+            body = body.child(
+                h_flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(div().whitespace_normal().child(match coverage {
+                        Some(Coverage::All) => "Loaded scope: all active tasks.",
+                        Some(Coverage::Calendar) => "Loaded scope: overdue tasks and the next seven days. Open a project to include its undated tasks.",
+                        Some(Coverage::Project(_)) => "Loaded scope: the selected project, including undated tasks.",
+                        None => "Choose calendar tasks or a project to load a smaller scope. No partial task list was loaded.",
+                    }))
+                    .child(
+                        Button::new("todoist-load-calendar")
+                            .small()
+                            .label("Load calendar tasks")
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.operate(Operation::Load(Coverage::Calendar, Pane::Upcoming, None), cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("todoist-load-all")
+                            .small()
+                            .label("Load all tasks")
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.operate(Operation::Load(Coverage::All, Pane::Today, None), cx)
+                            })),
+                    ),
+            );
         }
         let available_projects = self
             .catalog
@@ -185,7 +206,7 @@ impl TodoistView {
     }
 
     pub(super) fn render_tasks(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut body = v_flex().gap_3().flex_1().min_h_0();
+        let mut body = v_flex().gap_2().flex_1().min_h_0();
         if self.pane == Pane::Projects && self.project.is_none() {
             let projects = self
                 .catalog
@@ -321,7 +342,7 @@ impl TodoistView {
 
         let matching_tasks = sections.iter().any(|section| !section.tasks.is_empty());
         if self.pane != Pane::Projects {
-            let mut controls = h_flex().flex_wrap().gap_2();
+            let mut controls = h_flex().flex_wrap().gap_1();
             for (index, section) in sections.iter().enumerate() {
                 let account = data.account.clone();
                 let group = section.collapse_key.clone();
@@ -336,6 +357,7 @@ impl TodoistView {
                 );
                 controls = controls.child(
                     Button::new(("todoist-calendar-day", index))
+                        .small()
                         .label(label.clone())
                         .accessibility_label(label)
                         .selected(!collapsed)
@@ -360,7 +382,7 @@ impl TodoistView {
         let page_start = page * PAGE;
         let page_end = page_start + PAGE;
         let mut list = v_flex()
-            .gap_3()
+            .gap_2()
             // Each task scope starts at its own first row. A stable shared ID
             // carries Upcoming's offset into an already selected project.
             .id(format!(
@@ -409,6 +431,7 @@ impl TodoistView {
                 let day_str = day.to_string();
                 header_row = header_row.child(
                     Button::new(format!("todoist-day-add-{day_str}"))
+                        .small()
                         .label("+")
                         .accessibility_label(format!("Add task for {day_str}"))
                         .disabled(!self.can_create() || self.editor.is_some())
@@ -485,8 +508,8 @@ impl TodoistView {
                 let delete = task.id.clone();
                 let mut row = v_flex()
                     .debug_selector(move || format!("todoist-task-row-{index}"))
-                    .gap_2()
-                    .pb_3()
+                    .gap_1()
+                    .pb_2()
                     .border_b_1()
                     .border_color(cx.theme().border)
                     .child(div().whitespace_normal().child(task.content.clone()))
@@ -509,6 +532,7 @@ impl TodoistView {
                         .gap_2()
                         .child(
                             Button::new(format!("todoist-complete-{}", task.id.as_str()))
+                                .small()
                                 .label("Complete")
                                 .disabled(!self.can_task(&task.id, WriteKind::Complete))
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -517,6 +541,7 @@ impl TodoistView {
                         )
                         .child(
                             Button::new(format!("todoist-edit-{}", task.id.as_str()))
+                                .small()
                                 .label("Edit")
                                 .disabled(!self.can_task(&task.id, WriteKind::Edit))
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -525,6 +550,7 @@ impl TodoistView {
                         )
                         .child(
                             Button::new(format!("todoist-delete-{}", task.id.as_str()))
+                                .small()
                                 .label("Delete")
                                 .disabled(!self.can_task(&task.id, WriteKind::Delete))
                                 .on_click(cx.listener(move |this, _, _, cx| {
