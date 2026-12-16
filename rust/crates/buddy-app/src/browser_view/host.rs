@@ -16,8 +16,15 @@ pub enum PageEvent {
     Loading(String),
     Loaded(String),
     Title(String),
-    Blocked { raw: String, reason: Blocked },
+    Blocked {
+        raw: String,
+        reason: Blocked,
+    },
     External(Url),
+    /// A Buddy-claimed shortcut pressed while the native webview had focus
+    /// (WebView2 `AcceleratorKeyPressed` on Windows, local AppKit monitor on macOS).
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    Shortcut(Keystroke),
 }
 
 pub struct PageConfig {

@@ -14,6 +14,43 @@ pub(crate) struct AssistantContext {
     pub multi_account: bool,
 }
 impl AssistantContext {
+    pub fn no_tab() -> Self {
+        Self {
+            summary: "No tab is open.".into(),
+            kind: "welcome",
+            details: String::new(),
+            account: None,
+            multi_account: false,
+        }
+    }
+
+    pub fn view(view_id: impl AsRef<str>) -> Self {
+        Self {
+            summary: format!("Viewing: {}", view_id.as_ref()),
+            kind: "other",
+            details: String::new(),
+            account: None,
+            multi_account: false,
+        }
+    }
+
+    pub fn browser_tab(safe_url: Option<&str>, title: &str) -> Self {
+        let title = title.trim();
+        let summary = match (safe_url, title.is_empty()) {
+            (Some(url), false) => format!("Viewing: browser:{url}|{title}"),
+            (Some(url), true) => format!("Viewing: browser:{url}"),
+            (None, false) => format!("Viewing: browser:{title}"),
+            (None, true) => "Viewing: browser".into(),
+        };
+        Self {
+            summary,
+            kind: "other",
+            details: String::new(),
+            account: None,
+            multi_account: false,
+        }
+    }
+
     pub fn section(section: Option<Section>) -> Self {
         Self {
             summary: section
@@ -86,5 +123,26 @@ mod tests {
             assert!(context.summary.contains(section.label()));
             assert!(!context.preamble().contains("Repository:"));
         }
+    }
+
+    #[test]
+    fn non_github_views_and_empty_tabs_describe_exact_context() {
+        assert_eq!(AssistantContext::no_tab().summary, "No tab is open.");
+        assert_eq!(
+            AssistantContext::view("bookmarks-category:Dev/Rust").summary,
+            "Viewing: bookmarks-category:Dev/Rust"
+        );
+        assert_eq!(
+            AssistantContext::view("folder-view:/tmp/demo").summary,
+            "Viewing: folder-view:/tmp/demo"
+        );
+        assert_eq!(
+            AssistantContext::browser_tab(Some("https://example.com/docs"), "Docs").summary,
+            "Viewing: browser:https://example.com/docs|Docs"
+        );
+        assert_eq!(
+            AssistantContext::browser_tab(None, "Blocked Page").summary,
+            "Viewing: browser:Blocked Page"
+        );
     }
 }

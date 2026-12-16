@@ -1483,3 +1483,101 @@ fn alt_keys_pass_a_tab_without_an_engine_by(cx: &mut gpui_kit::TestAppContext) {
         "{log:?}"
     );
 }
+
+#[gpui_kit::test]
+fn reopening_a_bookmark_reuses_its_tab_after_redirect_and_in_page_navigation(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let host = Rc::new(FakeHost::default());
+    let mut h = open_with(cx, host.clone(), Default::default());
+    let start = "https://93.184.215.14/start";
+    let redirected = "https://93.184.215.14/v2/guide";
+    let in_page = "https://93.184.215.14/v2/guide#section";
+    h.update(|view, cx| {
+        view.set_active(true, cx);
+        view.open(start, "Start Bookmark", cx);
+    });
+    assert_eq!(h.read(|view| view.tabs.len()), 1);
+
+    // Redirect load and same-document route change update tab.url, while
+    // origin_url stays on the bookmark's original URL.
+    host.send(0, PageEvent::Loaded(redirected.into()));
+    h.visual.run_until_parked();
+    *host.url.borrow_mut() = Some(in_page.into());
+    h.update(|view, cx| view.follow_urls(cx));
+    assert_eq!(
+        h.read(|view| (view.tabs[0].origin_url.clone(), view.tabs[0].url.clone())),
+        (start.into(), in_page.into())
+    );
+
+    // Reopening the bookmark after redirect + in-page navigation reuses tab 0.
+    h.update(|view, cx| view.open(start, "Start Bookmark", cx));
+    assert_eq!(h.read(|view| view.tabs.len()), 1);
+    assert_eq!(h.read(|view| view.active), Some(0));
+
+    // Origin URL survives session persistence so restart still reuses the tab.
+    let saved = h.saved();
+    assert_eq!(saved.tabs.len(), 1);
+    assert_eq!(saved.tabs[0].origin_url.as_deref(), Some(start));
+}
+
+#[gpui_kit::test]
+fn page_shortcut_event_focuses_parent_and_dispatches_to_window(cx: &mut gpui_kit::TestAppContext) {
+    let host = Rc::new(FakeHost::default());
+    let mut h = open_with(cx, host.clone(), Default::default());
+    h.visual.update(|_, cx| {
+        cx.bind_keys([gpui_kit::KeyBinding::new(
+            "ctrl-tab",
+            NextTab,
+            Some(CONTEXT),
+        )]);
+    });
+    h.update(|view, cx| {
+        view.set_active(true, cx);
+        view.open(PAGE, "First", cx);
+        view.open(OTHER, "Second", cx);
+    });
+    h.visual.update(|window, _| window.refresh());
+    h.visual.run_until_parked();
+    assert_eq!(h.read(|view| view.active), Some(1));
+    let page_index = host.events.borrow().len() - 1;
+    host.send(
+        page_index,
+        PageEvent::Shortcut(gpui_kit::Keystroke::parse("ctrl-tab").unwrap()),
+    );
+    h.visual.run_until_parked();
+    assert_eq!(h.read(|view| view.active), None);
+    assert!(host.log.has("focus parent"));
+}
+
+#[gpui_kit::test]
+fn active_tab_context_sanitizes_credentials_and_query_params(cx: &mut gpui_kit::TestAppContext) {
+    let host = Rc::new(FakeHost::default());
+    let mut h = open_with(cx, host, Default::default());
+    h.update(|view, cx| {
+        view.set_active(true, cx);
+        view.open(
+            "https://93.184.215.14/docs/guide?token=abc#top",
+            "Guide",
+            cx,
+        );
+    });
+    assert_eq!(
+        h.read(|view| view.active_tab_context()),
+        Some((
+            Some("https://93.184.215.14/docs/guide".into()),
+            "Guide".into()
+        ))
+    );
+    h.update(|view, cx| {
+        view.open(
+            "https://user:secret@93.184.215.14/private?k=v",
+            "Blocked",
+            cx,
+        );
+    });
+    assert_eq!(
+        h.read(|view| view.active_tab_context()),
+        Some((None, "Blocked".into()))
+    );
+}

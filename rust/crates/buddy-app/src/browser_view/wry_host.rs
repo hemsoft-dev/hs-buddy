@@ -125,9 +125,6 @@ impl Host for WryHost {
             visible,
             shortcuts,
         } = config;
-        // Only WebKitGTK under X11 receives keys meant for the window.
-        #[cfg(not(target_os = "linux"))]
-        let _ = shortcuts;
         let send = |events: &futures::channel::mpsc::UnboundedSender<PageEvent>, event| {
             // A closed channel means the tab is gone; nothing to report to.
             let _ = events.unbounded_send(event);
@@ -135,6 +132,8 @@ impl Host for WryHost {
 
         #[cfg(windows)]
         let frames = (checker.clone(), events.clone());
+        #[cfg(any(windows, target_os = "macos"))]
+        let shortcut_events = events.clone();
         let nav = events.clone();
         let requests = self.requests.clone();
         let requesters = self.requests.clone();
@@ -235,7 +234,17 @@ impl Host for WryHost {
             log::warn!("browser: frame guard failed: {err}");
             Unavailable("The web engine couldn't start.".into())
         })?;
-        Ok(Rc::new(WryPage(webview)))
+        #[cfg(windows)]
+        if let Err(err) = forward_shortcuts(&webview, shortcuts, shortcut_events) {
+            log::warn!("browser: shortcut forwarding failed: {err}");
+        }
+        #[cfg(target_os = "macos")]
+        let monitor = install_macos_shortcuts(&webview, shortcuts, shortcut_events);
+        Ok(Rc::new(WryPage {
+            webview,
+            #[cfg(target_os = "macos")]
+            _monitor: monitor,
+        }))
     }
 
     fn pump(&self) {
@@ -298,7 +307,172 @@ fn guard_frames(
     }
 }
 
-struct WryPage(WebView);
+/// Forwards Buddy's claimed shortcuts (Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+F4, and
+/// app-wide accelerators) from a focused WebView2 page back to Buddy.
+#[cfg(windows)]
+fn forward_shortcuts(
+    webview: &WebView,
+    shortcuts: Vec<gpui_kit::Keystroke>,
+    events: futures::channel::mpsc::UnboundedSender<PageEvent>,
+) -> windows::core::Result<()> {
+    use webview2_com::AcceleratorKeyPressedEventHandler;
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_KEY_UP,
+        COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+    };
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    };
+    use wry::WebViewExtWindows as _;
+
+    let handler = AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+        let Some(args) = args else {
+            return Ok(());
+        };
+        let mut kind = COREWEBVIEW2_KEY_EVENT_KIND_KEY_UP;
+        let mut vk = 0u32;
+        // SAFETY: plain COM getters on the live event arguments.
+        unsafe {
+            args.KeyEventKind(&mut kind)?;
+            if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+                && kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
+            {
+                return Ok(());
+            }
+            args.VirtualKey(&mut vk)?;
+        }
+        // SAFETY: GetKeyState reads the calling thread's message-queue key state.
+        let (control, alt, shift, platform) = unsafe {
+            (
+                GetKeyState(i32::from(VK_CONTROL)) < 0,
+                GetKeyState(i32::from(VK_MENU)) < 0,
+                GetKeyState(i32::from(VK_SHIFT)) < 0,
+                GetKeyState(i32::from(VK_LWIN)) < 0 || GetKeyState(i32::from(VK_RWIN)) < 0,
+            )
+        };
+        let Some(name) = super::keys::windows_key_name(vk, shift) else {
+            return Ok(());
+        };
+        let pressed = super::keys::Pressed {
+            control,
+            alt,
+            shift,
+            platform,
+            name: &name,
+        };
+        if let Some(stroke) = super::keys::matched_stroke(&shortcuts, &pressed) {
+            // SAFETY: plain COM setter on the live event arguments.
+            unsafe { args.SetHandled(true)? };
+            let _ = events.unbounded_send(PageEvent::Shortcut(stroke));
+        }
+        Ok(())
+    }));
+    let mut token = 0i64;
+    // SAFETY: the WebView2 controller keeps the handler for as long as it lives.
+    unsafe {
+        webview
+            .controller()
+            .add_AcceleratorKeyPressed(&handler, &mut token)
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct MacShortcutMonitor {
+    token: Option<objc2::rc::Retained<objc2::runtime::AnyObject>>,
+    _block: Option<
+        block2::RcBlock<
+            dyn Fn(std::ptr::NonNull<objc2_app_kit::NSEvent>) -> *mut objc2_app_kit::NSEvent,
+        >,
+    >,
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for MacShortcutMonitor {
+    fn drop(&mut self) {
+        if let Some(token) = self.token.take() {
+            // SAFETY: token came from our own local monitor registration on the main thread.
+            unsafe {
+                objc2_app_kit::NSEvent::removeMonitor(&token);
+            }
+        }
+        drop(self._block.take());
+    }
+}
+
+/// Installs a local AppKit keyDown monitor that intercepts Buddy's claimed
+/// shortcuts while this WKWebView (or any descendant view) is first responder.
+#[cfg(target_os = "macos")]
+fn install_macos_shortcuts(
+    webview: &WebView,
+    shortcuts: Vec<gpui_kit::Keystroke>,
+    events: futures::channel::mpsc::UnboundedSender<PageEvent>,
+) -> Option<MacShortcutMonitor> {
+    use block2::RcBlock;
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSView};
+    use wry::WebViewExtMacOS as _;
+
+    let mtm = MainThreadMarker::new()?;
+    let target_window = webview.ns_window();
+    let window_number = target_window.windowNumber();
+    let webview_view = webview.webview().downcast::<NSView>().ok()?;
+    let block = RcBlock::new(move |event: std::ptr::NonNull<NSEvent>| {
+        let original = event.as_ptr();
+        // SAFETY: AppKit supplies a live NSEvent for this synchronous callback.
+        let incoming = unsafe { event.as_ref() };
+        if incoming.r#type() != NSEventType::KeyDown || incoming.windowNumber() != window_number {
+            return original;
+        }
+        let Some(win) = incoming.window(mtm) else {
+            return original;
+        };
+        if !std::ptr::eq(&*win, &*target_window) {
+            return original;
+        }
+        let Some(responder) = win.firstResponder() else {
+            return original;
+        };
+        let Ok(responder_view) = responder.downcast::<NSView>() else {
+            return original;
+        };
+        if !responder_view.isDescendantOf(&webview_view) {
+            return original;
+        }
+        let flags = incoming.modifierFlags();
+        let chars = incoming
+            .charactersIgnoringModifiers()
+            .map(|s| s.to_string());
+        let Some(name) = super::keys::macos_key_name(incoming.keyCode(), chars.as_deref()) else {
+            return original;
+        };
+        let pressed = super::keys::Pressed {
+            control: flags.contains(NSEventModifierFlags::Control),
+            alt: flags.contains(NSEventModifierFlags::Option),
+            shift: flags.contains(NSEventModifierFlags::Shift),
+            platform: flags.contains(NSEventModifierFlags::Command),
+            name: &name,
+        };
+        if let Some(stroke) = super::keys::matched_stroke(&shortcuts, &pressed) {
+            let _ = events.unbounded_send(PageEvent::Shortcut(stroke));
+            return std::ptr::null_mut();
+        }
+        original
+    });
+    // SAFETY: correctly typed heap Block on the main thread; removed in Drop.
+    let token = unsafe {
+        NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &block)
+    }?;
+    Some(MacShortcutMonitor {
+        token: Some(token),
+        _block: Some(block),
+    })
+}
+
+struct WryPage {
+    webview: WebView,
+    #[cfg(target_os = "macos")]
+    _monitor: Option<MacShortcutMonitor>,
+}
 
 fn logged(action: &str, result: wry::Result<()>) {
     if let Err(err) = result {
@@ -308,39 +482,39 @@ fn logged(action: &str, result: wry::Result<()>) {
 
 impl Page for WryPage {
     fn load(&self, url: &Url) {
-        logged("load", self.0.load_url(url.as_str()));
+        logged("load", self.webview.load_url(url.as_str()));
     }
 
     fn back(&self) {
-        logged("back", self.0.evaluate_script("history.back()"));
+        logged("back", self.webview.evaluate_script("history.back()"));
     }
 
     fn forward(&self) {
-        logged("forward", self.0.evaluate_script("history.forward()"));
+        logged("forward", self.webview.evaluate_script("history.forward()"));
     }
 
     fn reload(&self) {
-        logged("reload", self.0.reload());
+        logged("reload", self.webview.reload());
     }
 
     fn set_bounds(&self, bounds: Bounds<Pixels>) {
-        logged("resize", self.0.set_bounds(rect(bounds)));
+        logged("resize", self.webview.set_bounds(rect(bounds)));
     }
 
     fn set_visible(&self, visible: bool) {
-        logged("visibility", self.0.set_visible(visible));
+        logged("visibility", self.webview.set_visible(visible));
     }
 
     fn focus_parent(&self) {
-        logged("focus", self.0.focus_parent());
+        logged("focus", self.webview.focus_parent());
     }
 
     fn zoom(&self, zoom: f64) -> Result<(), String> {
-        self.0.zoom(zoom).map_err(|err| err.to_string())
+        self.webview.zoom(zoom).map_err(|err| err.to_string())
     }
 
     fn url(&self) -> Option<String> {
-        self.0.url().ok()
+        self.webview.url().ok()
     }
 }
 

@@ -25,9 +25,10 @@ app's own profile, `browser-profile` beside the configuration file, so an isolat
 The tabs are buttons, so Tab reaches them and Enter or Space selects one. As in
 Electron, Ctrl+Tab and Ctrl+Shift+Tab move to the next or previous tab (the
 bookmark list included) and Ctrl+F4 closes the selected page. These shortcuts work
-once the browser has the keyboard: clicking a tab gives it to the browser, as does
-reaching a tab with Tab. Clicking into a page gives the page the keyboard until you
-click Buddy again.
+both when Buddy has focus and when a loaded web page has focus: WebKitGTK on
+Linux X11, WebView2 `AcceleratorKeyPressed` on Windows, and a local AppKit keyDown
+monitor on macOS forward Buddy's claimed shortcuts back to Buddy while leaving
+all other page input untouched.
 
 Alt+= or Alt++ zooms the shown page in and Alt+- zooms it out, the same 10% step as
 the toolbar buttons; on macOS the keys are Option+= and Option+-. As in Electron,

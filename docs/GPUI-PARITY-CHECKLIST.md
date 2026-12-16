@@ -28,7 +28,7 @@ placeholder natively and 136 do not apply to a native app.
 | [Copilot chat, assistant, results, usage and sessions](parity/copilot.md) | 74 | 3 | 0 | 21 | 40 | 10 |
 | [Todoist and Tempo](parity/planning.md) | 71 | 1 | 0 | 10 | 49 | 11 |
 | [Automation, Ralph and Crew](parity/automation.md) | 89 | 0 | 0 | 10 | 60 | 19 |
-| [Bookmarks, embedded browser, insights and remaining routes](parity/browser.md) | 59 | 0 | 0 | 3 | 34 | 22 |
+| [Bookmarks, embedded browser, insights and remaining routes](parity/browser.md) | 59 | 0 | 0 | 0 | 37 | 22 |
 | [Configuration, data migration, integrations and telemetry](parity/data.md) | 101 | 0 | 0 | 8 | 65 | 28 |
 | **All areas** | **622** | **5** | **0** | **77** | **404** | **136** |
 
