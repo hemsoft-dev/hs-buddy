@@ -117,7 +117,167 @@ impl RepositoryRef {
     pub fn name(&self) -> &str {
         &self.name
     }
+}
 
+/// Validated exact-case GitHub repository bookmark fields matching Electron's
+/// `repoBookmarks:create` payload (`{ folder, owner, repo, url, description }`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BookmarkTarget {
+    pub folder: String,
+    pub owner: String,
+    pub repo: String,
+    pub url: String,
+}
+
+impl BookmarkTarget {
+    /// Build a validated bookmark payload for `target`, preserving exact casing
+    /// from `display_full_name` (only when it parses back to `target`) and
+    /// `account_org` (only when it matches `target.owner()` case-insensitively).
+    pub fn from_validated(
+        target: &RepositoryRef,
+        display_full_name: Option<&str>,
+        account_org: Option<&str>,
+    ) -> Self {
+        let (raw_owner, raw_repo) = display_full_name
+            .and_then(|full| {
+                let parsed = RepositoryRef::parse(full).ok()?;
+                if parsed == *target {
+                    full.split_once('/')
+                } else {
+                    None
+                }
+            })
+            .unwrap_or((target.owner(), target.name()));
+        let owner = account_org
+            .filter(|org| crate::gh::is_valid_slug(org) && org.eq_ignore_ascii_case(target.owner()))
+            .unwrap_or(raw_owner)
+            .to_string();
+        let repo = raw_repo.to_string();
+        let url = format!("https://github.com/{owner}/{repo}");
+        Self {
+            folder: owner.clone(),
+            owner,
+            repo,
+            url,
+        }
+    }
+}
+
+/// A GitHub issue or pull-request label with an optional validated 6-digit hex color.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitHubLabel {
+    pub name: String,
+    #[serde(default)]
+    pub color: Option<String>,
+}
+
+impl GitHubLabel {
+    pub fn new(name: impl Into<String>, color: Option<&str>) -> Self {
+        Self {
+            name: name.into(),
+            color: color.and_then(normalize_hex_color),
+        }
+    }
+}
+
+/// Normalize a 3- or 6-digit ASCII hex color (with optional leading `#`) to
+/// 6 lowercase hex digits, rejecting any invalid or unsafe value.
+pub fn normalize_hex_color(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
+    if !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    match trimmed.len() {
+        6 => Some(trimmed.to_ascii_lowercase()),
+        3 => {
+            let mut out = String::with_capacity(6);
+            for ch in trimmed.chars() {
+                let lc = ch.to_ascii_lowercase();
+                out.push(lc);
+                out.push(lc);
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+fn parse_favorite_entry(entry: &str) -> Option<(Option<&str>, &str)> {
+    let trimmed = entry.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((org, login)) = trimmed.split_once('/') {
+        if login.contains('/')
+            || !crate::gh::is_valid_slug(org)
+            || super::browsing::valid_login(login).is_err()
+        {
+            return None;
+        }
+        Some((Some(org), login))
+    } else if super::browsing::valid_login(trimmed).is_ok() {
+        Some((None, trimmed))
+    } else {
+        None
+    }
+}
+
+/// Whether `login` is favorited for `org` in `ui.favoriteUsers`, matching
+/// Electron's `org/login` entries as well as legacy bare `login` entries.
+pub fn is_favorite_user(entries: &[String], org: &str, login: &str) -> bool {
+    entries
+        .iter()
+        .any(|entry| match parse_favorite_entry(entry) {
+            Some((Some(entry_org), entry_login)) => {
+                entry_org.eq_ignore_ascii_case(org) && entry_login.eq_ignore_ascii_case(login)
+            }
+            Some((None, entry_login)) => entry_login.eq_ignore_ascii_case(login),
+            None => false,
+        })
+}
+
+/// Toggle `login` in `ui.favoriteUsers` for `org`, writing Electron's `org/login`
+/// format on add and clearing matching `org/login` + legacy bare `login` on remove
+/// while preserving other organizations' entries. Returns the new favorite state.
+pub fn toggle_favorite_user(entries: &mut Vec<String>, org: &str, login: &str) -> bool {
+    if !crate::gh::is_valid_slug(org) || super::browsing::valid_login(login).is_err() {
+        return false;
+    }
+    if is_favorite_user(entries, org, login) {
+        entries.retain(|entry| match parse_favorite_entry(entry) {
+            Some((Some(entry_org), entry_login)) => {
+                !(entry_org.eq_ignore_ascii_case(org) && entry_login.eq_ignore_ascii_case(login))
+            }
+            Some((None, entry_login)) => !entry_login.eq_ignore_ascii_case(login),
+            None => true,
+        });
+        false
+    } else {
+        entries.push(format!("{org}/{login}"));
+        true
+    }
+}
+
+/// Deduplicated bare GitHub logins favorited in `org` (from both `org/login`
+/// entries for `org` and legacy bare `login` entries), preserving order.
+pub fn favorite_logins_for_org(entries: &[String], org: &str) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut logins = Vec::new();
+    for entry in entries {
+        let Some((entry_org, login)) = parse_favorite_entry(entry) else {
+            continue;
+        };
+        if entry_org.is_some_and(|item| !item.eq_ignore_ascii_case(org)) {
+            continue;
+        }
+        if seen.insert(login.to_ascii_lowercase()) {
+            logins.push(login.to_string());
+        }
+    }
+    logins
+}
+
+impl RepositoryRef {
     pub fn full_name(&self) -> String {
         format!("{}/{}", self.owner, self.name)
     }
@@ -307,5 +467,66 @@ mod tests {
         assert!(!PrMode::NeedANudge.includes_review(false));
         assert!(!PrMode::NeedsReview.includes_review(true));
         assert!(PrMode::NeedsReview.includes_review(false));
+    }
+
+    #[test]
+    fn bookmark_target_preserves_validated_exact_case_and_rejects_mismatched_display() {
+        let target = RepositoryRef::parse("HemSoft-Dev/HS-Buddy").unwrap();
+        let exact = BookmarkTarget::from_validated(
+            &target,
+            Some("hemsoft-dev/HS-Buddy"),
+            Some("HemSoft-Dev"),
+        );
+        assert_eq!(exact.folder, "HemSoft-Dev");
+        assert_eq!(exact.owner, "HemSoft-Dev");
+        assert_eq!(exact.repo, "HS-Buddy");
+        assert_eq!(exact.url, "https://github.com/HemSoft-Dev/HS-Buddy");
+
+        // Mismatched display name or wrong org must never hijack the target.
+        let safe =
+            BookmarkTarget::from_validated(&target, Some("evil-org/other-repo"), Some("OtherOrg"));
+        assert_eq!(safe.owner, "hemsoft-dev");
+        assert_eq!(safe.repo, "hs-buddy");
+        assert_eq!(safe.url, "https://github.com/hemsoft-dev/hs-buddy");
+    }
+
+    #[test]
+    fn favorite_users_interop_with_electron_org_login_and_legacy_bare_entries() {
+        let mut entries = vec![
+            "legacy-user".to_string(),
+            "OtherOrg/alice".to_string(),
+            "bad/extra/slash".to_string(),
+        ];
+        assert!(is_favorite_user(&entries, "TeamOrg", "legacy-user"));
+        assert!(!is_favorite_user(&entries, "TeamOrg", "alice"));
+        assert!(is_favorite_user(&entries, "OtherOrg", "alice"));
+
+        assert!(toggle_favorite_user(&mut entries, "TeamOrg", "alice"));
+        assert!(entries.contains(&"TeamOrg/alice".to_string()));
+        assert_eq!(
+            favorite_logins_for_org(&entries, "TeamOrg"),
+            vec!["legacy-user".to_string(), "alice".to_string()]
+        );
+
+        // Removing alice in TeamOrg preserves OtherOrg/alice.
+        assert!(!toggle_favorite_user(&mut entries, "TeamOrg", "alice"));
+        assert!(is_favorite_user(&entries, "OtherOrg", "alice"));
+        assert!(!is_favorite_user(&entries, "TeamOrg", "alice"));
+
+        // Removing legacy-user clears the bare entry.
+        assert!(!toggle_favorite_user(
+            &mut entries,
+            "TeamOrg",
+            "legacy-user"
+        ));
+        assert!(!is_favorite_user(&entries, "TeamOrg", "legacy-user"));
+    }
+
+    #[test]
+    fn hex_color_validation_accepts_3_and_6_hex_digits_only() {
+        assert_eq!(normalize_hex_color("0e8a16").as_deref(), Some("0e8a16"));
+        assert_eq!(normalize_hex_color("#ABC").as_deref(), Some("aabbcc"));
+        assert_eq!(normalize_hex_color("zzzzzz"), None);
+        assert_eq!(normalize_hex_color("12345"), None);
     }
 }
