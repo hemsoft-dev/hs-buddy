@@ -249,8 +249,13 @@ FunctionEnd
       InitPluginsDir
       CopyFiles /SILENT "$R2" "$PLUGINSDIR\previous-uninstaller.exe"
       ClearErrors
+      ; NSIS requires `_?=` to be the final unquoted token even when `$R3` contains spaces (NSIS 3.2.1 / electron-builder).
       ExecWait '"$PLUGINSDIR\previous-uninstaller.exe" /S /KEEP_APP_DATA /currentuser --updated _?=$R3' $0
       Delete "$PLUGINSDIR\previous-uninstaller.exe"
+      ${If} ${Errors}
+      ${OrIf} $0 != 0
+        Abort "Failed to uninstall previous Buddy installation (exit code $0)."
+      ${EndIf}
       Delete "$R2"
       RMDir "$R3"
     ${EndIf}
@@ -368,9 +373,9 @@ Section Uninstall
 
   {{#each deep_link_protocols as |protocol| ~}}
     ReadRegStr $R7 SHCTX "Software\Classes\\{{protocol}}\shell\open\command" ""
-    !if $R7 == "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\""
+    ${If} $R7 == "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\""
       DeleteRegKey SHCTX "Software\Classes\\{{protocol}}"
-    !endif
+    ${EndIf}
   {{/each}}
 
   Delete "$INSTDIR\uninstall.exe"

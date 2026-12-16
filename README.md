@@ -47,12 +47,14 @@
 
 On **Windows 11 (x64)**, the native Rust/GPUI desktop app (`Buddy`, app id
 `com.hemsoft.buddy`) is the default desktop distribution, published on GitHub
-Releases as `Buddy-<version>-Setup.exe` (with `.sha256` and build manifest).
-Upgrading from an earlier Electron installation replaces the app in place at
-`%LOCALAPPDATA%\Programs\Buddy\Buddy.exe` while preserving `%APPDATA%\Buddy\config.json`
-and Convex-synced data. To roll back to Electron on Windows, run the last
-Electron `Buddy-<version>-Setup.exe` installer from GitHub Releases; it cleanly
-replaces the native install while keeping your shared configuration intact. See
+Releases as `Buddy-<version>-Setup.exe` (with `.sha256` and build manifest)
+alongside the qualified Electron rollback installer
+`Buddy-<version>-Electron-Setup.exe`. Upgrading from an earlier Electron
+installation replaces the app in place at `%LOCALAPPDATA%\Programs\Buddy\Buddy.exe`
+while preserving `%APPDATA%\Buddy\config.json` and Convex-synced data. To roll
+back to Electron on Windows, run `Buddy-<version>-Electron-Setup.exe` from
+GitHub Releases; it cleanly replaces the native install while keeping your
+shared configuration intact. See
 [Native desktop packages, Windows upgrade, and rollback](docs/NATIVE-DESKTOP.md).
 
 macOS and Ubuntu packages remain on Electron for now while their cutover is

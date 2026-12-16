@@ -410,6 +410,13 @@ jobs:
             -NativePackageDirectory $env:PACKAGE_DIRECTORY `
             -ElectronInstaller $electronInstaller `
             -Output "$env:RUNNER_TEMP/native-evidence/windows-lifecycle"
+          $rollbackDir = Join-Path (Join-Path (Get-Location) 'release') 'native\rollback'
+          New-Item -ItemType Directory -Force -Path $rollbackDir | Out-Null
+          $rollbackName = "Buddy-$version-Electron-Setup.exe"
+          $rollbackTarget = Join-Path $rollbackDir $rollbackName
+          Copy-Item -LiteralPath $electronInstaller -Destination $rollbackTarget -Force
+          $rollbackSha = (Get-FileHash -LiteralPath $rollbackTarget -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$rollbackSha  $rollbackName`n" | Set-Content -LiteralPath "$rollbackTarget.sha256" -NoNewline -Encoding ascii
 
       - name: Install and qualify Unix package
         if: runner.os != 'Windows' && github.event_name != 'pull_request'

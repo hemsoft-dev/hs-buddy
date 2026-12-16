@@ -128,12 +128,24 @@ jobs:
           test "$(jq -r .result "$rollback_json")" = "passed"
           test "$(jq -r .sourceSha "$rollback_json")" = "$TARGET_SHA"
 
+          electron_file="$(jq -r .electronInstallerFile "$rollback_json")"
+          electron_expected_sha="$(jq -r .electronInstallerSha256 "$rollback_json")"
+          electron_path="$(find "$work" -path '*rollback*' -name "$electron_file" | head -n 1)"
+          test -n "$electron_path"
+          test -f "$electron_path"
+          electron_actual_sha="$(sha256sum "$electron_path" | awk '{print $1}')"
+          test "$electron_actual_sha" = "$electron_expected_sha"
+
           sha_file="$work/${installer_file}.sha256"
           printf '%s  %s\n' "$expected_sha" "$installer_file" > "$sha_file"
+          electron_sha_file="$work/${electron_file}.sha256"
+          printf '%s  %s\n' "$electron_expected_sha" "$electron_file" > "$electron_sha_file"
           manifest_copy="$work/Buddy-${version}-windows-build.json"
           cp "$build_json" "$manifest_copy"
 
           gh release upload "$tag" --repo "$REPOSITORY" --clobber \
             "$installer_path" \
             "$sha_file" \
-            "$manifest_copy"
+            "$manifest_copy" \
+            "$electron_path" \
+            "$electron_sha_file"

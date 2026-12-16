@@ -64,8 +64,10 @@ $env:BUDDY_CONVEX_URL = 'https://YOUR-DEPLOYMENT.convex.cloud'
 
 If you need to revert to Electron Buddy on Windows:
 
-1. Download the last Electron `Buddy-<version>-Setup.exe` installer from GitHub
-   Releases (or build it locally with `bun run build` on the corresponding tag).
+1. Download `Buddy-<version>-Electron-Setup.exe` (and verify against
+   `Buddy-<version>-Electron-Setup.exe.sha256`) from GitHub Releases or the
+   `buddy-native-windows-2025` workflow artifact (or build it locally with
+   `bun run build` on the corresponding tag).
 2. Run the Electron installer. Because native GPUI shares Electron's exact
    Windows uninstall GUID (`ed8e5922-26cd-5776-88eb-b534727aa679`), the Electron
    installer automatically runs native's `uninstall.exe` silently, restores

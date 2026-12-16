@@ -168,11 +168,14 @@ try {
     Wait-ForUninstall 'final Electron uninstall'
     Assert-ConfigPreserved 'final Electron uninstall'
 
+    $electronSha256 = (Get-FileHash -LiteralPath $ElectronInstaller -Algorithm SHA256).Hash.ToLowerInvariant()
     $receipt = [ordered]@{
         result = 'passed'
         version = $metadata.version
         sourceSha = $metadata.sourceSha
         nsisGuid = $guid
+        electronInstallerFile = "Buddy-$($metadata.version)-Electron-Setup.exe"
+        electronInstallerSha256 = $electronSha256
         electronUpgradeRemovedElectronFiles = $true
         nativeVersionVerified = $observedVersion
         electronRollbackRemovedNativeFiles = $true
