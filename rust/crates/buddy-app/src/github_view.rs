@@ -2083,15 +2083,18 @@ impl Render for GitHubView {
             let mut heading = h_flex()
                 .flex_wrap()
                 .justify_between()
-                .items_start()
+                .items_center()
                 .gap_3()
                 .child(div().text_size(zpx(20.0)).child(data.title.clone()));
+            if self.supports_view_mode() {
+                heading = heading.child(self.view_mode_toggle(cx));
+            }
             if let Some(limit) = self.shown_rate_limit() {
                 heading = heading.child(self.rate_limit_gauge(limit, cx));
             }
             let mut body = v_flex()
                 .id(format!("github-page-{}", self.route.key()))
-                .gap_3()
+                .gap_2()
                 .child(heading);
             for warning in &data.warnings {
                 body = body.child(div().child(warning.clone()));

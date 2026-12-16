@@ -174,25 +174,23 @@ impl GitHubView {
             )
     }
 
+    pub(super) fn view_mode_toggle(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        h_flex().gap_2().children(
+            [(ViewMode::Card, "Cards"), (ViewMode::List, "List")]
+                .into_iter()
+                .enumerate()
+                .map(|(index, (mode, label))| {
+                    Button::new(format!("github-view-{index}"))
+                        .small()
+                        .label(label)
+                        .selected(self.view_mode == mode)
+                        .on_click(cx.listener(move |this, _, _, cx| this.choose_view(mode, cx)))
+                }),
+        )
+    }
+
     pub(super) fn actions(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let mut actions = v_flex().gap_2();
-        if self.supports_view_mode() {
-            actions = actions.child(
-                h_flex().gap_2().children(
-                    [(ViewMode::Card, "Cards"), (ViewMode::List, "List")]
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, (mode, label))| {
-                            Button::new(format!("github-view-{index}"))
-                                .label(label)
-                                .selected(self.view_mode == mode)
-                                .on_click(
-                                    cx.listener(move |this, _, _, cx| this.choose_view(mode, cx)),
-                                )
-                        }),
-                ),
-            );
-        }
         if let Some(data) = &self.data
             && let Some(pull) = &data.pull
         {
@@ -1055,7 +1053,7 @@ impl GitHubView {
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
         let mut item = v_flex()
-            .gap_2()
+            .gap_1()
             .min_w_0()
             .py_2()
             .border_b_1()
@@ -1063,7 +1061,8 @@ impl GitHubView {
         let card = self.supports_view_mode() && self.view_mode == ViewMode::Card;
         if card {
             item = item
-                .p_3()
+                .px_3()
+                .py_2()
                 .border_1()
                 .rounded(zpx(8.0))
                 .bg(cx.theme().secondary);
@@ -1082,6 +1081,7 @@ impl GitHubView {
             let route = route.clone();
             let row_account = row.account.clone();
             let title_button = Button::new(format!("github-item-{index}"))
+                .small()
                 .label(row.title.clone())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.open_in_account(row_account.clone(), route.clone(), cx)
@@ -1102,29 +1102,24 @@ impl GitHubView {
         }
         item = item.child(header_row);
 
-        if !row.labels.is_empty() {
-            item = item.child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .children(row.labels.iter().map(|label| label_chip(label, cx))),
-            );
+        let mut chips = h_flex().flex_wrap().items_center().gap_1();
+        let mut has_chips = false;
+        for label in &row.labels {
+            chips = chips.child(label_chip(label, cx));
+            has_chips = true;
         }
-
         if let Some(meta) = &row.pull_meta {
-            let mut badges = h_flex().flex_wrap().items_center().gap_2();
-            let mut has_badge = false;
             if let Some(approvals) = approval_summary(meta) {
-                badges = badges.child(pill_badge(approvals, meta.i_approved, cx));
-                has_badge = true;
+                chips = chips.child(pill_badge(approvals, meta.i_approved, cx));
+                has_chips = true;
             }
             if let Some(threads) = thread_summary(meta) {
-                badges = badges.child(pill_badge(threads, false, cx));
-                has_badge = true;
+                chips = chips.child(pill_badge(threads, false, cx));
+                has_chips = true;
             }
-            if has_badge {
-                item = item.child(badges);
-            }
+        }
+        if has_chips {
+            item = item.child(chips);
         }
 
         item = item.child(
@@ -1175,6 +1170,7 @@ impl GitHubView {
             }
             links = links.child(
                 Button::new(format!("github-item-author-{index}"))
+                    .small()
                     .label(format!("@{login}"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_in_account(
@@ -1200,6 +1196,7 @@ impl GitHubView {
             });
             links = links.child(
                 Button::new(format!("github-item-bookmark-{index}"))
+                    .small()
                     .label(if bookmarked {
                         "Remove bookmark"
                     } else {
@@ -1220,6 +1217,7 @@ impl GitHubView {
             let url = url.clone();
             links = links.child(
                 Button::new(format!("github-item-url-{index}"))
+                    .small()
                     .label("Open link")
                     .on_click(move |_, _, cx| cx.open_url(&url)),
             );
@@ -1231,6 +1229,7 @@ impl GitHubView {
         {
             links = links.child(
                 Button::new(format!("github-item-approve-{index}"))
+                    .small()
                     .label(label)
                     .disabled(!enabled)
                     .on_click(cx.listener(move |this, _, _, cx| {
