@@ -379,15 +379,6 @@ jobs:
             rust/target/release/buddy.exe
           if-no-files-found: error
 
-      - name: Install and qualify Windows package
-        if: runner.os == 'Windows' && github.event_name != 'pull_request'
-        working-directory: .
-        shell: pwsh
-        env:
-          PACKAGE_DIRECTORY: ${{ steps.package.outputs.directory }}
-        run: |
-          & scripts/native-smoke/install-windows.ps1 -PackageDirectory $env:PACKAGE_DIRECTORY -Output "$env:RUNNER_TEMP/native-evidence/windows"
-
       - name: Qualify Windows Electron upgrade and rollback
         if: runner.os == 'Windows' && github.event_name != 'pull_request'
         timeout-minutes: 25
@@ -417,6 +408,15 @@ jobs:
           Copy-Item -LiteralPath $electronInstaller -Destination $rollbackTarget -Force
           $rollbackSha = (Get-FileHash -LiteralPath $rollbackTarget -Algorithm SHA256).Hash.ToLowerInvariant()
           "$rollbackSha  $rollbackName`n" | Set-Content -LiteralPath "$rollbackTarget.sha256" -NoNewline -Encoding ascii
+
+      - name: Install and qualify Windows package
+        if: runner.os == 'Windows' && github.event_name != 'pull_request'
+        working-directory: .
+        shell: pwsh
+        env:
+          PACKAGE_DIRECTORY: ${{ steps.package.outputs.directory }}
+        run: |
+          & scripts/native-smoke/install-windows.ps1 -PackageDirectory $env:PACKAGE_DIRECTORY -Output "$env:RUNNER_TEMP/native-evidence/windows"
 
       - name: Install and qualify Unix package
         if: runner.os != 'Windows' && github.event_name != 'pull_request'

@@ -35,27 +35,10 @@ $configPath = Join-Path $appDataBuddy 'config.json'
 if ((Test-Path $registration) -or (Test-Path $installKey)) {
     throw 'Preserve existing Buddy installation before upgrade/rollback qualification'
 }
-if (Test-Path -LiteralPath $appDataBuddy) {
-    throw "Preserve existing $appDataBuddy directory before upgrade/rollback qualification"
-}
 
+$backupAppData = $null
 $installDir = Join-Path $env:RUNNER_TEMP ('buddy-cutover-' + [Guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Force -Path $Output | Out-Null
-New-Item -ItemType Directory -Force -Path $appDataBuddy | Out-Null
-
-$seededConfig = @{
-    github = @{
-        accounts = @(@{ username = 'cutover-fixture'; org = 'fixture-org' })
-    }
-    ui = @{
-        theme = 'dark'
-    }
-    electronRollbackSentinel = @{
-        keep = $true
-    }
-} | ConvertTo-Json -Depth 5
-[IO.File]::WriteAllText($configPath, $seededConfig, [Text.UTF8Encoding]::new($false))
-$seededSha256 = (Get-FileHash -LiteralPath $configPath -Algorithm SHA256).Hash.ToLowerInvariant()
+$seededSha256 = $null
 
 function Assert-ConfigPreserved([string] $Stage) {
     if (-not (Test-Path -LiteralPath $configPath)) {
@@ -93,6 +76,29 @@ function Wait-ForUninstall([string] $Stage) {
 
 $primaryError = $null
 try {
+    if (Test-Path -LiteralPath $appDataBuddy) {
+        # Prior steps in the same ephemeral CI job may create %APPDATA%\Buddy;
+        # rename it on the same volume and restore it in finally.
+        $backupAppData = Join-Path $env:APPDATA ('Buddy-backup-' + [Guid]::NewGuid().ToString('N'))
+        Move-Item -LiteralPath $appDataBuddy -Destination $backupAppData
+    }
+    New-Item -ItemType Directory -Force -Path $Output | Out-Null
+    New-Item -ItemType Directory -Force -Path $appDataBuddy | Out-Null
+
+    $seededConfig = @{
+        github = @{
+            accounts = @(@{ username = 'cutover-fixture'; org = 'fixture-org' })
+        }
+        ui = @{
+            theme = 'dark'
+        }
+        electronRollbackSentinel = @{
+            keep = $true
+        }
+    } | ConvertTo-Json -Depth 5
+    [IO.File]::WriteAllText($configPath, $seededConfig, [Text.UTF8Encoding]::new($false))
+    $seededSha256 = (Get-FileHash -LiteralPath $configPath -Algorithm SHA256).Hash.ToLowerInvariant()
+
     # 1. Install Electron Buddy into $installDir
     $electronProc = Start-Process -FilePath $ElectronInstaller -ArgumentList @('/S', "/D=$installDir") -WindowStyle Hidden -PassThru
     if (-not $electronProc.WaitForExit(180000) -or $electronProc.ExitCode -ne 0) {
@@ -198,6 +204,9 @@ finally {
         }
         if (Test-Path -LiteralPath $appDataBuddy) {
             Remove-Item -LiteralPath $appDataBuddy -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        if ($backupAppData -and (Test-Path -LiteralPath $backupAppData)) {
+            Move-Item -LiteralPath $backupAppData -Destination $appDataBuddy
         }
     }
 }
