@@ -2195,13 +2195,13 @@ impl Render for GitHubView {
                 body = body.child(div().whitespace_normal().child(description.clone()));
             }
             body = body.child(self.actions(cx));
+            if let Some(reviews) = self.ai_reviews(cx) {
+                body = body.child(reviews);
+            }
             if matches!(self.route, Route::Pull(_, PullTab::Conversation))
                 && let Some(pull) = &data.pull
             {
                 body = body.child(self.render_pr_overview(pull, cx));
-            }
-            if let Some(reviews) = self.ai_reviews(cx) {
-                body = body.child(reviews);
             }
             if let Some(workbench) = self.workbench(cx) {
                 body = body.child(workbench);

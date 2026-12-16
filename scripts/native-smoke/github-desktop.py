@@ -529,7 +529,7 @@ def ai_reviews_actions(theme):
         # description first, then reveal the banner below its actions in
         # small steps. A 1200-unit wait_scroll_text step overshot it to the
         # last comment (run 46436646786).
-        actions += [("tab", "Conversation"), ("wait_scroll_up", "Synthetic PR description"),
+        actions += [("tab", "Conversation"), ("wait_scroll_up", "Nudge author…"),
             # Reveal down to the banner's buttons, below its verdict: on macOS
             # the verdict alone left Open review below the fold (46451370330).
             ("reveal_text", "Open review", "Nudge author…"), ("wait_text", "Refresh needed"),
