@@ -1366,29 +1366,32 @@ impl Render for ChatView {
                             }
                         },
                     ))
-                    .h(zpx(if self.sidebar_context.is_some() {
-                        72.0
-                    } else {
-                        110.0
-                    }))
+                    .h(zpx(72.0))
                     .child(Textarea::new(&self.prompt).disabled(busy || self.review_loading)),
             )
             .children(self.review_prompt_actions(busy, cx))
-            .child(div().text_color(muted).child(if self.review.is_some() {
-                "Enter or Ctrl+Enter runs and saves this review · Shift+Enter adds a newline"
-            } else {
-                "Enter sends · Ctrl+Enter runs and saves · Shift+Enter adds a newline"
-            }))
-            .children(self.review.is_none().then(|| {
-                Checkbox::new("copilot-allow-tools")
-                    .label("Allow Copilot SDK tools (approveAll)")
-                    .checked(self.allow_tools)
-                    .disabled(busy)
-                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                        this.allow_tools = *checked;
-                        cx.notify();
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(div().text_color(muted).child(if self.review.is_some() {
+                        "Enter or Ctrl+Enter runs and saves this review · Shift+Enter adds a newline"
+                    } else {
+                        "Enter sends · Ctrl+Enter runs and saves · Shift+Enter adds a newline"
                     }))
-            }))
+                    .children(self.review.is_none().then(|| {
+                        Checkbox::new("copilot-allow-tools")
+                            .label("Allow Copilot SDK tools (approveAll)")
+                            .checked(self.allow_tools)
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.allow_tools = *checked;
+                                cx.notify();
+                            }))
+                    })),
+            )
             .children(self.sidebar_context.is_none().then(|| {
                 self.category_picker(busy || self.models_loading || self.review_loading, cx)
             }))
