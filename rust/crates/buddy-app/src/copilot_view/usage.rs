@@ -86,10 +86,10 @@ impl UsageView {
                 if this
                     .update(cx, |this, cx| {
                         let current = copilot_usage::utc_year_month(Timestamp::now());
-                        if current != this.last_period {
+                        if current != this.last_period && !this.busy {
                             this.last_period = current;
-                            if !this.busy && this.account().is_some() {
-                                this.refresh(cx);
+                            if !this.config.accounts.is_empty() {
+                                this.refresh_all(cx);
                             }
                         }
                     })
@@ -156,12 +156,19 @@ impl UsageView {
         self.notice = None;
         let rx = Runtime::global(cx).spawn(async move {
             let now = Timestamp::now();
+            let first_codex = accounts
+                .iter()
+                .position(|a| config.effective_usage_provider(a) == Some(UsageProvider::Codex));
             let mut results = Vec::new();
             for (index, account) in accounts.into_iter().enumerate() {
                 let is_codex =
                     config.effective_usage_provider(&account) == Some(UsageProvider::Codex);
                 if is_codex {
-                    let codex = codex_usage::fetch().await.ok();
+                    let codex = if Some(index) == first_codex {
+                        codex_usage::fetch().await.ok()
+                    } else {
+                        None
+                    };
                     results.push((
                         index,
                         CachedAccountUsage {
@@ -469,7 +476,14 @@ impl Render for UsageView {
             let mut total_projected_credits = 0i64;
             let mut total_est_overage = 0.0f64;
             let now = Timestamp::now();
-            for cached in self.account_snapshots.values() {
+            let mut seen_orgs = std::collections::HashSet::new();
+            for (index, cached) in &self.account_snapshots {
+                if let Some(account) = self.config.accounts.get(*index)
+                    && !account.org.trim().is_empty()
+                    && !seen_orgs.insert(account.org.to_ascii_lowercase())
+                {
+                    continue;
+                }
                 if let Some(pool) = &cached.pool {
                     total_used += pool.used;
                     total_overage += pool.overage_cost();

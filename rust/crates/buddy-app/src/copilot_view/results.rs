@@ -346,6 +346,7 @@ impl ResultsView {
                         this.selected_id = None;
                         this.detail_error = None;
                         this.delete_confirm = false;
+                        this.schedule_live_refresh(cx);
                     }
                     Err(error) => {
                         this.filter = this.shown_filter.clone();

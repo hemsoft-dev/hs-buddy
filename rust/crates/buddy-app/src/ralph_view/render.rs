@@ -753,7 +753,7 @@ impl RalphView {
             if script == Script::Pr {
                 options = options.child(Self::option(
                     "ralph-auto-approve",
-                    "Auto-approve PR when reviews pass",
+                    "Auto-approve & merge when clean (best-effort)",
                     form.auto_approve,
                     busy,
                     cx,

@@ -2058,27 +2058,41 @@ mod account_tests {
     }
 }
 
-/// Extracts the first `github.com/<org>/...` segment from `text` and maps it to a configured account.
+/// Extracts the first `https://github.com/<org>/...` or `http://github.com/<org>/...`
+/// segment from `text` and maps it to a configured account.
 pub(super) fn detect_account_from_prompt(
     text: &str,
     accounts: &[buddy_core::config::GitHubAccount],
 ) -> Option<String> {
     let lower = text.to_ascii_lowercase();
-    let mut search = lower.as_str();
-    while let Some(pos) = search.find("github.com/") {
-        let rest = &search[pos + "github.com/".len()..];
-        let org = rest
-            .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
-            .next()
-            .unwrap_or("");
-        if !org.is_empty()
-            && let Some(account) = accounts
-                .iter()
-                .find(|a| !a.username.is_empty() && a.org.eq_ignore_ascii_case(org))
-        {
-            return Some(account.username.clone());
+    let mut offset = 0usize;
+    while let Some(rel) = lower[offset..].find("github.com/") {
+        let pos = offset + rel;
+        let prefix = &lower[..pos];
+        let valid_host = prefix.ends_with("https://")
+            || prefix.ends_with("http://")
+            || prefix.ends_with("https://www.")
+            || prefix.ends_with("http://www.")
+            || prefix.is_empty()
+            || prefix
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_whitespace() || matches!(c, '(' | '[' | '<' | '"' | '\''));
+        let rest_start = pos + "github.com/".len();
+        if valid_host {
+            let org = lower[rest_start..]
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+                .next()
+                .unwrap_or("");
+            if !org.is_empty()
+                && let Some(account) = accounts
+                    .iter()
+                    .find(|a| !a.username.is_empty() && a.org.eq_ignore_ascii_case(org))
+            {
+                return Some(account.username.clone());
+            }
         }
-        search = rest;
+        offset = rest_start;
     }
     None
 }
