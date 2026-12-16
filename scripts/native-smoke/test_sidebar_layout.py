@@ -360,7 +360,7 @@ class GitHubScene(unittest.TestCase):
                 value["native"]["github"] = dict(viewModes={"pr-list-my-prs": "list"})
                 if name == "navigation-dark":
                     value["ui"]["showBookmarkedOnly"] = True
-                    value["ui"]["favoriteUsers"] = ["fixture-author"]
+                    value["ui"]["favoriteUsers"] = ["fixture-org/fixture-author"]
                 config.write_text(json.dumps(value))
                 directory = output / name
                 directory.mkdir()
@@ -370,7 +370,8 @@ class GitHubScene(unittest.TestCase):
             driver.drive.side_effect = drive
             backend = Mock()
             backend.query.side_effect = lambda name: dict(viewModes={"pr-list-my-prs": "list"}) \
-                if name == "settings:get" else ["bookmark"] if name == "repoBookmarks:list" else {}
+                if name == "settings:get" else [dict(owner="fixture-org", repo="native-demo", folder="fixture-org")] \
+                if name == "repoBookmarks:list" else {}
             api = Mock(requests=[dict(method="POST", path="/issues/7/comments", account="fixture-one",
                 body=dict(body="Installed native fixture comment"))])
             with patch.object(github, "installed_binary", return_value={}), patch.object(github, "mutate"), \

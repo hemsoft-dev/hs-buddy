@@ -32,7 +32,10 @@ pub use cache::{GitHubClient, GitHubClients, Loaded};
 pub use checks::{Check, CheckRollup, HistoryEntry};
 pub use details::{Comment, CommentRef, Commit, FileDiff, Review};
 pub use issues::{IssueComment, IssueDetail, IssueSummary};
-pub use models::{AccountScope, PrMode, PullRef, RepositoryRef, ViewMode};
+pub use models::{
+    AccountScope, BookmarkTarget, GitHubLabel, PrMode, PullRef, RepositoryRef, ViewMode,
+    favorite_logins_for_org, is_favorite_user, normalize_hex_color, toggle_favorite_user,
+};
 pub use overview::{Contributor, OrganizationOverview, RepositoryDetail, WorkflowSummary};
 pub use pagination::{Page, PageCursor};
 pub use profiles::{ContributionDay, UserContributions, UserEvent, UserProfile};

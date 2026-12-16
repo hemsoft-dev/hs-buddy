@@ -296,7 +296,12 @@ impl GitHubView {
                 ));
                 cx.notify();
             }
-            RowAction::Bookmark => self.bookmark(pull.target.repository.clone(), cx),
+            RowAction::Bookmark => self.bookmark_exact(
+                pull.target.repository.clone(),
+                pull.repo_full_name.clone(),
+                Some(pull.account.organization().to_string()),
+                cx,
+            ),
         }
     }
 
