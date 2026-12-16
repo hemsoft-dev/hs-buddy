@@ -4,8 +4,15 @@ use super::details::{actor, valid_sha, web_url};
 use super::pulls::text;
 use super::{GitHubClient, GitHubError, Page, PageCursor, PullRef, RepositoryRef};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckKind {
+    Run,
+    Status,
+}
+
 #[derive(Debug, Clone)]
 pub struct Check {
+    pub kind: CheckKind,
     pub name: String,
     pub state: String,
     pub conclusion: Option<String>,
@@ -13,6 +20,38 @@ pub struct Check {
     pub started_at: Option<String>,
     pub completed_at: Option<String>,
     pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckCounts {
+    pub total: usize,
+    pub passing: usize,
+    pub failing: usize,
+    pub pending: usize,
+}
+
+impl Check {
+    pub fn is_failing(&self) -> bool {
+        matches!(
+            self.conclusion.as_deref(),
+            Some(
+                "failure"
+                    | "timed_out"
+                    | "cancelled"
+                    | "action_required"
+                    | "startup_failure"
+                    | "error"
+            )
+        )
+    }
+
+    pub fn is_passing(&self) -> bool {
+        self.state == "completed"
+            && matches!(
+                self.conclusion.as_deref(),
+                Some("success" | "neutral" | "skipped")
+            )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -23,20 +62,29 @@ pub struct CheckRollup {
 }
 
 impl CheckRollup {
+    pub fn counts(&self) -> CheckCounts {
+        let mut passing = 0;
+        let mut failing = 0;
+        let mut pending = 0;
+        for check in &self.checks {
+            if check.is_failing() {
+                failing += 1;
+            } else if check.is_passing() {
+                passing += 1;
+            } else {
+                pending += 1;
+            }
+        }
+        CheckCounts {
+            total: self.checks.len(),
+            passing,
+            failing,
+            pending,
+        }
+    }
+
     pub fn state(&self) -> &'static str {
-        if self.checks.iter().any(|check| {
-            matches!(
-                check.conclusion.as_deref(),
-                Some(
-                    "failure"
-                        | "timed_out"
-                        | "cancelled"
-                        | "action_required"
-                        | "startup_failure"
-                        | "error"
-                )
-            )
-        }) {
+        if self.checks.iter().any(Check::is_failing) {
             return "failing";
         }
         if self.partial {
@@ -45,13 +93,7 @@ impl CheckRollup {
         if self.checks.is_empty() {
             return "none";
         }
-        if self.checks.iter().any(|check| {
-            check.state != "completed"
-                || !matches!(
-                    check.conclusion.as_deref(),
-                    Some("success" | "neutral" | "skipped")
-                )
-        }) {
+        if self.checks.iter().any(|check| !check.is_passing()) {
             return "pending";
         }
         if self
@@ -118,6 +160,7 @@ impl GitHubClient {
                     (
                         id,
                         Check {
+                            kind: CheckKind::Run,
                             name: text(&value, "name")?.into(),
                             state: text(&value, "status")?.into(),
                             conclusion: value["conclusion"].as_str().map(Into::into),
@@ -152,6 +195,7 @@ impl GitHubClient {
                 statuses.insert(
                     name.clone(),
                     Check {
+                        kind: CheckKind::Status,
                         name,
                         state: if state == "pending" {
                             "in_progress"
@@ -311,6 +355,79 @@ mod tests {
                 .unwrap()
                 .iter()
                 .all(|path| path.contains(sha))
+        );
+        assert_eq!(checks.checks[0].kind, CheckKind::Run);
+        assert_eq!(
+            checks.counts(),
+            CheckCounts {
+                total: 1,
+                passing: 1,
+                failing: 0,
+                pending: 0,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn check_rollup_separates_runs_and_statuses_with_accurate_counters() {
+        struct MixedFixture;
+        impl Transport for MixedFixture {
+            fn request<'a>(
+                &'a self,
+                _: &'a AccountScope,
+                request: ApiRequest,
+            ) -> super::super::transport::ApiFuture<'a> {
+                Box::pin(async move {
+                    let body = if request.path.contains("check-runs") {
+                        json!({"check_runs":[
+                            {"id":10,"name":"build","status":"completed","conclusion":"success","app":{"id":1,"name":"GitHub Actions"}},
+                            {"id":11,"name":"lint","status":"completed","conclusion":"failure","app":{"id":1,"name":"GitHub Actions"}},
+                            {"id":12,"name":"e2e","status":"in_progress","conclusion":null,"app":{"id":1,"name":"GitHub Actions"}}
+                        ]})
+                    } else {
+                        json!([
+                            {"context":"sonarcloud","state":"success","target_url":"https://sonarcloud.io/ok"},
+                            {"context":"deploy/preview","state":"pending","target_url":"https://preview.example.test"}
+                        ])
+                    };
+                    Ok(ApiResponse {
+                        status: 200,
+                        headers: Default::default(),
+                        body,
+                    })
+                })
+            }
+        }
+        let client = GitHubClients::with_transport(Arc::new(MixedFixture))
+            .for_account(AccountScope::new("first", "team").unwrap());
+        let pull = PullRef::new(RepositoryRef::parse("team/repo").unwrap(), 7).unwrap();
+        let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let rollup = client.pull_checks(&pull, sha, true).await.unwrap();
+        assert_eq!(rollup.state(), "failing");
+        assert_eq!(
+            rollup.counts(),
+            CheckCounts {
+                total: 5,
+                passing: 2,
+                failing: 1,
+                pending: 2,
+            }
+        );
+        assert_eq!(
+            rollup
+                .checks
+                .iter()
+                .filter(|c| c.kind == CheckKind::Run)
+                .count(),
+            3
+        );
+        assert_eq!(
+            rollup
+                .checks
+                .iter()
+                .filter(|c| c.kind == CheckKind::Status)
+                .count(),
+            2
         );
     }
 }

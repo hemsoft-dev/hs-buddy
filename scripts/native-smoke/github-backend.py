@@ -62,6 +62,12 @@ def pull(account, number=7, approved=False, merged=False):
         baseRefName="main", headRefOid=SHA, changedFiles=2, isDraft=False, reviewDecision="APPROVED" if approved else "REVIEW_REQUIRED",
         author=dict(login="fixture-author"), repository=dict(nameWithOwner=REPO, databaseId=101),
         assignees=dict(totalCount=2),
+        assigneeList=dict(nodes=[dict(login="fixture-reviewer"), dict(login="fixture-author")]),
+        reviewRequests=dict(nodes=[dict(requestedReviewer=dict(__typename="User", login="fixture-reviewer"))]),
+        commits=dict(totalCount=1),
+        comments=dict(totalCount=1),
+        closingIssuesReferences=dict(nodes=[dict(number=11, title="Fixture keyboard follow-up",
+            url="https://github.com/" + REPO + "/issues/11", state="OPEN", repository=dict(nameWithOwner=REPO))]),
         labels=dict(nodes=[dict(name="enhancement", color="a2eeef")]),
         latestOpinion=dict(nodes=[dict(state="APPROVED")] if approved else []),
         recentReviews=dict(nodes=[dict(state="APPROVED", author=dict(login=account))] if approved else [], pageInfo=dict(hasPreviousPage=False)),
@@ -218,7 +224,8 @@ class GitHubBackend:
                     pullRequest=dict(number=number, headRefOid=SHA, repository=dict(nameWithOwner=REPO)),
                     comments=connection(nodes)))))
             if "NativePullThreads(" in query:
-                value = connection([dict(id="PRRT_fixture", isResolved=False, isOutdated=False, path="src/navigation.rs", line=1, diffSide="RIGHT", comments=connection([comment()]))])
+                thread_comment = dict(comment(), diffHunk="@@ -1,2 +1,2 @@\n-old navigation\n+native navigation")
+                value = connection([dict(id="PRRT_fixture", isResolved=False, isOutdated=False, path="src/navigation.rs", line=2, startLine=1, diffSide="RIGHT", comments=dict(connection([thread_comment]), totalCount=1))])
                 return ok(dict(data=dict(repository=dict(pullRequest=dict(reviewThreads=value)))))
             if "NativeRepositoryPulls(" in query:
                 return ok(dict(data=dict(repository=dict(pullRequests=connection([pull(account)])))))
@@ -256,6 +263,10 @@ class GitHubBackend:
             return ok(user(route.rsplit("/",1)[-1]))
         if route.endswith("/memberships/fixture-author"):
             return ok(dict(role="member"))
+        if route.endswith("/copilot"):
+            return ok(dict(assignee=dict(login="fixture-author"), plan_type="enterprise", created_at=NOW, last_activity_at=NOW, last_activity_editor="vscode/1.99", pending_cancellation_date=None))
+        if route == "/copilot_internal/user":
+            return ok(dict(copilot_plan="enterprise", quota_reset_date="2026-11-01", quota_snapshots=dict(premium_interactions=dict(entitlement=1000, remaining=840, percent_remaining=84.0, unlimited=False))))
         if route.endswith("/members"):
             return ok([user()])
         if "/teams" in route:
@@ -274,7 +285,7 @@ class GitHubBackend:
         if route.endswith("/check-runs"):
             return ok(dict(check_runs=[dict(id=2,name="native-tests",status="completed",conclusion="success",app=dict(id=1,name="Fixture CI"),started_at=NOW,completed_at=NOW,html_url="https://github.com/"+REPO+"/actions/runs/1")]))
         if route.endswith("/statuses"):
-            return ok([])
+            return ok([dict(context="fixture/status", state="success", created_at=NOW, updated_at=NOW, target_url="https://github.com/"+REPO+"/actions/runs/1")])
         if route.endswith("/timeline"):
             return ok([dict(id=1,event="review_requested",actor=dict(login="fixture-reviewer"),created_at=NOW)])
         if route.endswith("/files"):

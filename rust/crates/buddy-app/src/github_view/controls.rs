@@ -1,8 +1,9 @@
 use super::*;
 use buddy_core::github::{BookmarkTarget, GitHubLabel, Reaction, RepositoryRef};
+use gpui_kit::ClipboardItem;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::ButtonVariants as _;
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 
 const LIST_COL_AUTHOR: f32 = 135.0;
 const LIST_COL_REPO: f32 = 145.0;
@@ -21,7 +22,7 @@ fn initials_for(name: &str) -> String {
     if text.is_empty() { "?".into() } else { text }
 }
 
-fn initials_badge(name: &str, cx: &App) -> gpui_kit::Div {
+pub(super) fn initials_badge(name: &str, cx: &App) -> gpui_kit::Div {
     div()
         .px(zpx(5.0))
         .py(zpx(1.0))
@@ -47,7 +48,7 @@ fn parse_rgb_hex(hex: &str) -> Option<(u32, bool)> {
     Some((value, luminance > 0.58))
 }
 
-fn label_chip(label: &GitHubLabel, cx: &App) -> gpui_kit::Div {
+pub(super) fn label_chip(label: &GitHubLabel, cx: &App) -> gpui_kit::Div {
     let chip = div()
         .px(zpx(6.0))
         .py(zpx(1.0))
@@ -71,7 +72,7 @@ fn label_chip(label: &GitHubLabel, cx: &App) -> gpui_kit::Div {
     }
 }
 
-fn pill_badge(label: impl Into<String>, highlight: bool, cx: &App) -> gpui_kit::Div {
+pub(super) fn pill_badge(label: impl Into<String>, highlight: bool, cx: &App) -> gpui_kit::Div {
     let badge = div()
         .px(zpx(6.0))
         .py(zpx(1.0))
@@ -93,7 +94,7 @@ fn pill_badge(label: impl Into<String>, highlight: bool, cx: &App) -> gpui_kit::
     }
 }
 
-fn short_date(iso: &str) -> &str {
+pub(super) fn short_date(iso: &str) -> &str {
     iso.get(..10).unwrap_or(iso)
 }
 
@@ -213,34 +214,13 @@ impl GitHubView {
             )));
             let target = pull.target.clone();
             let url = target.web_url();
+            let more_copy_url = url.clone();
+            let more_open_url = url.clone();
             let repo = target.repository.clone();
             let author = pull.author.clone();
-            actions = actions.child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
-                        Button::new("github-open-pull")
-                            .label("Open on GitHub")
-                            .on_click(move |_, _, cx| cx.open_url(&url)),
-                    )
-                    .child(
-                        Button::new("github-pull-repo")
-                            .label("Repository")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open(Route::Repository(repo.clone(), RepoTab::Overview), cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("github-pull-author")
-                            .label(format!("@{author}"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open(Route::User(author.clone(), UserTab::Overview), cx)
-                            })),
-                    ),
-            );
             let disabled =
                 self.write_busy || self.must_reload || self.loading || self.pending.is_some();
+            let view_weak = cx.entity().downgrade();
             let ralph = pull
                 .repository_id
                 .and_then(|id| {
@@ -262,20 +242,90 @@ impl GitHubView {
                         self.ralph_account(),
                     )
                 });
-            actions = actions.child(
-                Button::new("github-start-ralph-pr")
-                    .label("Start Ralph PR review…")
-                    .disabled(pull.state != "OPEN" || ralph.is_none())
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        if let Some(ralph) = &ralph {
-                            cx.emit(super::GitHubEvent::StartRalph(ralph.clone()));
-                        }
-                    })),
-            );
+            let approve_for_menu = WriteAction::Approve {
+                pull: target.clone(),
+                head_sha: pull.head_sha.clone(),
+            };
+            let already_approved = pull.i_approved;
+            let approval_unknown = pull.approval_count.is_none() && !pull.i_approved;
+            let approve_disabled = disabled || pull.state != "OPEN" || already_approved;
+            let approve_label = if already_approved {
+                "✓ Approved"
+            } else {
+                "Approve…"
+            };
+            let mut primary_row = h_flex()
+                .flex_wrap()
+                .gap_2()
+                .child(
+                    Button::new("github-open-pull")
+                        .label("Open on GitHub")
+                        .on_click(move |_, _, cx| cx.open_url(&url)),
+                )
+                .child(
+                    Button::new("github-pull-repo")
+                        .label("Repository")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open(Route::Repository(repo.clone(), RepoTab::Overview), cx)
+                        })),
+                )
+                .child(
+                    Button::new("github-pull-author")
+                        .label(format!("@{author}"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open(Route::User(author.clone(), UserTab::Overview), cx)
+                        })),
+                )
+                .child(
+                    Button::new("github-pull-more")
+                        .label("More ▾")
+                        .dropdown_menu(move |menu, _, _| {
+                            let refresh_view = view_weak.clone();
+                            let copy_view = view_weak.clone();
+                            let approve_view = view_weak.clone();
+                            let approve_action = approve_for_menu.clone();
+                            let copy_url = more_copy_url.clone();
+                            let open_url = more_open_url.clone();
+                            menu.item(PopupMenuItem::new("Refresh").on_click(move |_, _, cx| {
+                                let _ =
+                                    refresh_view.update(cx, |this, cx| this.load(true, false, cx));
+                            }))
+                            .item(
+                                PopupMenuItem::new(approve_label)
+                                    .disabled(approve_disabled)
+                                    .on_click(move |_, _, cx| {
+                                        let _ = approve_view.update(cx, |this, cx| {
+                                            this.prepare(approve_action.clone(), cx)
+                                        });
+                                    }),
+                            )
+                            .item(PopupMenuItem::new("Copy Link").on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
+                                let _ = copy_view.update(cx, |this, cx| {
+                                    this.status = Some("Link copied".into());
+                                    cx.notify();
+                                });
+                            }))
+                            .item(
+                                PopupMenuItem::new("Open on GitHub")
+                                    .on_click(move |_, _, cx| cx.open_url(&open_url)),
+                            )
+                        }),
+                )
+                .child(
+                    Button::new("github-start-ralph-pr")
+                        .label("Start Ralph PR review…")
+                        .disabled(pull.state != "OPEN" || ralph.is_none())
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            if let Some(ralph) = &ralph {
+                                cx.emit(super::GitHubEvent::StartRalph(ralph.clone()));
+                            }
+                        })),
+                );
             if let Some(account) = self.account.clone() {
                 let client = self.clients.for_account(account);
                 let target = target.clone();
-                actions = actions.child(
+                primary_row = primary_row.child(
                     Button::new("github-native-assistant-review")
                         .label("Review with Buddy assistant…")
                         .disabled(disabled)
@@ -287,6 +337,7 @@ impl GitHubView {
                         })),
                 );
             }
+            actions = actions.child(primary_row);
             let approve = WriteAction::Approve {
                 pull: target.clone(),
                 head_sha: pull.head_sha.clone(),
@@ -304,8 +355,15 @@ impl GitHubView {
                         .gap_2()
                         .child(
                             Button::new("github-approve")
-                                .label("Approve…")
-                                .disabled(disabled || pull.state != "OPEN")
+                                .label(approve_label)
+                                .tooltip(if already_approved {
+                                    "You already approved this pull request"
+                                } else if approval_unknown {
+                                    "Approval state unknown (review history truncated)"
+                                } else {
+                                    "Approve current head commit"
+                                })
+                                .disabled(approve_disabled)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.prepare(approve.clone(), cx)
                                 })),
@@ -329,18 +387,18 @@ impl GitHubView {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.prepare(rabbit.clone(), cx)
                                 })),
+                        )
+                        .child(
+                            Button::new("github-nudge-start")
+                                .label("Nudge author…")
+                                .disabled(disabled || pull.state != "OPEN")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.nudge_editing = true;
+                                    cx.notify();
+                                })),
                         ),
                 );
             actions=actions.child(div().text_color(cx.theme().muted_foreground).child(match data.coderabbit {Some(true)=>"Review requests are submitted to GitHub. Check Reviews and Conversation for the resulting review.",Some(false)=>"No .coderabbit.yaml configuration was found in this repository.",None=>"CodeRabbit configuration could not be checked. Refresh to retry."}));
-            actions = actions.child(
-                Button::new("github-nudge-start")
-                    .label("Nudge author…")
-                    .disabled(disabled || pull.state != "OPEN")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.nudge_editing = true;
-                        cx.notify();
-                    })),
-            );
             if self.nudge_editing {
                 actions = actions
                     .child("Author's Slack email")
@@ -1151,21 +1209,42 @@ impl GitHubView {
                     ),
             );
         }
+        if let Some(hunk) = &row.diff_hunk {
+            item = item.child(super::pr_detail::render_diff_hunk(hunk, Some(60), cx));
+        }
         if let Some(body) = &row.body {
-            let mut text = div().whitespace_normal().child(body.clone());
             if matches!(
                 self.route,
-                Route::Pull(_, PullTab::Files) | Route::Commit(_, _)
-            ) {
-                text = text.font_family(cx.theme().mono_font_family.clone());
+                Route::Thread(_) | Route::Pull(_, PullTab::Reviews | PullTab::Threads)
+            ) && !body.trim().is_empty()
+            {
+                item = item.child(super::pr_detail::render_markdown_with_suggestions(
+                    format!("github-row-body-{index}"),
+                    body,
+                    cx,
+                ));
+            } else {
+                let mut text = div().whitespace_normal().child(body.clone());
+                if matches!(
+                    self.route,
+                    Route::Pull(_, PullTab::Files) | Route::Commit(_, _)
+                ) {
+                    text = text.font_family(cx.theme().mono_font_family.clone());
+                }
+                item = item.child(text);
             }
-            item = item.child(text);
         }
         let mut links = h_flex().flex_wrap().items_center().gap_2();
         if let Some(author) = &row.author {
             let login = author.clone();
             let row_account = row.account.clone();
-            if row.pull_meta.is_some() || row.issue_meta.is_some() {
+            if row.pull_meta.is_some()
+                || row.issue_meta.is_some()
+                || matches!(
+                    self.route,
+                    Route::Thread(_) | Route::Pull(_, PullTab::Reviews)
+                )
+            {
                 links = links.child(initials_badge(author, cx));
             }
             links = links.child(

@@ -529,7 +529,7 @@ def ai_reviews_actions(theme):
         # description first, then reveal the banner below its actions in
         # small steps. A 1200-unit wait_scroll_text step overshot it to the
         # last comment (run 46436646786).
-        actions += [("tab", "Conversation"), ("wait_scroll_up", "Synthetic PR description"),
+        actions += [("tab", "Conversation"), ("wait_scroll_up", "Nudge author…"),
             # Reveal down to the banner's buttons, below its verdict: on macOS
             # the verdict alone left Open review below the fold (46451370330).
             ("reveal_text", "Open review", "Nudge author…"), ("wait_text", "Refresh needed"),
@@ -627,7 +627,7 @@ def qualify(executable, output, session, version, backend, api):
         ("content", "#7 First private navigation review"), ("tab", "Reviews"),
         ("tab", "Commits"), ("tab", "Checks"), ("tab", "Files"), ("wheel", -360), ("capture", "diff-dark"),
         ("tab", "History"), ("tab", "Review threads"), ("content", "src/navigation.rs"),
-        ("content", "Back"), ("tab", "Conversation"), ("wheel", -480),
+        ("content", "Back"), ("tab", "Conversation"), ("wheel", -180),
         ("input", "PR comment", "Installed native fixture comment"), ("content", "Review comment"),
         ("capture", "confirmation-dark"), ("content", "Confirm action"), ("sleep", 1),
         ("capture", "write-ack-dark"),

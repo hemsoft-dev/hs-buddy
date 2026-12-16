@@ -28,7 +28,9 @@ pub struct ReviewThread {
     pub outdated: bool,
     pub path: Option<String>,
     pub line: Option<u64>,
+    pub start_line: Option<u64>,
     pub side: Option<String>,
+    pub total_comments: Option<u64>,
     pub comments: Page<Comment>,
 }
 
@@ -47,7 +49,7 @@ impl GitHubClient {
             r#"query NativePullThreads($owner:String!,$repo:String!,$number:Int!,$after:String) {{
          repository(owner:$owner,name:$repo) {{pullRequest(number:$number) {{
           reviewThreads(first:20,after:$after) {{pageInfo {{hasNextPage endCursor}} nodes {{
-           id isResolved isOutdated path line diffSide comments(first:20) {{pageInfo {{hasNextPage endCursor}} nodes {{{COMMENT_FIELDS}}}}}
+           id isResolved isOutdated path line startLine diffSide comments(first:20) {{totalCount pageInfo {{hasNextPage endCursor}} nodes {{{COMMENT_FIELDS}}}}}
           }}}}
          }}}}
         }}"#
@@ -77,7 +79,9 @@ impl GitHubClient {
                     .ok_or(GitHubError::InvalidData)?,
                 path: value["path"].as_str().map(Into::into),
                 line: value["line"].as_u64(),
+                start_line: value["startLine"].as_u64(),
                 side: value["diffSide"].as_str().map(Into::into),
+                total_comments: value["comments"]["totalCount"].as_u64(),
                 comments,
             })
         })
