@@ -131,6 +131,41 @@ impl AutomationBackend {
         )
     }
 
+    /// `runs:listByJob`: the job's newest runs first.
+    pub async fn job_runs(&self, job_id: &str, limit: u32) -> Result<Vec<Run>, Error> {
+        parse(
+            self.client
+                .call(
+                    "runs:listByJob",
+                    json!({"jobId":job_id,"limit":limit}),
+                    false,
+                )
+                .await?,
+        )
+    }
+
+    /// `repoBookmarks:list`: sorted unique `owner/repo` slugs for the AI worker repo picker.
+    pub async fn repo_bookmarks(&self) -> Result<Vec<String>, Error> {
+        let value = self
+            .client
+            .call("repoBookmarks:list", json!({}), false)
+            .await?;
+        let Some(items) = value.as_array() else {
+            return Err(Error::InvalidResponse);
+        };
+        let mut repos: Vec<String> = items
+            .iter()
+            .filter_map(|item| {
+                let owner = item.get("owner")?.as_str()?.trim();
+                let repo = item.get("repo")?.as_str()?.trim();
+                (!owner.is_empty() && !repo.is_empty()).then(|| format!("{owner}/{repo}"))
+            })
+            .collect();
+        repos.sort();
+        repos.dedup();
+        Ok(repos)
+    }
+
     /// `runs:cleanupNative`: deletes up to one batch of finished runs started
     /// more than `older_than_days` ago. Sent once; a lost or unreadable reply is
     /// an unknown outcome, never a reason to send it again. The Convex client

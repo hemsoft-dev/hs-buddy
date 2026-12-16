@@ -54,8 +54,17 @@ pub struct AutomationView {
     page: usize,
     job_page: usize,
     selected_run: Option<String>,
+    /// Status filter on Run History (`None` = All).
+    status_filter: Option<RunStatus>,
     /// The schedule whose detail and recent runs replace the Schedules list.
     schedule_detail: Option<String>,
+    /// The job whose per-job recent runs (`runs:listByJob`) are expanded.
+    job_runs_id: Option<String>,
+    /// Discovered Copilot models for the AI worker editor, keyed by generation.
+    ai_models: Vec<buddy_core::copilot_models::Model>,
+    ai_models_loading: bool,
+    ai_models_error: Option<String>,
+    ai_models_generation: u64,
     /// The run-history cleanup waits for this confirmation.
     cleanup_confirm: bool,
     /// The last forecast and what it was computed from: it is rebuilt only
@@ -210,11 +219,61 @@ impl AutomationView {
 
     fn select_pane(&mut self, pane: Pane, cx: &mut Context<Self>) {
         self.set_schedule_detail(None, cx);
+        self.set_job_runs(None, cx);
         self.cleanup_confirm = false;
         self.pane = pane;
         self.page = 0;
         self.job_page = 0;
         cx.notify();
+    }
+
+    /// Expands or collapses a job's per-job recent runs (`runs:listByJob`).
+    pub(super) fn set_job_runs(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+        if self.job_runs_id == id {
+            return;
+        }
+        if let Some(handle) = &self.handle {
+            handle.send(Command::JobRuns(id.clone()));
+        }
+        self.job_runs_id = id;
+        cx.notify();
+    }
+
+    /// Loads available Copilot models for the AI job editor's selected account.
+    pub(super) fn refresh_ai_models(&mut self, account: String, cx: &mut Context<Self>) {
+        if !cx.has_global::<Runtime>() {
+            return;
+        }
+        self.ai_models_generation = self.ai_models_generation.wrapping_add(1);
+        let generation = self.ai_models_generation;
+        self.ai_models_loading = true;
+        self.ai_models_error = None;
+        cx.notify();
+        let rx = Runtime::global(cx)
+            .spawn(async move { buddy_core::copilot_models::list(&account).await });
+        cx.spawn(async move |this, cx| {
+            let result = rx.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.ai_models_generation != generation {
+                    return;
+                }
+                this.ai_models_loading = false;
+                match result {
+                    Ok(Ok(models)) => {
+                        this.ai_models = models;
+                        this.ai_models_error = None;
+                    }
+                    Ok(Err(error)) => {
+                        this.ai_models_error = Some(error.to_owned());
+                    }
+                    Err(_) => {
+                        this.ai_models_error = Some("Model discovery was cancelled.".into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Opens a schedule's detail (`None` returns to the list) and has the
@@ -276,7 +335,13 @@ impl AutomationView {
             page: 0,
             job_page: 0,
             selected_run: None,
+            status_filter: None,
             schedule_detail: None,
+            job_runs_id: None,
+            ai_models: vec![],
+            ai_models_loading: false,
+            ai_models_error: None,
+            ai_models_generation: 0,
             cleanup_confirm: false,
             forecast_cache: std::cell::RefCell::new(None),
             forecast_shown: schedules::FORECAST_SHOWN,

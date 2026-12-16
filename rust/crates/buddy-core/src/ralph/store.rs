@@ -28,8 +28,8 @@ const KEEP_RUNS: usize = 100;
 /// How long a new run waits for its host. After that the run is Interrupted, its
 /// repository is free again, and a host that starts late gives up instead.
 pub(super) const START_GRACE: Duration = Duration::from_secs(30);
-const TAIL_BYTES: u64 = 512 * 1024;
-const TAIL_LINES: usize = 2000;
+const TAIL_BYTES: u64 = 1024 * 1024;
+const TAIL_LINES: usize = 5000;
 
 pub(super) const REQUEST: &str = "request.json";
 pub(super) const PROMPT: &str = "prompt.md";
@@ -887,14 +887,15 @@ mod tests {
         let folder = store.folder("run");
         std::fs::create_dir_all(&folder).unwrap();
         assert_eq!(store.output("run"), (vec![], false));
-        let text = (0..3000)
+        let total_lines = TAIL_LINES + 500;
+        let text = (0..total_lines)
             .map(|line| format!("line {line}\n"))
             .collect::<String>();
         std::fs::write(folder.join(OUTPUT), &text).unwrap();
         let (lines, cut) = store.output("run");
         assert!(cut);
         assert_eq!(lines.len(), TAIL_LINES);
-        assert_eq!(lines.last().unwrap(), "line 2999");
+        assert_eq!(lines.last().unwrap(), &format!("line {}", total_lines - 1));
         let long = "x".repeat(TAIL_BYTES as usize) + "\nlast\n";
         std::fs::write(folder.join(OUTPUT), long).unwrap();
         assert_eq!(store.output("run"), (vec!["last".to_string()], true));

@@ -1,6 +1,7 @@
 use super::*;
 use buddy_core::automation::{
     backend::ChangeKind,
+    cron::CronBuilderState,
     models::{Job, MissedPolicy, Schedule, Shell, WorkerType},
 };
 use gpui_kit::SharedString;
@@ -28,6 +29,10 @@ pub(super) struct Form {
     pub policy: MissedPolicy,
     pub enabled: bool,
     pub job_id: Option<String>,
+    /// Selected GitHub CLI account for AI model discovery in the job editor.
+    pub ai_account: String,
+    /// Visual cron builder state synchronized with the `cron` input.
+    pub cron_builder: CronBuilderState,
     pub fields: BTreeMap<&'static str, Entity<InputState>>,
     pub text: BTreeMap<&'static str, Entity<TextareaState>>,
     /// Searchable job picker for a new schedule; scales to long job lists.
@@ -183,6 +188,16 @@ impl Form {
                 .detach();
             text.insert(name, input);
         }
+        let ai_account = if cx.has_global::<Settings>() {
+            Settings::global(cx).config.copilot.gh_account.clone()
+        } else {
+            String::new()
+        };
+        let cron_value = fields
+            .get("cron")
+            .map(|input| input.read(cx).value().to_string())
+            .unwrap_or_default();
+        let cron_builder = CronBuilderState::from_expression(&cron_value);
         Self {
             kind,
             target: original
@@ -216,10 +231,31 @@ impl Form {
                 .get("jobId")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
+            ai_account,
+            cron_builder,
             original,
             fields,
             text,
             job_select: None,
+        }
+    }
+    /// Applies a visual cron builder mutation and writes the resulting expression to the `cron` input.
+    pub fn apply_cron_builder(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<AutomationView>,
+        update: impl FnOnce(&mut CronBuilderState),
+    ) {
+        let raw = self
+            .fields
+            .get("cron")
+            .map(|input| input.read(cx).value().to_string())
+            .unwrap_or_default();
+        self.cron_builder = CronBuilderState::from_expression(&raw);
+        update(&mut self.cron_builder);
+        let expression = self.cron_builder.to_expression(&raw);
+        if let Some(input) = self.fields.get("cron") {
+            input.update(cx, |state, cx| state.set_value(expression, window, cx));
         }
     }
     pub fn arguments(&self, cx: &Context<AutomationView>) -> Result<(ChangeKind, Value), String> {

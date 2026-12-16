@@ -163,6 +163,8 @@ pub(super) struct Form {
     review_models: Vec<Choice>,
     pub dry_run: bool,
     pub merge: bool,
+    /// Ralph PR: `-AutoApprove` when reviews pass (default on for new Ralph PR launches).
+    pub auto_approve: bool,
     /// The GitHub account a handoff came from; the loop works as it.
     pub account: Option<String>,
     /// Immutable GitHub repository binding carried from a GitHub handoff or retried run.
@@ -342,6 +344,7 @@ impl Form {
             review_models,
             dry_run: base.dry_run,
             merge: base.merge,
+            auto_approve: previous.is_some_and(|previous| previous.auto_approve),
             account: base.account.clone(),
             github_binding: base.github_binding.clone(),
             skip_review: base.skip_review,
@@ -437,6 +440,7 @@ impl Form {
             },
             dry_run: issues && self.dry_run,
             merge: self.script.can_merge() && self.merge,
+            auto_approve: self.script == Script::Pr && self.auto_approve,
             account: self.account.clone(),
             work_until: self.value("work_until", cx).trim().to_owned(),
             skip_review: self.offers_skip_review() && self.skip_review,

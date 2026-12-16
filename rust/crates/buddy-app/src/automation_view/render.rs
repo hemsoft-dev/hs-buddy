@@ -1,10 +1,13 @@
 //! Jobs, schedules and run history. Recovery states lock editing until resolved.
 use buddy_core::automation::{
+    cron::{CronFrequency, describe_cron},
     engine::Phase,
     models::{Job, MissedPolicy, Run, Schedule, Shell, WorkerType, schedule_time},
 };
 use gpui_kit::assets::IconName;
+use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::ButtonVariants as _;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::select::Select;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::{AnyElement, App, SharedString};
@@ -167,6 +170,14 @@ impl AutomationView {
         }
     }
 
+    pub(super) fn schedule_name(&self, id: &str) -> Option<&str> {
+        self.snapshot
+            .schedules
+            .iter()
+            .find(|schedule| schedule.id == id)
+            .map(|schedule| schedule.name.as_str())
+    }
+
     pub(super) fn open_job(
         &mut self,
         job: Option<Job>,
@@ -174,10 +185,16 @@ impl AutomationView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.form = Some(Form::new_job(job.as_ref(), duplicate, window, cx));
+        let form = Form::new_job(job.as_ref(), duplicate, window, cx);
+        let load_ai = form.worker == WorkerType::Ai;
+        let account = form.ai_account.clone();
+        self.form = Some(form);
         self.cleanup_confirm = false;
         self.dismiss_notice();
         self.error = None;
+        if load_ai && self.ai_models.is_empty() && !self.ai_models_loading {
+            self.refresh_ai_models(account, cx);
+        }
         cx.notify();
     }
 
@@ -582,24 +599,51 @@ impl AutomationView {
                             })),
                     ),
             )
-            .child(Self::labeled("Name", input("name")))
-            .child(Self::labeled("Description", input("description")));
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Self::labeled("Name", input("name"))),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Self::labeled("Description", input("description"))),
+                    ),
+            );
         match form.kind {
             FormKind::Job => {
+                let worker_locked = busy || !creating;
                 body = body.child(Self::labeled(
                     "Worker",
-                    Self::choice(
-                        "automation-worker",
-                        &[
-                            (WorkerType::Exec, worker_label(WorkerType::Exec)),
-                            (WorkerType::Ai, worker_label(WorkerType::Ai)),
-                            (WorkerType::Skill, worker_label(WorkerType::Skill)),
-                        ],
-                        form.worker,
-                        busy,
-                        cx,
-                        |form, value| form.worker = value,
-                    ),
+                    v_flex()
+                        .gap_1()
+                        .child(Self::choice(
+                            "automation-worker",
+                            &[
+                                (WorkerType::Exec, worker_label(WorkerType::Exec)),
+                                (WorkerType::Ai, worker_label(WorkerType::Ai)),
+                                (WorkerType::Skill, worker_label(WorkerType::Skill)),
+                            ],
+                            form.worker,
+                            worker_locked,
+                            cx,
+                            |form, value| {
+                                if form.target.is_none() {
+                                    form.worker = value;
+                                }
+                            },
+                        ))
+                        .children((!creating).then(|| {
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Worker type cannot be changed after creation.")
+                        })),
                 ));
                 body = match form.worker {
                     WorkerType::Exec => body
@@ -628,17 +672,212 @@ impl AutomationView {
                             "Environment (JSON object of names and string values, optional)",
                             text("env"),
                         )),
-                    WorkerType::Ai => body
-                        .child(Self::labeled("Prompt", text("prompt")))
-                        .child(Self::labeled("Model (optional)", input("model")))
-                        .child(Self::labeled(
-                            "Target repository (owner/name, optional)",
-                            input("repository"),
-                        ))
-                        .child(Self::labeled(
-                            "Timeout in milliseconds (optional)",
-                            input("timeout"),
-                        )),
+                    WorkerType::Ai => {
+                        let configured_accounts: Vec<String> = if cx.has_global::<Settings>() {
+                            Settings::global(cx)
+                                .config
+                                .github
+                                .accounts
+                                .iter()
+                                .map(|account| account.username.clone())
+                                .filter(|name| !name.is_empty())
+                                .collect()
+                        } else {
+                            vec![]
+                        };
+                        let selected_account = form.ai_account.clone();
+                        let account_label = if selected_account.is_empty() {
+                            "Active CLI account".to_owned()
+                        } else {
+                            selected_account.clone()
+                        };
+                        let view_acct = cx.entity().downgrade();
+                        let account_dropdown = Button::new("automation-ai-account")
+                            .label(account_label)
+                            .disabled(busy)
+                            .dropdown_menu(move |mut menu, _, _| {
+                                let view = view_acct.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new("Active CLI account")
+                                        .checked(selected_account.is_empty())
+                                        .on_click(move |_, _, cx| {
+                                            let _ = view.update(cx, |this, cx| {
+                                                if let Some(form) = &mut this.form {
+                                                    form.ai_account.clear();
+                                                }
+                                                this.refresh_ai_models(String::new(), cx);
+                                            });
+                                        }),
+                                );
+                                for account in &configured_accounts {
+                                    let acct = account.clone();
+                                    let checked = selected_account == acct;
+                                    let view = view_acct.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(acct.clone()).checked(checked).on_click(
+                                            move |_, _, cx| {
+                                                let acct = acct.clone();
+                                                let _ = view.update(cx, |this, cx| {
+                                                    if let Some(form) = &mut this.form {
+                                                        form.ai_account = acct.clone();
+                                                    }
+                                                    this.refresh_ai_models(acct, cx);
+                                                });
+                                            },
+                                        ),
+                                    );
+                                }
+                                menu
+                            });
+                        let current_model = form
+                            .fields
+                            .get("model")
+                            .map(|f| f.read(cx).value().to_string())
+                            .unwrap_or_default();
+                        let models_snapshot = self.ai_models.clone();
+                        let model_input_entity = form.fields["model"].clone();
+                        let model_picker = Button::new("automation-ai-model-picker")
+                            .label(if self.ai_models_loading {
+                                "Loading models…"
+                            } else if models_snapshot.is_empty() {
+                                "Pick discovered model"
+                            } else {
+                                "Choose model"
+                            })
+                            .disabled(busy || self.ai_models_loading)
+                            .dropdown_menu(move |mut menu, _, _| {
+                                let input = model_input_entity.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new("Default model")
+                                        .checked(current_model.is_empty())
+                                        .on_click(move |_, window, cx| {
+                                            input.update(cx, |state, cx| {
+                                                state.set_value(String::new(), window, cx)
+                                            });
+                                        }),
+                                );
+                                for model in &models_snapshot {
+                                    let id = model.id.clone();
+                                    let label = if model.is_disabled {
+                                        format!("{} (disabled)", model.name)
+                                    } else {
+                                        format!("{} ({})", model.name, model.id)
+                                    };
+                                    let input = model_input_entity.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(label)
+                                            .checked(current_model == id)
+                                            .disabled(model.is_disabled)
+                                            .on_click(move |_, window, cx| {
+                                                let id = id.clone();
+                                                input.update(cx, |state, cx| {
+                                                    state.set_value(id, window, cx)
+                                                });
+                                            }),
+                                    );
+                                }
+                                menu
+                            });
+                        let refresh_account = form.ai_account.clone();
+                        let refresh_models_btn = Button::new("automation-ai-models-refresh")
+                            .label(if self.ai_models_loading {
+                                "Refreshing…"
+                            } else {
+                                "Refresh models"
+                            })
+                            .disabled(busy || self.ai_models_loading)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.refresh_ai_models(refresh_account.clone(), cx);
+                            }));
+                        let current_repo = form
+                            .fields
+                            .get("repository")
+                            .map(|f| f.read(cx).value().to_string())
+                            .unwrap_or_default();
+                        let bookmarked = self.snapshot.bookmarked_repos.clone();
+                        let repo_input_entity = form.fields["repository"].clone();
+                        let repo_picker = Button::new("automation-ai-repo-picker")
+                            .label(if bookmarked.is_empty() {
+                                "No bookmarked repos"
+                            } else {
+                                "Pick bookmarked repo"
+                            })
+                            .disabled(busy || bookmarked.is_empty())
+                            .dropdown_menu(move |mut menu, _, _| {
+                                let input = repo_input_entity.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new("None (no repo context)")
+                                        .checked(current_repo.is_empty())
+                                        .on_click(move |_, window, cx| {
+                                            input.update(cx, |state, cx| {
+                                                state.set_value(String::new(), window, cx)
+                                            });
+                                        }),
+                                );
+                                for slug in &bookmarked {
+                                    let slug_val = slug.clone();
+                                    let input = repo_input_entity.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(slug_val.clone())
+                                            .checked(current_repo == slug_val)
+                                            .on_click(move |_, window, cx| {
+                                                let slug_val = slug_val.clone();
+                                                input.update(cx, |state, cx| {
+                                                    state.set_value(slug_val, window, cx)
+                                                });
+                                            }),
+                                    );
+                                }
+                                menu
+                            });
+                        body.child(Self::labeled("Prompt", text("prompt")))
+                            .child(Self::labeled(
+                                "GitHub Account",
+                                h_flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(account_dropdown)
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(
+                                                "Account determines billing and available models",
+                                            ),
+                                    ),
+                            ))
+                            .child(Self::labeled(
+                                "Model (optional)",
+                                v_flex()
+                                    .gap_2()
+                                    .child(
+                                        h_flex()
+                                            .flex_wrap()
+                                            .gap_2()
+                                            .child(model_picker)
+                                            .child(refresh_models_btn),
+                                    )
+                                    .children(self.ai_models_error.as_ref().map(|err| {
+                                        div()
+                                            .text_sm()
+                                            .text_color(cx.theme().danger)
+                                            .child(err.clone())
+                                    }))
+                                    .child(input("model")),
+                            ))
+                            .child(Self::labeled(
+                                "Target repository (owner/name, optional)",
+                                v_flex()
+                                    .gap_2()
+                                    .child(h_flex().gap_2().child(repo_picker))
+                                    .child(input("repository")),
+                            ))
+                            .child(Self::labeled(
+                                "Timeout in milliseconds (optional)",
+                                input("timeout"),
+                            ))
+                    }
                     WorkerType::Skill => body
                         .child(Self::labeled("Skill name", input("skillName")))
                         .child(Self::labeled("Action (optional)", input("action")))
@@ -672,10 +911,201 @@ impl AutomationView {
                         .unwrap_or("Deleted job");
                     body = body.child(Self::labeled("Job", div().child(job.to_owned())));
                 }
+                let cron_text = form.fields["cron"].read(cx).value().to_string();
+                let cron_preview = describe_cron(&cron_text);
+                let builder = &form.cron_builder;
+                let preset_buttons = h_flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .debug_selector(|| "automation-cron-presets".into())
+                    .children(
+                        CronFrequency::ALL
+                            .into_iter()
+                            .enumerate()
+                            .map(|(idx, freq)| {
+                                Button::new(("automation-cron-preset", idx))
+                                    .small()
+                                    .label(freq.label())
+                                    .selected(builder.frequency == freq)
+                                    .disabled(busy)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if let Some(form) = &mut this.form {
+                                            form.apply_cron_builder(window, cx, |state| {
+                                                state.frequency = freq;
+                                            });
+                                        }
+                                        cx.notify();
+                                    }))
+                            }),
+                    );
+                let mut picker_row = h_flex().flex_wrap().items_center().gap_2();
+                let show_hour = matches!(
+                    builder.frequency,
+                    CronFrequency::Daily | CronFrequency::Weekly | CronFrequency::Monthly
+                );
+                let show_minute = matches!(
+                    builder.frequency,
+                    CronFrequency::Hourly
+                        | CronFrequency::Daily
+                        | CronFrequency::Weekly
+                        | CronFrequency::Monthly
+                );
+                if show_hour {
+                    let cur_hour = builder.hour;
+                    let view = cx.entity().downgrade();
+                    picker_row = picker_row.child(
+                        Button::new("automation-cron-hour")
+                            .small()
+                            .label(format!("Hour: {:02}", cur_hour))
+                            .disabled(busy)
+                            .dropdown_menu(move |mut menu, _, _| {
+                                for h in 0u8..24 {
+                                    let view = view.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(format!("{h:02}:00"))
+                                            .checked(cur_hour == h)
+                                            .on_click(move |_, window, cx| {
+                                                let _ = view.update(cx, |this, cx| {
+                                                    if let Some(form) = &mut this.form {
+                                                        form.apply_cron_builder(
+                                                            window,
+                                                            cx,
+                                                            |state| state.hour = h,
+                                                        );
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    );
+                                }
+                                menu
+                            }),
+                    );
+                }
+                if show_minute {
+                    let cur_min = builder.minute;
+                    let view = cx.entity().downgrade();
+                    picker_row = picker_row.child(
+                        Button::new("automation-cron-minute")
+                            .small()
+                            .label(format!("Min: :{:02}", cur_min))
+                            .disabled(busy)
+                            .dropdown_menu(move |mut menu, _, _| {
+                                for m in (0u8..60).step_by(5) {
+                                    let view = view.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(format!(":{m:02}"))
+                                            .checked(cur_min == m)
+                                            .on_click(move |_, window, cx| {
+                                                let _ = view.update(cx, |this, cx| {
+                                                    if let Some(form) = &mut this.form {
+                                                        form.apply_cron_builder(
+                                                            window,
+                                                            cx,
+                                                            |state| state.minute = m,
+                                                        );
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    );
+                                }
+                                menu
+                            }),
+                    );
+                }
+                if builder.frequency == CronFrequency::Weekly {
+                    for (day_num, label) in [
+                        (0u8, "Sun"),
+                        (1, "Mon"),
+                        (2, "Tue"),
+                        (3, "Wed"),
+                        (4, "Thu"),
+                        (5, "Fri"),
+                        (6, "Sat"),
+                    ] {
+                        let active = builder.selected_days.contains(&day_num);
+                        picker_row = picker_row.child(
+                            Button::new(("automation-cron-dow", day_num as usize))
+                                .small()
+                                .label(label)
+                                .selected(active)
+                                .disabled(busy)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if let Some(form) = &mut this.form {
+                                        form.apply_cron_builder(window, cx, |state| {
+                                            if let Some(pos) = state
+                                                .selected_days
+                                                .iter()
+                                                .position(|d| *d == day_num)
+                                            {
+                                                if state.selected_days.len() > 1 {
+                                                    state.selected_days.remove(pos);
+                                                }
+                                            } else {
+                                                state.selected_days.push(day_num);
+                                            }
+                                        });
+                                    }
+                                    cx.notify();
+                                })),
+                        );
+                    }
+                }
+                if builder.frequency == CronFrequency::Monthly {
+                    let cur_dom = builder.day_of_month;
+                    let view = cx.entity().downgrade();
+                    picker_row = picker_row.child(
+                        Button::new("automation-cron-dom")
+                            .small()
+                            .label(format!("Day of month: {cur_dom}"))
+                            .disabled(busy)
+                            .dropdown_menu(move |mut menu, _, _| {
+                                for day in 1u8..=31 {
+                                    let view = view.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(format!("Day {day}"))
+                                            .checked(cur_dom == day)
+                                            .on_click(move |_, window, cx| {
+                                                let _ = view.update(cx, |this, cx| {
+                                                    if let Some(form) = &mut this.form {
+                                                        form.apply_cron_builder(
+                                                            window,
+                                                            cx,
+                                                            |state| state.day_of_month = day,
+                                                        );
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    );
+                                }
+                                menu
+                            }),
+                    );
+                }
+                let cron_section = v_flex()
+                    .gap_1()
+                    .child(preset_buttons)
+                    .children((show_hour || show_minute).then_some(picker_row))
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(div().w(zpx(220.0)).child(input("cron")))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .debug_selector(|| "automation-cron-preview".into())
+                                    .child(format!("Preview: {cron_preview}")),
+                            ),
+                    );
                 body = body
                     .child(Self::labeled(
                         "Cron (minute hour day month weekday)",
-                        input("cron"),
+                        cron_section,
                     ))
                     .child(Self::labeled("Timezone (IANA name)", input("timezone")))
                     .child(Self::labeled(
@@ -922,13 +1352,15 @@ impl AutomationView {
                 .iter()
                 .filter(|schedule| schedule.job_id == job.id)
                 .count();
-            let (run, edit, copy, schedule, delete) = (
+            let (run, edit, copy, schedule, delete, runs_id) = (
                 job.clone(),
                 job.clone(),
                 job.clone(),
                 job.id.clone(),
                 job.clone(),
+                job.id.clone(),
             );
+            let runs_open = self.job_runs_id.as_deref() == Some(job.id.as_str());
             let mut row = Self::row(index, "automation-job-row", cx)
                 .child(div().whitespace_normal().child(job.name.clone()))
                 .child(
@@ -991,6 +1423,19 @@ impl AutomationView {
                             })),
                     )
                     .child(
+                        Button::new(("automation-job-runs", index))
+                            .label(if runs_open {
+                                "Hide recent runs"
+                            } else {
+                                "Recent runs"
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let next = (this.job_runs_id.as_deref() != Some(runs_id.as_str()))
+                                    .then(|| runs_id.clone());
+                                this.set_job_runs(next, cx);
+                            })),
+                    )
+                    .child(
                         Button::new(("automation-job-delete", index))
                             .label("Delete")
                             .disabled(locked)
@@ -1004,6 +1449,59 @@ impl AutomationView {
                             })),
                     ),
             );
+            if runs_open {
+                let mut panel = v_flex()
+                    .gap_1()
+                    .p_2()
+                    .rounded_md()
+                    .bg(cx.theme().muted)
+                    .debug_selector(|| "automation-job-recent-runs".into())
+                    .child(div().text_sm().child("Recent Runs (last 10)"));
+                let job_runs = self
+                    .snapshot
+                    .job_runs
+                    .as_ref()
+                    .filter(|entry| entry.job_id == job.id);
+                match job_runs.and_then(|entry| entry.runs.as_ref()) {
+                    None => {
+                        panel = panel.child(div().text_color(cx.theme().muted_foreground).child(
+                            if job_runs.and_then(|entry| entry.error.as_ref()).is_some() {
+                                "Recent runs are unavailable."
+                            } else {
+                                "Loading recent runs…"
+                            },
+                        ));
+                    }
+                    Some(runs) if runs.is_empty() => {
+                        panel = panel.child(
+                            div()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("No runs yet for this job."),
+                        );
+                    }
+                    Some(runs) => {
+                        let now = jiff::Timestamp::now().as_millisecond() as f64;
+                        for (r_idx, run) in runs.iter().enumerate() {
+                            let parts = super::schedules::recent_run_parts(run, now);
+                            panel = panel.child(
+                                h_flex()
+                                    .id(("automation-job-run", r_idx))
+                                    .flex_wrap()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .text_color(Self::status_color(run.status, cx))
+                                            .child(status_label(run.status)),
+                                    )
+                                    .children(parts.into_iter().skip(1).map(|part| {
+                                        div().text_color(cx.theme().muted_foreground).child(part)
+                                    })),
+                            );
+                        }
+                    }
+                }
+                row = row.child(panel);
+            }
             list = list.child(row);
         }
         list.children(self.pager("automation-jobs", jobs.len(), page, cx))
@@ -1212,12 +1710,48 @@ impl AutomationView {
             .map(|(_, text)| text.clone());
         let text = live.or_else(|| run_output(run)).unwrap_or_default();
         let (shown, cut) = bounded_output(&text);
+        let completed = run
+            .extra
+            .get("completedAt")
+            .and_then(Value::as_f64)
+            .map(local_time);
+        let input_json = run
+            .input
+            .as_ref()
+            .filter(|v| !v.is_null())
+            .and_then(|v| serde_json::to_string_pretty(v).ok());
+        let mut timestamps = format!("Started: {}", local_time(run.started_at));
+        if let Some(done) = completed {
+            timestamps.push_str(&format!(" · Completed: {done}"));
+        }
         v_flex()
             .gap_1()
             .p_2()
             .rounded_md()
             .bg(cx.theme().muted)
             .debug_selector(|| "automation-run-output".into())
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(timestamps),
+            )
+            .children(input_json.map(|json| {
+                v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Input"),
+                    )
+                    .child(
+                        div()
+                            .whitespace_normal()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .child(SharedString::from(json)),
+                    )
+            }))
             .children(cut.then(|| {
                 div()
                     .text_color(cx.theme().muted_foreground)
@@ -1264,6 +1798,11 @@ impl AutomationView {
             _ if run.schedule_id.is_some() => "Scheduled",
             _ => "Manual",
         };
+        let schedule_badge = run
+            .schedule_id
+            .as_deref()
+            .and_then(|id| self.schedule_name(id))
+            .map(|name| format!("via {name}"));
         let duration = run_duration(run)
             .map(|text| format!(" · {text}"))
             .unwrap_or_default();
@@ -1297,13 +1836,23 @@ impl AutomationView {
             .child(
                 h_flex()
                     .flex_wrap()
+                    .items_center()
                     .gap_2()
                     .child(
                         div()
                             .text_color(Self::status_color(run.status, cx))
                             .child(status_label(run.status)),
                     )
-                    .child(div().child(self.job_name(&run.job_id).to_owned())),
+                    .child(div().child(self.job_name(&run.job_id).to_owned()))
+                    .children(schedule_badge.map(|badge| {
+                        div()
+                            .text_sm()
+                            .px_2()
+                            .rounded_sm()
+                            .bg(cx.theme().muted)
+                            .text_color(cx.theme().muted_foreground)
+                            .child(badge)
+                    })),
             )
             .child(
                 div()
@@ -1371,6 +1920,13 @@ impl AutomationView {
         let selected = self.selected_run.as_deref() == Some(run.id.as_str());
         let toggle = run.id.clone();
         let name = self.job_name(&run.job_id).to_owned();
+        let schedule_suffix = run
+            .schedule_id
+            .as_deref()
+            .and_then(|id| self.schedule_name(id))
+            .map(|schedule| format!(" (via {schedule})"))
+            .unwrap_or_default();
+        let display_name = format!("{name}{schedule_suffix}");
         let mut row = v_flex()
             .debug_selector(move || format!("automation-run-list-row-{index}"))
             .gap_1()
@@ -1385,7 +1941,7 @@ impl AutomationView {
                     } else {
                         IconName::ChevronRight
                     })
-                    .label(name.clone())
+                    .label(display_name)
                     .tooltip(if selected {
                         format!("Collapse details for {name}")
                     } else {
@@ -1415,13 +1971,87 @@ impl AutomationView {
     }
 
     fn render_history(&self, cx: &mut Context<Self>) -> AnyElement {
+        let total_runs = self.snapshot.runs.len();
+        let count_for = |status: RunStatus| {
+            self.snapshot
+                .runs
+                .iter()
+                .filter(|run| run.status == status)
+                .count()
+        };
+        let status_counts = [
+            (RunStatus::Pending, "Pending", count_for(RunStatus::Pending)),
+            (RunStatus::Running, "Running", count_for(RunStatus::Running)),
+            (
+                RunStatus::Completed,
+                "Completed",
+                count_for(RunStatus::Completed),
+            ),
+            (RunStatus::Failed, "Failed", count_for(RunStatus::Failed)),
+            (
+                RunStatus::Cancelled,
+                "Cancelled",
+                count_for(RunStatus::Cancelled),
+            ),
+        ];
+        let active_status = self.status_filter;
+        let view_status = cx.entity().downgrade();
+        let active_label = match active_status {
+            None => format!("Status: All ({total_runs})"),
+            Some(status) => {
+                let name = status_counts
+                    .iter()
+                    .find(|(s, _, _)| *s == status)
+                    .map(|(_, label, _)| *label)
+                    .unwrap_or("Status");
+                format!("Status: {name} ({})", count_for(status))
+            }
+        };
+        let status_dropdown = Button::new("automation-run-status-filter")
+            .label(active_label)
+            .dropdown_menu(move |mut menu, _, _| {
+                let view = view_status.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(format!("All ({total_runs})"))
+                        .checked(active_status.is_none())
+                        .on_click(move |_, _, cx| {
+                            let _ = view.update(cx, |this, cx| {
+                                this.status_filter = None;
+                                this.page = 0;
+                                cx.notify();
+                            });
+                        }),
+                );
+                for (status, label, count) in status_counts {
+                    let view = view_status.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(format!("{label} ({count})"))
+                            .checked(active_status == Some(status))
+                            .on_click(move |_, _, cx| {
+                                let _ = view.update(cx, |this, cx| {
+                                    this.status_filter = Some(status);
+                                    this.page = 0;
+                                    cx.notify();
+                                });
+                            }),
+                    );
+                }
+                menu
+            });
+        let status_bar = h_flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .debug_selector(|| "automation-run-filter-bar".into())
+            .child(status_dropdown);
         let runs: Vec<Run> = self
             .snapshot
             .runs
             .iter()
             .filter(|run| {
-                self.matches(self.job_name(&run.job_id), cx)
-                    || self.matches(status_label(run.status), cx)
+                self.status_filter.is_none_or(|status| run.status == status)
+                    && (self.matches(self.job_name(&run.job_id), cx)
+                        || self.matches(status_label(run.status), cx))
             })
             .cloned()
             .collect();
@@ -1434,6 +2064,7 @@ impl AutomationView {
                 .gap_2()
                 .items_center()
                 .child(self.render_view_toggle(cx))
+                .child(status_bar)
                 .child(
                     Button::new("automation-runs-cleanup")
                         .label("Cleanup old runs (7+ days)")

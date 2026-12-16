@@ -39,11 +39,16 @@ pub(super) struct Snapshot {
     pub notice: Option<String>,
     /// The open schedule detail's newest runs (`runs:listBySchedule`).
     pub schedule_runs: Option<ScheduleRuns>,
+    /// The expanded job's newest runs (`runs:listByJob`).
+    pub job_runs: Option<JobRuns>,
+    /// Bookmarked repositories (`repoBookmarks:list`) for the AI worker repo picker.
+    pub bookmarked_repos: Vec<String>,
     pub sequence: u64,
 }
 
-/// `ScheduleDetailPanel` asks for this many recent runs.
+/// `ScheduleDetailPanel` and `JobDetailPanel` ask for this many recent runs.
 pub(super) const SCHEDULE_RUNS: u32 = 10;
+pub(super) const JOB_RUNS: u32 = 10;
 /// `RunList` deletes finished runs older than this many days.
 pub(super) const CLEANUP_DAYS: u32 = 7;
 
@@ -51,6 +56,15 @@ pub(super) const CLEANUP_DAYS: u32 = 7;
 pub(super) struct ScheduleRuns {
     pub schedule_id: String,
     /// `None` until the first read for this schedule answers.
+    pub runs: Option<Vec<Run>>,
+    /// The last failed read; earlier runs stay listed.
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct JobRuns {
+    pub job_id: String,
+    /// `None` until the first read for this job answers.
     pub runs: Option<Vec<Run>>,
     /// The last failed read; earlier runs stay listed.
     pub error: Option<String>,
@@ -101,6 +115,8 @@ impl Default for Snapshot {
             error: None,
             notice: None,
             schedule_runs: None,
+            job_runs: None,
+            bookmarked_repos: vec![],
             sequence: 0,
         }
     }
@@ -120,6 +136,8 @@ pub(super) enum Command {
     Cancel(String),
     /// Follow this schedule's recent runs, or none.
     ScheduleRuns(Option<String>),
+    /// Follow this job's recent runs (`runs:listByJob`), or none.
+    JobRuns(Option<String>),
     /// `runs:cleanupNative` for runs older than [`CLEANUP_DAYS`], after confirmation.
     Cleanup,
     Stop,
@@ -314,7 +332,11 @@ impl Coordinator {
                 self.snapshot.connected = true;
                 self.snapshot.loaded = true;
                 self.snapshot.connection_error = None;
+                if let Ok(repos) = self.backend.repo_bookmarks().await {
+                    self.snapshot.bookmarked_repos = repos;
+                }
                 self.refresh_schedule_runs().await;
+                self.refresh_job_runs().await;
             }
             (jobs, schedules, runs) => {
                 self.snapshot.connected = false;
@@ -352,6 +374,26 @@ impl Coordinator {
             }
         }
     }
+    async fn refresh_job_runs(&mut self) {
+        let Some(id) = self.snapshot.job_runs.as_ref().map(|s| s.job_id.clone()) else {
+            return;
+        };
+        let result = self.backend.job_runs(&id, JOB_RUNS).await;
+        if let Some(current) = self
+            .snapshot
+            .job_runs
+            .as_mut()
+            .filter(|current| current.job_id == id)
+        {
+            match result {
+                Ok(runs) => {
+                    current.runs = Some(runs);
+                    current.error = None;
+                }
+                Err(error) => current.error = Some(error.to_string()),
+            }
+        }
+    }
     async fn command(&mut self, command: Command) -> Result<(), String> {
         match command {
             Command::DismissNotice => {
@@ -377,6 +419,18 @@ impl Coordinator {
                     });
                 }
                 self.refresh_schedule_runs().await;
+                return Ok(());
+            }
+            Command::JobRuns(id) => {
+                let current = self.snapshot.job_runs.as_ref().map(|s| &s.job_id);
+                if current != id.as_ref() {
+                    self.snapshot.job_runs = id.map(|job_id| JobRuns {
+                        job_id,
+                        runs: None,
+                        error: None,
+                    });
+                }
+                self.refresh_job_runs().await;
                 return Ok(());
             }
             Command::Cleanup => {

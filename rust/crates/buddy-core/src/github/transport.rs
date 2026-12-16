@@ -267,6 +267,35 @@ pub(crate) fn fixture_transport(
     }))
 }
 
+/// Maximum retries for idempotent read-only GitHub API requests.
+const MAX_READ_RETRIES: usize = 2;
+/// Longest primary/secondary rate-limit wait automatically honored before returning `RateLimited`.
+const MAX_AUTO_RATE_LIMIT_WAIT_SECS: u64 = 5;
+
+fn retry_delay_ms(attempt: usize) -> u64 {
+    match attempt {
+        0 => 200,
+        _ => 600,
+    }
+}
+
+fn is_short_rate_limit(response: &ApiResponse) -> Option<u64> {
+    let primary = response.status == 429
+        || (response.status == 403
+            && response
+                .headers
+                .get("x-ratelimit-remaining")
+                .map(String::as_str)
+                == Some("0"));
+    let secondary = response.status == 403
+        && response.body.get("code").and_then(Value::as_str) == Some("secondary-rate-limit");
+    if !(primary || secondary) {
+        return None;
+    }
+    let wait = response.retry_after();
+    (wait <= MAX_AUTO_RATE_LIMIT_WAIT_SECS).then_some(wait)
+}
+
 impl<C: Credentials> Transport for HttpTransport<C> {
     fn request<'a>(&'a self, account: &'a AccountScope, request: ApiRequest) -> ApiFuture<'a> {
         Box::pin(async move {
@@ -282,15 +311,11 @@ impl<C: Credentials> Transport for HttpTransport<C> {
             let mut authorization = HeaderValue::from_str(&format!("Bearer {token}"))
                 .map_err(|_| GitHubError::Authentication)?;
             authorization.set_sensitive(true);
-            let mut builder = self
-                .client
-                .request(request.method, url)
-                .header(AUTHORIZATION, authorization)
-                .header("Accept", "application/vnd.github+json")
-                .header("X-GitHub-Api-Version", "2026-03-10");
-            if let Some(body) = request.body {
-                builder = builder.json(&body);
-            }
+            let max_attempts = if request.is_write {
+                1
+            } else {
+                MAX_READ_RETRIES + 1
+            };
             let failure = |error: reqwest::Error| {
                 if request.is_write && !error.is_connect() {
                     GitHubError::UnknownWriteResult
@@ -300,79 +325,135 @@ impl<C: Credentials> Transport for HttpTransport<C> {
                     GitHubError::Network
                 }
             };
-            let mut response = builder.send().await.map_err(failure)?;
-            let status = response.status().as_u16();
-            let headers = [
-                "retry-after",
-                "x-ratelimit-remaining",
-                "x-ratelimit-reset",
-                "link",
-            ]
-            .into_iter()
-            .filter_map(|key| {
-                response
-                    .headers()
-                    .get(key)
-                    .and_then(|v| v.to_str().ok())
-                    .map(|v| (key.to_string(), v.to_string()))
-            })
-            .collect();
-            // Retain only known static error codes. Optional diagnostic-body
-            // failures must not replace the observed HTTP failure.
-            if !(200..=299).contains(&status) {
-                let mut bytes = Vec::new();
-                if matches!(status, 403 | 409) {
-                    while let Ok(Some(chunk)) = response.chunk().await {
-                        if bytes.len().saturating_add(chunk.len()) > 4096 {
-                            break;
-                        }
-                        bytes.extend_from_slice(&chunk);
-                    }
+            for attempt in 0..max_attempts {
+                let mut builder = self
+                    .client
+                    .request(request.method.clone(), url.clone())
+                    .header(AUTHORIZATION, authorization.clone())
+                    .header("Accept", "application/vnd.github+json")
+                    .header("X-GitHub-Api-Version", "2026-03-10");
+                if let Some(body) = &request.body {
+                    builder = builder.json(body);
                 }
-                let body = normalized_error(status, &bytes);
-                return Ok(ApiResponse {
-                    status,
-                    headers,
-                    body,
-                });
-            }
-            if response
-                .content_length()
-                .is_some_and(|n| n > MAX_RESPONSE_BYTES as u64)
-            {
-                return Err(if request.is_write {
-                    GitHubError::UnknownWriteResult
-                } else {
-                    GitHubError::TooLarge
-                });
-            }
-            let mut bytes = Vec::new();
-            while let Some(chunk) = response.chunk().await.map_err(failure)? {
-                if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+                let mut response = match builder.send().await {
+                    Ok(response) => response,
+                    Err(error) => {
+                        let mapped = failure(error);
+                        if !request.is_write && attempt + 1 < max_attempts {
+                            tokio::time::sleep(std::time::Duration::from_millis(retry_delay_ms(
+                                attempt,
+                            )))
+                            .await;
+                            continue;
+                        }
+                        return Err(mapped);
+                    }
+                };
+                let status = response.status().as_u16();
+                let headers = [
+                    "retry-after",
+                    "x-ratelimit-remaining",
+                    "x-ratelimit-reset",
+                    "link",
+                ]
+                .into_iter()
+                .filter_map(|key| {
+                    response
+                        .headers()
+                        .get(key)
+                        .and_then(|v| v.to_str().ok())
+                        .map(|v| (key.to_string(), v.to_string()))
+                })
+                .collect();
+                // Retain only known static error codes. Optional diagnostic-body
+                // failures must not replace the observed HTTP failure.
+                if !(200..=299).contains(&status) {
+                    let mut bytes = Vec::new();
+                    if matches!(status, 403 | 409) {
+                        while let Ok(Some(chunk)) = response.chunk().await {
+                            if bytes.len().saturating_add(chunk.len()) > 4096 {
+                                break;
+                            }
+                            bytes.extend_from_slice(&chunk);
+                        }
+                    }
+                    let body = normalized_error(status, &bytes);
+                    let api_response = ApiResponse {
+                        status,
+                        headers,
+                        body,
+                    };
+                    if !request.is_write && attempt + 1 < max_attempts {
+                        if let Some(wait_secs) = is_short_rate_limit(&api_response) {
+                            tokio::time::sleep(std::time::Duration::from_secs(wait_secs)).await;
+                            continue;
+                        }
+                        if matches!(status, 500 | 502 | 503 | 504) {
+                            tokio::time::sleep(std::time::Duration::from_millis(retry_delay_ms(
+                                attempt,
+                            )))
+                            .await;
+                            continue;
+                        }
+                    }
+                    return Ok(api_response);
+                }
+                if response
+                    .content_length()
+                    .is_some_and(|n| n > MAX_RESPONSE_BYTES as u64)
+                {
                     return Err(if request.is_write {
                         GitHubError::UnknownWriteResult
                     } else {
                         GitHubError::TooLarge
                     });
                 }
-                bytes.extend_from_slice(&chunk);
-            }
-            let body = if bytes.is_empty() {
-                Value::Null
-            } else {
-                serde_json::from_slice(&bytes).map_err(|_| {
-                    if request.is_write {
-                        GitHubError::UnknownWriteResult
-                    } else {
-                        GitHubError::InvalidData
+                let mut bytes = Vec::new();
+                let mut read_failed = None;
+                while let Some(chunk) = match response.chunk().await {
+                    Ok(chunk) => chunk,
+                    Err(error) => {
+                        read_failed = Some(failure(error));
+                        None
                     }
-                })?
-            };
-            Ok(ApiResponse {
-                status,
-                headers,
-                body,
-            })
+                } {
+                    if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+                        return Err(if request.is_write {
+                            GitHubError::UnknownWriteResult
+                        } else {
+                            GitHubError::TooLarge
+                        });
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                if let Some(mapped) = read_failed {
+                    if !request.is_write && attempt + 1 < max_attempts {
+                        tokio::time::sleep(std::time::Duration::from_millis(retry_delay_ms(
+                            attempt,
+                        )))
+                        .await;
+                        continue;
+                    }
+                    return Err(mapped);
+                }
+                let body = if bytes.is_empty() {
+                    Value::Null
+                } else {
+                    serde_json::from_slice(&bytes).map_err(|_| {
+                        if request.is_write {
+                            GitHubError::UnknownWriteResult
+                        } else {
+                            GitHubError::InvalidData
+                        }
+                    })?
+                };
+                return Ok(ApiResponse {
+                    status,
+                    headers,
+                    body,
+                });
+            }
+            Err(GitHubError::Network)
         })
     }
 }
@@ -665,5 +746,109 @@ mod tests {
                 .validate()
                 .is_ok()
         );
+    }
+
+    fn sequence_server(
+        responses: Vec<Vec<u8>>,
+    ) -> (reqwest::Url, std::thread::JoinHandle<Vec<String>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url =
+            reqwest::Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let worker = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for response in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                    .unwrap();
+                let mut bytes = Vec::new();
+                let mut chunk = [0; 2048];
+                loop {
+                    let count = stream.read(&mut chunk).unwrap();
+                    assert!(count > 0);
+                    bytes.extend_from_slice(&chunk[..count]);
+                    if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let header = String::from_utf8_lossy(&bytes[..end]);
+                        let length = header
+                            .lines()
+                            .find_map(|line| {
+                                line.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .and_then(|value| value.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if bytes.len() >= end + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                requests.push(String::from_utf8(bytes).unwrap());
+                stream.write_all(&response).unwrap();
+            }
+            requests
+        });
+        (url, worker)
+    }
+
+    #[tokio::test]
+    async fn read_requests_retry_transient_5xx_and_short_rate_limits_while_writes_never_replay() {
+        let account = AccountScope::new("first", "team").unwrap();
+        let (base, worker) = sequence_server(vec![
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}"
+                .to_vec(),
+        ]);
+        let response = fixture(base)
+            .request(&account, ApiRequest::get("/repos/team/repo"))
+            .await
+            .unwrap();
+        assert_eq!(response.checked(false).unwrap(), json!({"ok":true}));
+        assert_eq!(worker.join().unwrap().len(), 2);
+
+        let (base, worker) = sequence_server(vec![
+            b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}"
+                .to_vec(),
+        ]);
+        let response = fixture(base)
+            .request(&account, ApiRequest::get("/repos/team/repo"))
+            .await
+            .unwrap();
+        assert_eq!(response.checked(false).unwrap(), json!({"ok":true}));
+        assert_eq!(worker.join().unwrap().len(), 2);
+
+        // Long rate-limit windows return immediately without waiting or retrying.
+        let (base, worker) = sequence_server(vec![
+            b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 120\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+        ]);
+        let response = fixture(base)
+            .request(&account, ApiRequest::get("/repos/team/repo"))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.checked(false),
+            Err(GitHubError::RateLimited {
+                retry_after_seconds: 120
+            })
+        );
+        assert_eq!(worker.join().unwrap().len(), 1);
+
+        // Writes never replay even on 503.
+        let (base, worker) = sequence_server(vec![
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+        ]);
+        let response = fixture(base)
+            .request(
+                &account,
+                ApiRequest::post("/repos/team/repo/issues/1/comments", json!({"body":"hi"})),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.checked(true), Err(GitHubError::UnknownWriteResult));
+        assert_eq!(worker.join().unwrap().len(), 1);
     }
 }

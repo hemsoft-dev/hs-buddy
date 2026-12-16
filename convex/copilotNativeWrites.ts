@@ -203,6 +203,7 @@ async function recordFields(ctx: MutationCtx, args: BeginArgs) {
   return {
     category: 'pr-review',
     metadata: {
+      org: review.owner,
       owner: review.owner,
       repo: review.repo,
       prNumber: review.prNumber,

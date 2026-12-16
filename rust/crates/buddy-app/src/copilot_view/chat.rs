@@ -11,7 +11,9 @@ use buddy_core::copilot_results::Category;
 use buddy_core::copilot_runs::{Context as RunContext, Phase};
 use gpui_kit::base::{Disableable, Selectable};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, InteractiveElement, IntoElement,
@@ -98,6 +100,10 @@ pub(crate) struct ChatView {
     inject_seq: u64,
     catalogue: inject::Loader,
     starter: inject::Starter,
+    /// When enabled, interactive chat/assistant sessions use ApproveAllHandler like Electron.
+    allow_tools: bool,
+    /// Pending fallback model ID chosen after model discovery detects an unavailable/disabled model.
+    pending_model_fallback: Option<String>,
 }
 
 #[path = "chat_inject.rs"]
@@ -167,6 +173,9 @@ impl ChatView {
                 if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
                     this.send(this.review.is_some(), window, cx);
                 } else {
+                    if matches!(event, InputEvent::Change) {
+                        this.maybe_detect_account_from_prompt(window, cx);
+                    }
                     cx.notify();
                 }
             },
@@ -205,6 +214,35 @@ impl ChatView {
             inject_seq: 0,
             catalogue: inject::loader(),
             starter: inject::starter(),
+            allow_tools: false,
+            pending_model_fallback: None,
+        }
+    }
+
+    /// Detects a configured GitHub account from `https://github.com/<org>/...` URLs in the prompt.
+    fn maybe_detect_account_from_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.messages.is_empty()
+            || self.review.is_some()
+            || self.run.as_ref().is_some_and(|run| run.snapshot().busy)
+            || !cx.has_global::<Settings>()
+        {
+            return;
+        }
+        let text = self.prompt.read(cx).value().to_string();
+        let Some(detected) =
+            detect_account_from_prompt(&text, &Settings::global(cx).config.github.accounts)
+        else {
+            return;
+        };
+        if !self
+            .account
+            .read(cx)
+            .value()
+            .trim()
+            .eq_ignore_ascii_case(&detected)
+        {
+            self.account
+                .update(cx, |state, cx| state.set_value(detected, window, cx));
         }
     }
     pub fn set_default_account(&mut self, account: Option<String>, cx: &mut Context<Self>) {
@@ -459,11 +497,14 @@ impl ChatView {
     }
 
     fn send(&mut self, saved: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let allow_tools = self.allow_tools && self.review.is_none();
         self.send_with(
             saved,
             window,
             cx,
-            |options, record| copilot_assistant::start_with(options, record.clone()),
+            move |options, record| {
+                copilot_assistant::start_with_tools(options, record.clone(), allow_tools)
+            },
             Self::record_review_run,
         );
     }
@@ -764,6 +805,16 @@ impl ChatView {
                 if this.account.read(cx).value().trim() == account {
                     match result {
                         Ok(Ok(models)) => {
+                            let current = this.model.read(cx).value().trim().to_string();
+                            let current_ok = !current.is_empty()
+                                && models
+                                    .iter()
+                                    .any(|m| !m.is_disabled && m.id.eq_ignore_ascii_case(&current));
+                            if !current_ok
+                                && let Some(fallback) = models.iter().find(|m| !m.is_disabled)
+                            {
+                                this.pending_model_fallback = Some(fallback.id.clone());
+                            }
                             this.models = models;
                             this.models_account = account;
                             this.models_page = 0;
@@ -923,6 +974,10 @@ impl Render for ChatView {
             self.apply_review = false;
         }
         self.apply_defaults(window, cx);
+        if let Some(fallback) = self.pending_model_fallback.take() {
+            self.model
+                .update(cx, |state, cx| state.set_value(fallback, window, cx));
+        }
         self.sync_badge(false, cx);
         let theme = cx.theme();
         let muted = theme.muted_foreground;
@@ -952,17 +1007,24 @@ impl Render for ChatView {
                 .on_click(cx.listener(|this, _, _, cx| this.load_models(cx))),
         );
         if self.models_account == self.account.read(cx).value().trim() {
-            for (index, model) in self
+            let enabled: Vec<_> = self
                 .models
                 .iter()
                 .enumerate()
-                .skip(self.models_page * 8)
-                .take(8)
-            {
+                .filter(|(_, m)| !m.is_disabled)
+                .collect();
+            let disabled_models: Vec<_> = self
+                .models
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.is_disabled)
+                .collect();
+            for (index, model) in enabled.iter().skip(self.models_page * 8).take(8) {
                 let id = model.id.clone();
+                let label = format!("{}{}", model.name, model.billing_label());
                 models = models.child(
-                    Button::new(("copilot-model", index))
-                        .label(model.name.clone())
+                    Button::new(("copilot-model", *index))
+                        .label(label)
                         .disabled(busy || self.models_loading)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.model
@@ -970,13 +1032,15 @@ impl Render for ChatView {
                         })),
                 );
             }
-            if self.models.len() > 8 {
+            if enabled.len() > 8 {
                 models = models.child(
                     Button::new("copilot-models-more")
                         .label("More models")
                         .disabled(self.models_loading)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.models_page = if (this.models_page + 1) * 8 >= this.models.len() {
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let enabled_count =
+                                this.models.iter().filter(|m| !m.is_disabled).count();
+                            this.models_page = if (this.models_page + 1) * 8 >= enabled_count {
                                 0
                             } else {
                                 this.models_page + 1
@@ -984,6 +1048,25 @@ impl Render for ChatView {
                             cx.notify();
                         })),
                 );
+            }
+            if !disabled_models.is_empty() {
+                models = models.child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child("Disabled by policy:"),
+                );
+                for (index, model) in disabled_models.into_iter().take(4) {
+                    models = models.child(
+                        Button::new(("copilot-model-disabled", index))
+                            .label(format!(
+                                "{}{} (disabled)",
+                                model.name,
+                                model.billing_label()
+                            ))
+                            .disabled(true),
+                    );
+                }
             }
         }
         // The category row and Recent sit below the prompt; the conversation
@@ -1182,6 +1265,61 @@ impl Render for ChatView {
                             .child("GitHub account")
                             .child(Input::new(&self.account).disabled(self.account_locked(busy))),
                     )
+                    .children(
+                        (!self.account_locked(busy) && cx.has_global::<Settings>())
+                            .then(|| {
+                                let accounts: Vec<(String, String)> = Settings::global(cx)
+                                    .config
+                                    .github
+                                    .accounts
+                                    .iter()
+                                    .filter(|a| !a.username.is_empty())
+                                    .map(|a| (a.username.clone(), a.org.clone()))
+                                    .collect();
+                                let current = self.account.read(cx).value().trim().to_string();
+                                let view = cx.entity().downgrade();
+                                (!accounts.is_empty()).then(|| {
+                                    v_flex().justify_end().child(
+                                        Button::new("copilot-account-picker")
+                                            .label("Pick account")
+                                            .dropdown_menu(move |mut menu, _, _| {
+                                                for (user, org) in &accounts {
+                                                    let u = user.clone();
+                                                    let label = if org.is_empty() {
+                                                        u.clone()
+                                                    } else {
+                                                        format!("{u} ({org})")
+                                                    };
+                                                    let view = view.clone();
+                                                    menu = menu.item(
+                                                        PopupMenuItem::new(label)
+                                                            .checked(
+                                                                current.eq_ignore_ascii_case(&u),
+                                                            )
+                                                            .on_click(move |_, window, cx| {
+                                                                let u = u.clone();
+                                                                let _ =
+                                                                    view.update(cx, |this, cx| {
+                                                                        this.account.update(
+                                                                            cx,
+                                                                            |state, cx| {
+                                                                                state.set_value(
+                                                                                    u, window, cx,
+                                                                                )
+                                                                            },
+                                                                        );
+                                                                        this.load_models(cx);
+                                                                    });
+                                                            }),
+                                                    );
+                                                }
+                                                menu
+                                            }),
+                                    )
+                                })
+                            })
+                            .flatten(),
+                    )
                     .children(self.shown_quota().map(|quota| {
                         v_flex()
                             .justify_end()
@@ -1215,19 +1353,45 @@ impl Render for ChatView {
             }))
             .child(
                 div()
-                    .h(zpx(if self.sidebar_context.is_some() {
-                        72.0
-                    } else {
-                        110.0
-                    }))
+                    .capture_key_down(cx.listener(
+                        |this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                            let accel = if cfg!(target_os = "macos") {
+                                event.keystroke.modifiers.platform
+                            } else {
+                                event.keystroke.modifiers.control
+                            };
+                            if accel && event.keystroke.key == "enter" {
+                                cx.stop_propagation();
+                                this.send(true, window, cx);
+                            }
+                        },
+                    ))
+                    .h(zpx(72.0))
                     .child(Textarea::new(&self.prompt).disabled(busy || self.review_loading)),
             )
             .children(self.review_prompt_actions(busy, cx))
-            .child(div().text_color(muted).child(if self.review.is_some() {
-                "Enter runs and saves this review · Shift+Enter adds a newline"
-            } else {
-                "Enter sends without saving · Shift+Enter adds a newline"
-            }))
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(div().text_color(muted).child(if self.review.is_some() {
+                        "Enter or Ctrl+Enter runs and saves this review · Shift+Enter adds a newline"
+                    } else {
+                        "Enter sends · Ctrl+Enter runs and saves · Shift+Enter adds a newline"
+                    }))
+                    .children(self.review.is_none().then(|| {
+                        Checkbox::new("copilot-allow-tools")
+                            .label("Allow Copilot SDK tools (approveAll)")
+                            .checked(self.allow_tools)
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.allow_tools = *checked;
+                                cx.notify();
+                            }))
+                    })),
+            )
             .children(self.sidebar_context.is_none().then(|| {
                 self.category_picker(busy || self.models_loading || self.review_loading, cx)
             }))
@@ -1867,6 +2031,73 @@ mod account_tests {
             assert_eq!(view.read(cx).account.read(cx).value(), "cli-login");
         });
     }
+
+    #[test]
+    fn detects_configured_account_from_github_url_in_prompt() {
+        let accounts = vec![
+            buddy_core::config::GitHubAccount {
+                username: "hemsoft".into(),
+                org: "hemsoft-dev".into(),
+                repo_root: None,
+                usage_provider: None,
+                extra: Default::default(),
+            },
+            buddy_core::config::GitHubAccount {
+                username: "workuser".into(),
+                org: "ReliasLearning".into(),
+                repo_root: None,
+                usage_provider: None,
+                extra: Default::default(),
+            },
+        ];
+        assert_eq!(
+            detect_account_from_prompt(
+                "Please inspect https://github.com/reliaslearning/my-repo/pull/42",
+                &accounts
+            ),
+            Some("workuser".into())
+        );
+        assert_eq!(detect_account_from_prompt("No links here", &accounts), None);
+    }
+}
+
+/// Extracts the first `https://github.com/<org>/...` or `http://github.com/<org>/...`
+/// segment from `text` and maps it to a configured account.
+pub(super) fn detect_account_from_prompt(
+    text: &str,
+    accounts: &[buddy_core::config::GitHubAccount],
+) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let mut offset = 0usize;
+    while let Some(rel) = lower[offset..].find("github.com/") {
+        let pos = offset + rel;
+        let prefix = &lower[..pos];
+        let valid_host = prefix.ends_with("https://")
+            || prefix.ends_with("http://")
+            || prefix.ends_with("https://www.")
+            || prefix.ends_with("http://www.")
+            || prefix.is_empty()
+            || prefix
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_whitespace() || matches!(c, '(' | '[' | '<' | '"' | '\''));
+        let rest_start = pos + "github.com/".len();
+        if valid_host {
+            let org = lower[rest_start..]
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+                .next()
+                .unwrap_or("");
+            if !org.is_empty()
+                && let Some(account) = accounts
+                    .iter()
+                    .find(|a| !a.username.is_empty() && a.org.eq_ignore_ascii_case(org))
+            {
+                return Some(account.username.clone());
+            }
+        }
+        offset = rest_start;
+    }
+    None
 }
 
 #[cfg(test)]

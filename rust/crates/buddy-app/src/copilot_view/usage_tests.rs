@@ -28,6 +28,7 @@ fn seed(view: &mut UsageView) {
     view.pool = Some(pool(10));
     view.billing = Some(BillingSnapshot {
         usage: Default::default(),
+        personal_used: None,
         budget_amount: Some(100.0),
         budget_unavailable: false,
         prevent_further_usage: false,
