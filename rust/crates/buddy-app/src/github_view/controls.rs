@@ -242,6 +242,18 @@ impl GitHubView {
                         self.ralph_account(),
                     )
                 });
+            let approve_for_menu = WriteAction::Approve {
+                pull: target.clone(),
+                head_sha: pull.head_sha.clone(),
+            };
+            let already_approved = pull.i_approved;
+            let approval_unknown = pull.approval_count.is_none() && !pull.i_approved;
+            let approve_disabled = disabled || pull.state != "OPEN" || already_approved;
+            let approve_label = if already_approved {
+                "✓ Approved"
+            } else {
+                "Approve…"
+            };
             let mut primary_row = h_flex()
                 .flex_wrap()
                 .gap_2()
@@ -270,12 +282,23 @@ impl GitHubView {
                         .dropdown_menu(move |menu, _, _| {
                             let refresh_view = view_weak.clone();
                             let copy_view = view_weak.clone();
+                            let approve_view = view_weak.clone();
+                            let approve_action = approve_for_menu.clone();
                             let copy_url = more_copy_url.clone();
                             let open_url = more_open_url.clone();
                             menu.item(PopupMenuItem::new("Refresh").on_click(move |_, _, cx| {
                                 let _ =
                                     refresh_view.update(cx, |this, cx| this.load(true, false, cx));
                             }))
+                            .item(
+                                PopupMenuItem::new(approve_label)
+                                    .disabled(approve_disabled)
+                                    .on_click(move |_, _, cx| {
+                                        let _ = approve_view.update(cx, |this, cx| {
+                                            this.prepare(approve_action.clone(), cx)
+                                        });
+                                    }),
+                            )
                             .item(PopupMenuItem::new("Copy Link").on_click(move |_, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
                                 let _ = copy_view.update(cx, |this, cx| {
@@ -332,8 +355,15 @@ impl GitHubView {
                         .gap_2()
                         .child(
                             Button::new("github-approve")
-                                .label("Approve…")
-                                .disabled(disabled || pull.state != "OPEN")
+                                .label(approve_label)
+                                .tooltip(if already_approved {
+                                    "You already approved this pull request"
+                                } else if approval_unknown {
+                                    "Approval state unknown (review history truncated)"
+                                } else {
+                                    "Approve current head commit"
+                                })
+                                .disabled(approve_disabled)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.prepare(approve.clone(), cx)
                                 })),

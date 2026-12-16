@@ -265,6 +265,10 @@ pub struct GitHubView {
     show_resolved_threads: bool,
     collapsed_files: HashSet<String>,
     conversation_more_loading: bool,
+    /// Inline thread reply target and composer state on `PullTab::Conversation`.
+    reply_target: Option<github::ThreadRef>,
+    reply_draft: Entity<TextareaState>,
+    clear_reply_draft: Option<String>,
     /// Tests: entering the view does not read the Convex preferences, which
     /// need the app's I/O runtime.
     #[cfg(test)]
@@ -298,12 +302,16 @@ impl GitHubView {
         let draft = cx.new(|cx| {
             TextareaState::new(window, cx).placeholder("Write a comment or thread reply")
         });
+        let reply_draft =
+            cx.new(|cx| TextareaState::new(window, cx).placeholder("Write an inline thread reply"));
         let nudge_email = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Author's Slack email; leave empty to use their public GitHub email")
         });
-        cx.subscribe(&draft, |_, _, _: &InputEvent, cx| cx.notify())
-            .detach();
+        for field in [&draft, &reply_draft] {
+            cx.subscribe(field, |_, _, _: &InputEvent, cx| cx.notify())
+                .detach();
+        }
         for field in [&filter, &nudge_email] {
             cx.subscribe(field, |_, _, _: &InputEvent, cx| cx.notify())
                 .detach();
@@ -411,6 +419,9 @@ impl GitHubView {
             show_resolved_threads: true,
             collapsed_files: HashSet::new(),
             conversation_more_loading: false,
+            reply_target: None,
+            reply_draft,
+            clear_reply_draft: None,
             #[cfg(test)]
             skip_preference_sync: false,
         }
@@ -1732,6 +1743,15 @@ impl GitHubView {
             WriteAction::RequestCopilot { .. } => Some(github::ReviewKind::Copilot),
             _ => None,
         };
+        let is_inline_reply = matches!(pending.action(), WriteAction::Reply { .. })
+            && matches!(self.route, Route::Pull(_, PullTab::Conversation));
+        let auto_reload_after_write = matches!(
+            pending.action(),
+            WriteAction::Comment { .. }
+                | WriteAction::Reply { .. }
+                | WriteAction::Approve { .. }
+                | WriteAction::Resolve { .. }
+        );
         let action = pending.action().clone();
         let confirmed = match origin {
             Some(origin) => {
@@ -1795,13 +1815,31 @@ impl GitHubView {
                 }
                 match result {
                     Ok(receipt) => {
-                        this.status = Some(format!(
-                            "{} · {} #{}. Refresh to load the updated result.",
-                            receipt.label,
-                            resource.repository.full_name(),
-                            resource.number
-                        ));
-                        if this.current_write_key().as_ref()==Some(&write_key) {this.clear_draft=submitted_draft;}
+                        let same_pr = this.current_write_key().as_ref() == Some(&write_key);
+                        if same_pr {
+                            if is_inline_reply {
+                                this.clear_reply_draft = submitted_draft;
+                                this.reply_target = None;
+                            } else {
+                                this.clear_draft = submitted_draft;
+                            }
+                        }
+                        if same_pr && auto_reload_after_write && this.active {
+                            this.status = Some(format!(
+                                "{} · {} #{}. Refreshing…",
+                                receipt.label,
+                                resource.repository.full_name(),
+                                resource.number
+                            ));
+                            this.load(true, false, cx);
+                        } else {
+                            this.status = Some(format!(
+                                "{} · {} #{}. Refresh to load the updated result.",
+                                receipt.label,
+                                resource.repository.full_name(),
+                                resource.number
+                            ));
+                        }
                     }
                     Err(error) => {
                         this.status = Some(error.to_string());
@@ -1966,6 +2004,8 @@ impl Render for GitHubView {
                 .update(cx, |input, cx| input.set_value("", window, cx));
             self.draft
                 .update(cx, |input, cx| input.set_value("", window, cx));
+            self.reply_draft
+                .update(cx, |input, cx| input.set_value("", window, cx));
             self.clear_inputs = false;
             self.nudge_email
                 .update(cx, |input, cx| input.set_value("", window, cx));
@@ -1974,6 +2014,12 @@ impl Render for GitHubView {
             && self.draft.read(cx).value().as_ref() == submitted
         {
             self.draft
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        if let Some(submitted) = self.clear_reply_draft.take()
+            && self.reply_draft.read(cx).value().as_ref() == submitted
+        {
+            self.reply_draft
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
         if let Some(page_key) = self.current_view_mode_key() {
@@ -1994,6 +2040,7 @@ impl Render for GitHubView {
             .min_h_0()
             .gap_3()
             .p(zpx(16.0))
+            .capture_key_down(cx.listener(|this, event, _, cx| this.handle_key_down(event, cx)))
             .child(self.top(cx));
         if self.account.is_none() {
             return content.child("Add a GitHub account in Settings, then return here.");
@@ -2234,6 +2281,69 @@ impl GitHubView {
         self.show_resolved_threads = true;
         self.collapsed_files.clear();
         self.conversation_more_loading = false;
+        self.reply_target = None;
+    }
+
+    fn handle_key_down(&mut self, event: &gpui_kit::KeyDownEvent, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        if key == "escape" {
+            if self.pending.is_some() {
+                self.pending = None;
+                self.pending_list = None;
+                cx.notify();
+            } else if self.reply_target.is_some() {
+                self.reply_target = None;
+                cx.notify();
+            } else if self.nudge_editing {
+                self.nudge_editing = false;
+                cx.notify();
+            }
+            return;
+        }
+        let send_shortcut = key == "enter"
+            && (event.keystroke.modifiers.secondary(cx) || event.keystroke.modifiers.control);
+        if !send_shortcut
+            || self.write_busy
+            || self.must_reload
+            || self.loading
+            || self.pending.is_some()
+        {
+            return;
+        }
+        if let Some(thread) = self.reply_target.clone() {
+            let body = self.reply_draft.read(cx).value().to_string();
+            if !body.trim().is_empty() {
+                self.prepare(WriteAction::Reply { thread, body }, cx);
+            }
+            return;
+        }
+        match &self.route {
+            Route::Pull(pull, PullTab::Conversation) => {
+                let body = self.draft.read(cx).value().to_string();
+                if !body.trim().is_empty() {
+                    self.prepare(
+                        WriteAction::Comment {
+                            pull: pull.clone(),
+                            body,
+                        },
+                        cx,
+                    );
+                }
+            }
+            Route::Thread(thread) => {
+                let body = self.draft.read(cx).value().to_string();
+                if !body.trim().is_empty() {
+                    self.prepare(
+                        WriteAction::Reply {
+                            thread: thread.0.clone(),
+                            body,
+                        },
+                        cx,
+                    );
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Whether the shown page is a list of rows, and so has an empty state.

@@ -9,6 +9,7 @@ use buddy_core::github::{
 };
 use gpui_kit::base::{Disableable as _, Selectable as _};
 use gpui_kit::component::button::Button;
+use gpui_kit::component::input::Textarea;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{App, ClipboardItem, Context, IntoElement, ParentElement as _, Styled as _, div};
 
@@ -1231,6 +1232,11 @@ impl GitHubView {
         };
         let thread_ref = thread.reference.clone();
         let resolve_ref = thread.reference.clone();
+        let reply_ref = thread.reference.clone();
+        let reply_open = self
+            .reply_target
+            .as_ref()
+            .is_some_and(|active| active.id() == thread.reference.id());
         let next_resolved = !thread.resolved;
 
         let mut header = h_flex()
@@ -1269,23 +1275,45 @@ impl GitHubView {
                     .children(thread.outdated.then(|| pill_badge("Outdated", false, cx))),
             )
             .child(
-                Button::new(format!("{id_prefix}-resolve"))
-                    .small()
-                    .label(if thread.resolved {
-                        "Reopen…"
-                    } else {
-                        "Resolve…"
-                    })
-                    .disabled(disabled)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.prepare(
-                            WriteAction::Resolve {
-                                thread: resolve_ref.clone(),
-                                resolved: next_resolved,
-                            },
-                            cx,
-                        );
-                    })),
+                h_flex()
+                    .gap_1()
+                    .child(
+                        Button::new(format!("{id_prefix}-reply-toggle"))
+                            .small()
+                            .label(if reply_open { "Cancel reply" } else { "Reply" })
+                            .disabled(disabled)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this
+                                    .reply_target
+                                    .as_ref()
+                                    .is_some_and(|active| active.id() == reply_ref.id())
+                                {
+                                    this.reply_target = None;
+                                } else {
+                                    this.reply_target = Some(reply_ref.clone());
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new(format!("{id_prefix}-resolve"))
+                            .small()
+                            .label(if thread.resolved {
+                                "Reopen…"
+                            } else {
+                                "Resolve…"
+                            })
+                            .disabled(disabled)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.prepare(
+                                    WriteAction::Resolve {
+                                        thread: resolve_ref.clone(),
+                                        resolved: next_resolved,
+                                    },
+                                    cx,
+                                );
+                            })),
+                    ),
             );
         if let Some(total) = thread.total_comments
             && total > thread.comments.items.len() as u64
@@ -1361,6 +1389,58 @@ impl GitHubView {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open(Route::Thread(ThreadRefKey(more_ref.clone())), cx);
                     })),
+            );
+        }
+        if reply_open {
+            let submit_thread = thread.reference.clone();
+            let draft_empty = self.reply_draft.read(cx).value().trim().is_empty();
+            card = card.child(
+                v_flex()
+                    .gap_2()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        Textarea::new(&self.reply_draft)
+                            .h(zpx(80.0))
+                            .disabled(self.write_busy),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new(format!("{id_prefix}-reply-submit"))
+                                    .small()
+                                    .label("Review reply…")
+                                    .disabled(disabled || draft_empty)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let body = this.reply_draft.read(cx).value().to_string();
+                                        this.prepare(
+                                            WriteAction::Reply {
+                                                thread: submit_thread.clone(),
+                                                body,
+                                            },
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new(format!("{id_prefix}-reply-cancel"))
+                                    .small()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.reply_target = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .text_size(zpx(11.0))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Ctrl/Cmd+Enter to review · Esc to cancel"),
+                            ),
+                    ),
             );
         }
         card

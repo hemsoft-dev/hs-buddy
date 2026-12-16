@@ -2673,3 +2673,56 @@ fn repo_pull_and_issue_lists_share_per_repo_view_modes(cx: &mut gpui_kit::TestAp
         });
     });
 }
+
+#[gpui_kit::test]
+fn keyboard_shortcuts_prepare_comment_or_inline_reply_and_escape_cancels(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let transport = Arc::new(WriteFixture::default());
+    let view = write_fixture_view(cx, transport);
+
+    cx.update(|cx| {
+        let window = cx.windows()[0];
+        window
+            .update(cx, |_, window, cx| {
+                view.update(cx, |this, cx| {
+                    this.draft.update(cx, |input, cx| {
+                        input.set_value("Shortcut comment", window, cx)
+                    });
+                    let ctrl_enter = gpui_kit::KeyDownEvent {
+                        keystroke: gpui_kit::Keystroke {
+                            modifiers: gpui_kit::Modifiers::control(),
+                            key: "enter".into(),
+                            key_char: None,
+                        },
+                        is_held: false,
+                        prefer_character_input: false,
+                    };
+                    this.handle_key_down(&ctrl_enter, cx);
+                    assert!(matches!(
+                        this.pending.as_ref().map(|p| p.action()),
+                        Some(WriteAction::Comment { body, .. }) if body == "Shortcut comment"
+                    ));
+
+                    // Escape cancels pending confirmation.
+                    let escape = gpui_kit::KeyDownEvent {
+                        keystroke: gpui_kit::Keystroke {
+                            modifiers: gpui_kit::Modifiers::default(),
+                            key: "escape".into(),
+                            key_char: None,
+                        },
+                        is_held: false,
+                        prefer_character_input: false,
+                    };
+                    this.handle_key_down(&escape, cx);
+                    assert!(this.pending.is_none());
+
+                    // Escape also closes nudge editing when no confirmation is open.
+                    this.nudge_editing = true;
+                    this.handle_key_down(&escape, cx);
+                    assert!(!this.nudge_editing);
+                });
+            })
+            .unwrap();
+    });
+}
