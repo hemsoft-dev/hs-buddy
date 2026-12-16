@@ -93,6 +93,19 @@ pub fn local_repository(
     name: &str,
     username: Option<&str>,
 ) -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    local_repository_with_home(accounts, owner, name, username, home.as_deref())
+}
+
+pub(crate) fn local_repository_with_home(
+    accounts: &[buddy_core::config::GitHubAccount],
+    owner: &str,
+    name: &str,
+    username: Option<&str>,
+    home: Option<&std::path::Path>,
+) -> Option<PathBuf> {
     let root = |account: &buddy_core::config::GitHubAccount| {
         account
             .repo_root
@@ -113,14 +126,11 @@ pub fn local_repository(
         Some(account) => root(account),
         None => accounts.iter().filter(organization).find_map(root),
     };
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from);
     buddy_core::terminal::resolve_repository_path(
         owner,
         name,
         configured_root.as_deref(),
-        home.as_deref(),
+        home,
         &[],
     )
 }
