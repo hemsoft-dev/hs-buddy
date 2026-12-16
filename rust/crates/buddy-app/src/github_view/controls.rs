@@ -1,6 +1,15 @@
 use super::*;
 use buddy_core::github::{BookmarkTarget, GitHubLabel, Reaction, RepositoryRef};
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+
+const LIST_COL_AUTHOR: f32 = 135.0;
+const LIST_COL_REPO: f32 = 145.0;
+const LIST_COL_UPDATED: f32 = 80.0;
+const LIST_COL_STATUS: f32 = 70.0;
+const LIST_COL_REVIEWS: f32 = 60.0;
+const LIST_COL_LABELS: f32 = 170.0;
 
 fn initials_for(name: &str) -> String {
     let mut chars = name
@@ -715,27 +724,117 @@ impl GitHubView {
         match self.route {
             Route::Pulls(_) => {
                 header = header
-                    .child(div().flex_1().min_w(zpx(180.0)).child("Title"))
-                    .child(div().w(zpx(130.0)).child("Author"))
-                    .child(div().w(zpx(160.0)).child("Repo"))
-                    .child(div().w(zpx(95.0)).child("Updated"))
-                    .child(div().w(zpx(90.0)).child("Status"))
-                    .child(div().w(zpx(95.0)).child("Reviews"));
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(zpx(240.0))
+                            .overflow_hidden()
+                            .child("Title"),
+                    )
+                    .child(
+                        div()
+                            .w(zpx(LIST_COL_AUTHOR))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .child("Author"),
+                    )
+                    .child(
+                        div()
+                            .w(zpx(LIST_COL_REPO))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .child("Repo"),
+                    )
+                    .child(
+                        div()
+                            .w(zpx(LIST_COL_UPDATED))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .child("Updated"),
+                    )
+                    .child(
+                        div()
+                            .w(zpx(LIST_COL_STATUS))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .child("Status"),
+                    )
+                    .child(
+                        div()
+                            .w(zpx(LIST_COL_REVIEWS))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .child("Reviews"),
+                    );
             }
             Route::Repository(_, RepoTab::Pulls | RepoTab::ClosedPulls) => {
                 header = header
-                    .child(div().flex_1().min_w(zpx(200.0)).child("Title"))
-                    .child(div().w(zpx(130.0)).child("Author"))
-                    .child(div().w(zpx(95.0)).child("Updated"))
-                    .child(div().w(zpx(90.0)).child("Status"))
-                    .child(div().w(zpx(95.0)).child("Reviews"));
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(zpx(240.0))
+                            .overflow_hidden()
+                            .child("Title"),
+                    )
+                    .child(
+                        div()
+                            .w(zpx(LIST_COL_AUTHOR))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .child("Author"),
+                    )
+                    .child(
+                        div()
+                            .w(zpx(LIST_COL_UPDATED))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .child("Updated"),
+                    )
+                    .child(
+                        div()
+                            .w(zpx(LIST_COL_STATUS))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .child("Status"),
+                    )
+                    .child(
+                        div()
+                            .w(zpx(LIST_COL_REVIEWS))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .child("Reviews"),
+                    );
             }
             Route::Repository(_, RepoTab::Issues | RepoTab::ClosedIssues) => {
                 header = header
-                    .child(div().flex_1().min_w(zpx(220.0)).child("Title"))
-                    .child(div().w(zpx(130.0)).child("Author"))
-                    .child(div().w(zpx(180.0)).child("Labels"))
-                    .child(div().w(zpx(95.0)).child("Updated"));
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(zpx(240.0))
+                            .overflow_hidden()
+                            .child("Title"),
+                    )
+                    .child(
+                        div()
+                            .w(zpx(LIST_COL_AUTHOR))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .child("Author"),
+                    )
+                    .child(
+                        div()
+                            .w(zpx(LIST_COL_LABELS))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .child("Labels"),
+                    )
+                    .child(
+                        div()
+                            .w(zpx(LIST_COL_UPDATED))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .child("Updated"),
+                    );
             }
             _ => {}
         }
@@ -752,12 +851,19 @@ impl GitHubView {
             .listed
             .as_ref()
             .is_some_and(|listed| self.is_pull_unseen(&listed.target.web_url(), cx));
-        let mut title_cell = h_flex().flex_1().min_w(zpx(180.0)).items_center().gap_2();
+        let mut title_cell = h_flex()
+            .flex_1()
+            .min_w(zpx(240.0))
+            .overflow_hidden()
+            .items_center()
+            .gap_2();
         if let Some(route) = &row.route {
             let route = route.clone();
             let row_account = row.account.clone();
             title_cell = title_cell.child(
                 Button::new(format!("github-item-{index}"))
+                    .ghost()
+                    .small()
                     .label(row.title.clone())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_in_account(row_account.clone(), route.clone(), cx)
@@ -766,6 +872,8 @@ impl GitHubView {
         } else {
             title_cell = title_cell.child(
                 div()
+                    .min_w_0()
+                    .truncate()
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                     .child(row.title.clone()),
             );
@@ -777,12 +885,19 @@ impl GitHubView {
             title_cell = title_cell.child(pill_badge("Draft", false, cx));
         }
 
-        let mut author_cell = h_flex().w(zpx(130.0)).items_center().gap_1().min_w_0();
+        let mut author_cell = h_flex()
+            .w(zpx(LIST_COL_AUTHOR))
+            .flex_shrink_0()
+            .overflow_hidden()
+            .items_center()
+            .gap_1();
         if let Some(author) = &row.author {
             let login = author.clone();
             let row_account = row.account.clone();
             author_cell = author_cell.child(initials_badge(author, cx)).child(
                 Button::new(format!("github-item-author-{index}"))
+                    .ghost()
+                    .small()
                     .label(format!("@{login}"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_in_account(
@@ -813,7 +928,10 @@ impl GitHubView {
                         .unwrap_or_default();
                     line = line.child(
                         div()
-                            .w(zpx(160.0))
+                            .w(zpx(LIST_COL_REPO))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .truncate()
                             .text_size(zpx(12.0))
                             .text_color(cx.theme().muted_foreground)
                             .child(repo_name),
@@ -859,21 +977,30 @@ impl GitHubView {
                 line = line
                     .child(
                         div()
-                            .w(zpx(95.0))
+                            .w(zpx(LIST_COL_UPDATED))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .truncate()
                             .text_size(zpx(12.0))
                             .text_color(cx.theme().muted_foreground)
                             .child(updated),
                     )
                     .child(
                         div()
-                            .w(zpx(90.0))
+                            .w(zpx(LIST_COL_STATUS))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .truncate()
                             .text_size(zpx(12.0))
                             .text_color(cx.theme().muted_foreground)
                             .child(status_text),
                     )
                     .child(
                         div()
-                            .w(zpx(95.0))
+                            .w(zpx(LIST_COL_REVIEWS))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .truncate()
                             .text_size(zpx(12.0))
                             .text_color(if row.pull_meta.as_ref().is_some_and(|m| m.i_approved) {
                                 cx.theme().primary
@@ -884,7 +1011,12 @@ impl GitHubView {
                     );
             }
             Route::Repository(_, RepoTab::Issues | RepoTab::ClosedIssues) => {
-                let mut labels_cell = h_flex().w(zpx(180.0)).flex_wrap().gap_1().min_w_0();
+                let mut labels_cell = h_flex()
+                    .w(zpx(LIST_COL_LABELS))
+                    .flex_shrink_0()
+                    .overflow_hidden()
+                    .flex_wrap()
+                    .gap_1();
                 for label in row.labels.iter().take(4) {
                     labels_cell = labels_cell.child(label_chip(label, cx));
                 }
@@ -895,7 +1027,10 @@ impl GitHubView {
                     .unwrap_or_else(|| "—".into());
                 line = line.child(labels_cell).child(
                     div()
-                        .w(zpx(95.0))
+                        .w(zpx(LIST_COL_UPDATED))
+                        .flex_shrink_0()
+                        .overflow_hidden()
+                        .truncate()
                         .text_size(zpx(12.0))
                         .text_color(cx.theme().muted_foreground)
                         .child(updated),
