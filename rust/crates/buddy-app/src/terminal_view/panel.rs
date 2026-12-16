@@ -1,9 +1,11 @@
 //! Bottom-panel sessions are independent of the full terminal workspace.
 use super::grid::{GridEvent, TerminalGrid};
+use super::prompts::{PromptEvent, PromptView};
 use crate::{runtime::Runtime, settings::Settings, zoom::zpx};
 use buddy_core::terminal::{Session, ShellSpec, TerminalSize};
 use buddy_core::terminal_backend::TerminalBackend;
 use buddy_core::terminal_panel::{PanelTab, parse_tabs};
+use buddy_core::terminal_workspaces::LaunchTicket;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -15,10 +17,15 @@ use gpui_kit::{
 };
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
+/// Emitted when the user requests a new bottom-panel terminal tab so the shell
+/// can supply the active view's repository context (matching Electron `App.tsx`).
+pub struct NewTerminal;
+
 struct Tab {
     id: String,
     metadata: PanelTab,
     grid: Option<Entity<TerminalGrid>>,
+    ticket: Option<LaunchTicket>,
     starting: bool,
     error: Option<String>,
     /// Why the shell started somewhere other than the saved folder.
@@ -61,8 +68,11 @@ pub struct TerminalPanel {
     remote: Option<Vec<PanelTab>>,
     read_ok: bool,
     invalid_cache: bool,
+    prompts: Entity<PromptView>,
+    show_prompts: bool,
 }
 impl EventEmitter<crate::explorer_view::OpenPath> for TerminalPanel {}
+impl EventEmitter<NewTerminal> for TerminalPanel {}
 
 impl TerminalPanel {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -92,6 +102,34 @@ impl TerminalPanel {
             }
         })
         .detach();
+        let prompts = cx.new(|cx| PromptView::new(window, cx));
+        cx.subscribe(&prompts, |this, _, event, cx| {
+            match event {
+                PromptEvent::Paste { id, target, text } => {
+                    let active_grid = this
+                        .tabs
+                        .iter()
+                        .find(|tab| Some(&tab.id) == this.selected.as_ref())
+                        .filter(|tab| tab.ticket.as_ref() == Some(target))
+                        .and_then(|tab| tab.grid.clone());
+                    if this.visible
+                        && this.show_prompts
+                        && let Some(grid) = active_grid
+                    {
+                        this.focus_grid = true;
+                        grid.update(cx, |grid, cx| {
+                            grid.paste(text.clone(), Some(id.to_string()), true, cx)
+                        });
+                    } else {
+                        this.prompts.update(cx, |prompts, cx| {
+                            prompts.paste_result(&id.to_string(), Some(false), cx)
+                        });
+                    }
+                }
+            }
+            cx.notify();
+        })
+        .detach();
         Self {
             tabs,
             selected,
@@ -111,6 +149,8 @@ impl TerminalPanel {
             remote: None,
             read_ok: false,
             invalid_cache,
+            prompts,
+            show_prompts: false,
         }
     }
 
@@ -119,11 +159,23 @@ impl TerminalPanel {
             id: uuid::Uuid::new_v4().to_string(),
             metadata,
             grid: None,
+            ticket: None,
             starting: false,
             error: None,
             notice: None,
             pending_cwd: None,
         }
+    }
+
+    fn update_prompt_target(&self, cx: &mut Context<Self>) {
+        let ticket = self
+            .tabs
+            .iter()
+            .find(|tab| Some(&tab.id) == self.selected.as_ref())
+            .and_then(|tab| tab.ticket.clone());
+        let visible = self.visible && self.show_prompts;
+        self.prompts
+            .update(cx, |prompts, cx| prompts.set_target(visible, ticket, cx));
     }
 
     pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
@@ -335,6 +387,7 @@ impl TerminalPanel {
                 });
             }
         }
+        self.update_prompt_target(cx);
     }
 
     fn start_selected(&mut self, cx: &mut Context<Self>) {
@@ -353,21 +406,26 @@ impl TerminalPanel {
         }
         tab.starting = true;
         let id = tab.id.clone();
-        let cwd = tab
-            .metadata
-            .repo_slug
-            .as_deref()
-            .and_then(|slug| slug.split_once('/'))
-            .and_then(|(owner, name)| {
-                crate::ralph_view::local_repository(
-                    &Settings::global(cx).config.github.accounts,
-                    owner,
-                    name,
-                    None,
-                )
-            })
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_else(|| tab.metadata.cwd.clone());
+        let cwd = if !tab.metadata.cwd.trim().is_empty()
+            && std::path::Path::new(&tab.metadata.cwd).is_dir()
+        {
+            tab.metadata.cwd.clone()
+        } else {
+            tab.metadata
+                .repo_slug
+                .as_deref()
+                .and_then(|slug| slug.split_once('/'))
+                .and_then(|(owner, name)| {
+                    crate::ralph_view::local_repository(
+                        &Settings::global(cx).config.github.accounts,
+                        owner,
+                        name,
+                        None,
+                    )
+                })
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_else(|| tab.metadata.cwd.clone())
+        };
         let shell_config = Settings::global(cx)
             .config
             .native
@@ -425,10 +483,30 @@ impl TerminalPanel {
                                 if matches!(event, GridEvent::StatusChanged) {
                                     this.confirm_start_directory(&tab_id, cx);
                                 }
+                                match event {
+                                    GridEvent::PasteWritten { tag: Some(tag) } => {
+                                        this.prompts.update(cx, |prompts, cx| {
+                                            prompts.paste_result(tag, Some(true), cx)
+                                        });
+                                    }
+                                    GridEvent::PasteNotSent { tag: Some(tag) } => {
+                                        this.prompts.update(cx, |prompts, cx| {
+                                            prompts.paste_result(tag, Some(false), cx)
+                                        });
+                                    }
+                                    GridEvent::PasteUncertain { tag: Some(tag) } => {
+                                        this.prompts.update(cx, |prompts, cx| {
+                                            prompts.paste_result(tag, None, cx)
+                                        });
+                                    }
+                                    _ => {}
+                                }
                                 cx.notify();
                             })
                             .detach();
                             this.tabs[index].grid = Some(grid);
+                            this.tabs[index].ticket =
+                                Some(LaunchTicket::for_panel(id.clone(), uuid::Uuid::new_v4()));
                             this.focus_grid = true;
                             this.confirm_start_directory(&id, cx);
                         }
@@ -540,13 +618,44 @@ impl Render for TerminalPanel {
             window.focus(&self.controls_focus, cx);
             self.focus_controls = false;
         }
+        let menu_weak = cx.entity().downgrade();
+        let show_prompts = self.show_prompts;
         let mut header = h_flex()
             .track_focus(&self.controls_focus)
             .gap_1()
             .items_center()
             .px_2()
             .py_1()
-            .child("TERMINAL");
+            .child(
+                Button::new("panel-terminal-menu")
+                    .ghost()
+                    .xsmall()
+                    .label("TERMINAL ▾")
+                    .dropdown_menu(move |menu, _, _| {
+                        let prompt_view = menu_weak.clone();
+                        let new_view = menu_weak.clone();
+                        menu.item(
+                            PopupMenuItem::new(if show_prompts {
+                                "Hide Prompt Library"
+                            } else {
+                                "Prompt Library"
+                            })
+                            .on_click(move |_, _, cx| {
+                                let _ = prompt_view.update(cx, |this, cx| {
+                                    this.show_prompts = !this.show_prompts;
+                                    this.update_prompt_target(cx);
+                                    cx.notify();
+                                });
+                            }),
+                        )
+                        .item(
+                            PopupMenuItem::new("New Terminal").on_click(move |_, _, cx| {
+                                let _ = new_view.update(cx, |_, cx| cx.emit(NewTerminal));
+                            }),
+                        )
+                    })
+                    .on_open_change(|open, _, cx| crate::browser_view::Overlays::set(*open, cx)),
+            );
         let mut tab_row = h_flex().min_w_0().flex_1().overflow_x_scrollbar();
         for tab in &self.tabs {
             let select = tab.id.clone();
@@ -620,7 +729,7 @@ impl Render for TerminalPanel {
                     .icon(gpui_kit::assets::IconName::Plus)
                     .tooltip("New Terminal")
                     .accessibility_label("New Terminal")
-                    .on_click(cx.listener(|this, _, _, cx| this.add(None, cx))),
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(NewTerminal))),
             )
             .child(div().flex_1());
         let selected = self.selected.clone();
@@ -858,6 +967,7 @@ impl Render for TerminalPanel {
                                     .find(|tab| Some(&tab.id) == this.selected.as_ref())
                                 {
                                     tab.grid = None;
+                                    tab.ticket = None;
                                     tab.error = None;
                                     tab.notice = None;
                                     tab.pending_cwd = None;
@@ -889,7 +999,26 @@ impl Render for TerminalPanel {
                 })
                 .into_any_element()
         };
-        root.child(div().flex_1().min_h_0().min_w_0().child(content))
+        if self.show_prompts {
+            root.child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .child(div().flex_1().min_h_0().min_w_0().child(content))
+                    .child(
+                        div()
+                            .w(zpx(340.0))
+                            .h_full()
+                            .min_h_0()
+                            .border_l_1()
+                            .border_color(cx.theme().border)
+                            .child(self.prompts.clone()),
+                    ),
+            )
+        } else {
+            root.child(div().flex_1().min_h_0().min_w_0().child(content))
+        }
     }
 }
 

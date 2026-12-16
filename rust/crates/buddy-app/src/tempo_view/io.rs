@@ -73,6 +73,7 @@ pub(super) async fn connect(
     entered: Option<Credentials>,
     previous: Option<Binding>,
     retaining_draft: bool,
+    cache: Option<Arc<buddy_core::data_cache::DataCache>>,
 ) -> Result<Option<Connection>, String> {
     let save = entered.is_some();
     let value = match entered {
@@ -94,11 +95,12 @@ pub(super) async fn connect(
             None,
         )
     };
-    let mut session = Session::connect_current_month_at(
+    let mut session = Session::connect_current_month_with_cache(
         &config,
         Arc::new(client),
         Arc::new(jira),
         fixed_now.unwrap_or_else(Timestamp::now),
+        cache,
     )
     .await
     .map_err(|e| e.to_string())?;
@@ -141,6 +143,7 @@ pub(super) async fn apply(
     operation: Operation,
 ) -> Result<Update, String> {
     let now = connection.now();
+    let force_fresh_metadata = matches!(&operation, Operation::Refresh);
     let reload_metadata = matches!(
         &operation,
         Operation::Refresh | Operation::Today | Operation::Range(_) | Operation::Month(_)
@@ -221,7 +224,11 @@ pub(super) async fn apply(
     }.map_err(|e|e.to_string())?;
     if reload_metadata {
         connection.templates = None;
-        connection.metadata = Arc::new(super::metadata::Metadata::load(&connection.session).await);
+        connection.metadata = Arc::new(if force_fresh_metadata {
+            super::metadata::Metadata::load_fresh(&connection.session).await
+        } else {
+            super::metadata::Metadata::load(&connection.session).await
+        });
     }
     Ok(Update::Message(tone, message.to_owned()))
 }

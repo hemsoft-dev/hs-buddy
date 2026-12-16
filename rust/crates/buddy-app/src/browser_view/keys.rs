@@ -1,6 +1,8 @@
 //! Buddy's own shortcuts, which a page hands back. X11 sends a key to the
 //! window under the pointer, so with the pointer resting over a WebKitGTK page
-//! Ctrl+Q and the tab shortcuts reached the page instead of Buddy (#880).
+//! Ctrl+Q and the tab shortcuts reached the page instead of Buddy (#880). On
+//! Windows and macOS, focused WebView2/WKWebView pages forward the same
+//! claimed shortcuts back to Buddy.
 
 use gpui_kit::{Action, App, Keystroke};
 
@@ -25,9 +27,8 @@ pub fn claimed(cx: &App) -> Vec<Keystroke> {
         .collect()
 }
 
-#[cfg(any(target_os = "linux", test))]
-/// A key as the engine reports it: the modifiers held and the GDK name of
-/// its lowercase key value (`q`, `ISO_Left_Tab`, `F4`, `plus`).
+/// A key as the engine reports it: the modifiers held and a platform key name
+/// (`q`, `Tab`, `ISO_Left_Tab`, `F4`, `plus`, `=`, etc.).
 #[derive(Debug, Default)]
 pub struct Pressed<'a> {
     pub control: bool,
@@ -39,32 +40,96 @@ pub struct Pressed<'a> {
 
 #[cfg(any(target_os = "linux", test))]
 pub fn is_claimed(claimed: &[Keystroke], pressed: &Pressed) -> bool {
+    matched_stroke(claimed, pressed).is_some()
+}
+
+/// Returns the first claimed Buddy shortcut matching `pressed`.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub fn matched_stroke(claimed: &[Keystroke], pressed: &Pressed) -> Option<Keystroke> {
     let key = key_name(pressed.name);
-    let bound = |shift: bool| {
-        claimed.iter().any(|stroke| {
-            let held = &stroke.modifiers;
-            held.control == pressed.control
-                && held.alt == pressed.alt
-                && held.platform == pressed.platform
-                && held.shift == shift
-                && stroke.key == key
-        })
+    let find = |shift: bool| {
+        claimed
+            .iter()
+            .find(|stroke| {
+                let held = &stroke.modifiers;
+                held.control == pressed.control
+                    && held.alt == pressed.alt
+                    && held.platform == pressed.platform
+                    && held.shift == shift
+                    && stroke.key == key
+            })
+            .cloned()
     };
     // Shift that only produced a symbol isn't part of its binding: Ctrl++ is
     // Ctrl+Shift+= on a US keyboard.
-    bound(pressed.shift)
-        || (pressed.shift && key.chars().all(|c| c.is_ascii_punctuation()) && bound(false))
+    find(pressed.shift).or_else(|| {
+        (pressed.shift && key.chars().all(|c| c.is_ascii_punctuation()))
+            .then(|| find(false))
+            .flatten()
+    })
 }
 
-#[cfg(any(target_os = "linux", test))]
-/// GPUI's name for a GDK key name.
-fn key_name(gdk: &str) -> String {
-    match gdk {
+/// GPUI's name for a platform key name (GDK or normalized OS name).
+fn key_name(name: &str) -> String {
+    match name {
         "Tab" | "ISO_Left_Tab" => "tab".into(),
         "equal" | "KP_Equal" => "=".into(),
         "plus" | "KP_Add" => "+".into(),
         "minus" | "KP_Subtract" => "-".into(),
         other => other.to_ascii_lowercase(),
+    }
+}
+
+/// Maps a Windows virtual-key code from WebView2 `AcceleratorKeyPressed` to a
+/// key name understood by [`matched_stroke`].
+#[cfg(any(windows, test))]
+pub fn windows_key_name(vk: u32, shift: bool) -> Option<String> {
+    match vk {
+        0x09 => Some("tab".into()),
+        0x25 => Some("left".into()),
+        0x27 => Some("right".into()),
+        0x70..=0x7B => Some(format!("f{}", vk - 0x6F)),
+        0x30..=0x39 => Some((vk as u8 as char).to_string()),
+        0x41..=0x5A => Some(((vk as u8).to_ascii_lowercase() as char).to_string()),
+        0xBB => Some(if shift { "+" } else { "=" }.into()),
+        0x6B => Some("+".into()),
+        0xBD | 0x6D => Some("-".into()),
+        _ => None,
+    }
+}
+
+/// Maps a macOS hardware key code and `charactersIgnoringModifiers` to a key
+/// name understood by [`matched_stroke`].
+#[cfg(any(target_os = "macos", test))]
+pub fn macos_key_name(key_code: u16, chars_ignoring_modifiers: Option<&str>) -> Option<String> {
+    match key_code {
+        48 => return Some("tab".into()),
+        123 => return Some("left".into()),
+        124 => return Some("right".into()),
+        122 => return Some("f1".into()),
+        120 => return Some("f2".into()),
+        99 => return Some("f3".into()),
+        118 => return Some("f4".into()),
+        96 => return Some("f5".into()),
+        97 => return Some("f6".into()),
+        98 => return Some("f7".into()),
+        100 => return Some("f8".into()),
+        101 => return Some("f9".into()),
+        109 => return Some("f10".into()),
+        103 => return Some("f11".into()),
+        111 => return Some("f12".into()),
+        _ => {}
+    }
+    let chars = chars_ignoring_modifiers?;
+    if chars == "\t" || chars == "\u{19}" {
+        return Some("tab".into());
+    }
+    let mut iter = chars.chars();
+    let ch = iter.next()?;
+    if iter.next().is_none() && ch.is_ascii_graphic() {
+        Some(ch.to_ascii_lowercase().to_string())
+    } else {
+        None
     }
 }
 
@@ -179,5 +244,56 @@ mod tests {
             ..ctrl("q")
         };
         assert!(!is_claimed(&claimed, &alt));
+    }
+
+    #[test]
+    fn windows_and_macos_key_mappers_match_tab_and_app_shortcuts() {
+        let win_claimed = strokes(&["ctrl-tab", "ctrl-shift-tab", "ctrl-f4", "f11", "ctrl-+"]);
+        for (vk, shift, expected) in [
+            (0x09, false, "tab"),
+            (0x09, true, "tab"),
+            (0x73, false, "f4"),
+            (0xBB, true, "+"),
+        ] {
+            let name = windows_key_name(vk, shift).unwrap();
+            assert_eq!(name, expected);
+            let pressed = Pressed {
+                control: true,
+                shift,
+                name: &name,
+                ..Pressed::default()
+            };
+            assert!(matched_stroke(&win_claimed, &pressed).is_some());
+        }
+        assert_eq!(windows_key_name(0x7A, false).as_deref(), Some("f11"));
+        assert_eq!(windows_key_name(0x25, false).as_deref(), Some("left"));
+        assert_eq!(windows_key_name(0x27, false).as_deref(), Some("right"));
+        assert!(windows_key_name(0x1B, false).is_none());
+
+        let mac_claimed = strokes(&["ctrl-tab", "ctrl-shift-tab", "ctrl-f4", "cmd-f4"]);
+        assert_eq!(macos_key_name(48, Some("\t")).as_deref(), Some("tab"));
+        assert_eq!(macos_key_name(48, Some("\u{19}")).as_deref(), Some("tab"));
+        assert_eq!(macos_key_name(123, None).as_deref(), Some("left"));
+        assert_eq!(macos_key_name(124, None).as_deref(), Some("right"));
+        assert_eq!(macos_key_name(118, None).as_deref(), Some("f4"));
+        assert_eq!(macos_key_name(12, Some("Q")).as_deref(), Some("q"));
+        let mac_ctrl_tab = Pressed {
+            control: true,
+            name: &macos_key_name(48, Some("\t")).unwrap(),
+            ..Pressed::default()
+        };
+        assert_eq!(
+            matched_stroke(&mac_claimed, &mac_ctrl_tab).map(|s| s.key),
+            Some("tab".into())
+        );
+        let mac_ctrl_f4 = Pressed {
+            control: true,
+            name: &macos_key_name(118, None).unwrap(),
+            ..Pressed::default()
+        };
+        assert_eq!(
+            matched_stroke(&mac_claimed, &mac_ctrl_f4).map(|s| s.key),
+            Some("f4".into())
+        );
     }
 }

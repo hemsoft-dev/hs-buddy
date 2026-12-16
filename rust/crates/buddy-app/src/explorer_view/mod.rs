@@ -78,6 +78,10 @@ impl ExplorerView {
             focus: None,
         }
     }
+    pub(crate) fn root_path(&self) -> &Path {
+        &self.root
+    }
+
     pub fn open(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.chooser = None;
         self.chooser_error = None;

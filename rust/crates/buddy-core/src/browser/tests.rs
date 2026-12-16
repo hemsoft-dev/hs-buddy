@@ -315,10 +315,12 @@ fn session_round_trips_and_drops_disallowed_tabs() {
             Tab {
                 url: "https://example.com/".into(),
                 title: "Example".into(),
+                origin_url: None,
             },
             Tab {
-                url: "https://docs.rs/".into(),
+                url: "https://docs.rs/v2".into(),
                 title: String::new(),
+                origin_url: Some("https://docs.rs/".into()),
             },
         ],
         active: Some(1),
@@ -333,7 +335,7 @@ fn session_round_trips_and_drops_disallowed_tabs() {
             "tabs": [
                 {"url": "file:///etc/passwd"},
                 {"url": "http://127.0.0.1:8822/"},
-                {"url": "https://example.com/", "title": "Kept"},
+                {"url": "https://example.com/", "title": "Kept", "origin_url": "file:///etc/passwd"},
             ],
             "active": 7,
             "zoom": 99.0,
@@ -344,7 +346,8 @@ fn session_round_trips_and_drops_disallowed_tabs() {
         loaded.tabs,
         vec![Tab {
             url: "https://example.com/".into(),
-            title: "Kept".into()
+            title: "Kept".into(),
+            origin_url: None,
         }]
     );
     assert_eq!(loaded.active, Some(0));
@@ -358,6 +361,7 @@ fn fixture_tabs_survive_only_with_the_fixture() {
         tabs: vec![Tab {
             url: "http://127.0.0.1:8822/ok".into(),
             title: "Fixture".into(),
+            origin_url: None,
         }],
         active: Some(0),
         zoom: 1.0,
@@ -392,6 +396,7 @@ fn many_tabs_are_capped() {
         .map(|n| Tab {
             url: format!("https://example.com/{n}"),
             title: String::new(),
+            origin_url: None,
         })
         .collect();
     Session {
@@ -430,6 +435,7 @@ fn the_bookmark_list_selection_survives_a_restart() {
         tabs: vec![Tab {
             url: "https://example.com/".into(),
             title: String::new(),
+            origin_url: None,
         }],
         active: None,
         zoom: 1.0,

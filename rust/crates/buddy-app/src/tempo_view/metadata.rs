@@ -12,11 +12,21 @@ pub(super) struct Metadata {
 }
 impl Metadata {
     pub async fn load(session: &Session) -> Self {
-        Self::load_with_templates(session, None).await
+        Self::load_with_options(session, None, false).await
+    }
+    pub async fn load_fresh(session: &Session) -> Self {
+        Self::load_with_options(session, None, true).await
     }
     pub async fn load_with_templates(
         session: &Session,
         templates: Option<&buddy_core::tempo::Templates>,
+    ) -> Self {
+        Self::load_with_options(session, templates, false).await
+    }
+    async fn load_with_options(
+        session: &Session,
+        templates: Option<&buddy_core::tempo::Templates>,
+        force_fresh: bool,
     ) -> Self {
         let mut unique: HashSet<_> = session
             .snapshot()
@@ -34,9 +44,15 @@ impl Metadata {
         let mut result = Self::default();
         for id in ids {
             let summary = match deadline.checked_duration_since(Instant::now()) {
-                Some(remaining) => tokio::time::timeout(remaining, session.issue_summary(id))
-                    .await
-                    .unwrap_or(Err(JiraError::Unavailable)),
+                Some(remaining) => tokio::time::timeout(remaining, async {
+                    if force_fresh {
+                        session.issue_summary_fresh(id).await
+                    } else {
+                        session.issue_summary(id).await
+                    }
+                })
+                .await
+                .unwrap_or(Err(JiraError::Unavailable)),
                 None => Err(JiraError::Unavailable),
             };
             let value = match summary {

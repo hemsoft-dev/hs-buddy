@@ -108,6 +108,9 @@ pub(super) struct Notice {
 
 pub(super) struct Tab {
     pub id: u64,
+    /// Immutable bookmark URL that opened this tab; stays stable across
+    /// redirects and in-page navigation so reopening the bookmark reuses it.
+    pub origin_url: String,
     pub url: String,
     pub title: String,
     pub loading: bool,
@@ -218,7 +221,8 @@ impl BrowserView {
             showed_home: false,
         };
         for saved in session.tabs {
-            let tab = view.tab(saved.url, saved.title, cx);
+            let origin = saved.origin_url.unwrap_or_else(|| saved.url.clone());
+            let tab = view.tab(origin, saved.url, saved.title, cx);
             view.tabs.push(tab);
         }
         view.active = session.active;
@@ -240,7 +244,11 @@ impl BrowserView {
     pub fn open(&mut self, raw: &str, title: &str, cx: &mut Context<Self>) {
         let target = browser::classify(raw, self.fixture.as_ref());
         if let Ok(Target::Web(url)) = &target
-            && let Some(index) = self.tabs.iter().position(|tab| tab.url == url.as_str())
+            && let Some(index) = self
+                .tabs
+                .iter()
+                .position(|tab| tab.origin_url == url.as_str())
+                .or_else(|| self.tabs.iter().position(|tab| tab.url == url.as_str()))
         {
             if !title.trim().is_empty() {
                 self.tabs[index].title = title.to_owned();
@@ -259,13 +267,14 @@ impl BrowserView {
             Ok(Target::External(url)) => cx.open_url(url.as_str()),
             Ok(Target::Blank) => {}
             Ok(Target::Web(url)) => {
-                let tab = self.tab(url.to_string(), title.to_string(), cx);
+                let url = url.to_string();
+                let tab = self.tab(url.clone(), url, title.to_string(), cx);
                 self.tabs.push(tab);
                 self.select(Some(self.tabs.len() - 1), cx);
             }
             Err(reason) => {
                 self.record(raw, &reason);
-                let mut tab = self.tab(raw.to_string(), title.to_string(), cx);
+                let mut tab = self.tab(raw.to_string(), raw.to_string(), title.to_string(), cx);
                 tab.notice = Some(Notice {
                     text: reason.to_string(),
                     offer: None,
@@ -277,12 +286,47 @@ impl BrowserView {
         self.save(cx);
     }
 
-    fn tab(&mut self, url: String, title: String, cx: &mut Context<Self>) -> Tab {
+    fn tab(
+        &mut self,
+        origin_url: String,
+        url: String,
+        title: String,
+        cx: &mut Context<Self>,
+    ) -> Tab {
         self.next_id += 1;
         let id = self.next_id;
+        let window = self.window;
         let (events, mut receiver) = mpsc::unbounded();
         cx.spawn(async move |this, cx| {
             while let Some(event) = receiver.next().await {
+                if let PageEvent::Shortcut(keystroke) = event {
+                    let forward = this
+                        .update(cx, |this, _| {
+                            this.shown && this.active_tab().is_some_and(|tab| tab.id == id)
+                        })
+                        .unwrap_or(false);
+                    if forward {
+                        let _ = window.update(cx, |_, window, cx| {
+                            let _ = this.update(cx, |this, cx| {
+                                if let Some(page) =
+                                    this.active_tab().and_then(|tab| tab.page.as_ref())
+                                {
+                                    page.focus_parent();
+                                }
+                                this.focus.focus(window, cx);
+                            });
+                            window.dispatch_event(
+                                gpui_kit::PlatformInput::KeyDown(gpui_kit::KeyDownEvent {
+                                    keystroke,
+                                    is_held: false,
+                                    prefer_character_input: false,
+                                }),
+                                cx,
+                            );
+                        });
+                    }
+                    continue;
+                }
                 if this
                     .update(cx, |this, cx| this.page_event(id, event, cx))
                     .is_err()
@@ -294,6 +338,7 @@ impl BrowserView {
         .detach();
         Tab {
             id,
+            origin_url,
             url,
             title,
             loading: false,
@@ -652,6 +697,7 @@ impl BrowserView {
             }
             PageEvent::Blocked { raw, reason } => self.refuse(id, &raw, reason, cx),
             PageEvent::External(url) => self.offer(id, url, cx),
+            PageEvent::Shortcut(_) => {}
         }
         cx.notify();
     }
@@ -901,6 +947,7 @@ impl BrowserView {
                 .map(|(_, tab)| browser::Tab {
                     url: tab.url.clone(),
                     title: tab.title.clone(),
+                    origin_url: (tab.origin_url != tab.url).then(|| tab.origin_url.clone()),
                 })
                 .collect(),
             zoom: self.zoom,
@@ -984,6 +1031,22 @@ impl BrowserView {
 impl BrowserView {
     pub(crate) fn is_home(&self) -> bool {
         self.active.is_none()
+    }
+
+    /// Returns a sanitized public URL (origin + path, stripping credentials,
+    /// query parameters, and fragments) and title for the active browser tab,
+    /// for Buddy Assistant context. Returns `None` when the bookmark list is shown.
+    pub(crate) fn active_tab_context(&self) -> Option<(Option<String>, String)> {
+        let tab = self.active_tab()?;
+        let safe_url = match browser::classify(&tab.url, self.fixture.as_ref()) {
+            Ok(Target::Web(url)) => {
+                let mut clean = url.origin().ascii_serialization();
+                clean.push_str(url.path());
+                Some(clean)
+            }
+            _ => None,
+        };
+        Some((safe_url, tab.title.trim().to_string()))
     }
 }
 

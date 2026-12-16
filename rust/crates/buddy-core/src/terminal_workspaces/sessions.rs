@@ -11,6 +11,12 @@ pub struct LaunchTicket {
 }
 
 impl LaunchTicket {
+    pub fn for_panel(tab_id: impl Into<String>, generation: uuid::Uuid) -> Self {
+        Self {
+            pane: tab_id.into(),
+            generation,
+        }
+    }
     pub fn pane(&self) -> &str {
         &self.pane
     }

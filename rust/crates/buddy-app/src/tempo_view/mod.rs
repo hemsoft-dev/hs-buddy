@@ -233,10 +233,11 @@ impl TempoView {
         );
         let retained = self.data.is_some();
         let generation = self.generation;
+        let cache = crate::data_cache::cache(cx);
         let rx = Runtime::global(cx).spawn(async move {
             let config = buddy_core::config::config_path()
                 .map_err(|_| "The configuration profile is unavailable.".to_owned())?;
-            io::connect(config, entered, previous, retaining_draft).await
+            io::connect(config, entered, previous, retaining_draft, cache).await
         });
         cx.spawn(async move |this,cx| {
             let result=rx.await;
@@ -299,11 +300,24 @@ impl TempoView {
         }
         self.busy = true;
         self.error = None;
+        let scope = self
+            .connection
+            .as_ref()
+            .map(|connection| connection.session.cache_scope());
+        let cache = crate::data_cache::cache(cx);
         let generation = self.generation;
-        let rx = Runtime::global(cx).spawn(async {
+        let rx = Runtime::global(cx).spawn(async move {
             let config = buddy_core::config::config_path()
                 .map_err(|_| "The configuration profile is unavailable.".to_owned())?;
-            credentials::clear_at(&config).map_err(|e| e.to_string())
+            credentials::clear_at(&config).map_err(|e| e.to_string())?;
+            if let Some(cache) = cache {
+                if let Some(scope) = scope {
+                    cache.invalidate_tempo_scope_sync(&scope);
+                } else {
+                    cache.invalidate_all_tempo_sync();
+                }
+            }
+            Ok(())
         });
         cx.spawn(async move |this,cx| {
             let result=rx.await;

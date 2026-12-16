@@ -44,12 +44,38 @@ impl TempoView {
             .map(|day| day.logged.seconds)
             .unwrap_or(0);
         let binding = connection.binding();
-        let editor = editor::Editor::new(None, date, editor::next_start_time(seconds), window, cx);
-        if let Some(issue) = issue {
-            editor.issue.update(cx, |input, cx| {
-                input.set_value(issue.get().to_string(), window, cx)
-            });
-        }
+        // Carry over description and billing account from the latest worklog
+        // of the same issue in the loaded range, matching Electron.
+        let latest = issue.and_then(|issue_id| {
+            connection
+                .session
+                .snapshot()
+                .summary
+                .days
+                .iter()
+                .flat_map(|day| &day.logged.worklogs)
+                .filter(|row| row.issue == Some(issue_id))
+                .max_by_key(|row| (row.date, row.start_time, row.id.get()))
+        });
+        let editor = if let Some(source) = latest
+            && let Ok(carried) = editor::Editor::from_template(
+                source,
+                date,
+                editor::next_start_time(seconds),
+                window,
+                cx,
+            ) {
+            carried
+        } else {
+            let editor =
+                editor::Editor::new(None, date, editor::next_start_time(seconds), window, cx);
+            if let Some(issue) = issue {
+                editor.issue.update(cx, |input, cx| {
+                    input.set_value(issue.get().to_string(), window, cx)
+                });
+            }
+            editor
+        };
         self.editor = Some(editor);
         self.editor_binding = Some(binding);
         self.error = None;

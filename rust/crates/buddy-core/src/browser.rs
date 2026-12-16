@@ -367,6 +367,10 @@ pub struct Tab {
     pub url: String,
     #[serde(default)]
     pub title: String,
+    /// Immutable bookmark URL that originally opened this tab, preserved across
+    /// redirects and in-page navigation so reopening the bookmark reuses the tab.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_url: Option<String>,
 }
 
 pub const MAX_TABS: usize = 20;
@@ -393,6 +397,13 @@ impl Session {
         session
             .tabs
             .retain(|tab| matches!(classify(&tab.url, fixture), Ok(Target::Web(_))));
+        for tab in &mut session.tabs {
+            if let Some(origin) = &tab.origin_url
+                && !matches!(classify(origin, fixture), Ok(Target::Web(_)))
+            {
+                tab.origin_url = None;
+            }
+        }
         session.tabs.truncate(MAX_TABS);
         session.active = session
             .active

@@ -84,6 +84,12 @@ fn automatic_day_refresh_waits_for_the_account_day_and_preserves_active_input(
                     .is_none(),
                 "The explicit qualification clock stays fixed"
             );
+            // Periodic 60-second refresh waits for an active view without a frozen clock or open forms.
+            assert!(!view.should_periodic_refresh());
+            view.set_active(true);
+            assert!(!view.should_periodic_refresh());
+            view.set_active(false);
+            assert_eq!(view.periodic_refresh_ticks, 0);
         })
     });
 }

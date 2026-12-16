@@ -159,6 +159,9 @@ impl JiraClient {
     pub fn origin(&self) -> &str {
         self.origin.as_str()
     }
+    pub fn cache_scope(&self) -> String {
+        crate::data_cache::tempo_connection_scope(self.origin.as_str(), &self.email)
+    }
     pub async fn project(&self, key_or_id: &str) -> Result<JiraProject, JiraError> {
         let numeric = !key_or_id.is_empty() && key_or_id.bytes().all(|byte| byte.is_ascii_digit());
         if !(numeric || project_key(key_or_id)) || key_or_id.len() > 256 {

@@ -605,26 +605,48 @@ fn github_handoffs_match_electrons_prefill() {
         account("other", Some("/x")),
         account("HemSoft", Some("/code/hemsoft")),
     ];
+    let empty_home = tempfile::tempdir().unwrap();
     assert_eq!(
-        local_repository(&accounts, "hemsoft", "hs-buddy", None),
+        local_repository_with_home(
+            &accounts,
+            "hemsoft",
+            "hs-buddy",
+            None,
+            Some(empty_home.path())
+        ),
         Some(PathBuf::from("/code/hemsoft").join("hs-buddy"))
     );
     assert_eq!(
-        local_repository(&[account("HemSoft", None)], "HemSoft", "x", None),
+        local_repository_with_home(
+            &[account("HemSoft", None)],
+            "HemSoft",
+            "x",
+            None,
+            Some(empty_home.path())
+        ),
         None
     );
-    assert_eq!(local_repository(&accounts, "unknown", "x", None), None);
+    assert_eq!(
+        local_repository_with_home(&accounts, "unknown", "x", None, Some(empty_home.path())),
+        None
+    );
     // Two accounts in one organization: the selected account's root wins.
     let shared = [
         user("first", "team", Some("/first")),
         user("second", "team", Some("/second")),
     ];
     assert_eq!(
-        local_repository(&shared, "team", "app", Some("Second")),
+        local_repository_with_home(
+            &shared,
+            "team",
+            "app",
+            Some("Second"),
+            Some(empty_home.path())
+        ),
         Some(PathBuf::from("/second").join("app"))
     );
     assert_eq!(
-        local_repository(&shared, "team", "app", None),
+        local_repository_with_home(&shared, "team", "app", None, Some(empty_home.path())),
         Some(PathBuf::from("/first").join("app"))
     );
     // The selected account has no root: never another account's clone.
@@ -633,8 +655,27 @@ fn github_handoffs_match_electrons_prefill() {
         user("second", "team", None),
     ];
     assert_eq!(
-        local_repository(&partial, "team", "app", Some("second")),
+        local_repository_with_home(
+            &partial,
+            "team",
+            "app",
+            Some("second"),
+            Some(empty_home.path())
+        ),
         None
+    );
+    // Standard clone discovery under ~/github/<owner>/<name> still works when present.
+    let discovered = empty_home.path().join("github/team/discovered");
+    std::fs::create_dir_all(&discovered).unwrap();
+    assert_eq!(
+        local_repository_with_home(
+            &partial,
+            "team",
+            "discovered",
+            Some("second"),
+            Some(empty_home.path())
+        ),
+        Some(discovered)
     );
 }
 

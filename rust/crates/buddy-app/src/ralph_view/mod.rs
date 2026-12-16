@@ -84,19 +84,34 @@ impl Handoff {
     }
 }
 
-/// `<repository root>/<name>` for the configured account of the repository's organization.
+/// Resolve the local clone directory for `owner/name`, preferring the selected
+/// account's configured `repoRoot` and probing Electron's standard clone roots
+/// and git-remote-verified `~/.agents/<name>`.
 pub fn local_repository(
     accounts: &[buddy_core::config::GitHubAccount],
     owner: &str,
     name: &str,
     username: Option<&str>,
 ) -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    local_repository_with_home(accounts, owner, name, username, home.as_deref())
+}
+
+pub(crate) fn local_repository_with_home(
+    accounts: &[buddy_core::config::GitHubAccount],
+    owner: &str,
+    name: &str,
+    username: Option<&str>,
+    home: Option<&std::path::Path>,
+) -> Option<PathBuf> {
     let root = |account: &buddy_core::config::GitHubAccount| {
         account
             .repo_root
             .as_deref()
             .filter(|root| !root.trim().is_empty())
-            .map(|root| PathBuf::from(root).join(name))
+            .map(PathBuf::from)
     };
     let organization =
         |account: &&buddy_core::config::GitHubAccount| account.org.eq_ignore_ascii_case(owner);
@@ -107,10 +122,17 @@ pub fn local_repository(
             .filter(organization)
             .find(|account| account.username.eq_ignore_ascii_case(username))
     });
-    match selected {
+    let configured_root = match selected {
         Some(account) => root(account),
         None => accounts.iter().filter(organization).find_map(root),
-    }
+    };
+    buddy_core::terminal::resolve_repository_path(
+        owner,
+        name,
+        configured_root.as_deref(),
+        home,
+        &[],
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

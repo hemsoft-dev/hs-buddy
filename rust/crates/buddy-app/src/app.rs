@@ -53,7 +53,7 @@ gpui_kit::actions!(
 );
 
 pub fn init_navigation(cx: &mut App) {
-    cx.bind_keys([
+    let mut bindings = vec![
         crate::key_binding::binding("secondary-tab", NextGlobalTab, Some("BuddyApp"), cx),
         crate::key_binding::binding(
             "secondary-shift-tab",
@@ -72,7 +72,15 @@ pub fn init_navigation(cx: &mut App) {
             NavigationForward,
             Some("BuddyApp && !BuddyTerminal && !BuddyTerminalPaste"),
         ),
-    ]);
+    ];
+    if cx.platform_info().is_mac() {
+        bindings.extend([
+            gpui_kit::KeyBinding::new("ctrl-tab", NextGlobalTab, Some("BuddyApp")),
+            gpui_kit::KeyBinding::new("ctrl-shift-tab", PreviousGlobalTab, Some("BuddyApp")),
+            gpui_kit::KeyBinding::new("ctrl-f4", CloseGlobalTab, Some("BuddyApp")),
+        ]);
+    }
+    cx.bind_keys(bindings);
 }
 
 /// Activity-bar sections, mirroring the ids in `ActivityBar.tsx`.
@@ -310,10 +318,35 @@ impl SidebarSplit {
 
 impl BuddyApp {
     pub(crate) fn assistant_context(&self, cx: &App) -> crate::assistant_context::AssistantContext {
-        if self.active_section == Some(Section::GitHub) {
-            self.github_view.read(cx).assistant_context()
-        } else {
-            crate::assistant_context::AssistantContext::section(self.active_section)
+        use crate::assistant_context::AssistantContext;
+
+        if self.tabs.active.is_none() {
+            return AssistantContext::no_tab();
+        }
+        if self.folder_open {
+            let root = self.explorer_view.read(cx).root_path();
+            return if root.as_os_str().is_empty() {
+                AssistantContext::view("folder-view")
+            } else {
+                AssistantContext::view(format!("folder-view:{}", root.display()))
+            };
+        }
+        match self.active_section {
+            None => AssistantContext::section(None),
+            Some(Section::GitHub) => self.github_view.read(cx).assistant_context(),
+            Some(Section::Bookmarks) => {
+                if let Some((safe_url, title)) = self.browser_view.read(cx).active_tab_context() {
+                    AssistantContext::browser_tab(safe_url.as_deref(), &title)
+                } else if let Some(category) = self.bookmarks_view.read(cx).active_category() {
+                    AssistantContext::view(format!("bookmarks-category:{category}"))
+                } else {
+                    AssistantContext::view("bookmarks-all")
+                }
+            }
+            Some(Section::Insights) => {
+                AssistantContext::view(self.insights_view.read(cx).page.view_id())
+            }
+            Some(section) => AssistantContext::section(Some(section)),
         }
     }
 
@@ -595,6 +628,9 @@ impl BuddyApp {
     }
 
     fn show_section(&mut self, section: Option<Section>, cx: &mut Context<Self>) {
+        self.todoist_view.update(cx, |view, _| {
+            view.set_active(section == Some(Section::Tasks))
+        });
         if section == Some(Section::Tasks) {
             self.todoist_view.update(cx, |view, cx| view.activate(cx));
         }
@@ -977,6 +1013,17 @@ impl BuddyApp {
             &terminal_panel,
             |this, _, event: &crate::explorer_view::OpenPath, cx| {
                 this.show_folder(event.0.clone(), cx);
+            },
+        )
+        .detach();
+        cx.subscribe(
+            &terminal_panel,
+            |this, _, _: &crate::terminal_view::panel::NewTerminal, cx| {
+                let context = (this.active_section == Some(Section::GitHub))
+                    .then(|| this.github_view.read(cx).terminal_context(cx))
+                    .flatten();
+                this.terminal_panel
+                    .update(cx, |panel, cx| panel.add(context, cx));
             },
         )
         .detach();
@@ -3439,6 +3486,128 @@ mod tests {
             assert!(
                 shell.read(cx).tabs.closed.is_empty(),
                 "pruned destinations must complete the close path"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn assistant_context_describes_non_github_views_and_empty_tabs(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let config = buddy_core::config::AppConfig::default();
+        let (_, shell) = cx
+            .foreground_executor()
+            .clone()
+            .block_test(cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::theme::install(&config, cx);
+                cx.set_global(Settings::new(config));
+                gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                    let dashboard = cx.new(|cx| DashboardView::new(window, cx, false));
+                    cx.new(|cx| {
+                        let github_prefetch = cx.new(|cx| {
+                            crate::github_prefetch::GitHubPrefetch::with_test_deps(
+                                crate::data_cache::github_clients(cx),
+                                None,
+                                true,
+                                cx,
+                            )
+                        });
+                        let mut tabs = crate::shell::navigation::Tabs::default();
+                        tabs.open(crate::shell::navigation::Destination::section(None));
+                        BuddyApp {
+                            active_section: None,
+                            active_account: None,
+                            dashboard,
+                            github_prefetch,
+                            settings_view: cx.new(|cx| SettingsView::new(window, cx)),
+                            github_view: cx.new(|cx| GitHubView::new(window, cx)),
+                            terminal_view: cx.new(|cx| TerminalView::new(window, cx)),
+                            terminal_panel: cx.new(|cx| {
+                                crate::terminal_view::panel::TerminalPanel::new(window, cx)
+                            }),
+                            copilot_view: cx.new(|cx| CopilotView::new(window, cx)),
+                            assistant: cx
+                                .new(|cx| crate::copilot_view::chat::ChatView::new(window, cx)),
+                            todoist_view: cx.new(|cx| TodoistView::new(window, cx)),
+                            tempo_view: cx.new(|cx| TempoView::new(window, cx)),
+                            automation_view: cx.new(|cx| AutomationView::new(window, cx)),
+                            ralph_view: cx.new(|cx| RalphView::new(window, cx)),
+                            crew_view: cx.new(|cx| CrewView::new(window, cx)),
+                            bookmarks_view: cx.new(|cx| BookmarksView::new(window, cx)),
+                            browser_view: cx.new(|cx| BrowserView::new(window, cx)),
+                            insights_view: cx.new(|_| InsightsView::default()),
+                            explorer_view: cx.new(|_| crate::explorer_view::ExplorerView::new()),
+                            folder_open: false,
+                            window_state: WindowPersistence::new(),
+                            focus: BuddyApp::initial_focus(window, cx),
+                            tabs,
+                            sidebar_split: SidebarSplit::new(cx),
+                        }
+                    })
+                })
+            }))
+            .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(
+                shell.read(cx).assistant_context(cx).summary,
+                "The user is on the Dashboard screen."
+            );
+            shell.update(cx, |shell, cx| {
+                shell.active_section = Some(Section::Bookmarks);
+                shell.bookmarks_view.update(cx, |view, _| {
+                    view.set_category_for_test(None);
+                });
+            });
+            assert_eq!(
+                shell.read(cx).assistant_context(cx).summary,
+                "Viewing: bookmarks-all"
+            );
+            shell.update(cx, |shell, cx| {
+                shell.bookmarks_view.update(cx, |view, _| {
+                    view.set_category_for_test(Some("Work/Docs"));
+                });
+            });
+            assert_eq!(
+                shell.read(cx).assistant_context(cx).summary,
+                "Viewing: bookmarks-category:Work/Docs"
+            );
+            shell.update(cx, |shell, cx| {
+                shell.browser_view.update(cx, |view, cx| {
+                    view.open("https://example.com/docs?token=secret", "Docs", cx);
+                });
+            });
+            assert_eq!(
+                shell.read(cx).assistant_context(cx).summary,
+                "Viewing: browser:https://example.com/docs|Docs"
+            );
+            shell.update(cx, |shell, cx| {
+                shell.active_section = Some(Section::Insights);
+                shell.insights_view.update(cx, |view, _| {
+                    view.page = crate::insights_view::InsightsPage::Activity;
+                });
+            });
+            assert_eq!(
+                shell.read(cx).assistant_context(cx).summary,
+                "Viewing: insights-activity"
+            );
+            shell.update(cx, |shell, cx| {
+                shell.folder_open = true;
+                shell.explorer_view.update(cx, |view, cx| {
+                    view.open(std::path::PathBuf::from("/tmp/buddy-demo"), cx);
+                });
+            });
+            assert_eq!(
+                shell.read(cx).assistant_context(cx).summary,
+                "Viewing: folder-view:/tmp/buddy-demo"
+            );
+            shell.update(cx, |shell, _| {
+                shell.tabs.active = None;
+            });
+            assert_eq!(
+                shell.read(cx).assistant_context(cx).summary,
+                "No tab is open."
             );
         });
     }

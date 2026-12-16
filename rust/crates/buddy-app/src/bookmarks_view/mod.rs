@@ -108,6 +108,16 @@ impl BookmarksView {
         Self::with_service(service::Live::service(), window, cx)
     }
 
+    pub(crate) fn active_category(&self) -> Option<&str> {
+        let category = self.filter.category.trim();
+        (!category.is_empty()).then_some(category)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_category_for_test(&mut self, category: Option<&str>) {
+        self.filter.category = category.unwrap_or_default().to_owned();
+    }
+
     fn with_service(
         service: Arc<dyn Service>,
         window: &mut Window,

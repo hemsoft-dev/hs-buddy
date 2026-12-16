@@ -180,18 +180,36 @@ impl TerminalView {
             }
             let mut row = h_flex().flex_wrap().gap_2().child(path.clone());
             if !descendant {
-                row = row.child(
-                    Button::new(format!("terminal-nest-{index}"))
-                        .label(format!("Nest in {path}"))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.edit_workspace(
-                                |document| {
-                                    document.move_workspace(&workspace, Some(&parent), order)
-                                },
-                                cx,
-                            );
-                        })),
-                );
+                let before_workspace = workspace.clone();
+                let before_target = target.clone();
+                row = row
+                    .child(
+                        Button::new(format!("terminal-move-before-{index}"))
+                            .label(format!("Move before {path}"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.edit_workspace(
+                                    |document| {
+                                        document.reorder_workspace_before(
+                                            &before_workspace,
+                                            &before_target,
+                                        )
+                                    },
+                                    cx,
+                                );
+                            })),
+                    )
+                    .child(
+                        Button::new(format!("terminal-nest-{index}"))
+                            .label(format!("Nest in {path}"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.edit_workspace(
+                                    |document| {
+                                        document.move_workspace(&workspace, Some(&parent), order)
+                                    },
+                                    cx,
+                                );
+                            })),
+                    );
             }
             if let Some(pane) = self.selected_pane.clone() {
                 row = row.child(
