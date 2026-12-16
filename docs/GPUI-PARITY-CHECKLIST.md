@@ -16,8 +16,8 @@ The remaining work is tracked per area in #988 to #995.
 
 ## Result
 
-Of 622 capabilities found in the Electron app, 425 are ported,
-59 are partly ported, 2 are missing natively, 0 are a
+Of 622 capabilities found in the Electron app, 435 are ported,
+49 are partly ported, 2 are missing natively, 0 are a
 placeholder natively and 136 do not apply to a native app.
 
 | Area | Capabilities | Missing | Placeholder | Partly ported | Ported | Not applicable |
@@ -27,10 +27,10 @@ placeholder natively and 136 do not apply to a native app.
 | [Terminal workspaces, prompt tools and folder explorer](parity/terminal.md) | 47 | 0 | 0 | 3 | 36 | 8 |
 | [Copilot chat, assistant, results, usage and sessions](parity/copilot.md) | 74 | 0 | 0 | 0 | 64 | 10 |
 | [Todoist and Tempo](parity/planning.md) | 71 | 1 | 0 | 10 | 49 | 11 |
-| [Automation, Ralph and Crew](parity/automation.md) | 89 | 0 | 0 | 10 | 60 | 19 |
+| [Automation, Ralph and Crew](parity/automation.md) | 89 | 0 | 0 | 0 | 70 | 19 |
 | [Bookmarks, embedded browser, insights and remaining routes](parity/browser.md) | 59 | 0 | 0 | 3 | 34 | 22 |
 | [Configuration, data migration, integrations and telemetry](parity/data.md) | 101 | 0 | 0 | 8 | 65 | 28 |
-| **All areas** | **622** | **2** | **0** | **59** | **425** | **136** |
+| **All areas** | **622** | **2** | **0** | **49** | **435** | **136** |
 
 The second acceptance criterion of #823 says no implemented workflow may be
 silently dropped. The Missing and Partly ported rows are the work that remains

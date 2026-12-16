@@ -451,6 +451,299 @@ impl Cron {
     }
 }
 
+/// Visual cron builder frequency presets matching Electron's `CronBuilder.tsx`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CronFrequency {
+    Minute,
+    Hourly,
+    Daily,
+    Weekly,
+    Monthly,
+    Custom,
+}
+
+impl CronFrequency {
+    pub const ALL: [Self; 6] = [
+        Self::Minute,
+        Self::Hourly,
+        Self::Daily,
+        Self::Weekly,
+        Self::Monthly,
+        Self::Custom,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Minute => "Every Minute",
+            Self::Hourly => "Hourly",
+            Self::Daily => "Daily",
+            Self::Weekly => "Weekly",
+            Self::Monthly => "Monthly",
+            Self::Custom => "Custom",
+        }
+    }
+}
+
+/// Editable state backing the schedule editor's visual cron builder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CronBuilderState {
+    pub frequency: CronFrequency,
+    pub minute: u8,
+    pub hour: u8,
+    pub day_of_month: u8,
+    pub selected_days: Vec<u8>,
+}
+
+impl Default for CronBuilderState {
+    fn default() -> Self {
+        Self {
+            frequency: CronFrequency::Weekly,
+            minute: 0,
+            hour: 9,
+            day_of_month: 1,
+            selected_days: vec![1, 2, 3, 4, 5],
+        }
+    }
+}
+
+fn parse_weekday_list(raw: &str) -> Option<Vec<u8>> {
+    let mut days = Vec::new();
+    for segment in raw.split(',') {
+        let segment = segment.trim();
+        if let Some((start, end)) = segment.split_once('-') {
+            let start: u8 = start.parse().ok()?;
+            let end: u8 = end.parse().ok()?;
+            if start > end || end > 7 {
+                return None;
+            }
+            for day in start..=end {
+                days.push(if day == 7 { 0 } else { day });
+            }
+        } else {
+            let day: u8 = segment.parse().ok()?;
+            if day > 7 {
+                return None;
+            }
+            days.push(if day == 7 { 0 } else { day });
+        }
+    }
+    days.sort_unstable();
+    days.dedup();
+    (!days.is_empty()).then_some(days)
+}
+
+impl CronBuilderState {
+    /// Parses a five-field cron string into visual builder controls.
+    pub fn from_expression(value: &str) -> Self {
+        let trimmed = value.trim();
+        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        if parts.len() != 5 {
+            return Self {
+                frequency: CronFrequency::Custom,
+                ..Self::default()
+            };
+        }
+        let [min, hr, dom, mon, dow] = [parts[0], parts[1], parts[2], parts[3], parts[4]];
+        if min == "*" && hr == "*" && dom == "*" && mon == "*" && dow == "*" {
+            return Self {
+                frequency: CronFrequency::Minute,
+                ..Self::default()
+            };
+        }
+        if mon != "*" {
+            return Self {
+                frequency: CronFrequency::Custom,
+                ..Self::default()
+            };
+        }
+        let minute = min.parse::<u8>().ok().filter(|m| *m <= 59);
+        let hour = hr.parse::<u8>().ok().filter(|h| *h <= 23);
+        let day_of_month = dom.parse::<u8>().ok().filter(|d| (1..=31).contains(d));
+        if let (Some(minute), "*", "*", "*") = (minute, hr, dom, dow) {
+            return Self {
+                frequency: CronFrequency::Hourly,
+                minute,
+                ..Self::default()
+            };
+        }
+        if let (Some(minute), Some(hour), "*", "*") = (minute, hour, dom, dow) {
+            return Self {
+                frequency: CronFrequency::Daily,
+                minute,
+                hour,
+                ..Self::default()
+            };
+        }
+        if let (Some(minute), Some(hour), "*") = (minute, hour, dom)
+            && dow != "*"
+            && let Some(selected_days) = parse_weekday_list(dow)
+        {
+            return Self {
+                frequency: CronFrequency::Weekly,
+                minute,
+                hour,
+                selected_days,
+                ..Self::default()
+            };
+        }
+        if let (Some(minute), Some(hour), Some(day_of_month), "*") =
+            (minute, hour, day_of_month, dow)
+        {
+            return Self {
+                frequency: CronFrequency::Monthly,
+                minute,
+                hour,
+                day_of_month,
+                ..Self::default()
+            };
+        }
+        Self {
+            frequency: CronFrequency::Custom,
+            ..Self::default()
+        }
+    }
+
+    /// Formats the builder state back into a five-field cron expression.
+    pub fn to_expression(&self, raw_custom: &str) -> String {
+        match self.frequency {
+            CronFrequency::Minute => "* * * * *".into(),
+            CronFrequency::Hourly => format!("{} * * * *", self.minute.min(59)),
+            CronFrequency::Daily => format!("{} {} * * *", self.minute.min(59), self.hour.min(23)),
+            CronFrequency::Weekly => {
+                let mut days = self.selected_days.clone();
+                days.retain(|d| *d <= 6);
+                days.sort_unstable();
+                days.dedup();
+                if days.is_empty() {
+                    days.push(1);
+                }
+                let dow = if days == [1, 2, 3, 4, 5] {
+                    "1-5".to_owned()
+                } else {
+                    days.iter().map(u8::to_string).collect::<Vec<_>>().join(",")
+                };
+                format!("{} {} * * {dow}", self.minute.min(59), self.hour.min(23))
+            }
+            CronFrequency::Monthly => format!(
+                "{} {} {} * *",
+                self.minute.min(59),
+                self.hour.min(23),
+                self.day_of_month.clamp(1, 31)
+            ),
+            CronFrequency::Custom => raw_custom.trim().to_owned(),
+        }
+    }
+}
+
+fn format_clock(hour: u8, minute: u8) -> String {
+    let (h12, meridiem) = match hour {
+        0 => (12, "AM"),
+        1..=11 => (hour, "AM"),
+        12 => (12, "PM"),
+        _ => (hour - 12, "PM"),
+    };
+    format!("{h12}:{minute:02} {meridiem}")
+}
+
+fn weekday_short(day: u8) -> &'static str {
+    match day {
+        0 | 7 => "Sun",
+        1 => "Mon",
+        2 => "Tue",
+        3 => "Wed",
+        4 => "Thu",
+        5 => "Fri",
+        _ => "Sat",
+    }
+}
+
+/// Plain-language summary of a five-field cron expression for schedule details and preview.
+pub fn describe_cron(expression: &str) -> String {
+    let trimmed = expression.trim();
+    if trimmed.is_empty() {
+        return "Enter a cron expression".into();
+    }
+    if Cron::parse(trimmed).is_err() {
+        return "Invalid cron expression".into();
+    }
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    if parts.len() == 5 {
+        let [min, hr, dom, mon, dow] = [parts[0], parts[1], parts[2], parts[3], parts[4]];
+        if let Some(step) = min.strip_prefix("*/")
+            && hr == "*"
+            && dom == "*"
+            && mon == "*"
+            && dow == "*"
+            && let Ok(n) = step.parse::<u8>()
+            && n > 0
+        {
+            return if n == 1 {
+                "Every minute".into()
+            } else {
+                format!("Every {n} minutes")
+            };
+        }
+        if min == "0"
+            && let Some(step) = hr.strip_prefix("*/")
+            && dom == "*"
+            && mon == "*"
+            && dow == "*"
+            && let Ok(n) = step.parse::<u8>()
+            && n > 0
+        {
+            return if n == 1 {
+                "Every hour".into()
+            } else {
+                format!("Every {n} hours")
+            };
+        }
+    }
+    let state = CronBuilderState::from_expression(trimmed);
+    match state.frequency {
+        CronFrequency::Minute => "Every minute".into(),
+        CronFrequency::Hourly => {
+            if state.minute == 0 {
+                "Every hour on the hour".into()
+            } else {
+                format!("Every hour at :{:02}", state.minute)
+            }
+        }
+        CronFrequency::Daily => format!("Every day at {}", format_clock(state.hour, state.minute)),
+        CronFrequency::Weekly => {
+            let time = format_clock(state.hour, state.minute);
+            if state.selected_days == [1, 2, 3, 4, 5] {
+                format!("Weekdays at {time}")
+            } else if state.selected_days == [0, 6] {
+                format!("Weekends at {time}")
+            } else if state.selected_days.len() == 7 {
+                format!("Every day at {time}")
+            } else {
+                let names = state
+                    .selected_days
+                    .iter()
+                    .map(|d| weekday_short(*d))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("Weekly on {names} at {time}")
+            }
+        }
+        CronFrequency::Monthly => {
+            let suffix = match state.day_of_month {
+                1 | 21 | 31 => "st",
+                2 | 22 => "nd",
+                3 | 23 => "rd",
+                _ => "th",
+            };
+            format!(
+                "Monthly on the {}{suffix} at {}",
+                state.day_of_month,
+                format_clock(state.hour, state.minute)
+            )
+        }
+        CronFrequency::Custom => format!("Custom schedule ({trimmed})"),
+    }
+}
+
 #[cfg(test)]
 #[path = "cron_tests.rs"]
 mod tests;

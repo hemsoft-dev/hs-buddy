@@ -481,3 +481,39 @@ fn an_uppercase_l_in_the_weekday_field_is_rejected_like_electrons_check() {
     }
     assert!(Cron::parse("0 0 * * fri").is_ok());
 }
+
+#[test]
+fn cron_builder_round_trips_presets_and_describes_plain_language() {
+    let weekdays = CronBuilderState::from_expression("0 9 * * 1-5");
+    assert_eq!(weekdays.frequency, CronFrequency::Weekly);
+    assert_eq!(weekdays.hour, 9);
+    assert_eq!(weekdays.minute, 0);
+    assert_eq!(weekdays.selected_days, vec![1, 2, 3, 4, 5]);
+    assert_eq!(weekdays.to_expression(""), "0 9 * * 1-5");
+    assert_eq!(describe_cron("0 9 * * 1-5"), "Weekdays at 9:00 AM");
+
+    let every_minute = CronBuilderState::from_expression("* * * * *");
+    assert_eq!(every_minute.frequency, CronFrequency::Minute);
+    assert_eq!(every_minute.to_expression(""), "* * * * *");
+    assert_eq!(describe_cron("* * * * *"), "Every minute");
+
+    let hourly = CronBuilderState::from_expression("15 * * * *");
+    assert_eq!(hourly.frequency, CronFrequency::Hourly);
+    assert_eq!(hourly.minute, 15);
+    assert_eq!(hourly.to_expression(""), "15 * * * *");
+    assert_eq!(describe_cron("15 * * * *"), "Every hour at :15");
+
+    let daily = CronBuilderState::from_expression("30 14 * * *");
+    assert_eq!(daily.frequency, CronFrequency::Daily);
+    assert_eq!(daily.to_expression(""), "30 14 * * *");
+    assert_eq!(describe_cron("30 14 * * *"), "Every day at 2:30 PM");
+
+    let monthly = CronBuilderState::from_expression("0 8 1 * *");
+    assert_eq!(monthly.frequency, CronFrequency::Monthly);
+    assert_eq!(monthly.day_of_month, 1);
+    assert_eq!(monthly.to_expression(""), "0 8 1 * *");
+    assert_eq!(describe_cron("0 8 1 * *"), "Monthly on the 1st at 8:00 AM");
+
+    assert_eq!(describe_cron("*/5 * * * *"), "Every 5 minutes");
+    assert_eq!(describe_cron("bad cron"), "Invalid cron expression");
+}

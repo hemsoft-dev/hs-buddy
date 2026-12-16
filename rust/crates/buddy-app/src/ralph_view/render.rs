@@ -18,8 +18,62 @@ use super::form::{Form, script_name};
 use super::{Page, RalphView};
 use crate::zoom::zpx;
 
-/// Log lines shown in the detail view; the file keeps everything.
-const SHOWN_LINES: usize = 400;
+/// Log lines kept and shown in the detail view; the file keeps everything.
+const SHOWN_LINES: usize = 5000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LogLineKind {
+    Plain,
+    Header,
+    Separator,
+    Stats,
+    Command,
+    Error,
+}
+
+fn classify_log_line(line: &str) -> LogLineKind {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return LogLineKind::Plain;
+    }
+    if trimmed.len() >= 6
+        && (trimmed
+            .chars()
+            .all(|c| c == '=' || c == '-' || c == '─' || c == '━'))
+    {
+        return LogLineKind::Separator;
+    }
+    if trimmed.starts_with("===")
+        || trimmed.starts_with("---")
+        || trimmed.starts_with("## ")
+        || trimmed.starts_with("[Phase")
+        || trimmed.starts_with("Cycle ")
+        || trimmed.starts_with("Iteration ")
+    {
+        return LogLineKind::Header;
+    }
+    if trimmed.starts_with("$ ") || trimmed.starts_with("> ") || trimmed.starts_with("PS> ") {
+        return LogLineKind::Command;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("error:")
+        || lower.starts_with("[stderr]")
+        || lower.contains("failed:")
+        || trimmed.starts_with("✖")
+        || trimmed.starts_with("❌")
+    {
+        return LogLineKind::Error;
+    }
+    if trimmed.starts_with("Stats:")
+        || trimmed.starts_with("Cost:")
+        || trimmed.starts_with("Total ")
+        || trimmed.starts_with("Exit code")
+        || trimmed.starts_with("[Buddy]")
+    {
+        return LogLineKind::Stats;
+    }
+    LogLineKind::Plain
+}
 
 pub(super) const BUILT_IN: [(&str, &str); 3] = [
     (
@@ -696,6 +750,16 @@ impl RalphView {
                 |form, on| form.dry_run = on,
             ));
         } else if script.can_merge() {
+            if script == Script::Pr {
+                options = options.child(Self::option(
+                    "ralph-auto-approve",
+                    "Auto-approve PR when reviews pass",
+                    form.auto_approve,
+                    busy,
+                    cx,
+                    |form, on| form.auto_approve = on,
+                ));
+            }
             options = options.child(Self::option(
                 "ralph-merge",
                 "Merge the PR when it is clean and branch protection allows it",
@@ -888,15 +952,60 @@ impl RalphView {
         let (lines, cut) = &self.output;
         let shown = &lines[lines.len().saturating_sub(SHOWN_LINES)..];
         let earlier = *cut || shown.len() < lines.len();
-        let text = if shown.is_empty() {
-            if run.state.is_active() {
-                "Waiting for output…".to_string()
+        let mut log_content = v_flex().gap_0p5();
+        if shown.is_empty() {
+            log_content = log_content.child(SharedString::from(if run.state.is_active() {
+                "Waiting for output…"
             } else {
-                "No output.".to_string()
-            }
+                "No output."
+            }));
         } else {
-            shown.join("\n")
-        };
+            // Coalesce consecutive plain lines into one element while keeping per-line
+            // styling for headers, separators, stats, commands and errors.
+            let mut plain_batch: Vec<&str> = Vec::new();
+            let flush_plain = |target: gpui_kit::Div, batch: &mut Vec<&str>| -> gpui_kit::Div {
+                if batch.is_empty() {
+                    return target;
+                }
+                let joined = batch.join("\n");
+                batch.clear();
+                target.child(div().whitespace_normal().child(SharedString::from(joined)))
+            };
+            for line in shown {
+                let kind = classify_log_line(line);
+                if kind == LogLineKind::Plain {
+                    plain_batch.push(line.as_str());
+                    continue;
+                }
+                log_content = flush_plain(log_content, &mut plain_batch);
+                let styled = match kind {
+                    LogLineKind::Header => div()
+                        .whitespace_normal()
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(cx.theme().info)
+                        .child(SharedString::from(line.clone())),
+                    LogLineKind::Separator => div()
+                        .whitespace_normal()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(SharedString::from(line.clone())),
+                    LogLineKind::Stats => div()
+                        .whitespace_normal()
+                        .text_color(cx.theme().success)
+                        .child(SharedString::from(line.clone())),
+                    LogLineKind::Command => div()
+                        .whitespace_normal()
+                        .text_color(cx.theme().warning)
+                        .child(SharedString::from(line.clone())),
+                    LogLineKind::Error => div()
+                        .whitespace_normal()
+                        .text_color(cx.theme().danger)
+                        .child(SharedString::from(line.clone())),
+                    LogLineKind::Plain => unreachable!(),
+                };
+                log_content = log_content.child(styled);
+            }
+            log_content = flush_plain(log_content, &mut plain_batch);
+        }
         body = body
             .child(div().text_lg().pt_2().child("Log"))
             .children(earlier.then(|| muted("Earlier lines are in the log file.", cx)))
@@ -912,7 +1021,7 @@ impl RalphView {
                     .bg(cx.theme().muted)
                     .font_family(cx.theme().mono_font_family.clone())
                     .whitespace_normal()
-                    .child(SharedString::from(text)),
+                    .child(log_content),
             )
             .child(muted(
                 format!(
@@ -1001,4 +1110,23 @@ pub(super) fn advanced_summary(launch: &buddy_core::ralph::launch::Launch) -> Op
 
 fn or_default(value: &str) -> &str {
     if value.is_empty() { "default" } else { value }
+}
+
+#[cfg(test)]
+mod log_style_tests {
+    use super::*;
+
+    #[test]
+    fn log_viewer_keeps_5000_lines_and_classifies_special_lines() {
+        assert_eq!(SHOWN_LINES, 5000);
+        assert_eq!(classify_log_line("=========="), LogLineKind::Separator);
+        assert_eq!(
+            classify_log_line("=== Iteration 1 ==="),
+            LogLineKind::Header
+        );
+        assert_eq!(classify_log_line("$ git status"), LogLineKind::Command);
+        assert_eq!(classify_log_line("Error: build failed"), LogLineKind::Error);
+        assert_eq!(classify_log_line("[Buddy] Stopped."), LogLineKind::Stats);
+        assert_eq!(classify_log_line("normal output line"), LogLineKind::Plain);
+    }
 }

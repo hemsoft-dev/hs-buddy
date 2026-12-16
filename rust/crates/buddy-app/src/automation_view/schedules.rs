@@ -1,6 +1,7 @@
 //! The Schedules route: Electron's "Upcoming Scheduled Jobs" forecast
 //! (`ScheduleOverviewPanel.tsx`) and a schedule's detail with its recent runs
 //! (`ScheduleDetailPanel.tsx`).
+use buddy_core::automation::cron::describe_cron;
 use buddy_core::automation::forecast::{self, DAY_OPTIONS, Forecast};
 use buddy_core::automation::models::{Run, Schedule, WorkerType};
 use gpui_kit::component::button::ButtonVariants as _;
@@ -281,12 +282,86 @@ impl AutomationView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let muted = cx.theme().muted_foreground;
-        let mut runs_section = v_flex().gap_2().child(div().text_lg().child("Recent Runs"));
+        let frequency = describe_cron(&schedule.cron);
+        let description = schedule
+            .extra
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned);
+        let created_at = schedule
+            .extra
+            .get("createdAt")
+            .or_else(|| schedule.extra.get("_creationTime"))
+            .and_then(Value::as_f64)
+            .map(local_time);
+        let updated_at = schedule
+            .extra
+            .get("updatedAt")
+            .and_then(Value::as_f64)
+            .map(local_time);
         let recent = self
             .snapshot
             .schedule_runs
             .as_ref()
             .filter(|runs| runs.schedule_id == schedule.id);
+        let last_status = schedule
+            .extra
+            .get("lastRunStatus")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| {
+                recent
+                    .and_then(|r| r.runs.as_ref())
+                    .and_then(|runs| runs.first())
+                    .map(|run| status_word(run.status).to_owned())
+            });
+        let mut meta = v_flex()
+            .gap_1()
+            .p_3()
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().border)
+            .debug_selector(|| "automation-schedule-detail-meta".into())
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_3()
+                    .items_center()
+                    .child(div().child(format!("Frequency: {frequency}")))
+                    .children(last_status.map(|status| {
+                        let color = match status.as_str() {
+                            "completed" => cx.theme().success,
+                            "failed" => cx.theme().danger,
+                            "running" | "pending" => cx.theme().info,
+                            "cancelled" => cx.theme().warning,
+                            _ => muted,
+                        };
+                        div()
+                            .text_color(color)
+                            .child(format!("Last run status: {status}"))
+                    })),
+            );
+        if let Some(desc) = description {
+            meta = meta.child(div().whitespace_normal().text_color(muted).child(desc));
+        }
+        let mut timestamps = Vec::new();
+        if let Some(created) = created_at {
+            timestamps.push(format!("Created: {created}"));
+        }
+        if let Some(updated) = updated_at {
+            timestamps.push(format!("Updated: {updated}"));
+        }
+        if !timestamps.is_empty() {
+            meta = meta.child(
+                div()
+                    .text_sm()
+                    .text_color(muted)
+                    .child(timestamps.join(" · ")),
+            );
+        }
+        let mut runs_section = v_flex().gap_2().child(div().text_lg().child("Recent Runs"));
         match recent.and_then(|recent| recent.runs.as_ref()) {
             None => {
                 runs_section = runs_section.child(div().text_color(muted).child(
@@ -348,6 +423,7 @@ impl AutomationView {
                 ),
             )
             .child(self.schedule_row(0, schedule, cx))
+            .child(meta)
             .child(runs_section)
             .into_any_element()
     }
