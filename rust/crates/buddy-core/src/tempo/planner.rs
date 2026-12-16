@@ -74,8 +74,58 @@ struct Connection {
     tempo: Arc<Client>,
     jira: Arc<JiraClient>,
     profile: String,
+    cache: Option<Arc<crate::data_cache::DataCache>>,
 }
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CachedJiraProfile {
+    account_id: String,
+    time_zone: Option<String>,
+}
+
 impl Connection {
+    async fn resolve_profile(&self, now_ms: i64) -> Result<(super::JiraProfile, bool), JiraError> {
+        let scope = self.jira.cache_scope();
+        let key = crate::data_cache::tempo_account_cache_key(&scope);
+        match self.jira.myself().await {
+            Ok(profile) => {
+                if let Some(cache) = &self.cache {
+                    let record = CachedJiraProfile {
+                        account_id: profile.account.as_str().to_owned(),
+                        time_zone: profile.time_zone.clone(),
+                    };
+                    let clear_gen = cache.clear_generation();
+                    if let Some(write) = cache.put(clear_gen, &key, &record, now_ms) {
+                        let _ = write.commit();
+                    }
+                }
+                Ok((profile, false))
+            }
+            Err(JiraError::Authentication) => {
+                if let Some(cache) = &self.cache {
+                    cache.invalidate_tempo_scope_sync(&scope);
+                }
+                Err(JiraError::Authentication)
+            }
+            Err(error @ (JiraError::Unavailable | JiraError::RateLimited)) => {
+                if let Some(cache) = &self.cache
+                    && let Some(cached) = cache.get::<CachedJiraProfile>(&key, now_ms)
+                    && let Ok(account) = AccountId::parse(&cached.data.account_id)
+                {
+                    return Ok((
+                        super::JiraProfile {
+                            account,
+                            time_zone: cached.data.time_zone,
+                        },
+                        true,
+                    ));
+                }
+                Err(error)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     async fn read(
         &self,
         selection: RangeSelection,
@@ -88,8 +138,9 @@ impl Connection {
             }
             RangeSelection::CurrentMonth => RangeSelection::CurrentMonth,
         };
+        let now_ms = read_at.as_millisecond();
         tokio::time::timeout(RANGE_READ_TIMEOUT, async {
-            let before = self.jira.myself().await?;
+            let (before, from_cache) = self.resolve_profile(now_ms).await?;
             if previous.is_some_and(|old| {
                 old.account != before.account
                     || old.time_zone != before.time_zone
@@ -106,9 +157,11 @@ impl Connection {
             };
             let rows = self.tempo.worklogs(before.account.clone(), range).await?;
             let schedules = self.tempo.schedule(before.account.clone(), range).await?;
-            let after = self.jira.myself().await?;
-            if before.account != after.account || before.time_zone != after.time_zone {
-                return Err(PlannerError::ChangedIdentity);
+            if !from_cache {
+                let (after, _) = self.resolve_profile(now_ms).await?;
+                if before.account != after.account || before.time_zone != after.time_zone {
+                    return Err(PlannerError::ChangedIdentity);
+                }
             }
             let summary = summarize(&rows, &before.account, range, &schedules)?;
             Ok(Snapshot {
@@ -146,6 +199,7 @@ impl Planner {
             jira,
             RangeSelection::Explicit(range),
             read_at,
+            None,
         )
         .await
     }
@@ -155,7 +209,32 @@ impl Planner {
         jira: Arc<JiraClient>,
         read_at: Timestamp,
     ) -> Result<Self, PlannerError> {
-        Self::connect_selected(config, tempo, jira, RangeSelection::CurrentMonth, read_at).await
+        Self::connect_selected(
+            config,
+            tempo,
+            jira,
+            RangeSelection::CurrentMonth,
+            read_at,
+            None,
+        )
+        .await
+    }
+    pub async fn connect_current_month_with_cache(
+        config: &Path,
+        tempo: Arc<Client>,
+        jira: Arc<JiraClient>,
+        read_at: Timestamp,
+        cache: Option<Arc<crate::data_cache::DataCache>>,
+    ) -> Result<Self, PlannerError> {
+        Self::connect_selected(
+            config,
+            tempo,
+            jira,
+            RangeSelection::CurrentMonth,
+            read_at,
+            cache,
+        )
+        .await
     }
     async fn connect_selected(
         config: &Path,
@@ -163,6 +242,7 @@ impl Planner {
         jira: Arc<JiraClient>,
         range: RangeSelection,
         read_at: Timestamp,
+        cache: Option<Arc<crate::data_cache::DataCache>>,
     ) -> Result<Self, PlannerError> {
         if !config.is_absolute() || config.file_name().is_none() {
             return Err(PlannerError::InvalidProfile);
@@ -173,6 +253,7 @@ impl Planner {
             tempo,
             jira,
             profile,
+            cache,
         };
         let snapshot = Arc::new(connection.read(range, read_at, None).await?);
         Ok(Self {

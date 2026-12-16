@@ -161,11 +161,24 @@ fn horizontal_scroll_area(
         )
 }
 
-const GRID_LABEL: f32 = 160.;
+const GRID_LABEL: f32 = 260.;
 const GRID_DAY: f32 = 92.;
 const GRID_HEAD: f32 = 40.;
 const GRID_ROW: f32 = 40.;
 const GRID_LINE: f32 = 28.;
+
+const EIGHT_HOURS_SECONDS: f64 = 8.0 * 3600.0;
+
+fn progress_bar(ratio: f32, fill: Hsla, track: Hsla) -> gpui_kit::Div {
+    let pct = ratio.clamp(0.0, 1.0);
+    div()
+        .h(zpx(6.))
+        .w_full()
+        .rounded(zpx(3.))
+        .bg(track)
+        .overflow_hidden()
+        .child(div().h_full().w(gpui_kit::relative(pct)).bg(fill))
+}
 
 pub(super) fn duration(seconds: u64) -> String {
     if seconds.is_multiple_of(60) {
@@ -204,15 +217,26 @@ impl TempoView {
     /// The grid for the displayed days, apart from the snapshot that holds
     /// them so the GPUI tests can draw it.
     pub(super) fn render_grid(&self, days: &[SummaryDay], cx: &Context<Self>) -> AnyElement {
-        let mut issues: Vec<_> = days
-            .iter()
-            .flat_map(|day| day.logged.worklogs.iter().map(|row| row.issue))
-            .collect();
-        if let Some(templates) = &self.templates {
-            issues.extend(templates.rows().iter().map(|row| row.issue));
+        let mut issue_totals: std::collections::HashMap<Option<buddy_core::tempo::IssueId>, u64> =
+            std::collections::HashMap::new();
+        for day in days {
+            for row in &day.logged.worklogs {
+                *issue_totals.entry(row.issue).or_insert(0) += row.seconds;
+            }
         }
-        issues.sort_by_key(|id| id.map(|id| id.get()));
-        issues.dedup();
+        if let Some(templates) = &self.templates {
+            for row in templates.rows() {
+                issue_totals.entry(row.issue).or_insert(0);
+            }
+        }
+        let mut issues: Vec<_> = issue_totals.keys().copied().collect();
+        // Order rows by logged hours descending, tie-breaking by issue id ascending.
+        issues.sort_by_key(|id| {
+            (
+                std::cmp::Reverse(issue_totals.get(id).copied().unwrap_or(0)),
+                id.map(|id| id.get()),
+            )
+        });
         if issues.is_empty() {
             return div()
                 .whitespace_normal()
@@ -312,14 +336,37 @@ impl TempoView {
             } else {
                 pill
             };
-            labels = labels.child(
+            let issue_logged = issue_totals.get(issue).copied().unwrap_or(0);
+            let mut row_header = h_flex()
+                .w(zpx(GRID_LABEL))
+                .h(zpx(GRID_ROW))
+                .items_center()
+                .gap_2()
+                .pr_2()
+                .overflow_hidden()
+                .child(pill.flex_shrink_0().test_support());
+            if let Some(summary) = self.metadata.summary(*issue) {
+                row_header = row_header.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(summary.to_owned()),
+                );
+            } else {
+                row_header = row_header.child(div().flex_1());
+            }
+            row_header = row_header.child(
                 div()
-                    .w(zpx(GRID_LABEL))
-                    .h(zpx(GRID_ROW))
-                    .flex()
-                    .items_center()
-                    .child(pill.test_support()),
+                    .flex_shrink_0()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.muted_foreground)
+                    .child(duration(issue_logged)),
             );
+            labels = labels.child(row_header);
             let mut row = h_flex();
             for day in days {
                 let seconds: u64 = day
@@ -775,64 +822,202 @@ impl Render for TempoView {
                         )),
                 )
                 .child({
-                    let balance = data.summary.required_seconds.map(|seconds| {
-                        i128::from(data.summary.logged_seconds) - i128::from(seconds)
-                    });
-                    let mut shown = div().child(
-                        balance
-                            .map(|balance| {
-                                format!(
-                                    "Balance {}{}",
-                                    if balance < 0 { "-" } else { "+" },
-                                    duration(balance.unsigned_abs() as u64)
-                                )
-                            })
-                            .unwrap_or_else(|| "Balance unknown".into()),
-                    );
-                    if balance.is_some_and(|balance| balance < 0) {
-                        shown = shown.text_color(cx.theme().danger);
-                    }
-                    h_flex()
-                        .flex_wrap()
-                        .gap_6()
-                        .text_lg()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(format!("Logged {}", duration(data.summary.logged_seconds)))
+                    let theme = cx.theme();
+                    let logged = data.summary.logged_seconds;
+                    let required = data.summary.required_seconds;
+                    let balance = required.map(|seconds| i128::from(logged) - i128::from(seconds));
+                    let is_past = self.today.is_some_and(|today| data.range.end < today);
+                    let month_pct = required
+                        .filter(|&req| req > 0)
+                        .map(|req| ((logged as f64 / req as f64) * 100.0).round() as u64);
+                    let month_ratio = required
+                        .filter(|&req| req > 0)
+                        .map(|req| (logged as f64 / req as f64) as f32)
+                        .unwrap_or(0.0);
+
+                    let mut cards = h_flex().flex_wrap().gap_3();
+
+                    // Card 1: Month / Range hours vs schedule target with percentage meter.
+                    let mut month_card = v_flex()
+                        .w(zpx(230.))
+                        .p(zpx(12.))
+                        .gap_1()
+                        .rounded(zpx(8.))
+                        .bg(theme.secondary)
+                        .border_1()
+                        .border_color(theme.border)
                         .child(
-                            data.summary
-                                .required_seconds
-                                .map(|seconds| format!("Required {}", duration(seconds)))
-                                .unwrap_or_else(|| {
-                                    "Required hours unavailable for part of this range".into()
-                                }),
+                            div()
+                                .text_lg()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(format!("Logged {}", duration(logged))),
                         )
-                        .child(shown)
+                        .child(
+                            div().text_xs().text_color(theme.muted_foreground).child(
+                                required
+                                    .map(|seconds| format!("Required {}", duration(seconds)))
+                                    .unwrap_or_else(|| {
+                                        "Required hours unavailable for part of this range".into()
+                                    }),
+                            ),
+                        );
+                    if let Some(pct) = month_pct {
+                        month_card = month_card
+                            .child(progress_bar(month_ratio, theme.primary, theme.border))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!("{pct}% of target")),
+                            );
+                    }
+                    cards = cards.child(month_card);
+
+                    // Card 2: Remaining / Missing / Complete state with signed Balance.
+                    let (status_title, status_color) = match balance {
+                        Some(b) if b >= 0 => ("Complete".to_owned(), theme.success),
+                        Some(b) if is_past => (
+                            format!("Missing {}", duration(b.unsigned_abs() as u64)),
+                            theme.danger,
+                        ),
+                        Some(b) => (
+                            format!("Remaining {}", duration(b.unsigned_abs() as u64)),
+                            theme.foreground,
+                        ),
+                        None => ("Balance unknown".to_owned(), theme.muted_foreground),
+                    };
+                    let balance_text = balance
+                        .map(|b| {
+                            format!(
+                                "Balance {}{}",
+                                if b < 0 { "-" } else { "+" },
+                                duration(b.unsigned_abs() as u64)
+                            )
+                        })
+                        .unwrap_or_else(|| "Balance unknown".into());
+                    cards = cards.child(
+                        v_flex()
+                            .w(zpx(200.))
+                            .p(zpx(12.))
+                            .gap_1()
+                            .rounded(zpx(8.))
+                            .bg(theme.secondary)
+                            .border_1()
+                            .border_color(theme.border)
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(status_color)
+                                    .child(status_title),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if balance.is_some_and(|b| b < 0) {
+                                        theme.danger
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .child(balance_text),
+                            ),
+                    );
+
+                    // Card 3: CapEx hours and percentage meter + Non-CapEx.
+                    match data
+                        .summary
+                        .capitalization_totals(&self.metadata.classifications)
+                    {
+                        Ok(totals) => {
+                            let classified =
+                                totals.capitalized_seconds + totals.non_capitalized_seconds;
+                            let capex_ratio = if classified > 0 {
+                                (totals.capitalized_seconds as f64 / classified as f64) as f32
+                            } else {
+                                0.0
+                            };
+                            let capex_pct = (capex_ratio * 100.0).round() as u64;
+                            cards = cards.child(
+                                v_flex()
+                                    .w(zpx(240.))
+                                    .p(zpx(12.))
+                                    .gap_1()
+                                    .rounded(zpx(8.))
+                                    .bg(theme.secondary)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(
+                                        format!(
+                                            "CapEx {} ({capex_pct}%)",
+                                            duration(totals.capitalized_seconds)
+                                        ),
+                                    ))
+                                    .child(progress_bar(capex_ratio, theme.success, theme.border))
+                                    .child(
+                                        div().text_xs().text_color(theme.muted_foreground).child(
+                                            format!(
+                                                "Non-CapEx {} · Unclassified {} · {} worklogs",
+                                                duration(totals.non_capitalized_seconds),
+                                                duration(totals.unclassified_seconds),
+                                                totals.unclassified_worklogs
+                                            ),
+                                        ),
+                                    ),
+                            );
+                        }
+                        Err(error) => {
+                            problems.push(format!("Classification totals are unavailable. {error}"))
+                        }
+                    }
+
+                    // Card 4: Today's hours with an 8-hour meter (current month / range containing today only).
+                    if let Some(today) = self
+                        .today
+                        .filter(|today| *today >= data.range.start && *today <= data.range.end)
+                    {
+                        let today_seconds = data
+                            .summary
+                            .days
+                            .iter()
+                            .find(|day| day.logged.date == today)
+                            .map(|day| day.logged.seconds)
+                            .unwrap_or(0);
+                        let today_ratio = (today_seconds as f64 / EIGHT_HOURS_SECONDS) as f32;
+                        cards = cards.child(
+                            v_flex()
+                                .w(zpx(200.))
+                                .p(zpx(12.))
+                                .gap_1()
+                                .rounded(zpx(8.))
+                                .bg(theme.secondary)
+                                .border_1()
+                                .border_color(theme.border)
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("Today's hours"),
+                                )
+                                .child(
+                                    div()
+                                        .text_lg()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(format!("{} / 8:00", duration(today_seconds))),
+                                )
+                                .child(progress_bar(
+                                    today_ratio,
+                                    if today_seconds >= EIGHT_HOURS_SECONDS as u64 {
+                                        theme.success
+                                    } else {
+                                        theme.primary
+                                    },
+                                    theme.border,
+                                )),
+                        );
+                    }
+
+                    cards
                 });
-            match data
-                .summary
-                .capitalization_totals(&self.metadata.classifications)
-            {
-                Ok(totals) => {
-                    body = body.child(
-                        h_flex()
-                            .flex_wrap()
-                            .gap_4()
-                            .child(format!("CapEx {}", duration(totals.capitalized_seconds)))
-                            .child(format!(
-                                "Non-CapEx {}",
-                                duration(totals.non_capitalized_seconds)
-                            ))
-                            .child(format!(
-                                "Unclassified {} · {} worklogs",
-                                duration(totals.unclassified_seconds),
-                                totals.unclassified_worklogs
-                            )),
-                    )
-                }
-                Err(error) => {
-                    problems.push(format!("Classification totals are unavailable. {error}"))
-                }
-            }
             if let Some(error) = self.metadata.first_problem {
                 problems.push(format!("Issue details could not load for {} issues. Classification stays unknown. {error}",self.metadata.failed));
             }

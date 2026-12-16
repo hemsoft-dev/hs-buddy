@@ -30,9 +30,60 @@ pub(super) struct Editor {
     pub start: Entity<InputState>,
     pub description: Entity<TextareaState>,
     pub billing_filter: Entity<InputState>,
+    /// Generation counter for debounced issue-key auto-lookup (400 ms).
+    lookup_debounce: u64,
     /// The lookup and the billing choice, with their invariants
     /// (`draft_billing`). Nothing else holds billing state.
     billing_state: DraftBilling,
+}
+
+fn step_hours_value(raw: &str, delta_minutes: i64) -> String {
+    let trimmed = raw.trim();
+    let current_seconds: i64 = if let Some((h, rest)) = trimmed.split_once(':') {
+        let mut parts = rest.split(':');
+        let hours: i64 = h.parse().unwrap_or(0);
+        let mins: i64 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let secs: i64 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+        hours * 3600 + mins * 60 + secs
+    } else if let Ok(hours) = trimmed.parse::<f64>() {
+        (hours * 3600.0).round() as i64
+    } else {
+        0
+    };
+    let next_minutes = ((current_seconds / 60) + delta_minutes).max(15);
+    let quarter_hours = next_minutes as f64 / 60.0;
+    if (quarter_hours.fract()).abs() < 1e-6 {
+        format!("{}", quarter_hours as i64)
+    } else {
+        format!("{quarter_hours:.2}")
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_owned()
+    }
+}
+
+fn step_date_value(raw: &str, delta_days: i8) -> Option<String> {
+    let date = buddy_core::wire_time::date(raw.trim())?;
+    let next = if delta_days >= 0 {
+        date.tomorrow().ok()?
+    } else {
+        date.yesterday().ok()?
+    };
+    Some(next.to_string())
+}
+
+fn looks_like_issue_key(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if let Some((prefix, num)) = trimmed.split_once('-') {
+        !prefix.is_empty()
+            && prefix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && !num.is_empty()
+            && num.bytes().all(|b| b.is_ascii_digit())
+    } else {
+        !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit())
+    }
 }
 impl Editor {
     pub fn new(
@@ -106,7 +157,22 @@ impl Editor {
         });
         // Enter in a worklog field submits the form, as in Electron. The
         // billing filter only narrows the list, like Electron's select.
-        for input in [&issue, &hours, &day, &time] {
+        // Changing the issue key schedules a 400 ms debounced lookup.
+        let is_create = original.is_none();
+        cx.subscribe(&issue, move |this, input, event: &InputEvent, cx| {
+            match event {
+                InputEvent::PressEnter { .. } => {
+                    this.submit_editor_on_enter(input.entity_id(), cx);
+                }
+                InputEvent::Change if is_create => {
+                    this.schedule_issue_lookup(cx);
+                }
+                _ => {}
+            }
+            cx.notify();
+        })
+        .detach();
+        for input in [&hours, &day, &time] {
             cx.subscribe(input, |this, input, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     this.submit_editor_on_enter(input.entity_id(), cx);
@@ -139,6 +205,7 @@ impl Editor {
             start: time,
             description,
             billing_filter,
+            lookup_debounce: 0,
             billing_state,
         }
     }
@@ -444,6 +511,41 @@ impl TempoView {
         self.submit_editor(cx);
     }
 
+    fn schedule_issue_lookup(&mut self, cx: &mut Context<Self>) {
+        if !cx.has_global::<Runtime>() || self.connection.is_none() || self.busy {
+            return;
+        }
+        let Some(editor) = &mut self.editor else {
+            return;
+        };
+        if editor.original.is_some() {
+            return;
+        }
+        let query = editor.issue.read(cx).value().to_string();
+        if !looks_like_issue_key(&query) {
+            return;
+        }
+        editor.lookup_debounce = editor.lookup_debounce.wrapping_add(1);
+        let token = editor.lookup_debounce;
+        let editor_id = editor.id;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(400))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let matches = this.editor.as_ref().is_some_and(|editor| {
+                    editor.id == editor_id
+                        && editor.lookup_debounce == token
+                        && editor.issue.read(cx).value().as_str() == query
+                });
+                if matches && !this.busy {
+                    this.lookup_editor(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     fn cancel_editor(&mut self, editor_id: uuid::Uuid, cx: &mut Context<Self>) -> bool {
         let phase = self
             .connection
@@ -508,6 +610,7 @@ impl Editor {
         use crate::zoom::zpx;
         use buddy_core::tempo::BillingAccountStatus;
         use gpui_kit::base::{Disableable, Selectable};
+        use gpui_kit::component::ActiveTheme;
         use gpui_kit::component::{
             button::Button,
             h_flex,
@@ -517,23 +620,45 @@ impl Editor {
         use gpui_kit::{InteractiveElement, IntoElement, ParentElement, Styled, div};
         // Inputs are sized to their values and actions sit inline, as in the
         // incumbent forms, instead of spanning the whole pane.
+        let cancel_key = self.cancel_binding(busy);
+        let cancel_close = self.cancel_binding(busy);
         let cancel = self.cancel_binding(busy);
+        let theme = cx.theme();
         let mut body = v_flex()
             // Capture before an Input or Textarea handles Escape locally.
             // Only focus inside this editor reaches the listener.
             .capture_key_down(
                 cx.listener(move |this, event: &gpui_kit::KeyDownEvent, _, cx| {
-                    if event.keystroke.key == "escape" && cancel.cancel(this, cx) {
+                    if event.keystroke.key == "escape" && cancel_key.cancel(this, cx) {
                         cx.stop_propagation();
                     }
                 }),
             )
+            .p(zpx(16.))
+            .rounded(zpx(8.))
+            .bg(theme.secondary)
+            .border_1()
+            .border_color(theme.border)
             .gap_2()
-            .child(div().text_lg().child(if self.original.is_some() {
-                "Edit worklog"
-            } else {
-                "Log time"
-            }))
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_lg().child(if self.original.is_some() {
+                        "Edit worklog"
+                    } else {
+                        "Log time"
+                    }))
+                    .child(
+                        Button::new("tempo-editor-close")
+                            .label("×")
+                            .accessibility_label("Close worklog editor")
+                            .disabled(busy)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cancel_close.cancel(this, cx);
+                            })),
+                    ),
+            )
             .child(div().child("Issue key or ID"))
             .child(
                 div()
@@ -564,15 +689,85 @@ impl Editor {
                 Err(error) => format!("Capitalization is unavailable. {error}"),
             }));
         }
-        for (label, input) in [
-            ("Hours or H:MM:SS", &self.hours),
-            ("Work date", &self.date),
-            ("Start time in the account timezone", &self.start),
-        ] {
-            body = body
-                .child(div().child(label))
-                .child(div().w(zpx(240.)).child(Input::new(input).disabled(busy)));
-        }
+        // Hours input with ±0.25h stepper buttons.
+        let hours_dec = self.hours.clone();
+        let hours_inc = self.hours.clone();
+        body = body.child(div().child("Hours or H:MM:SS")).child(
+            h_flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .w(zpx(240.))
+                        .child(Input::new(&self.hours).disabled(busy)),
+                )
+                .child(
+                    Button::new("tempo-editor-hours-dec")
+                        .label("-0.25h")
+                        .disabled(busy)
+                        .on_click(cx.listener(move |_, _, window, cx| {
+                            hours_dec.update(cx, |state, cx| {
+                                let next = step_hours_value(state.value().as_str(), -15);
+                                state.set_value(next, window, cx);
+                            });
+                        })),
+                )
+                .child(
+                    Button::new("tempo-editor-hours-inc")
+                        .label("+0.25h")
+                        .disabled(busy)
+                        .on_click(cx.listener(move |_, _, window, cx| {
+                            hours_inc.update(cx, |state, cx| {
+                                let next = step_hours_value(state.value().as_str(), 15);
+                                state.set_value(next, window, cx);
+                            });
+                        })),
+                ),
+        );
+        // Work date input with ±1d date stepper buttons.
+        let date_prev = self.date.clone();
+        let date_next = self.date.clone();
+        body = body.child(div().child("Work date")).child(
+            h_flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .w(zpx(240.))
+                        .child(Input::new(&self.date).disabled(busy)),
+                )
+                .child(
+                    Button::new("tempo-editor-date-prev")
+                        .label("Prev day")
+                        .disabled(busy)
+                        .on_click(cx.listener(move |_, _, window, cx| {
+                            date_prev.update(cx, |state, cx| {
+                                if let Some(next) = step_date_value(state.value().as_str(), -1) {
+                                    state.set_value(next, window, cx);
+                                }
+                            });
+                        })),
+                )
+                .child(
+                    Button::new("tempo-editor-date-next")
+                        .label("Next day")
+                        .disabled(busy)
+                        .on_click(cx.listener(move |_, _, window, cx| {
+                            date_next.update(cx, |state, cx| {
+                                if let Some(next) = step_date_value(state.value().as_str(), 1) {
+                                    state.set_value(next, window, cx);
+                                }
+                            });
+                        })),
+                ),
+        );
+        body = body
+            .child(div().child("Start time in the account timezone"))
+            .child(
+                div()
+                    .w(zpx(240.))
+                    .child(Input::new(&self.start).disabled(busy)),
+            );
         body = body.child(div().child("Description")).child(
             div()
                 .w_full()
@@ -811,5 +1006,25 @@ mod tests {
         assert_eq!(next_start_time(3601).to_string(), "09:00:01");
         assert_eq!(next_start_time(27 * 3600).to_string(), "11:00:00");
         assert_eq!(next_start_time(u64::MAX).to_string(), "15:00:15");
+    }
+
+    #[test]
+    fn hours_and_date_steppers_and_issue_key_detector_behave_cleanly() {
+        assert_eq!(step_hours_value("1", 15), "1.25");
+        assert_eq!(step_hours_value("1.25", -15), "1");
+        assert_eq!(step_hours_value("0.25", -15), "0.25");
+        assert_eq!(step_hours_value("1:30:00", 30), "2");
+        assert_eq!(
+            step_date_value("2026-10-15", 1).as_deref(),
+            Some("2026-10-16")
+        );
+        assert_eq!(
+            step_date_value("2026-10-01", -1).as_deref(),
+            Some("2026-09-30")
+        );
+        assert!(looks_like_issue_key("FIX-17"));
+        assert!(looks_like_issue_key("12345"));
+        assert!(!looks_like_issue_key("FIX-"));
+        assert!(!looks_like_issue_key("hello"));
     }
 }

@@ -51,6 +51,7 @@ const STARTUP_PREFIXES: &[&str] = &[
     "org-repos:",
     "repo-counts:",
     "seen-prs:",
+    "tempo:accountId:",
     "dashboard:active-prs:",
     "dashboard:command-center:",
 ];
@@ -58,6 +59,8 @@ const STARTUP_PREFIXES: &[&str] = &[
 const DETAIL_PREFIXES: &[&str] = &[
     "repo-commit:",
     "pr-files:",
+    "tempo:issue:",
+    "tempo:capex:",
     "pr-checks:",
     "repo-detail:",
     "repo-issue:",
@@ -181,6 +184,11 @@ pub fn is_startup_critical(key: &str) -> bool {
 
 /// Entry lifetime in milliseconds (`getCacheTtlMs`).
 pub fn ttl_ms(key: &str) -> i64 {
+    if key.starts_with("tempo:accountId:") {
+        // Matches Electron's `tempo:accountId` policy: persists indefinitely
+        // until explicitly invalidated on auth failure or connection removal.
+        return i64::MAX / 4;
+    }
     if DETAIL_PREFIXES.iter().any(|prefix| key.starts_with(prefix)) {
         return DAY_MS;
     }
@@ -191,6 +199,38 @@ pub fn ttl_ms(key: &str) -> i64 {
         return 30 * DAY_MS;
     }
     7 * DAY_MS
+}
+
+/// Deterministic, length-framed scope digest isolating cached Tempo lookups to
+/// one `(jira_origin, jira_email)` connection.
+pub fn tempo_connection_scope(jira_origin: &str, jira_email: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+    let origin = jira_origin.trim().to_ascii_lowercase();
+    let email = jira_email.trim().to_ascii_lowercase();
+    let mut hasher = Sha256::new();
+    hasher.update((origin.len() as u64).to_be_bytes());
+    hasher.update(origin.as_bytes());
+    hasher.update((email.len() as u64).to_be_bytes());
+    hasher.update(email.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(32);
+    for byte in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+pub fn tempo_account_cache_key(scope: &str) -> String {
+    format!("tempo:accountId:{scope}")
+}
+
+pub fn tempo_issue_cache_key(scope: &str, issue_id: u64) -> String {
+    format!("tempo:issue:{scope}:{issue_id}")
+}
+
+pub fn tempo_capex_cache_key(scope: &str, issue_key: &str) -> String {
+    format!("tempo:capex:{scope}:{issue_key}")
 }
 
 fn serialized_len(data: &Value) -> Option<usize> {
@@ -1359,6 +1399,36 @@ impl DataCache {
             && let Err(err) = write.commit()
         {
             log::warn!("native data cache write invalidation could not be persisted: {err}");
+        }
+    }
+
+    /// Remove every persisted Tempo entry (`tempo:accountId`, `tempo:issue`,
+    /// `tempo:capex`) scoped to one Jira connection and persist synchronously.
+    pub fn invalidate_tempo_scope_sync(&self, scope: &str) {
+        let exact_keys = vec![tempo_account_cache_key(scope)];
+        let prefixes = vec![
+            format!("tempo:issue:{scope}:"),
+            format!("tempo:capex:{scope}:"),
+        ];
+        let write = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.clear_generation = state.clear_generation.wrapping_add(1);
+            state.entries.retain(|key, _| {
+                !exact_keys.iter().any(|exact| exact == key)
+                    && !prefixes.iter().any(|prefix| key.starts_with(prefix))
+            });
+            self.stage_mutation(DiskMutation::Remove {
+                target: InvalidationTarget::Account {
+                    account_key: format!("tempo:{scope}"),
+                    exact_keys,
+                    prefixes,
+                },
+            })
+        };
+        if let Some(write) = write
+            && let Err(err) = write.commit()
+        {
+            log::warn!("native data cache Tempo invalidation could not be persisted: {err}");
         }
     }
 
@@ -2574,6 +2644,73 @@ mod tests {
                 PutOutcome::Rejected
             ),
             "in-flight write for the cross-process revoked account must be rejected"
+        );
+    }
+
+    #[test]
+    fn tempo_cache_ttls_and_scope_invalidation_isolate_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let cache = DataCache::open(Some(path.clone()), NOW);
+        let scope_a = tempo_connection_scope("https://a.atlassian.net", "alice@example.com");
+        let scope_b = tempo_connection_scope("https://b.atlassian.net", "alice@example.com");
+        assert_ne!(scope_a, scope_b);
+
+        let acct_a = tempo_account_cache_key(&scope_a);
+        let issue_a = tempo_issue_cache_key(&scope_a, 17);
+        let capex_a = tempo_capex_cache_key(&scope_a, "FIX-17");
+        let acct_b = tempo_account_cache_key(&scope_b);
+        assert!(is_startup_critical(&acct_a));
+        assert!(ttl_ms(&acct_a) > 365 * DAY_MS);
+        assert_eq!(ttl_ms(&issue_a), DAY_MS);
+        assert_eq!(ttl_ms(&capex_a), DAY_MS);
+
+        let clear_gen = cache.clear_generation();
+        cache
+            .put(clear_gen, &acct_a, &"acc-a", NOW)
+            .unwrap()
+            .commit()
+            .unwrap();
+        cache
+            .put(clear_gen, &issue_a, &"FIX-17", NOW)
+            .unwrap()
+            .commit()
+            .unwrap();
+        cache
+            .put(clear_gen, &capex_a, &Some(true), NOW)
+            .unwrap()
+            .commit()
+            .unwrap();
+        cache
+            .put(clear_gen, &acct_b, &"acc-b", NOW)
+            .unwrap()
+            .commit()
+            .unwrap();
+
+        let reopened = DataCache::open(Some(path), NOW + 1000);
+        assert_eq!(
+            reopened
+                .get::<String>(&acct_a, NOW + 10 * 365 * DAY_MS)
+                .unwrap()
+                .data,
+            "acc-a"
+        );
+        assert!(reopened.get::<String>(&issue_a, NOW + DAY_MS + 1).is_none());
+        assert_eq!(
+            reopened
+                .get::<Option<bool>>(&capex_a, NOW + 1000)
+                .unwrap()
+                .data,
+            Some(true)
+        );
+
+        reopened.invalidate_tempo_scope_sync(&scope_a);
+        assert!(reopened.get::<String>(&acct_a, NOW + 2000).is_none());
+        assert!(reopened.get::<String>(&issue_a, NOW + 2000).is_none());
+        assert!(reopened.get::<Option<bool>>(&capex_a, NOW + 2000).is_none());
+        assert_eq!(
+            reopened.get::<String>(&acct_b, NOW + 2000).unwrap().data,
+            "acc-b"
         );
     }
 }

@@ -56,10 +56,18 @@ pub struct Session {
     client: Arc<Client>,
     jira: Arc<JiraClient>,
     planner: Planner,
+    cache: Option<Arc<crate::data_cache::DataCache>>,
     prepared: Option<SavedChange>,
     restored: Option<SavedRecovery>,
     recovery_problem: Option<ChangeError>,
     fresh: bool,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CachedJiraIssue {
+    id: u64,
+    key: String,
+    summary: Option<String>,
 }
 
 /// Complete billing choices belong to this resolved issue's captured project.
@@ -82,13 +90,81 @@ impl Session {
         self.jira.origin()
     }
 
+    pub fn cache_scope(&self) -> String {
+        self.jira.cache_scope()
+    }
+
     /// This read model never requests billing data or changes a worklog.
+    /// Uses connection-scoped persisted `tempo:issue:` / `tempo:capex:` entries
+    /// (24h TTL) when `use_cache` is true; explicit refreshes bypass reads and
+    /// update the cache on success. Lookup errors are never cached.
     pub async fn issue_summary(
         &self,
         id: super::IssueId,
     ) -> Result<IssueSummary, super::JiraError> {
-        let issue = self.jira.issue(&id.get().to_string()).await?;
-        let capitalization = self.jira.capitalization(&issue.key).await;
+        self.issue_summary_mode(id, true).await
+    }
+
+    pub async fn issue_summary_fresh(
+        &self,
+        id: super::IssueId,
+    ) -> Result<IssueSummary, super::JiraError> {
+        self.issue_summary_mode(id, false).await
+    }
+
+    async fn issue_summary_mode(
+        &self,
+        id: super::IssueId,
+        use_cache: bool,
+    ) -> Result<IssueSummary, super::JiraError> {
+        let scope = self.jira.cache_scope();
+        let now_ms = Timestamp::now().as_millisecond();
+        let issue_key = crate::data_cache::tempo_issue_cache_key(&scope, id.get());
+        let issue = if use_cache
+            && let Some(cache) = &self.cache
+            && let Some(cached) = cache.get::<CachedJiraIssue>(&issue_key, now_ms)
+            && cached.data.id == id.get()
+        {
+            super::JiraIssue {
+                id,
+                key: cached.data.key,
+                summary: cached.data.summary,
+            }
+        } else {
+            let live = self.jira.issue(&id.get().to_string()).await?;
+            if let Some(cache) = &self.cache {
+                let record = CachedJiraIssue {
+                    id: live.id.get(),
+                    key: live.key.clone(),
+                    summary: live.summary.clone(),
+                };
+                let clear_gen = cache.clear_generation();
+                if let Some(write) = cache.put(clear_gen, &issue_key, &record, now_ms) {
+                    let _ = write.commit();
+                }
+            }
+            live
+        };
+
+        let capex_key = crate::data_cache::tempo_capex_cache_key(&scope, &issue.key);
+        let capitalization = if use_cache
+            && let Some(cache) = &self.cache
+            && let Some(cached) = cache.get::<Option<bool>>(&capex_key, now_ms)
+        {
+            Ok(cached.data)
+        } else {
+            let live = self.jira.capitalization(&issue.key).await;
+            if let Ok(flag) = live
+                && let Some(cache) = &self.cache
+            {
+                let clear_gen = cache.clear_generation();
+                if let Some(write) = cache.put(clear_gen, &capex_key, &flag, now_ms) {
+                    let _ = write.commit();
+                }
+            }
+            live
+        };
+
         Ok(IssueSummary {
             issue,
             capitalization,
@@ -157,9 +233,24 @@ impl Session {
         jira: Arc<JiraClient>,
         now: Timestamp,
     ) -> Result<Self, SessionError> {
+        Self::connect_current_month_with_cache(config, client, jira, now, None).await
+    }
+    pub async fn connect_current_month_with_cache(
+        config: &Path,
+        client: Arc<Client>,
+        jira: Arc<JiraClient>,
+        now: Timestamp,
+        cache: Option<Arc<crate::data_cache::DataCache>>,
+    ) -> Result<Self, SessionError> {
         let recovered = SavedRecovery::open_in_region(config, &jira, client.api_origin()).await;
-        let planner =
-            Planner::connect_current_month_at(config, client.clone(), jira.clone(), now).await?;
+        let planner = Planner::connect_current_month_with_cache(
+            config,
+            client.clone(),
+            jira.clone(),
+            now,
+            cache.clone(),
+        )
+        .await?;
         let (restored, recovery_problem) = match recovered {
             Ok(Some(value)) if value.draft().author() != &planner.snapshot().account => {
                 (None, Some(ChangeError::Domain(Error::WrongConnection)))
@@ -172,6 +263,7 @@ impl Session {
             client,
             jira,
             planner,
+            cache,
             prepared: None,
             restored,
             recovery_problem,
