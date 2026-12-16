@@ -345,7 +345,7 @@ impl GitHubClient {
             self.account.organization(),
             crate::http::encode_component(login)
         );
-        match self.request(ApiRequest::get(path), force).await {
+        match self.request_optional(ApiRequest::get(path), force).await {
             Ok(loaded) => {
                 let value = &loaded.value.body;
                 Ok(Some(UserCopilotSeat {
@@ -380,7 +380,7 @@ impl GitHubClient {
         valid_login(login)?;
         if login.eq_ignore_ascii_case(self.account.username()) {
             match self
-                .request(ApiRequest::get("/copilot_internal/user"), force)
+                .request_optional(ApiRequest::get("/copilot_internal/user"), force)
                 .await
             {
                 Ok(loaded) => {
@@ -416,11 +416,16 @@ impl GitHubClient {
         else {
             return Ok(None);
         };
+        let now = jiff::tz::Offset::UTC
+            .to_datetime(jiff::Timestamp::now())
+            .date();
         let path = format!(
-            "/enterprises/{slug}/settings/billing/premium_request/usage?user={}",
+            "/enterprises/{slug}/settings/billing/premium_request/usage?year={}&month={}&user={}&product=Copilot",
+            now.year(),
+            now.month(),
             crate::http::encode_component(login)
         );
-        match self.request(ApiRequest::get(path), force).await {
+        match self.request_optional(ApiRequest::get(path), force).await {
             Ok(loaded) => {
                 let items = loaded.value.body["usageItems"]
                     .as_array()

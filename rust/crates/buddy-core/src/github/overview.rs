@@ -239,9 +239,19 @@ impl GitHubClient {
             if personal {
                 Ok(Vec::new())
             } else {
-                self.organization_members(None, force)
-                    .await
-                    .map(|page| page.items)
+                let mut all = Vec::new();
+                let mut cursor = None;
+                for _ in 0..5 {
+                    let page = self.organization_members(cursor.as_ref(), force).await?;
+                    all.extend(page.items);
+                    match page.next {
+                        Some(next) if cursor.as_ref() != Some(&next) => {
+                            cursor = Some(next);
+                        }
+                        _ => break,
+                    }
+                }
+                Ok(all)
             }
         };
         let open_prs_fut = self.request(

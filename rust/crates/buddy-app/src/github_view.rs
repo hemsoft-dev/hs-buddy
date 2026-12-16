@@ -266,6 +266,7 @@ pub struct GitHubView {
     show_resolved_threads: bool,
     collapsed_files: HashSet<String>,
     conversation_more_loading: bool,
+    conversation_generation: u64,
     /// Inline thread reply target and composer state on `PullTab::Conversation`.
     reply_target: Option<github::ThreadRef>,
     reply_draft: Entity<TextareaState>,
@@ -426,6 +427,7 @@ impl GitHubView {
             show_resolved_threads: true,
             collapsed_files: HashSet::new(),
             conversation_more_loading: false,
+            conversation_generation: 0,
             reply_target: None,
             reply_draft,
             clear_reply_draft: None,
@@ -1555,6 +1557,7 @@ impl GitHubView {
                 {
                     self.write_locks.remove(key);
                 }
+                self.conversation_generation = self.conversation_generation.wrapping_add(1);
                 self.update_write_guard();
             }
             Err(error) => {
@@ -1844,6 +1847,8 @@ impl GitHubView {
                             }
                         }
                         if same_pr && auto_reload_after_write && this.active {
+                            this.write_locks
+                                .insert(write_key.clone(), this.route.clone());
                             this.status = Some(format!(
                                 "{} · {} #{}. Refreshing…",
                                 receipt.label,

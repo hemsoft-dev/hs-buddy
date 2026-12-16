@@ -154,6 +154,7 @@ pub(super) fn parse_unified_diff(patch: &str) -> Vec<DiffLine> {
     let mut lines = Vec::new();
     let mut old_num: Option<u64> = None;
     let mut new_num: Option<u64> = None;
+    let mut in_hunk = false;
 
     for raw in patch.lines() {
         if raw.starts_with("@@")
@@ -161,6 +162,7 @@ pub(super) fn parse_unified_diff(patch: &str) -> Vec<DiffLine> {
         {
             old_num = Some(o);
             new_num = Some(n);
+            in_hunk = true;
             lines.push(DiffLine {
                 kind: DiffLineKind::HunkHeader,
                 old_line: None,
@@ -169,7 +171,7 @@ pub(super) fn parse_unified_diff(patch: &str) -> Vec<DiffLine> {
             });
             continue;
         }
-        if raw.starts_with('+') && !raw.starts_with("+++") {
+        if raw.starts_with('+') && (in_hunk || !raw.starts_with("+++")) {
             let current = new_num;
             if let Some(n) = new_num.as_mut() {
                 *n = n.saturating_add(1);
@@ -180,7 +182,7 @@ pub(super) fn parse_unified_diff(patch: &str) -> Vec<DiffLine> {
                 new_line: current,
                 text: raw.to_string(),
             });
-        } else if raw.starts_with('-') && !raw.starts_with("---") {
+        } else if raw.starts_with('-') && (in_hunk || !raw.starts_with("---")) {
             let current = old_num;
             if let Some(o) = old_num.as_mut() {
                 *o = o.saturating_add(1);
@@ -1282,7 +1284,7 @@ impl GitHubView {
                             .small()
                             .label(if reply_open { "Cancel reply" } else { "Reply" })
                             .disabled(disabled)
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 if this
                                     .reply_target
                                     .as_ref()
@@ -1291,6 +1293,8 @@ impl GitHubView {
                                     this.reply_target = None;
                                 } else {
                                     this.reply_target = Some(reply_ref.clone());
+                                    this.reply_draft
+                                        .update(cx, |input, cx| input.set_value("", window, cx));
                                 }
                                 cx.notify();
                             })),
@@ -1715,6 +1719,7 @@ impl GitHubView {
         let pull = pull.clone();
         let expected_route = self.route.clone();
         let expected_account = account.clone();
+        let expected_generation = self.conversation_generation;
         let client = self.clients.for_account(account);
         self.conversation_more_loading = true;
         cx.notify();
@@ -1745,7 +1750,9 @@ impl GitHubView {
             let outcome = rx.await;
             let _ = this.update(cx, |this, cx| {
                 this.conversation_more_loading = false;
-                if this.route != expected_route || this.account.as_ref() != Some(&expected_account)
+                if this.route != expected_route
+                    || this.account.as_ref() != Some(&expected_account)
+                    || this.conversation_generation != expected_generation
                 {
                     cx.notify();
                     return;
