@@ -2038,34 +2038,12 @@ impl AutomationView {
                 }
                 menu
             });
-        let mut status_bar = h_flex()
+        let status_bar = h_flex()
             .flex_wrap()
             .items_center()
             .gap_1()
             .debug_selector(|| "automation-run-filter-bar".into())
             .child(status_dropdown);
-        // Quick-filter pills appear only for populated or active statuses so zero-count
-        // status labels never trigger premature OCR matches before runs reach that state.
-        for (idx, (status, label, count)) in status_counts.into_iter().enumerate() {
-            if count > 0 || active_status == Some(status) {
-                let selected = active_status == Some(status);
-                status_bar = status_bar.child(
-                    Button::new(("automation-status-pill", idx))
-                        .small()
-                        .label(format!("{label} ({count})"))
-                        .selected(selected)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.status_filter = if this.status_filter == Some(status) {
-                                None
-                            } else {
-                                Some(status)
-                            };
-                            this.page = 0;
-                            cx.notify();
-                        })),
-                );
-            }
-        }
         let runs: Vec<Run> = self
             .snapshot
             .runs
@@ -2080,27 +2058,25 @@ impl AutomationView {
         let page = page_bounds(runs.len(), self.page);
         let view = self.run_view(cx);
         // `RunList`'s header actions; the server keeps active runs.
-        let mut list = v_flex()
-            .gap_3()
-            .child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .items_center()
-                    .child(self.render_view_toggle(cx))
-                    .child(
-                        Button::new("automation-runs-cleanup")
-                            .label("Cleanup old runs (7+ days)")
-                            .disabled(self.locked() || self.cleanup_confirm)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.cleanup_confirm = true;
-                                this.deletion = None;
-                                this.run_target = None;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(status_bar);
+        let mut list = v_flex().gap_3().child(
+            h_flex()
+                .flex_wrap()
+                .gap_2()
+                .items_center()
+                .child(self.render_view_toggle(cx))
+                .child(status_bar)
+                .child(
+                    Button::new("automation-runs-cleanup")
+                        .label("Cleanup old runs (7+ days)")
+                        .disabled(self.locked() || self.cleanup_confirm)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.cleanup_confirm = true;
+                            this.deletion = None;
+                            this.run_target = None;
+                            cx.notify();
+                        })),
+                ),
+        );
         if runs.is_empty() {
             list = list.child(div().child(if self.snapshot.runs.is_empty() {
                 "No runs yet."
