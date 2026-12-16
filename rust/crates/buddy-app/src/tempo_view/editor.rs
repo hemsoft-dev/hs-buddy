@@ -624,55 +624,58 @@ impl Editor {
         let cancel_close = self.cancel_binding(busy);
         let cancel = self.cancel_binding(busy);
         let theme = cx.theme();
-        let mut body = v_flex()
-            // Capture before an Input or Textarea handles Escape locally.
-            // Only focus inside this editor reaches the listener.
-            .capture_key_down(
-                cx.listener(move |this, event: &gpui_kit::KeyDownEvent, _, cx| {
-                    if event.keystroke.key == "escape" && cancel_key.cancel(this, cx) {
-                        cx.stop_propagation();
-                    }
-                }),
-            )
-            .p(zpx(16.))
-            .rounded(zpx(8.))
-            .bg(theme.secondary)
-            .border_1()
-            .border_color(theme.border)
-            .gap_2()
-            .child(
-                h_flex()
-                    .items_center()
-                    .justify_between()
-                    .child(div().text_lg().child(if self.original.is_some() {
-                        "Edit worklog"
-                    } else {
-                        "Log time"
-                    }))
-                    .child(
-                        Button::new("tempo-editor-close")
-                            .label("×")
-                            .accessibility_label("Close worklog editor")
-                            .disabled(busy)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cancel_close.cancel(this, cx);
-                            })),
-                    ),
-            )
-            .child(div().child("Issue key or ID"))
-            .child(
-                div()
-                    .w(zpx(280.))
-                    .child(Input::new(&self.issue).disabled(busy || self.original.is_some())),
-            )
-            .child(
-                h_flex().child(
-                    Button::new("tempo-editor-lookup")
-                        .label("Look up issue and billing accounts")
-                        .disabled(busy)
-                        .on_click(cx.listener(|this, _, _, cx| this.lookup_editor(cx))),
-                ),
-            );
+        let mut body =
+            v_flex()
+                // Capture before an Input or Textarea handles Escape locally.
+                // Only focus inside this editor reaches the listener.
+                .capture_key_down(cx.listener(
+                    move |this, event: &gpui_kit::KeyDownEvent, _, cx| {
+                        if event.keystroke.key == "escape" && cancel_key.cancel(this, cx) {
+                            cx.stop_propagation();
+                        }
+                    },
+                ))
+                .p(zpx(12.))
+                .rounded(zpx(8.))
+                .bg(theme.secondary)
+                .border_1()
+                .border_color(theme.border)
+                .gap_2()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .child(div().text_lg().child(if self.original.is_some() {
+                            "Edit worklog"
+                        } else {
+                            "Log time"
+                        }))
+                        .child(
+                            Button::new("tempo-editor-close")
+                                .label("×")
+                                .accessibility_label("Close worklog editor")
+                                .disabled(busy)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cancel_close.cancel(this, cx);
+                                })),
+                        ),
+                )
+                .child(div().child("Issue key or ID"))
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(div().w(zpx(240.)).child(
+                            Input::new(&self.issue).disabled(busy || self.original.is_some()),
+                        ))
+                        .child(
+                            Button::new("tempo-editor-lookup")
+                                .label("Look up issue and billing accounts")
+                                .disabled(busy)
+                                .on_click(cx.listener(|this, _, _, cx| this.lookup_editor(cx))),
+                        ),
+                );
         let resolved = self.billing_state.resolved();
         if let Some(issue) = resolved.map(|lookup| &lookup.issue) {
             body = body.child(div().whitespace_normal().child(format!(

@@ -719,7 +719,7 @@ impl Render for TempoView {
             self.scroll_to_today = false;
         }
         let mut body = v_flex()
-            .gap_3()
+            .gap_2()
             .child(div().text_xl().child("Tempo timesheet"));
         body = body.child(
             h_flex()
@@ -835,12 +835,12 @@ impl Render for TempoView {
                         .map(|req| (logged as f64 / req as f64) as f32)
                         .unwrap_or(0.0);
 
-                    let mut cards = h_flex().flex_wrap().gap_3();
+                    let mut cards = h_flex().flex_wrap().gap_2();
 
                     // Card 1: Month / Range hours vs schedule target with percentage meter.
                     let mut month_card = v_flex()
-                        .w(zpx(230.))
-                        .p(zpx(12.))
+                        .w(zpx(195.))
+                        .p(zpx(8.))
                         .gap_1()
                         .rounded(zpx(8.))
                         .bg(theme.secondary)
@@ -897,8 +897,8 @@ impl Render for TempoView {
                         .unwrap_or_else(|| "Balance unknown".into());
                     cards = cards.child(
                         v_flex()
-                            .w(zpx(200.))
-                            .p(zpx(12.))
+                            .w(zpx(175.))
+                            .p(zpx(8.))
                             .gap_1()
                             .rounded(zpx(8.))
                             .bg(theme.secondary)
@@ -939,8 +939,8 @@ impl Render for TempoView {
                             let capex_pct = (capex_ratio * 100.0).round() as u64;
                             cards = cards.child(
                                 v_flex()
-                                    .w(zpx(240.))
-                                    .p(zpx(12.))
+                                    .w(zpx(215.))
+                                    .p(zpx(8.))
                                     .gap_1()
                                     .rounded(zpx(8.))
                                     .bg(theme.secondary)
@@ -985,8 +985,8 @@ impl Render for TempoView {
                         let today_ratio = (today_seconds as f64 / EIGHT_HOURS_SECONDS) as f32;
                         cards = cards.child(
                             v_flex()
-                                .w(zpx(200.))
-                                .p(zpx(12.))
+                                .w(zpx(170.))
+                                .p(zpx(8.))
                                 .gap_1()
                                 .rounded(zpx(8.))
                                 .bg(theme.secondary)
