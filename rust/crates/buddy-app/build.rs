@@ -16,14 +16,25 @@ fn main() {
         &std::fs::read_to_string(&desktop_manifest).expect("read desktop-package.json"),
     )
     .expect("parse desktop-package.json");
-    let product_name = desktop["productName"]
-        .as_str()
-        .expect("desktop productName");
-    let binary_name = desktop["binaryName"].as_str().expect("desktop binaryName");
-    let identifier = desktop["identifier"].as_str().expect("desktop identifier");
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let platform = if target_os == "windows" {
+        desktop.get("windows")
+    } else {
+        None
+    };
+    let field = |name: &str| {
+        platform
+            .and_then(|section| section.get(name))
+            .and_then(|value| value.as_str())
+            .or_else(|| desktop[name].as_str())
+            .unwrap_or_else(|| panic!("desktop {name}"))
+    };
+    let product_name = field("productName");
+    let binary_name = field("binaryName");
+    let identifier = field("identifier");
     // Wayland resolves the app icon against <app_id>.desktop. cargo-packager
     // names that entry after the binary; other platforms use the bundle ID.
-    let app_id = if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+    let app_id = if target_os == "linux" {
         binary_name
     } else {
         identifier

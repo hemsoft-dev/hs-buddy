@@ -40,12 +40,13 @@ Not applicable also covers 109 rows accepted as deliberate differences on
 2026-11-30, after a triage of every open row. Each says so at the start of its
 gap, with the reason. Most are Electron-only or negligible differences. The
 others record Franz's product decisions: native keeps navigation inside the
-views instead of Electron's sidebar trees, stays a separate "Buddy Native" app
-for now (cutover is #1042), drops delayed AI reviews, keeps its current
-telemetry, and starts fresh without one-time migration of Electron-only stores
-(browser storage, the Electron data cache, Crew files and Electron-held
-credentials). The upgrade criteria of #823 and #988 to #995 were amended to
-match, so these rows are decisions, not silent drops.
+views instead of Electron's sidebar trees, ships as the drop-in `Buddy`
+(`com.hemsoft.buddy`) replacement on Windows (#1042) while staying a separate
+"Buddy Native" app on macOS and Linux for now, drops delayed AI reviews, keeps
+its current telemetry, and starts fresh without one-time migration of
+Electron-only stores (browser storage, the Electron data cache, Crew files and
+Electron-held credentials). The upgrade criteria of #823 and #988 to #995 were
+amended to match, so these rows are decisions, not silent drops.
 
 ## How to read a row
 

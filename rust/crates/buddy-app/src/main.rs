@@ -576,6 +576,10 @@ fn main() {
     #[cfg(target_os = "macos")]
     application.on_reopen(macos_menu::show_window);
     application.run(move |cx| {
+        // Bind taskbar grouping, pinned shortcuts, and Windows notifications to
+        // the shared drop-in AppUserModelID (`com.hemsoft.buddy`).
+        #[cfg(target_os = "windows")]
+        cx.set_app_identity(env!("BUDDY_APP_ID"), env!("BUDDY_PRODUCT_NAME"));
         // Flush before GPUI's 200 ms async quit budget and OS session exit.
         cx.on_app_quit(move |cx| {
             cx.default_global::<WindowOpening>().begin_quit();

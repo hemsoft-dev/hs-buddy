@@ -4,6 +4,12 @@
   "binaryName": "buddy-native",
   "packagerVersion": "0.11.8",
   "minimumMacOsVersion": "15.0",
+  "windows": {
+    "productName": "Buddy",
+    "identifier": "com.hemsoft.buddy",
+    "binaryName": "Buddy",
+    "nsisGuid": "ed8e5922-26cd-5776-88eb-b534727aa679"
+  },
   "linuxDependencies": [
     "libc6 (>= 2.39)",
     "libgcc-s1",

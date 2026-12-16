@@ -1,0 +1,139 @@
+name: Publish Windows GPUI Release Assets
+
+on:
+  workflow_run:
+    workflows: [Rust, Release]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Optional commit SHA on main (defaults to main HEAD)
+        required: false
+        type: string
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  publish-windows:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.head_branch == 'main' &&
+        ((github.event.workflow_run.name == 'Rust' && github.event.workflow_run.event == 'push') ||
+         (github.event.workflow_run.name == 'Release' && github.event.workflow_run.conclusion == 'success')))
+    runs-on: ubuntu-latest
+    concurrency:
+      group: release-windows-gpui
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REPOSITORY: ${{ github.repository }}
+      EVENT_NAME: ${{ github.event_name }}
+      TRIGGER_WORKFLOW: ${{ github.event.workflow_run.name }}
+      TRIGGER_RUN_ID: ${{ github.event.workflow_run.id }}
+      TRIGGER_SHA: ${{ github.event.workflow_run.head_sha }}
+      INPUT_SHA: ${{ inputs.sha }}
+
+    steps:
+      - name: Verify qualified Windows GPUI build and upload release assets
+        run: |
+          set -euo pipefail
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ -n "$INPUT_SHA" ]; then
+              TARGET_SHA="$INPUT_SHA"
+            else
+              TARGET_SHA="$(gh api "repos/$REPOSITORY/commits/main" --jq .sha)"
+            fi
+          else
+            TARGET_SHA="$TRIGGER_SHA"
+          fi
+
+          find_qualified_rust_run() {
+            local candidate_id jobs win_ok
+            for candidate_id in "$@"; do
+              [ -n "$candidate_id" ] || continue
+              jobs="$(gh api --paginate "repos/$REPOSITORY/actions/runs/$candidate_id/jobs?per_page=100" --slurp)"
+              win_ok="$(jq '[.[].jobs[] | select(.name == "windows-2025" and .status == "completed" and .conclusion == "success")] | length' <<< "$jobs")"
+              if [ "$win_ok" = "1" ] && [ "$(gh api "repos/$REPOSITORY/actions/runs/$candidate_id" --jq .head_sha)" = "$TARGET_SHA" ]; then
+                printf '%s\n' "$candidate_id"
+                return 0
+              fi
+            done
+            return 1
+          }
+
+          RUST_RUN_ID=""
+          if [ "$EVENT_NAME" = "workflow_run" ] && [ "$TRIGGER_WORKFLOW" = "Rust" ]; then
+            RUST_RUN_ID="$(find_qualified_rust_run "$TRIGGER_RUN_ID" || true)"
+          else
+            mapfile -t candidates < <(
+              gh api "repos/$REPOSITORY/actions/workflows/rust.yml/runs?head_sha=$TARGET_SHA&status=completed&per_page=20" \
+                --jq '.workflow_runs[].id'
+            )
+            if [ "${#candidates[@]}" -gt 0 ]; then
+              RUST_RUN_ID="$(find_qualified_rust_run "${candidates[@]}" || true)"
+            fi
+          fi
+
+          if [ -z "$RUST_RUN_ID" ]; then
+            echo "No completed Rust run with a passing windows-2025 job found for $TARGET_SHA yet; skipping."
+            exit 0
+          fi
+
+          version="$(gh api "repos/$REPOSITORY/contents/package.json?ref=$TARGET_SHA" --jq .content | tr -d '\n' | base64 -d | jq -r .version)"
+          tag="v$version"
+
+          tag_ref="$(gh api "repos/$REPOSITORY/git/ref/tags/$tag" 2>/dev/null || true)"
+          if [ -z "$tag_ref" ]; then
+            echo "Release tag $tag does not exist yet for $TARGET_SHA; skipping."
+            exit 0
+          fi
+          tag_type="$(jq -r .object.type <<< "$tag_ref")"
+          tag_sha="$(jq -r .object.sha <<< "$tag_ref")"
+          if [ "$tag_type" = "tag" ]; then
+            tag_sha="$(gh api "repos/$REPOSITORY/git/tags/$tag_sha" --jq .object.sha)"
+          fi
+          if [ "$tag_sha" != "$TARGET_SHA" ]; then
+            echo "Tag $tag points to $tag_sha, not $TARGET_SHA; skipping."
+            exit 0
+          fi
+
+          release_draft="$(gh api "repos/$REPOSITORY/releases/tags/$tag" --jq .draft 2>/dev/null || echo missing)"
+          if [ "$release_draft" != "false" ]; then
+            echo "Published GitHub Release $tag does not exist yet (state=$release_draft); skipping."
+            exit 0
+          fi
+
+          work="$RUNNER_TEMP/windows-release"
+          mkdir -p "$work"
+          gh run download "$RUST_RUN_ID" --repo "$REPOSITORY" -n buddy-native-windows-2025 -D "$work"
+
+          build_json="$(find "$work" -path '*x86_64-pc-windows-msvc*' -name build.json | head -n 1)"
+          test -n "$build_json"
+          test "$(jq -r .sourceSha "$build_json")" = "$TARGET_SHA"
+          test "$(jq -r .sourceDirty "$build_json")" = "false"
+          test "$(jq -r .version "$build_json")" = "$version"
+
+          installer_file="$(jq -r .package.file "$build_json")"
+          expected_sha="$(jq -r .package.sha256 "$build_json")"
+          installer_path="$(dirname "$build_json")/$installer_file"
+          test -f "$installer_path"
+          actual_sha="$(sha256sum "$installer_path" | awk '{print $1}')"
+          test "$actual_sha" = "$expected_sha"
+
+          rollback_json="$(find "$work" -name upgrade-rollback.json | head -n 1)"
+          test -n "$rollback_json"
+          test "$(jq -r .result "$rollback_json")" = "passed"
+          test "$(jq -r .sourceSha "$rollback_json")" = "$TARGET_SHA"
+
+          sha_file="$work/${installer_file}.sha256"
+          printf '%s  %s\n' "$expected_sha" "$installer_file" > "$sha_file"
+          manifest_copy="$work/Buddy-${version}-windows-build.json"
+          cp "$build_json" "$manifest_copy"
+
+          gh release upload "$tag" --repo "$REPOSITORY" --clobber \
+            "$installer_path" \
+            "$sha_file" \
+            "$manifest_copy"

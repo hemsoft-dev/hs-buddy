@@ -48,6 +48,13 @@ on:
         description: Run paired Electron vs Native performance benchmarks
         type: boolean
         default: true
+      target_os:
+        description: Target OS matrix for manual dispatch (all or windows-2025)
+        type: choice
+        default: all
+        options:
+          - all
+          - windows-2025
 
 permissions:
   contents: read
@@ -87,7 +94,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-24.04", "windows-2025"]' || '["ubuntu-24.04", "windows-2025", "macos-15-intel", "macos-15"]') }}
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-24.04", "windows-2025"]' || (github.event_name == 'workflow_dispatch' && inputs.target_os == 'windows-2025') && '["windows-2025"]' || '["ubuntu-24.04", "windows-2025", "macos-15-intel", "macos-15"]') }}
     env:
       CARGO_TERM_COLOR: always
       CARGO_BUILD_JOBS: 4
@@ -381,6 +388,29 @@ jobs:
         run: |
           & scripts/native-smoke/install-windows.ps1 -PackageDirectory $env:PACKAGE_DIRECTORY -Output "$env:RUNNER_TEMP/native-evidence/windows"
 
+      - name: Qualify Windows Electron upgrade and rollback
+        if: runner.os == 'Windows' && github.event_name != 'pull_request'
+        timeout-minutes: 25
+        working-directory: .
+        shell: pwsh
+        env:
+          PACKAGE_DIRECTORY: ${{ steps.package.outputs.directory }}
+          VITE_CONVEX_URL: http://127.0.0.1:9
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          node node_modules/electron/install.js
+          if ($LASTEXITCODE -ne 0) { throw 'Electron binary install failed' }
+          bun x vite build
+          if ($LASTEXITCODE -ne 0) { throw 'Electron renderer build failed' }
+          bun x electron-builder --win nsis --x64 --publish never -c.npmRebuild=false
+          if ($LASTEXITCODE -ne 0) { throw 'Electron rollback installer build failed' }
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $electronInstaller = Join-Path (Join-Path (Join-Path (Get-Location) 'release') $version) "Buddy-$version-Setup.exe"
+          & scripts/native-smoke/windows-upgrade-rollback.ps1 `
+            -NativePackageDirectory $env:PACKAGE_DIRECTORY `
+            -ElectronInstaller $electronInstaller `
+            -Output "$env:RUNNER_TEMP/native-evidence/windows-lifecycle"
+
       - name: Install and qualify Unix package
         if: runner.os != 'Windows' && github.event_name != 'pull_request'
         # ARM qualification took 109-112m in three green runs on 2026-11-26
@@ -422,6 +452,7 @@ jobs:
           path: |
             release/native/**/build.json
             release/native/**/*.exe
+            release/native/**/*.sha256
             release/native/**/*.deb
             release/native/**/*.dmg
             release/*/*.deb
@@ -438,7 +469,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2025, macos-15-intel, macos-15]
+        os: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.target_os == 'windows-2025') && '["windows-2025"]' || '["ubuntu-24.04", "windows-2025", "macos-15-intel", "macos-15"]') }}
     defaults:
       run:
         working-directory: .
