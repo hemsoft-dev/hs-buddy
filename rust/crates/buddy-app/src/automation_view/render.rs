@@ -599,8 +599,22 @@ impl AutomationView {
                             })),
                     ),
             )
-            .child(Self::labeled("Name", input("name")))
-            .child(Self::labeled("Description", input("description")));
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Self::labeled("Name", input("name"))),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Self::labeled("Description", input("description"))),
+                    ),
+            );
         match form.kind {
             FormKind::Job => {
                 let worker_locked = busy || !creating;
@@ -1071,16 +1085,22 @@ impl AutomationView {
                     );
                 }
                 let cron_section = v_flex()
-                    .gap_2()
+                    .gap_1()
                     .child(preset_buttons)
                     .children((show_hour || show_minute).then_some(picker_row))
-                    .child(input("cron"))
                     .child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .debug_selector(|| "automation-cron-preview".into())
-                            .child(format!("Preview: {cron_preview}")),
+                        h_flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(div().w(zpx(220.0)).child(input("cron")))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .debug_selector(|| "automation-cron-preview".into())
+                                    .child(format!("Preview: {cron_preview}")),
+                            ),
                     );
                 body = body
                     .child(Self::labeled(

@@ -329,7 +329,6 @@ impl Render for SessionsView {
             list = list.child(
                 v_flex()
                     .pl(zpx(10.0))
-                    .gap_0p5()
                     .child(
                         Button::new(("copilot-session-row", index))
                             .label(title)
@@ -341,7 +340,13 @@ impl Render for SessionsView {
                                 this.open(index, cx);
                             })),
                     )
-                    .child(div().text_xs().text_color(muted).pl_1().child(meta_line)),
+                    .child(
+                        div()
+                            .text_size(zpx(10.0))
+                            .text_color(muted)
+                            .pl_1()
+                            .child(meta_line),
+                    ),
             );
         }
         let mut detail = v_flex()
@@ -506,9 +511,16 @@ impl Render for SessionsView {
             .size_full()
             .min_h_0()
             .overflow_hidden()
-            .gap_3()
-            .child(sources)
-            .child("VS Code User directory")
+            .gap_2()
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child("VS Code User directory")
+                    .child(sources),
+            )
             .child(
                 h_flex()
                     .gap_2()
@@ -534,46 +546,55 @@ impl Render for SessionsView {
                             })),
                     ),
             )
-            .child(div().text_color(muted).child(if self.busy {
-                "Reading session files…".into()
-            } else {
-                let total_bytes: u64 = self.scan.sessions.iter().map(|s| s.size_bytes).sum();
-                format!(
-                    "{} sessions in {} workspaces · Total size {} · {} skipped{}",
-                    self.scan.sessions.len(),
-                    self.groups.groups.len(),
-                    buddy_core::data_cache::format_bytes(total_bytes),
-                    self.scan.skipped,
-                    if self.scan.truncated {
-                        " · Scan limit reached; the list is incomplete"
-                    } else {
-                        ""
-                    }
-                )
-            }))
             .child(
                 h_flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
                     .gap_2()
                     .child(
-                        Button::new("copilot-session-previous")
-                            .label("Previous sessions")
-                            .disabled(self.page == 0 || self.busy)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.page = this.page.saturating_sub(1);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("copilot-session-next")
-                            .label("Next sessions")
-                            .disabled(
-                                (self.page + 1) * PAGE >= self.groups.row_count() || self.busy,
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("copilot-session-previous")
+                                    .label("Previous sessions")
+                                    .disabled(self.page == 0 || self.busy)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.page = this.page.saturating_sub(1);
+                                        cx.notify();
+                                    })),
                             )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.page += 1;
-                                cx.notify();
-                            })),
-                    ),
+                            .child(
+                                Button::new("copilot-session-next")
+                                    .label("Next sessions")
+                                    .disabled(
+                                        (self.page + 1) * PAGE >= self.groups.row_count()
+                                            || self.busy,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.page += 1;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(div().text_color(muted).child(if self.busy {
+                        "Reading session files…".into()
+                    } else {
+                        let total_bytes: u64 =
+                            self.scan.sessions.iter().map(|s| s.size_bytes).sum();
+                        format!(
+                            "{} sessions in {} workspaces · Total size {} · {} skipped{}",
+                            self.scan.sessions.len(),
+                            self.groups.groups.len(),
+                            buddy_core::data_cache::format_bytes(total_bytes),
+                            self.scan.skipped,
+                            if self.scan.truncated {
+                                " · Scan limit reached; the list is incomplete"
+                            } else {
+                                ""
+                            }
+                        )
+                    })),
             )
             .child(
                 h_flex()

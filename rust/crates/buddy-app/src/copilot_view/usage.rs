@@ -435,7 +435,7 @@ impl Render for UsageView {
         let mut view = v_flex()
             .id("copilot-usage-scroll")
             .size_full()
-            .gap_3()
+            .gap_2()
             .overflow_y_scroll()
             .child(div().text_lg().child("Usage and billing"))
             .child(accounts)
@@ -468,7 +468,7 @@ impl Render for UsageView {
                             })),
                     ),
             );
-        if !self.account_snapshots.is_empty() {
+        if self.account_snapshots.len() > 1 {
             let mut total_used = 0i64;
             let mut total_overage = 0.0f64;
             let mut total_spend = 0.0f64;
@@ -561,18 +561,22 @@ impl Render for UsageView {
                                 .bg(bar_color),
                         ),
                 )
-                .child(div().text_color(muted).child(format!(
-                    "Resets {}",
-                    pool.reset_at.strftime("%Y-%m-%d %H:%M UTC")
-                )))
                 .child(
-                    h_flex().child(
-                        Button::new("copilot-usage-github-settings")
-                            .label("Open Copilot settings on GitHub")
-                            .icon(IconName::ExternalLink)
-                            .tooltip("Open Copilot settings on GitHub")
-                            .on_click(|_, _, cx| cx.open_url(COPILOT_SETTINGS_URL)),
-                    ),
+                    h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_3()
+                        .child(div().text_color(muted).child(format!(
+                            "Resets {}",
+                            pool.reset_at.strftime("%Y-%m-%d %H:%M UTC")
+                        )))
+                        .child(
+                            Button::new("copilot-usage-github-settings")
+                                .label("Open Copilot settings on GitHub")
+                                .icon(IconName::ExternalLink)
+                                .tooltip("Open Copilot settings on GitHub")
+                                .on_click(|_, _, cx| cx.open_url(COPILOT_SETTINGS_URL)),
+                        ),
                 );
             if let Some(projection) = copilot_usage::compute_projection(pool, Timestamp::now()) {
                 view = view.child(format!(
