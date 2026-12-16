@@ -84,7 +84,9 @@ impl Handoff {
     }
 }
 
-/// `<repository root>/<name>` for the configured account of the repository's organization.
+/// Resolve the local clone directory for `owner/name`, preferring the selected
+/// account's configured `repoRoot` and probing Electron's standard clone roots
+/// and git-remote-verified `~/.agents/<name>`.
 pub fn local_repository(
     accounts: &[buddy_core::config::GitHubAccount],
     owner: &str,
@@ -96,7 +98,7 @@ pub fn local_repository(
             .repo_root
             .as_deref()
             .filter(|root| !root.trim().is_empty())
-            .map(|root| PathBuf::from(root).join(name))
+            .map(PathBuf::from)
     };
     let organization =
         |account: &&buddy_core::config::GitHubAccount| account.org.eq_ignore_ascii_case(owner);
@@ -107,10 +109,20 @@ pub fn local_repository(
             .filter(organization)
             .find(|account| account.username.eq_ignore_ascii_case(username))
     });
-    match selected {
+    let configured_root = match selected {
         Some(account) => root(account),
         None => accounts.iter().filter(organization).find_map(root),
-    }
+    };
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    buddy_core::terminal::resolve_repository_path(
+        owner,
+        name,
+        configured_root.as_deref(),
+        home.as_deref(),
+        &[],
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -7,7 +7,8 @@ use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, ClipboardItem, Context, IntoElement, ParentElement, Styled, Window, div,
+    AnyElement, AppContext as _, ClipboardItem, Context, InteractiveElement as _, IntoElement,
+    ParentElement, StatefulInteractiveElement as _, Styled, Window, div,
 };
 use serde_json::Value;
 
@@ -23,6 +24,25 @@ fn pane_name(layout: &Value, id: &str) -> Option<String> {
         .find_map(|child| pane_name(child, id))
 }
 use crate::zoom::zpx;
+
+#[derive(Clone)]
+struct DraggedWorkspace {
+    id: String,
+    label: String,
+}
+
+impl gpui_kit::Render for DraggedWorkspace {
+    fn render(
+        &mut self,
+        _: &mut gpui_kit::Window,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .p_2()
+            .bg(cx.theme().background)
+            .child(self.label.clone())
+    }
+}
 
 impl TerminalView {
     pub(super) fn active_node(&self) -> Option<Value> {
@@ -128,6 +148,12 @@ impl TerminalView {
                     .enumerate()
                     .map(|(index, (node, label))| {
                         let id = node["id"].as_str().expect("validated ID").to_string();
+                        let click_id = id.clone();
+                        let drop_id = id.clone();
+                        let dragged = DraggedWorkspace {
+                            id,
+                            label: label.clone(),
+                        };
                         let color = node["color"]
                             .as_str()
                             .and_then(crate::theme::try_hex)
@@ -140,11 +166,24 @@ impl TerminalView {
                                 this.populate_fields = true;
                                 this.focus_grid = true;
                                 this.edit_workspace(
-                                    |document| document.select_workspace(Some(&id)),
+                                    |document| document.select_workspace(Some(&click_id)),
                                     cx,
                                 );
                             }));
-                        div().border_l_2().border_color(color).child(button)
+                        div()
+                            .id(format!("terminal-ws-drag-{index}"))
+                            .border_l_2()
+                            .border_color(color)
+                            .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+                            .on_drop(cx.listener(move |this, dragged: &DraggedWorkspace, _, cx| {
+                                this.edit_workspace(
+                                    |document| {
+                                        document.reorder_workspace_before(&dragged.id, &drop_id)
+                                    },
+                                    cx,
+                                );
+                            }))
+                            .child(button)
                     }),
             )
             .into_any_element()

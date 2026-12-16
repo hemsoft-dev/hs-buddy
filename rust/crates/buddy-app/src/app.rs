@@ -980,6 +980,17 @@ impl BuddyApp {
             },
         )
         .detach();
+        cx.subscribe(
+            &terminal_panel,
+            |this, _, _: &crate::terminal_view::panel::NewTerminal, cx| {
+                let context = (this.active_section == Some(Section::GitHub))
+                    .then(|| this.github_view.read(cx).terminal_context(cx))
+                    .flatten();
+                this.terminal_panel
+                    .update(cx, |panel, cx| panel.add(context, cx));
+            },
+        )
+        .detach();
         let explorer_view = cx.new(|_| crate::explorer_view::ExplorerView::new());
         cx.subscribe(
             &terminal_view,

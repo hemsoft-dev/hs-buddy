@@ -276,6 +276,87 @@ impl WorkspaceDocument {
         })
     }
 
+    /// Place `id` immediately before `before_id` under `before_id`'s parent,
+    /// reassigning clean sequential `sortOrder` values across siblings.
+    /// Rejects self-moves and cycles (dropping a workspace before one of its own descendants).
+    pub fn reorder_workspace_before(&self, id: &str, before_id: &str) -> Result<Self, LayoutError> {
+        if id == before_id {
+            return Ok(self.clone());
+        }
+        self.edit(|next| {
+            let nodes = next["nodes"]
+                .as_array()
+                .ok_or_else(|| fail("nodes", "must be an array"))?;
+            if !nodes.iter().any(|n| n["id"] == id) || !nodes.iter().any(|n| n["id"] == before_id) {
+                return Err(fail("nodes", "workspace not found"));
+            }
+            let target_parent = nodes
+                .iter()
+                .find(|n| n["id"] == before_id)
+                .and_then(|n| n["parentId"].as_str())
+                .map(str::to_string);
+
+            // Prevent cycles: target_parent cannot be `id` or a descendant of `id`.
+            let mut cursor = target_parent.as_deref();
+            while let Some(ancestor) = cursor {
+                if ancestor == id {
+                    return Err(fail(
+                        "nodes",
+                        "cannot move a workspace inside its own descendant",
+                    ));
+                }
+                cursor = nodes
+                    .iter()
+                    .find(|n| n["id"] == ancestor)
+                    .and_then(|n| n["parentId"].as_str());
+            }
+
+            let mut sibling_ids: Vec<(String, f64)> = nodes
+                .iter()
+                .filter(|n| {
+                    n["parentId"].as_str() == target_parent.as_deref()
+                        && n["id"].as_str() != Some(id)
+                })
+                .map(|n| {
+                    (
+                        n["id"].as_str().unwrap_or_default().to_string(),
+                        n["sortOrder"].as_f64().unwrap_or_default(),
+                    )
+                })
+                .collect();
+            sibling_ids.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+
+            let mut ordered: Vec<String> = Vec::with_capacity(sibling_ids.len() + 1);
+            let mut inserted = false;
+            for (sid, _) in sibling_ids {
+                if sid == before_id {
+                    ordered.push(id.to_string());
+                    inserted = true;
+                }
+                ordered.push(sid);
+            }
+            if !inserted {
+                ordered.push(id.to_string());
+            }
+
+            let nodes_mut = next["nodes"]
+                .as_array_mut()
+                .ok_or_else(|| fail("nodes", "must be an array"))?;
+            for node in nodes_mut.iter_mut() {
+                let Some(nid) = node["id"].as_str().map(str::to_string) else {
+                    continue;
+                };
+                if nid == id {
+                    node["parentId"] = json!(target_parent);
+                }
+                if let Some(pos) = ordered.iter().position(|item| item == &nid) {
+                    node["sortOrder"] = json!(pos as f64);
+                }
+            }
+            Ok(())
+        })
+    }
+
     pub fn select_workspace(&self, id: Option<&str>) -> Result<Self, LayoutError> {
         self.edit(|next| {
             next["activeNodeId"] = json!(id);
@@ -944,5 +1025,39 @@ mod tests {
             &json!({"nodes":[node(&"x".repeat(257),pane("p"))]}),
             "too long",
         );
+    }
+
+    #[test]
+    fn reordering_workspace_before_sibling_updates_parent_and_rejects_cycles() {
+        let doc = restore(&json!({"nodes":[
+            {"id":"root","name":"Root","sortOrder":0,"layout":pane("p0")},
+            {"id":"c1","name":"One","parentId":"root","sortOrder":0,"layout":pane("p1")},
+            {"id":"c2","name":"Two","parentId":"root","sortOrder":1,"layout":pane("p2")},
+            {"id":"c3","name":"Three","parentId":"root","sortOrder":2,"layout":pane("p3")}
+        ]}));
+        let reordered = doc.reorder_workspace_before("c3", "c1").unwrap();
+        let mut children: Vec<(String, f64)> = reordered.document()["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|n| n["parentId"].as_str() == Some("root"))
+            .map(|n| {
+                (
+                    n["id"].as_str().unwrap().to_string(),
+                    n["sortOrder"].as_f64().unwrap(),
+                )
+            })
+            .collect();
+        children.sort_by(|a, b| a.1.total_cmp(&b.1));
+        assert_eq!(
+            children
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["c3", "c1", "c2"]
+        );
+
+        // Moving a parent before its own descendant is rejected as a cycle.
+        assert!(doc.reorder_workspace_before("root", "c1").is_err());
     }
 }
