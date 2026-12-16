@@ -78,7 +78,19 @@ fn git_remote_matches_repo(dir: &Path, owner: &str, name: &str) -> bool {
         let raw = value.trim().trim_end_matches('/');
         let raw = raw.strip_suffix(".git").unwrap_or(raw);
         let lower = raw.to_ascii_lowercase();
-        if lower.ends_with(&format!("/{expected}")) || lower.ends_with(&format!(":{expected}")) {
+        let github_match = lower == format!("https://github.com/{expected}")
+            || lower == format!("http://github.com/{expected}")
+            || lower == format!("git@github.com:{expected}")
+            || lower == format!("ssh://git@github.com/{expected}")
+            || lower
+                .strip_prefix("https://")
+                .or_else(|| lower.strip_prefix("http://"))
+                .or_else(|| lower.strip_prefix("ssh://"))
+                .is_some_and(|rest| {
+                    rest.split_once('@')
+                        .is_some_and(|(_, host_path)| host_path == format!("github.com/{expected}"))
+                });
+        if github_match {
             return true;
         }
     }

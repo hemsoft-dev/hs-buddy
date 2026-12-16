@@ -247,7 +247,8 @@ impl BrowserView {
             && let Some(index) = self
                 .tabs
                 .iter()
-                .position(|tab| tab.origin_url == url.as_str() || tab.url == url.as_str())
+                .position(|tab| tab.origin_url == url.as_str())
+                .or_else(|| self.tabs.iter().position(|tab| tab.url == url.as_str()))
         {
             if !title.trim().is_empty() {
                 self.tabs[index].title = title.to_owned();

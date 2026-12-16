@@ -153,7 +153,6 @@ impl TodoistView {
             || self.inline_add.is_some()
             || self.connection_form
             || self.delete_target.is_some()
-            || self.error.is_some()
         {
             return false;
         }
@@ -459,6 +458,7 @@ impl TodoistView {
                         this.catalog = planner.catalog().cloned();
                         this.planner = Some(planner);
                         this.completing = None;
+                        this.inline_add = None;
                         this.connection_form = false;
                         this.clear_token = true;
                         this.day_refresh_attempted = None;
@@ -468,6 +468,7 @@ impl TodoistView {
                     }
                     Ok(Ok(None)) => {
                         this.planner = None;
+                        this.inline_add = None;
                         this.connection_form = true;
                         this.notice = Some("Connect Todoist to load your tasks. No API token is saved for this profile.".into());
                     }

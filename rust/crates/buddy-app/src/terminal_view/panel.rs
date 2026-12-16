@@ -406,21 +406,26 @@ impl TerminalPanel {
         }
         tab.starting = true;
         let id = tab.id.clone();
-        let cwd = tab
-            .metadata
-            .repo_slug
-            .as_deref()
-            .and_then(|slug| slug.split_once('/'))
-            .and_then(|(owner, name)| {
-                crate::ralph_view::local_repository(
-                    &Settings::global(cx).config.github.accounts,
-                    owner,
-                    name,
-                    None,
-                )
-            })
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_else(|| tab.metadata.cwd.clone());
+        let cwd = if !tab.metadata.cwd.trim().is_empty()
+            && std::path::Path::new(&tab.metadata.cwd).is_dir()
+        {
+            tab.metadata.cwd.clone()
+        } else {
+            tab.metadata
+                .repo_slug
+                .as_deref()
+                .and_then(|slug| slug.split_once('/'))
+                .and_then(|(owner, name)| {
+                    crate::ralph_view::local_repository(
+                        &Settings::global(cx).config.github.accounts,
+                        owner,
+                        name,
+                        None,
+                    )
+                })
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_else(|| tab.metadata.cwd.clone())
+        };
         let shell_config = Settings::global(cx)
             .config
             .native

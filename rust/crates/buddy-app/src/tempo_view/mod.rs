@@ -310,8 +310,12 @@ impl TempoView {
             let config = buddy_core::config::config_path()
                 .map_err(|_| "The configuration profile is unavailable.".to_owned())?;
             credentials::clear_at(&config).map_err(|e| e.to_string())?;
-            if let (Some(cache), Some(scope)) = (cache, scope) {
-                cache.invalidate_tempo_scope_sync(&scope);
+            if let Some(cache) = cache {
+                if let Some(scope) = scope {
+                    cache.invalidate_tempo_scope_sync(&scope);
+                } else {
+                    cache.invalidate_all_tempo_sync();
+                }
             }
             Ok(())
         });

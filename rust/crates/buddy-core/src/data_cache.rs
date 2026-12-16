@@ -1432,6 +1432,30 @@ impl DataCache {
         }
     }
 
+    /// Remove every persisted Tempo entry across all scopes and persist synchronously.
+    pub fn invalidate_all_tempo_sync(&self) {
+        let prefixes = vec!["tempo:".to_owned()];
+        let write = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.clear_generation = state.clear_generation.wrapping_add(1);
+            state
+                .entries
+                .retain(|key, _| !prefixes.iter().any(|prefix| key.starts_with(prefix)));
+            self.stage_mutation(DiskMutation::Remove {
+                target: InvalidationTarget::Account {
+                    account_key: "tempo:*".to_owned(),
+                    exact_keys: Vec::new(),
+                    prefixes,
+                },
+            })
+        };
+        if let Some(write) = write
+            && let Err(err) = write.commit()
+        {
+            log::warn!("native data cache Tempo invalidation could not be persisted: {err}");
+        }
+    }
+
     /// Drop all in-memory entries, bump [`clear_generation`](Self::clear_generation),
     /// supersede any pending disk writes, and delete `native-data-cache.json`.
     pub fn clear(&self) -> Result<(), String> {

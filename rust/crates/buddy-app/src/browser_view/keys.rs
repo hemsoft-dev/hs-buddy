@@ -86,6 +86,8 @@ fn key_name(name: &str) -> String {
 pub fn windows_key_name(vk: u32, shift: bool) -> Option<String> {
     match vk {
         0x09 => Some("tab".into()),
+        0x25 => Some("left".into()),
+        0x27 => Some("right".into()),
         0x70..=0x7B => Some(format!("f{}", vk - 0x6F)),
         0x30..=0x39 => Some((vk as u8 as char).to_string()),
         0x41..=0x5A => Some(((vk as u8).to_ascii_lowercase() as char).to_string()),
@@ -102,6 +104,8 @@ pub fn windows_key_name(vk: u32, shift: bool) -> Option<String> {
 pub fn macos_key_name(key_code: u16, chars_ignoring_modifiers: Option<&str>) -> Option<String> {
     match key_code {
         48 => return Some("tab".into()),
+        123 => return Some("left".into()),
+        124 => return Some("right".into()),
         122 => return Some("f1".into()),
         120 => return Some("f2".into()),
         99 => return Some("f3".into()),
@@ -262,11 +266,15 @@ mod tests {
             assert!(matched_stroke(&win_claimed, &pressed).is_some());
         }
         assert_eq!(windows_key_name(0x7A, false).as_deref(), Some("f11"));
+        assert_eq!(windows_key_name(0x25, false).as_deref(), Some("left"));
+        assert_eq!(windows_key_name(0x27, false).as_deref(), Some("right"));
         assert!(windows_key_name(0x1B, false).is_none());
 
         let mac_claimed = strokes(&["ctrl-tab", "ctrl-shift-tab", "ctrl-f4", "cmd-f4"]);
         assert_eq!(macos_key_name(48, Some("\t")).as_deref(), Some("tab"));
         assert_eq!(macos_key_name(48, Some("\u{19}")).as_deref(), Some("tab"));
+        assert_eq!(macos_key_name(123, None).as_deref(), Some("left"));
+        assert_eq!(macos_key_name(124, None).as_deref(), Some("right"));
         assert_eq!(macos_key_name(118, None).as_deref(), Some("f4"));
         assert_eq!(macos_key_name(12, Some("Q")).as_deref(), Some("q"));
         let mac_ctrl_tab = Pressed {
