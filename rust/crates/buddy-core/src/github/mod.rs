@@ -29,7 +29,7 @@ pub use activity::{
 };
 pub use browsing::{CommitDetail, RepositorySummary, TeamSummary, UserSummary};
 pub use cache::{GitHubClient, GitHubClients, Loaded};
-pub use checks::{Check, CheckRollup, HistoryEntry};
+pub use checks::{Check, CheckCounts, CheckKind, CheckRollup, HistoryEntry};
 pub use details::{Comment, CommentRef, Commit, FileDiff, Review};
 pub use issues::{IssueComment, IssueDetail, IssueSummary};
 pub use models::{
@@ -40,7 +40,8 @@ pub use overview::{Contributor, OrganizationOverview, RepositoryDetail, Workflow
 pub use pagination::{Page, PageCursor};
 pub use profiles::{ContributionDay, UserContributions, UserEvent, UserProfile};
 pub use pulls::{
-    AccountPull, MultiAccountPullError, MultiAccountPullResult, PullSearchResult, PullSummary,
+    AccountPull, LinkedIssue, MultiAccountPullError, MultiAccountPullResult, PullSearchResult,
+    PullSummary,
 };
 pub use rate_limit::RateLimit;
 pub use review_monitor::{ReviewKind, ReviewProgress, ReviewWatch};

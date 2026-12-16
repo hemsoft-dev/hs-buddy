@@ -238,6 +238,8 @@ pub struct Row {
     pub assignees: Vec<String>,
     /// Optional repository target and exact-case `owner/repo` for bookmarking from repo rows.
     pub repo_bookmark: Option<(RepositoryRef, String)>,
+    /// Optional unified diff hunk for review thread comments (`Route::Thread`).
+    pub diff_hunk: Option<String>,
     /// Structured PR list metadata for card badges and table columns.
     pub pull_meta: Option<PullRowMeta>,
     /// Structured issue list metadata for card badges and table columns.
@@ -350,6 +352,7 @@ impl Row {
             labels: Vec::new(),
             assignees: Vec::new(),
             repo_bookmark: None,
+            diff_hunk: None,
             pull_meta: None,
             issue_meta: None,
         }
@@ -389,6 +392,12 @@ pub struct PageData {
     pub commit_meta: Option<CommitMeta>,
     /// Issue detail metadata (colored labels, assignees, milestone, dates) for `Route::Issue`.
     pub issue_meta: Option<IssueDetailMeta>,
+    /// Merged PR Conversation data (comments, review summaries, review threads) for `PullTab::Conversation`.
+    pub pr_conversation: Option<super::pr_detail::PrConversationData>,
+    /// Grouped PR Checks rollup (runs + statuses with counts) for `PullTab::Checks`.
+    pub pr_checks: Option<buddy_core::github::CheckRollup>,
+    /// Typed PR changed files for expandable per-file diffs on `PullTab::Files`.
+    pub pr_files: Option<Vec<buddy_core::github::FileDiff>>,
 }
 impl PageData {
     fn paged<T>(&mut self, page: Page<T>, map: impl Fn(T) -> Row) {
@@ -524,10 +533,8 @@ fn comment_row(comment: Comment) -> Row {
         format!("{} · updated {}", comment.created_at, comment.updated_at),
     );
     row.author = Some(comment.author);
-    row.body = Some(match comment.diff_hunk {
-        Some(hunk) => format!("{hunk}\n\n{}", comment.body),
-        None => comment.body,
-    });
+    row.diff_hunk = comment.diff_hunk;
+    row.body = Some(comment.body);
     row.url = comment.url;
     row.detail.push_str(
         &comment
@@ -815,10 +822,50 @@ pub async fn load_with_cache(
             match tab {
                 // The Last AI review banner is read after the page is shown
                 // (`GitHubView::ensure_reviews`), so it never holds it back.
-                PullTab::Conversation => data.paged(
-                    client.pull_comments(&pull, after, force).await?,
-                    comment_row,
-                ),
+                PullTab::Conversation => {
+                    if after.is_none() {
+                        let (comments_res, reviews_res, threads_res) = tokio::join!(
+                            client.pull_comments(&pull, None, force),
+                            client.pull_reviews(&pull, None, force),
+                            client.pull_threads(&pull, None, force),
+                        );
+                        let comments_page = comments_res?;
+                        let is_revocation = |err: &GitHubError| {
+                            matches!(
+                                err,
+                                GitHubError::Authentication
+                                    | GitHubError::Denied
+                                    | GitHubError::CliUnavailable
+                            )
+                        };
+                        let (reviews, reviews_next) = match reviews_res {
+                            Ok(page) => (page.items, page.next),
+                            Err(err) if is_revocation(&err) => return Err(err),
+                            Err(_) => (Vec::new(), None),
+                        };
+                        let (threads, threads_next) = match threads_res {
+                            Ok(page) => (page.items, page.next),
+                            Err(err) if is_revocation(&err) => return Err(err),
+                            Err(_) => (Vec::new(), None),
+                        };
+                        let conv_comments = comments_page.items.clone();
+                        let comments_next = comments_page.next.clone();
+                        data.paged(comments_page, comment_row);
+                        data.pr_conversation = Some(super::pr_detail::PrConversationData {
+                            comments: conv_comments,
+                            comments_next,
+                            reviews,
+                            reviews_next,
+                            threads,
+                            threads_next,
+                        });
+                    } else {
+                        data.paged(
+                            client.pull_comments(&pull, after, force).await?,
+                            comment_row,
+                        );
+                    }
+                }
                 // The AI Reviews tab's runs are read after the page, in the
                 // review state it shares with the banner (`ensure_reviews`).
                 PullTab::AiReviews => {}
@@ -842,7 +889,9 @@ pub async fn load_with_cache(
                     data.paged(client.pull_commits(&pull, after, force).await?, commit_row)
                 }
                 PullTab::Files => {
-                    data.paged(client.pull_files(&pull, after, force).await?, file_row)
+                    let page = client.pull_files(&pull, after, force).await?;
+                    data.pr_files = Some(page.items.clone());
+                    data.paged(page, file_row);
                 }
                 PullTab::Threads => {
                     data.paged(client.pull_threads(&pull, after, force).await?, |thread| {
@@ -862,12 +911,17 @@ pub async fn load_with_cache(
                                 if thread.outdated { " · outdated" } else { "" }
                             ),
                         );
+                        row.diff_hunk = thread
+                            .comments
+                            .items
+                            .first()
+                            .and_then(|c| c.diff_hunk.clone());
                         row.body = Some(
                             thread
                                 .comments
                                 .items
                                 .iter()
-                                .map(|comment| format!("{}: {}", comment.author, comment.body))
+                                .map(|comment| format!("**@{}**: {}", comment.author, comment.body))
                                 .collect::<Vec<_>>()
                                 .join("\n\n"),
                         );
@@ -893,19 +947,20 @@ pub async fn load_with_cache(
                             "Some check pages were unavailable. This is a partial result.".into(),
                         );
                     }
-                    for check in checks.checks {
+                    for check in &checks.checks {
                         let mut row = Row::text(
-                            check.name,
+                            check.name.clone(),
                             format!(
                                 "{} · {} · {}",
-                                check.app.unwrap_or("Unknown provider".into()),
+                                check.app.clone().unwrap_or("Unknown provider".into()),
                                 check.state,
-                                check.conclusion.unwrap_or("pending".into())
+                                check.conclusion.clone().unwrap_or("pending".into())
                             ),
                         );
-                        row.url = check.url;
+                        row.url = check.url.clone();
                         data.rows.push(row);
                     }
+                    data.pr_checks = Some(checks);
                 }
                 PullTab::History => {
                     data.paged(client.pull_history(&pull, after, force).await?, |event| {

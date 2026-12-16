@@ -8,6 +8,7 @@ pub(crate) mod data;
 mod issue_actions;
 mod list_actions;
 mod nudges;
+mod pr_detail;
 mod quota;
 mod reviews;
 #[cfg(test)]
@@ -260,6 +261,10 @@ pub struct GitHubView {
     /// payloads so empty repository subtabs and commits/issues tabs preserve
     /// Electron-compatible bookmark and view-mode keys.
     repo_display_names: BTreeMap<github::RepositoryRef, String>,
+    conversation_filter: pr_detail::ConversationFilter,
+    show_resolved_threads: bool,
+    collapsed_files: HashSet<String>,
+    conversation_more_loading: bool,
     /// Tests: entering the view does not read the Convex preferences, which
     /// need the app's I/O runtime.
     #[cfg(test)]
@@ -402,6 +407,10 @@ impl GitHubView {
             review_read_abort: None,
             review_resume: None,
             repo_display_names: BTreeMap::new(),
+            conversation_filter: pr_detail::ConversationFilter::All,
+            show_resolved_threads: true,
+            collapsed_files: HashSet::new(),
+            conversation_more_loading: false,
             #[cfg(test)]
             skip_preference_sync: false,
         }
@@ -822,6 +831,7 @@ impl GitHubView {
             self.pending_list = None;
             self.data = None;
             self.data_from_disk_cache = false;
+            self.reset_pr_detail_state();
             self.error = None;
             self.invalidate_addressing();
             self.selection.invalidate();
@@ -836,6 +846,7 @@ impl GitHubView {
             self.pending_list = None;
             self.data = None;
             self.data_from_disk_cache = false;
+            self.reset_pr_detail_state();
             self.error = None;
             self.invalidate_addressing();
             self.selection.invalidate();
@@ -1037,6 +1048,7 @@ impl GitHubView {
             self.status = None;
             self.data = None;
             self.data_from_disk_cache = false;
+            self.reset_pr_detail_state();
             self.error = None;
             self.invalidate_addressing();
             self.update_write_guard();
@@ -1077,6 +1089,7 @@ impl GitHubView {
             }
             self.data = None;
             self.data_from_disk_cache = false;
+            self.reset_pr_detail_state();
             self.pending = None;
             self.pending_list = None;
             self.invalidate_addressing();
@@ -1113,6 +1126,7 @@ impl GitHubView {
         self.status = None;
         self.data = None;
         self.data_from_disk_cache = false;
+        self.reset_pr_detail_state();
         self.error = None;
         self.invalidate_addressing();
         self.update_write_guard();
@@ -1486,6 +1500,11 @@ impl GitHubView {
                     && let Some(previous) = &mut self.data
                 {
                     previous.rows.append(&mut data.rows);
+                    if let (Some(prev_files), Some(mut new_files)) =
+                        (&mut previous.pr_files, data.pr_files)
+                    {
+                        prev_files.append(&mut new_files);
+                    }
                     previous.next = data.next;
                     previous.warnings.extend(data.warnings);
                 } else {
@@ -2099,7 +2118,13 @@ impl Render for GitHubView {
             for warning in &data.warnings {
                 body = body.child(div().child(warning.clone()));
             }
-            if let Some(description) = &data.description {
+            if matches!(self.route, Route::Pull(_, PullTab::Conversation))
+                && let Some(pull) = &data.pull
+            {
+                body = body.child(self.render_pr_overview(pull, cx));
+            } else if !matches!(self.route, Route::Pull(_, _))
+                && let Some(description) = &data.description
+            {
                 body = body.child(div().whitespace_normal().child(description.clone()));
             }
             body = body.child(self.actions(cx));
@@ -2114,35 +2139,82 @@ impl Render for GitHubView {
             }
             let query = self.filter.read(cx).value().to_lowercase();
             let repository_filter = self.repository_filter(cx);
-            let visible = visible_rows(&data.rows, &query, repository_filter);
-            if let RepositoryFilter::Bookmarked(_) = repository_filter {
-                body = body.child(format!(
-                    "Bookmarked only: {} of {} loaded repositories",
-                    visible.len(),
-                    data.rows.len()
-                ));
-            }
-            if self.shows_table() && !visible.is_empty() {
-                body = body.child(self.table_header(cx));
-                for &index in &visible {
-                    body = body.child(self.table_row(index, &data.rows[index], cx));
-                }
-            } else {
-                for &index in &visible {
-                    body = body.child(self.row(index, &data.rows[index], cx));
-                }
-            }
-            if !self.loading && visible.is_empty() && self.lists_rows() {
-                body = body.child(match repository_filter {
-                    _ if !query.is_empty() => "No loaded items match this filter.",
-                    RepositoryFilter::Bookmarked(None) => {
-                        "Bookmarks are not loaded. Reopen GitHub to retry, or turn off Bookmarked only."
+            let custom_pr_body = match self.route {
+                Route::Pull(_, PullTab::Conversation) => {
+                    if let Some(pull) = &data.pull {
+                        body = body.child(self.render_pr_history_summary(
+                            pull,
+                            data.pr_conversation.as_ref(),
+                            cx,
+                        ));
                     }
-                    RepositoryFilter::Bookmarked(Some(_)) => "No bookmarked repos",
-                    RepositoryFilter::All => "No items for this account and view.",
-                });
+                    if let Some(conv) = &data.pr_conversation {
+                        body = body.child(self.render_pr_conversation(conv, &query, cx));
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Route::Pull(_, PullTab::Checks) => {
+                    if let Some(rollup) = &data.pr_checks {
+                        body = body.child(self.render_pr_checks(rollup, &query, cx));
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Route::Pull(_, PullTab::Files) => {
+                    if let Some(files) = &data.pr_files {
+                        body = body.child(self.render_pr_files(
+                            files,
+                            data.next.is_some(),
+                            &query,
+                            cx,
+                        ));
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Route::Pull(_, PullTab::History) => {
+                    if let Some(pull) = &data.pull {
+                        body = body.child(self.render_pr_history_summary(pull, None, cx));
+                    }
+                    false
+                }
+                _ => false,
+            };
+            if !custom_pr_body {
+                let visible = visible_rows(&data.rows, &query, repository_filter);
+                if let RepositoryFilter::Bookmarked(_) = repository_filter {
+                    body = body.child(format!(
+                        "Bookmarked only: {} of {} loaded repositories",
+                        visible.len(),
+                        data.rows.len()
+                    ));
+                }
+                if self.shows_table() && !visible.is_empty() {
+                    body = body.child(self.table_header(cx));
+                    for &index in &visible {
+                        body = body.child(self.table_row(index, &data.rows[index], cx));
+                    }
+                } else {
+                    for &index in &visible {
+                        body = body.child(self.row(index, &data.rows[index], cx));
+                    }
+                }
+                if !self.loading && visible.is_empty() && self.lists_rows() {
+                    body = body.child(match repository_filter {
+                        _ if !query.is_empty() => "No loaded items match this filter.",
+                        RepositoryFilter::Bookmarked(None) => {
+                            "Bookmarks are not loaded. Reopen GitHub to retry, or turn off Bookmarked only."
+                        }
+                        RepositoryFilter::Bookmarked(Some(_)) => "No bookmarked repos",
+                        RepositoryFilter::All => "No items for this account and view.",
+                    });
+                }
             }
-            if data.next.is_some() {
+            if data.next.is_some() && !matches!(self.route, Route::Pull(_, PullTab::Conversation)) {
                 body = body.child(
                     Button::new("github-load-more")
                         .label("Load more")
@@ -2157,6 +2229,13 @@ impl Render for GitHubView {
 }
 
 impl GitHubView {
+    fn reset_pr_detail_state(&mut self) {
+        self.conversation_filter = pr_detail::ConversationFilter::All;
+        self.show_resolved_threads = true;
+        self.collapsed_files.clear();
+        self.conversation_more_loading = false;
+    }
+
     /// Whether the shown page is a list of rows, and so has an empty state.
     /// The AI Reviews tab shows its runs and its own empty state instead.
     fn lists_rows(&self) -> bool {
@@ -2227,6 +2306,8 @@ impl GitHubView {
             self.data
                 .as_ref()
                 .map(|page| {
+                    let mut extra = Vec::new();
+                    pr_detail::append_pr_assistant_text(page, &mut extra);
                     std::iter::once(page.title.as_str())
                         .chain(page.description.as_deref())
                         .chain(page.rows.iter().flat_map(|row| {
@@ -2238,6 +2319,7 @@ impl GitHubView {
                             .into_iter()
                             .flatten()
                         }))
+                        .chain(extra.iter().map(String::as_str))
                         .flat_map(|text| text.chars().chain(std::iter::once('\n')))
                         .take(32_000)
                         .collect::<String>()

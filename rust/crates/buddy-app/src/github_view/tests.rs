@@ -915,6 +915,12 @@ fn single_account_hydrates_legacy_pr_cache_key_and_mixed_failure_preserves_timed
         threads_resolved: Some(0),
         threads_unresolved: Some(0),
         changed_files: 1,
+        assignees: Vec::new(),
+        requested_reviewers: Vec::new(),
+        latest_reviews: Vec::new(),
+        commit_count: None,
+        comment_count: None,
+        closing_issues: Vec::new(),
     };
 
     // 1. Legacy single-account key (`pr:<account>:<mode>:d<days>`) hydrates on upgrade.
@@ -1371,6 +1377,12 @@ fn github_view_hydrates_cached_pulls_synchronously_and_write_invalidates_account
         threads_resolved: Some(0),
         threads_unresolved: Some(0),
         changed_files: 2,
+        assignees: Vec::new(),
+        requested_reviewers: Vec::new(),
+        latest_reviews: Vec::new(),
+        commit_count: None,
+        comment_count: None,
+        closing_issues: Vec::new(),
     };
     let seeded = buddy_core::data_cache::CachedGitHubRoute::MergedPulls {
         mode: PrMode::MyPrs,
@@ -1889,6 +1901,12 @@ fn sidebar_order_prefetched_badges_and_explicit_open_vs_restore_mark_seen(
         created_at: "2026-10-15T12:00:00Z".into(),
         updated_at: "2026-10-15T12:05:00Z".into(),
         merged_at: None,
+        assignees: Vec::new(),
+        requested_reviewers: Vec::new(),
+        latest_reviews: Vec::new(),
+        commit_count: None,
+        comment_count: None,
+        closing_issues: Vec::new(),
     };
 
     let pr1 = make_pull(1, "Seen PR");
