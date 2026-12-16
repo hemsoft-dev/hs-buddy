@@ -49,9 +49,10 @@ impl TempoView {
         self.open_dated_editor(date, None, window, cx);
     }
     pub(super) fn lookup_editor(&mut self, cx: &mut Context<Self>) {
-        let Some(editor) = &self.editor else {
+        let Some(editor) = &mut self.editor else {
             return;
         };
+        editor.invalidate_auto_lookup();
         let id = editor.id;
         let query = editor.issue.read(cx).value().to_string();
         if query.trim().is_empty() {
@@ -60,6 +61,50 @@ impl TempoView {
             return;
         }
         self.operate(Operation::Lookup(id, query), cx);
+    }
+    /// Debounced background issue lookup for a new draft. Runs without locking
+    /// the view (`self.busy`), so typing an issue key never blocks Escape or
+    /// disables draft controls; stale or superseded responses are discarded.
+    pub(super) fn background_lookup_editor(
+        &mut self,
+        editor_id: uuid::Uuid,
+        query: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy || !cx.has_global::<Runtime>() {
+            return;
+        }
+        let (Some(editor), Some(connection)) = (&mut self.editor, &self.connection) else {
+            return;
+        };
+        if editor.id != editor_id || editor.original.is_some() {
+            return;
+        }
+        let lookup_generation = editor.begin_lookup();
+        let generation = self.generation;
+        let rx =
+            Runtime::global(cx).spawn(connection.session.background_editor_issue(query.clone()));
+        cx.spawn(async move |this, cx| {
+            let result = match rx.await {
+                Ok(Ok(info)) => Ok(info),
+                Ok(Err(error)) => Err(error.to_string()),
+                Err(_) => Err("The worker stopped before the issue lookup finished.".into()),
+            };
+            this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                if let Some(editor) = &mut this.editor
+                    && editor.id == editor_id
+                    && let Err(error) = editor.settle_lookup(lookup_generation, query, result, cx)
+                {
+                    this.error = Some(error);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
     /// List every Tempo account in a new draft before its issue is looked up.
     /// The read shares the session's client but not the session, so the

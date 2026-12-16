@@ -427,6 +427,10 @@ impl Editor {
             .map_err(|e| e.to_string())?;
         Ok(draft)
     }
+
+    pub(super) fn invalidate_auto_lookup(&mut self) {
+        self.lookup_debounce = self.lookup_debounce.wrapping_add(1);
+    }
 }
 
 /// Decimal hours round once to whole service seconds, without float parsing.
@@ -530,7 +534,7 @@ impl TempoView {
         let editor_id = editor.id;
         cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(std::time::Duration::from_millis(400))
+                .timer(std::time::Duration::from_millis(600))
                 .await;
             let _ = this.update(cx, |this, cx| {
                 let matches = this.editor.as_ref().is_some_and(|editor| {
@@ -539,7 +543,7 @@ impl TempoView {
                         && editor.issue.read(cx).value().as_str() == query
                 });
                 if matches && !this.busy {
-                    this.lookup_editor(cx);
+                    this.background_lookup_editor(editor_id, query, cx);
                 }
             });
         })

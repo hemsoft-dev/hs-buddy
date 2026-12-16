@@ -195,6 +195,40 @@ impl Session {
             capitalization,
         })
     }
+    /// Non-blocking issue and project billing lookup for debounced typing in a
+    /// new draft. Shares the session's clients without taking exclusive access
+    /// so the draft stays editable and Escape-cancellable while loading.
+    pub fn background_editor_issue(
+        &self,
+        key: String,
+    ) -> impl std::future::Future<Output = Result<EditorIssue, SessionError>> + Send + 'static + use<>
+    {
+        let jira = Arc::clone(&self.jira);
+        let client = Arc::clone(&self.client);
+        async move {
+            let issue = jira.issue(&key).await.map_err(PlannerError::from)?;
+            let project_key = issue
+                .key
+                .split_once('-')
+                .map(|value| value.0)
+                .ok_or(super::JiraError::InvalidIssue)
+                .map_err(PlannerError::from)?;
+            let project = jira
+                .project(project_key)
+                .await
+                .map_err(PlannerError::from)?;
+            let billing = client
+                .project_billing_accounts(project.id)
+                .await
+                .map_err(PlannerError::from)?;
+            let capitalization = jira.capitalization(&issue.key).await;
+            Ok(EditorIssue {
+                issue,
+                billing,
+                capitalization,
+            })
+        }
+    }
     /// Every Tempo account, for a draft whose project is not known yet. The
     /// read owns a handle to this session's client, so it needs no exclusive
     /// session and changes nothing; a failed read is an error, never an
