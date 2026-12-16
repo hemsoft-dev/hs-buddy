@@ -90,7 +90,15 @@ impl SessionsView {
             return;
         }
         self.auto_scanned = true;
-        if let Some(source) = self.sources.iter().find(|s| s.user_directory.is_dir()) {
+        let preferred = if cfg!(windows) {
+            self.sources
+                .iter()
+                .find(|s| s.name.contains("Insiders") && s.user_directory.is_dir())
+                .or_else(|| self.sources.iter().find(|s| s.user_directory.is_dir()))
+        } else {
+            self.sources.iter().find(|s| s.user_directory.is_dir())
+        };
+        if let Some(source) = preferred {
             let path = source.user_directory.clone();
             self.load(path, cx);
         }

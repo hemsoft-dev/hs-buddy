@@ -251,6 +251,7 @@ impl Form {
             .get("cron")
             .map(|input| input.read(cx).value().to_string())
             .unwrap_or_default();
+        self.cron_builder = CronBuilderState::from_expression(&raw);
         update(&mut self.cron_builder);
         let expression = self.cron_builder.to_expression(&raw);
         if let Some(input) = self.fields.get("cron") {

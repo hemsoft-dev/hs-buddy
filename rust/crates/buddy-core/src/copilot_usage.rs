@@ -506,19 +506,27 @@ async fn fetch_billing_inner(
     let response: BillingUsageResponse = serde_json::from_str(&body)
         .map_err(|_| "The billing usage response is invalid.".to_string())?;
     let (budget, budget_unavailable) = budget::fetch(&account.org, enterprise, &reader).await;
-    // Best-effort personal credits within an org (enterprise user credits).
-    let personal_used = if !account.org.eq_ignore_ascii_case(&account.username) {
+    // Best-effort personal credits within an enterprise/org (enterprise premium-request usage).
+    let personal_used = if !account.org.eq_ignore_ascii_case(&account.username)
+        && let Some(ent) = enterprise.map(str::trim).filter(|s| !s.is_empty())
+        && gh::assert_valid_slug(ent).is_ok()
+    {
         let query = format!(
-            "/users/{}/settings/billing/usage?year={year}&month={month}",
+            "/enterprises/{ent}/settings/billing/premium_request/usage?year={year}&month={month}&user={}&product=Copilot",
             account.username
         );
         reader
-            .api(&query, &[])
+            .api(&query, &["X-GitHub-Api-Version: 2022-11-28"])
             .await
             .ok()
-            .and_then(|raw| serde_json::from_str::<BillingUsageResponse>(&raw).ok())
-            .map(|parsed| {
-                parse_billing_usage(&parsed.usage_items, year, month).premium_requests as f64
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|val| val.get("usageItems").and_then(|v| v.as_array()).cloned())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.get("grossQuantity").and_then(|v| v.as_f64()))
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .sum::<f64>()
             })
             .filter(|used| used.is_finite() && *used > 0.0)
     } else {
