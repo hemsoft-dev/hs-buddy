@@ -66,12 +66,33 @@ function Assert-SingleStartMenuShortcut([string] $ExpectedExe, [string] $Stage) 
 
 function Wait-ForUninstall([string] $Stage) {
     $deadline = [DateTime]::UtcNow.AddSeconds(30)
-    while (((Test-Path $registration) -or (Test-Path $installKey)) -and [DateTime]::UtcNow -lt $deadline) {
+    while (((Test-Path $registration) -or (Test-Path $installKey) -or (Test-Path -LiteralPath $expectedShortcut)) -and [DateTime]::UtcNow -lt $deadline) {
         Start-Sleep -Milliseconds 200
     }
-    if ((Test-Path $registration) -or (Test-Path $installKey)) {
-        throw "Uninstaller left registry keys behind after $Stage"
+    if ((Test-Path $registration) -or (Test-Path $installKey) -or (Test-Path -LiteralPath $expectedShortcut)) {
+        throw "Uninstaller left registry keys or Start Menu shortcut behind after $Stage"
     }
+}
+
+function Invoke-GuiProcessVersion([string] $Executable) {
+    $psi = [System.Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $Executable
+    $psi.Arguments = '--version'
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    $stdout = $proc.StandardOutput.ReadToEnd()
+    $stderr = $proc.StandardError.ReadToEnd()
+    if (-not $proc.WaitForExit(15000)) {
+        $proc.Kill()
+        throw "Timed out waiting for '$Executable --version'"
+    }
+    if ($proc.ExitCode -ne 0) {
+        throw "'$Executable --version' exited with $($proc.ExitCode): $stderr"
+    }
+    return $stdout.Trim()
 }
 
 $primaryError = $null
@@ -131,7 +152,7 @@ try {
     if ($nativeExeSha -ne $metadata.binarySha256) {
         throw 'Upgraded Buddy.exe SHA-256 does not match qualified native build'
     }
-    $observedVersion = (& $exe --version).Trim()
+    $observedVersion = Invoke-GuiProcessVersion $exe
     if ($observedVersion -ne "Buddy $($metadata.version)") {
         throw "Upgraded Buddy.exe --version returned '$observedVersion', expected 'Buddy $($metadata.version)'"
     }
