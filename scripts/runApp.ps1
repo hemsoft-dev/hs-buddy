@@ -1,4 +1,8 @@
-# Start hs-buddy Electron app (requires Convex dev server running)
+# Start hs-buddy desktop app (defaults to native GPUI on Windows; pass -Electron for legacy Electron rollback)
+[CmdletBinding()]
+param(
+    [switch]$Electron
+)
 
 . "$PSScriptRoot/lib/PortUtils.ps1"
 
@@ -30,4 +34,15 @@ if (-not $apiUp) {
 }
 
 Write-Information "${Green}Convex dev server detected on port $apiPort${Reset}"
-bun dev
+$isWindowsHost = $IsWindows -or ($env:OS -eq 'Windows_NT')
+if ($Electron -or -not $isWindowsHost) {
+    if ($Electron) {
+        Write-Information "${Yellow}Launching legacy Electron desktop app (-Electron rollback mode)${Reset}"
+    } else {
+        Write-Information "${Green}Launching Electron desktop app (non-Windows default)${Reset}"
+    }
+    bun dev
+} else {
+    Write-Information "${Green}Launching native GPUI Buddy desktop app (pass -Electron for legacy Electron)${Reset}"
+    bun run native:dev
+}

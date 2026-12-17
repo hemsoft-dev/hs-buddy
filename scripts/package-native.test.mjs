@@ -291,6 +291,30 @@ test('package configuration rejects malformed policy values and missing runtime 
   assert.deepEqual(config.deb.depends, metadata.linuxDependencies)
 })
 
+test('Windows target uses drop-in Buddy identity and Electron-compatible NSIS template', t => {
+  const root = directory(t)
+  const config = packageConfiguration({
+    metadata,
+    version: '0.1.1698',
+    target: 'x86_64-pc-windows-msvc',
+    root,
+    output: root,
+    binaries: root,
+  })
+  assert.equal(config.productName, 'Buddy')
+  assert.equal(config.identifier, 'com.hemsoft.buddy')
+  assert.equal(config.name, 'Buddy')
+  assert.deepEqual(config.binaries, [{ path: 'Buddy', main: true }])
+  assert.equal(config.nsis.installMode, 'currentUser')
+  assert.equal(config.nsis.template, join(root, 'rust', 'packaging', 'windows-installer.nsi'))
+  assert.equal(metadata.windows.nsisGuid, '8d4d6fe5-2f57-5f1d-9122-867c38dc84ea')
+  const nsisTemplate = readFileSync(
+    new URL('../rust/packaging/windows-installer.nsi', import.meta.url),
+    'utf8'
+  )
+  assert.match(nsisTemplate, /!define ELECTRON_APP_GUID "8d4d6fe5-2f57-5f1d-9122-867c38dc84ea"/)
+})
+
 test('source snapshot detects changed bytes even while head and dirty flag remain equal', t => {
   const root = directory(t)
   const git = args => execFileSync('git', args, { cwd: root, encoding: 'utf8', windowsHide: true })

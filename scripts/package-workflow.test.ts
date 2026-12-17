@@ -135,7 +135,7 @@ it('keeps pull requests fast and qualifies installed packages after merge', () =
   const pr = "github.event_name != 'pull_request'"
   expect(native).toContain("  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n")
   expect(native).toContain(
-    `'["ubuntu-24.04", "windows-2025"]' || '["ubuntu-24.04", "windows-2025", "macos-15-intel", "macos-15"]'`
+    `'["ubuntu-24.04", "windows-2025"]' || (github.event_name == 'workflow_dispatch' && inputs.target_os == 'windows-2025') && '["windows-2025"]' || '["ubuntu-24.04", "windows-2025", "macos-15-intel", "macos-15"]'`
   )
   const step = (name: string) =>
     native.split(`- name: ${name}\n`)[1]?.split('\n      - ', 1)[0] ?? ''
@@ -143,6 +143,7 @@ it('keeps pull requests fast and qualifies installed packages after merge', () =
     'Install pinned native packager',
     'Build native release package',
     'Upload native measurement binary',
+    'Qualify Windows Electron upgrade and rollback',
     'Install and qualify Windows package',
     'Install and qualify Unix package',
     'Qualify Ubuntu installed runtime upgrade and rollback',

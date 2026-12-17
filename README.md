@@ -45,8 +45,20 @@
 
 ### Supported desktop packages
 
-This table describes the Electron application. For the Rust/GPUI desktop
-build, see [Buddy Native packages and qualification](docs/NATIVE-DESKTOP.md).
+On **Windows 11 (x64)**, the native Rust/GPUI desktop app (`Buddy`, app id
+`com.hemsoft.buddy`) is the default desktop distribution, published on GitHub
+Releases as `Buddy-<version>-Setup.exe` (with `.sha256` and build manifest)
+alongside the qualified Electron rollback installer
+`Buddy-<version>-Electron-Setup.exe`. Upgrading from an earlier Electron
+installation replaces the app in place at `%LOCALAPPDATA%\Programs\Buddy\Buddy.exe`
+while preserving `%APPDATA%\Buddy\config.json` and Convex-synced data. To roll
+back to Electron on Windows, run `Buddy-<version>-Electron-Setup.exe` from
+GitHub Releases; it cleanly replaces the native install while keeping your
+shared configuration intact. See
+[Native desktop packages, Windows upgrade, and rollback](docs/NATIVE-DESKTOP.md).
+
+macOS and Ubuntu packages remain on Electron for now while their cutover is
+tracked separately. The table below describes the Electron qualification matrix:
 
 | Operating system | Architecture        | Package        | CI qualification                                                              |
 | ---------------- | ------------------- | -------------- | ----------------------------------------------------------------------------- |
@@ -188,8 +200,9 @@ hs-buddy uses [Convex](https://docs.convex.dev) as its serverless backend for re
 # Start Convex dev server
 ./scripts/runServer.ps1 # or: bun run convex:dev
 
-# Start the Electron app
-./scripts/runApp.ps1    # or: bun dev
+# Start the desktop app (defaults to native GPUI on Windows; pass -Electron for legacy Electron)
+./scripts/runApp.ps1            # native GPUI (or: bun run native:dev)
+./scripts/runApp.ps1 -Electron  # legacy Electron rollback (or: bun dev)
 
 # Generate Convex types
 bun run convex:codegen

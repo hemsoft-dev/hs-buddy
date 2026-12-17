@@ -1,6 +1,6 @@
-# Buddy Native desktop packages
+# Native GPUI desktop packages
 
-Buddy Native is the Rust/GPUI desktop app. It provides the dashboard,
+Buddy's Rust/GPUI desktop app provides the dashboard,
 application shell, [account and application settings](NATIVE-SETTINGS.md),
 [GitHub workflows](NATIVE-GITHUB.md),
 [terminal workspaces and prompts](NATIVE-TERMINAL.md),
@@ -10,13 +10,15 @@ application shell, [account and application settings](NATIVE-SETTINGS.md),
 [automation jobs, schedules and run history](NATIVE-AUTOMATION.md),
 [Ralph loops](NATIVE-RALPH.md), [the Crew](NATIVE-CREW.md), and
 [bookmarks](NATIVE-BOOKMARKS.md) with an [embedded browser](NATIVE-BROWSER.md).
-The Electron app remains the full application while
-issues #822 and #823 track the remaining feature migration and parity qualification.
 
-Buddy Native has its own installer identity, `com.hemsoft.buddy.native`, so it
-can coexist with Electron Buddy. Both apps retain the existing configuration,
-window placement, and zoom formats. Shared config edits use the existing file
-lock. Use `BUDDY_CONFIG_PATH` for an independent test profile.
+On **Windows**, the native GPUI build is a drop-in replacement for Electron
+Buddy (`productName: "Buddy"`, AppUserModelID `com.hemsoft.buddy`, shared NSIS
+GUID `8d4d6fe5-2f57-5f1d-9122-867c38dc84ea`, installed to
+`%LOCALAPPDATA%\Programs\Buddy\Buddy.exe`). On **macOS** and **Ubuntu**, it
+still ships as a separate side-by-side `"Buddy Native"` (`com.hemsoft.buddy.native`)
+until those platforms cut over. Both apps retain the existing `%APPDATA%\Buddy\config.json`,
+window placement, and zoom formats using the shared file lock. Use
+`BUDDY_CONFIG_PATH` for an independent test profile.
 
 ## Targets and prerequisites
 
@@ -43,15 +45,41 @@ Packages and `build.json` checksums are in the corresponding Rust workflow's
 is a build output; it is qualified only when that runner's install and desktop
 steps both pass.
 
-On Windows, run `buddy-native_<version>_x64-setup.exe`, then use the Buddy Native
-Start menu entry. The default per-user location is
-`%LOCALAPPDATA%\Buddy Native`. For an explicit backend, open PowerShell from
-any directory:
+On Windows, download `Buddy-<version>-Setup.exe` (and verify against
+`Buddy-<version>-Setup.exe.sha256`) from GitHub Releases or the corresponding
+Rust workflow's `buddy-native-windows-2025` artifact, run the installer, and
+launch **Buddy** from the Start menu or pinned taskbar icon. The default
+per-user location is `%LOCALAPPDATA%\Programs\Buddy`, matching Electron so
+install files never mix with `%LOCALAPPDATA%\Buddy` caches. Upgrading over an
+existing Electron Buddy installation cleanly removes the old Electron runtime
+while preserving `%APPDATA%\Buddy\config.json`, window geometry, zoom, and
+Convex-synced data. For an explicit backend, open PowerShell from any directory:
 
 ```powershell
 $env:BUDDY_CONVEX_URL = 'https://YOUR-DEPLOYMENT.convex.cloud'
-& "$env:LOCALAPPDATA/Buddy Native/buddy-native.exe"
+& "$env:LOCALAPPDATA/Programs/Buddy/Buddy.exe"
 ```
+
+### Rolling back to Electron on Windows
+
+If you need to revert to Electron Buddy on Windows:
+
+1. Download `Buddy-<version>-Electron-Setup.exe` (and verify against
+   `Buddy-<version>-Electron-Setup.exe.sha256`) from GitHub Releases or the
+   `buddy-native-windows-2025` workflow artifact (or build it locally with
+   `bun run build` on the corresponding tag).
+2. Run the Electron installer. Because native GPUI shares Electron's exact
+   Windows uninstall GUID (`8d4d6fe5-2f57-5f1d-9122-867c38dc84ea`), the Electron
+   installer automatically runs native's `uninstall.exe` silently, restores
+   Electron's `Buddy.exe` and Start menu shortcut, and leaves `%APPDATA%\Buddy\config.json`
+   and Convex-synced data untouched.
+3. For local source checkouts, run `./scripts/runApp.ps1 -Electron` (or
+   `bun dev`) instead of the default `./scripts/runApp.ps1`.
+
+Electron-only local stores (browser storage, Electron data cache, Crew files,
+and Electron-held Todoist/Tempo credentials) are not migrated into native
+automatically; use `Buddy.exe --import-electron-todoist` or
+`Buddy.exe --import-electron-tempo` if you want to import those credentials.
 
 On macOS, open the matching DMG and copy `Buddy Native.app` to Applications.
 The unchanged repository licence notice is included in the application's
@@ -71,14 +99,13 @@ sudo apt install ./buddy-native_*.deb
 BUDDY_CONVEX_URL=https://YOUR-DEPLOYMENT.convex.cloud buddy-native
 ```
 
-`BUDDY_CONVEX_URL` takes precedence over `VITE_CONVEX_URL`. A Buddy checkout's
-dotenv settings are a development convenience. Installed launches should set
-the backend explicitly rather than depend on the current working directory.
-Without a configured deployment, the existing local-development fallback is
-`http://127.0.0.1:3210`. Backend connection failures do not prevent the shell
-from opening.
+`BUDDY_CONVEX_URL` takes precedence over `VITE_CONVEX_URL`. Installed binaries
+outside a source checkout default to the hosted production Convex deployment;
+development builds inside a checkout fall back to `http://127.0.0.1:3210`.
+Backend connection failures do not prevent the shell from opening.
 
-Use `buddy-native --help` or `buddy-native --version` without opening a window.
+Use `Buddy.exe --help` / `Buddy.exe --version` on Windows (or `buddy-native --help`
+/ `buddy-native --version` on macOS/Linux) without opening a window.
 For isolated settings, set `BUDDY_CONFIG_PATH` to an absolute path to a
 `config.json`. Window placement and zoom files use the same directory.
 

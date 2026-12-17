@@ -658,7 +658,8 @@ def main():
         raise RuntimeError("Smoke evidence requires a fresh output directory")
     output.mkdir(parents=True)
     observed = run(executable, "--version", cwd=output)
-    if observed != f"Buddy Native {args.version}":
+    expected_product = "Buddy" if args.session == "windows" else "Buddy Native"
+    if observed != f"{expected_product} {args.version}":
         raise RuntimeError(f"Installed version mismatch: {observed}")
     if args.session in ("x11", "wayland"):
         libraries = run("ldd", executable)

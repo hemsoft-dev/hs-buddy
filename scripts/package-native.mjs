@@ -9,6 +9,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  renameSync,
   writeFileSync,
 } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
@@ -29,9 +30,26 @@ const targets = {
   'aarch64-apple-darwin': { platform: 'darwin', format: 'dmg', extension: '' },
 }
 
-export function packageConfiguration({ metadata, version, target, root, output, binaries }) {
+export function resolvePlatformMetadata(metadata, platform) {
   if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata))
     throw new Error('Invalid desktop package manifest.')
+  const overrides =
+    platform === 'win32' && metadata.windows && typeof metadata.windows === 'object'
+      ? metadata.windows
+      : {}
+  return {
+    ...metadata,
+    productName: overrides.productName ?? metadata.productName,
+    identifier: overrides.identifier ?? metadata.identifier,
+    binaryName: overrides.binaryName ?? metadata.binaryName,
+    nsisGuid: overrides.nsisGuid ?? metadata.nsisGuid,
+  }
+}
+
+export function packageConfiguration({ metadata, version, target, root, output, binaries }) {
+  const options = targets[target]
+  if (!options) throw new Error(`Unsupported native package target ${target}.`)
+  const resolved = resolvePlatformMetadata(metadata, options.platform)
   for (const key of [
     'productName',
     'identifier',
@@ -39,28 +57,27 @@ export function packageConfiguration({ metadata, version, target, root, output, 
     'packagerVersion',
     'minimumMacOsVersion',
   ]) {
-    if (typeof metadata[key] !== 'string' || !metadata[key].trim())
+    if (typeof resolved[key] !== 'string' || !resolved[key].trim())
       throw new Error(`Missing desktop package ${key}.`)
   }
-  if (!/^[a-z0-9][a-z0-9-]*$/.test(metadata.binaryName))
-    throw new Error('Invalid native binary name.')
-  if (!/^[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)+$/.test(metadata.identifier))
+  const binaryPattern =
+    options.platform === 'win32' ? /^[A-Za-z0-9][A-Za-z0-9-]*$/ : /^[a-z0-9][a-z0-9-]*$/
+  if (!binaryPattern.test(resolved.binaryName)) throw new Error('Invalid native binary name.')
+  if (!/^[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)+$/.test(resolved.identifier))
     throw new Error('Invalid native application identifier.')
-  if (!/^[A-Za-z0-9][A-Za-z0-9 ._-]*$/.test(metadata.productName))
+  if (!/^[A-Za-z0-9][A-Za-z0-9 ._-]*$/.test(resolved.productName))
     throw new Error('Invalid native product name.')
   if (
     typeof version !== 'string' ||
     !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(version)
   )
     throw new Error('Invalid native package version.')
-  const options = targets[target]
-  if (!options) throw new Error(`Unsupported native package target ${target}.`)
   const config = {
     // cargo-packager 0.11.8 otherwise searches for a name by chdir-ing to
     // the config file itself, which fails before packaging starts.
-    name: metadata.binaryName,
-    productName: metadata.productName,
-    identifier: metadata.identifier,
+    name: resolved.binaryName,
+    productName: resolved.productName,
+    identifier: resolved.identifier,
     version,
     description: 'Your universal productivity companion',
     publisher: 'HemSoft',
@@ -71,31 +88,35 @@ export function packageConfiguration({ metadata, version, target, root, output, 
     outDir: output,
     binariesDir: binaries,
     targetTriple: target,
-    binaries: [{ path: metadata.binaryName, main: true }],
+    binaries: [{ path: resolved.binaryName, main: true }],
     icons: [join(root, 'public', 'icon-512.png'), join(root, 'public', 'icon.ico')],
   }
   // DMG interprets licenseFile as an interactive EULA during mounting. Keep
   // the repository's unchanged notice in the app bundle instead.
   if (options.platform !== 'darwin') config.licenseFile = join(root, 'LICENSE')
   if (options.platform === 'win32') {
-    config.nsis = { installMode: 'currentUser', installerIcon: join(root, 'public', 'icon.ico') }
+    config.nsis = {
+      installMode: 'currentUser',
+      installerIcon: join(root, 'public', 'icon.ico'),
+      template: join(root, 'rust', 'packaging', 'windows-installer.nsi'),
+    }
   } else if (options.platform === 'darwin') {
     config.resources = [{ src: join(root, 'LICENSE'), target: 'LICENSE' }]
     config.macos = {
-      minimumSystemVersion: metadata.minimumMacOsVersion,
+      minimumSystemVersion: resolved.minimumMacOsVersion,
       signingIdentity: '-',
     }
   } else {
     if (
-      !Array.isArray(metadata.linuxDependencies) ||
-      metadata.linuxDependencies.length === 0 ||
-      metadata.linuxDependencies.some(value => typeof value !== 'string' || !value.trim())
+      !Array.isArray(resolved.linuxDependencies) ||
+      resolved.linuxDependencies.length === 0 ||
+      resolved.linuxDependencies.some(value => typeof value !== 'string' || !value.trim())
     )
       throw new Error('Declare Linux runtime dependencies.')
     config.deb = {
-      packageName: metadata.binaryName,
+      packageName: resolved.binaryName,
       section: 'utils',
-      depends: metadata.linuxDependencies,
+      depends: resolved.linuxDependencies,
       desktopTemplate: join(root, 'rust', 'packaging', 'linux.desktop'),
     }
   }
@@ -176,6 +197,7 @@ export function packageNative(root = repository, development = false) {
     throw new Error(
       `Install cargo-packager ${metadata.packagerVersion} with --locked; found ${toolVersion}.`
     )
+  const resolved = resolvePlatformMetadata(metadata, options.platform)
   const outputBase = join(root, 'release', 'native', target, version)
   mkdirSync(outputBase, { recursive: true })
   const output = mkdtempSync(join(outputBase, 'build-'))
@@ -191,7 +213,7 @@ export function packageNative(root = repository, development = false) {
     '--message-format=json-render-diagnostics',
   ]
   if (!development) args.push('--release')
-  console.log(`Building ${metadata.productName} ${version} (${target})...`)
+  console.log(`Building ${resolved.productName} ${version} (${target})...`)
   const buildOutput = run('cargo', args, {
     cwd: join(root, 'rust'),
     timeout: 60 * 60_000,
@@ -224,10 +246,10 @@ export function packageNative(root = repository, development = false) {
         ? verifyStandaloneMac(run('otool', ['-L', executable]))
         : []
   const observedVersion = run(executable, ['--version'], { timeout: 10_000 }).trim()
-  if (observedVersion !== `${metadata.productName} ${version}`)
+  if (observedVersion !== `${resolved.productName} ${version}`)
     throw new Error(`Native version mismatch: ${observedVersion}.`)
   mkdirSync(binaries, { recursive: true })
-  const stagedBinary = join(binaries, `${metadata.binaryName}${options.extension}`)
+  const stagedBinary = join(binaries, `${resolved.binaryName}${options.extension}`)
   copyFileSync(executable, stagedBinary)
   if (process.platform !== 'win32') chmodSync(stagedBinary, 0o755)
   const configurationPath = join(output, 'packager.json')
@@ -238,7 +260,15 @@ export function packageNative(root = repository, development = false) {
     env:
       options.platform === 'darwin' ? { ...process.env, PATH: hdiutilPath(output) } : process.env,
   })
+  if (options.platform === 'win32') {
+    const produced = inspectPackage(output, options.format)
+    const canonicalName = `${resolved.productName}-${version}-Setup.exe`
+    if (produced.file !== canonicalName) {
+      renameSync(join(output, produced.file), join(output, canonicalName))
+    }
+  }
   const artifact = inspectPackage(output, options.format)
+  writeFileSync(join(output, `${artifact.file}.sha256`), `${artifact.sha256}  ${artifact.file}\n`)
   if (JSON.stringify(sourceSnapshot(root)) !== JSON.stringify(source))
     throw new Error(
       'Source changed while native packaging was running; discard this qualification.'
