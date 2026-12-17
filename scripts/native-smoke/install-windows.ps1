@@ -17,7 +17,7 @@ $installer = Join-Path $PackageDirectory $metadata.package.file
 if ((Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant() -ne $metadata.package.sha256) {
     throw 'Installer checksum mismatch'
 }
-$guid = 'ed8e5922-26cd-5776-88eb-b534727aa679'
+$guid = '8d4d6fe5-2f57-5f1d-9122-867c38dc84ea'
 $registration = "HKCU:/Software/Microsoft/Windows/CurrentVersion/Uninstall/$guid"
 $installKey = "HKCU:/Software/$guid"
 if ((Test-Path $registration) -or (Test-Path $installKey)) {

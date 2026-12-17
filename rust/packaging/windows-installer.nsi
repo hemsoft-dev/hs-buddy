@@ -42,7 +42,7 @@ ${StrLoc}
 !define ALLOWDOWNGRADES "{{allow_downgrades}}"
 !define DISPLAYLANGUAGESELECTOR "{{display_language_selector}}"
 ; Deterministic UUID v5 for `com.hemsoft.buddy` (matches electron-builder NSIS).
-!define ELECTRON_APP_GUID "ed8e5922-26cd-5776-88eb-b534727aa679"
+!define ELECTRON_APP_GUID "8d4d6fe5-2f57-5f1d-9122-867c38dc84ea"
 !define UNINSTKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${ELECTRON_APP_GUID}"
 !define INSTALLREGKEY "Software\${ELECTRON_APP_GUID}"
 !define MANUPRODUCTKEY "Software\${MANUFACTURER}\${PRODUCTNAME}"

@@ -13,7 +13,7 @@ application shell, [account and application settings](NATIVE-SETTINGS.md),
 
 On **Windows**, the native GPUI build is a drop-in replacement for Electron
 Buddy (`productName: "Buddy"`, AppUserModelID `com.hemsoft.buddy`, shared NSIS
-GUID `ed8e5922-26cd-5776-88eb-b534727aa679`, installed to
+GUID `8d4d6fe5-2f57-5f1d-9122-867c38dc84ea`, installed to
 `%LOCALAPPDATA%\Programs\Buddy\Buddy.exe`). On **macOS** and **Ubuntu**, it
 still ships as a separate side-by-side `"Buddy Native"` (`com.hemsoft.buddy.native`)
 until those platforms cut over. Both apps retain the existing `%APPDATA%\Buddy\config.json`,
@@ -69,7 +69,7 @@ If you need to revert to Electron Buddy on Windows:
    `buddy-native-windows-2025` workflow artifact (or build it locally with
    `bun run build` on the corresponding tag).
 2. Run the Electron installer. Because native GPUI shares Electron's exact
-   Windows uninstall GUID (`ed8e5922-26cd-5776-88eb-b534727aa679`), the Electron
+   Windows uninstall GUID (`8d4d6fe5-2f57-5f1d-9122-867c38dc84ea`), the Electron
    installer automatically runs native's `uninstall.exe` silently, restores
    Electron's `Buddy.exe` and Start menu shortcut, and leaves `%APPDATA%\Buddy\config.json`
    and Convex-synced data untouched.

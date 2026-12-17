@@ -8,7 +8,7 @@
     "productName": "Buddy",
     "identifier": "com.hemsoft.buddy",
     "binaryName": "Buddy",
-    "nsisGuid": "ed8e5922-26cd-5776-88eb-b534727aa679"
+    "nsisGuid": "8d4d6fe5-2f57-5f1d-9122-867c38dc84ea"
   },
   "linuxDependencies": [
     "libc6 (>= 2.39)",

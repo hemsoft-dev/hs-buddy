@@ -24,7 +24,7 @@ if (-not (Test-Path -LiteralPath $ElectronInstaller)) {
     throw "Missing Electron rollback installer at $ElectronInstaller"
 }
 
-$guid = 'ed8e5922-26cd-5776-88eb-b534727aa679'
+$guid = '8d4d6fe5-2f57-5f1d-9122-867c38dc84ea'
 $registration = "HKCU:/Software/Microsoft/Windows/CurrentVersion/Uninstall/$guid"
 $installKey = "HKCU:/Software/$guid"
 $startMenuPrograms = Join-Path ([Environment]::GetFolderPath('StartMenu')) 'Programs'
