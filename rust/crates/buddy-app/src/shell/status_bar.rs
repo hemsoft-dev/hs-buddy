@@ -4,9 +4,8 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::{ActiveTheme, Icon, h_flex};
-use gpui_kit::{Context, IntoElement, ParentElement, SharedString, Styled};
+use gpui_kit::{Context, IntoElement, ParentElement, SharedString, Styled, div};
 
 use crate::app::{BuddyApp, ViewTarget};
 use crate::dashboard::SyncStatus;
@@ -54,6 +53,7 @@ fn link_item(
     Button::new(id)
         .ghost()
         .xsmall()
+        .text_color(BuddyPalette::global(cx).status_bar_fg)
         .label(label)
         .tooltip(tooltip)
         .on_click(cx.listener(move |this, _, _, cx| this.open_target(target, cx)))
@@ -88,36 +88,49 @@ pub fn render(app: &BuddyApp, cx: &mut Context<BuddyApp>) -> impl IntoElement + 
     let sync = dashboard.sync_status(cx);
     let (jobs, schedules, automation_stale) = app.automation_view.read(cx).status_totals();
 
-    StatusBar::new()
-        .h(zpx(STATUS_BAR_HEIGHT))
-        .bg(theme.status_bar)
-        .border_t_1()
-        .border_color(theme.status_bar_border)
-        .text_color(palette.status_bar_fg)
-        .text_size(zpx(11.0))
-        .left(link_item(
-            "status-prs",
-            count_label(prs, "PRs", pr_stale),
-            "View Pull Requests. Total sums the four PR lists, as on the dashboard.",
-            ViewTarget::MyPrs,
-            cx,
-        ))
-        .left(link_item(
-            "status-schedules",
-            count_label(schedules, "schedules", automation_stale),
-            "View Schedules",
-            ViewTarget::AutomationSchedules,
-            cx,
-        ))
-        // `automation-runs`: the jobs total opens the run history.
-        .left(link_item(
-            "status-jobs",
-            count_label(jobs, "jobs", automation_stale),
-            "View Jobs",
-            ViewTarget::AutomationRuns,
-            cx,
-        ))
-        .left(gpui_kit::div().children(account.map(|account| {
+    let color = palette.status_bar_fg;
+    let border = palette.border_secondary;
+    let primary = theme.primary;
+    let background = theme.status_bar;
+    let divider = || div().h(zpx(12.)).w(zpx(1.)).bg(border).flex_shrink_0();
+    let left = h_flex()
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
+        .gap_1()
+        .child(
+            link_item(
+                "status-prs",
+                count_label(prs, "PRs", pr_stale),
+                "View Pull Requests. Total sums the four PR lists, as on the dashboard.",
+                ViewTarget::MyPrs,
+                cx,
+            )
+            .icon(IconName::GitPullRequest),
+        )
+        .child(divider())
+        .child(
+            link_item(
+                "status-schedules",
+                count_label(schedules, "schedules", automation_stale),
+                "View Schedules",
+                ViewTarget::AutomationSchedules,
+                cx,
+            )
+            .icon(IconName::Calendar),
+        )
+        .child(divider())
+        .child(
+            link_item(
+                "status-jobs",
+                count_label(jobs, "jobs", automation_stale),
+                "View Jobs",
+                ViewTarget::AutomationRuns,
+                cx,
+            )
+            .icon(IconName::Zap),
+        )
+        .children(account.map(|account| {
             link_item(
                 "status-account",
                 format!("@{account}"),
@@ -126,52 +139,50 @@ pub fn render(app: &BuddyApp, cx: &mut Context<BuddyApp>) -> impl IntoElement + 
                 cx,
             )
             .icon(IconName::User)
-        })))
-        .left(gpui_kit::div().children(sync.label().map(|label| {
+        }))
+        .child(divider())
+        .children(sync.label().map(|label| {
             let icon = if sync == SyncStatus::Syncing {
                 IconName::RefreshCw
             } else {
                 IconName::CircleCheck
             };
-            info_item("status-sync", icon, label, sync.tooltip())
-        })))
-        .left(gpui_kit::div().children(
+            info_item("status-sync", icon, label, sync.tooltip()).text_color(color)
+        }));
+    let right = h_flex()
+        .flex_1()
+        .min_w_0()
+        .justify_end()
+        .gap_1()
+        .child(info_item("status-date", IconName::Calendar, date, "Current Date").text_color(color))
+        .child(divider())
+        .child(info_item("status-clock", IconName::Clock, clock, "Current Time").text_color(color));
+    h_flex()
+        .w_full()
+        .flex_shrink_0()
+        .h(zpx(STATUS_BAR_HEIGHT))
+        .px(zpx(10.))
+        .bg(background)
+        .border_t_1()
+        .border_color(border)
+        .text_color(color)
+        .text_size(zpx(12.))
+        .child(left)
+        .children(
             save_error.map(|error| {
                 status_item(IconName::Settings, format!("Settings not saved: {error}"))
             }),
-        ))
-        // `.status-bar-center`: the assistant indicator, then the brand.
-        .child(
-            h_flex()
-                .h_full()
-                .items_center()
-                .children(assistant_open.then(|| {
-                    info_item(
-                        "status-copilot",
-                        IconName::Sparkles,
-                        "Copilot",
-                        "Copilot Assistant active",
-                    )
-                }))
-                .child(info_item(
-                    "status-brand",
-                    IconName::Bot,
-                    "Buddy",
-                    "hs-buddy",
-                )),
         )
-        .right(info_item(
-            "status-date",
-            IconName::Calendar,
-            date,
-            "Current Date",
-        ))
-        .right(info_item(
-            "status-clock",
-            IconName::Clock,
-            clock,
-            "Current Time",
-        ))
+        .children(assistant_open.then(|| {
+            info_item(
+                "status-copilot",
+                IconName::Sparkles,
+                "Copilot",
+                "Copilot Assistant active",
+            )
+        }))
+        .child(info_item("status-brand", IconName::Bot, "Buddy", "hs-buddy").text_color(primary))
+        .child(right)
 }
 
 #[cfg(test)]

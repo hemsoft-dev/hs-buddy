@@ -3,7 +3,7 @@ use crate::{app::BuddyApp, zoom::zpx};
 use gpui_kit::base::Disableable;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
-use gpui_kit::component::{ActiveTheme, Selectable as _, Sizable as _, h_flex};
+use gpui_kit::component::{ActiveTheme, Sizable as _, h_flex};
 use gpui_kit::{
     Context, DismissEvent, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, WeakEntity, div,
@@ -142,33 +142,7 @@ pub fn render(
         .flex_shrink_0()
         .bg(cx.theme().tab_bar)
         .border_b_1()
-        .border_color(cx.theme().border)
-        .child(
-            Button::new("navigation-back")
-                .ghost()
-                .xsmall()
-                .label("‹")
-                .tooltip("Back (Alt+Left)")
-                .accessibility_label("Navigation back")
-                .disabled(!app.tabs.can_back())
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.tabs.travel(false);
-                    this.restore_tab(window, cx);
-                })),
-        )
-        .child(
-            Button::new("navigation-forward")
-                .ghost()
-                .xsmall()
-                .label("›")
-                .tooltip("Forward (Alt+Right)")
-                .accessibility_label("Navigation forward")
-                .disabled(!app.tabs.can_forward())
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.tabs.travel(true);
-                    this.restore_tab(window, cx);
-                })),
-        );
+        .border_color(crate::theme::BuddyPalette::global(cx).border_secondary);
     let mut tabs = h_flex()
         .id("global-tab-list")
         .role(gpui_kit::Role::TabList)
@@ -235,25 +209,35 @@ pub fn render(
                 ))
                 .h_full()
                 .border_r_1()
-                .border_b_2()
-                .border_color(if active {
-                    cx.theme().primary
-                } else {
-                    cx.theme().border
-                })
+                .flex_shrink_0()
+                .max_w(zpx(200.))
+                .px(zpx(4.0))
+                .border_color(crate::theme::BuddyPalette::global(cx).border_secondary)
                 .bg(if active {
                     cx.theme().tab_active
                 } else {
-                    cx.theme().tab_bar
+                    cx.theme().tab
                 })
                 .child(
                     Button::new(("global-tab", index))
                         .ghost()
                         .xsmall()
-                        .label(tab.label.clone())
+                        .h_full()
+                        .px(zpx(6.0))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .text_ellipsis()
+                                .text_size(zpx(13.0))
+                                .text_color(if active {
+                                    cx.theme().tab_active_foreground
+                                } else {
+                                    cx.theme().tab_foreground
+                                })
+                                .child(tab.label.clone()),
+                        )
                         .tooltip(tab.label.clone())
                         .accessibility_label(format!("Select {} tab", tab.label))
-                        .selected(active)
                         .tab_stop(active)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.tabs.select(&key);
@@ -265,7 +249,13 @@ pub fn render(
                     Button::new(("close-global-tab", index))
                         .ghost()
                         .xsmall()
-                        .label("×")
+                        .w(zpx(18.0))
+                        .child(
+                            div()
+                                .text_color(cx.theme().muted_foreground)
+                                .text_size(zpx(15.0))
+                                .child("×"),
+                        )
                         .accessibility_label(format!("Close {} tab", tab.label))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.tabs.close(&close);
@@ -276,7 +266,8 @@ pub fn render(
                     Button::new(("global-tab-menu", index))
                         .ghost()
                         .xsmall()
-                        .label("⋯")
+                        .w(zpx(18.0))
+                        .child(div().text_color(cx.theme().muted_foreground).child("⋯"))
                         .accessibility_label(format!("{} tab actions", tab.label))
                         .dropdown_menu(move |menu, _, cx| {
                             // A released previous menu must not clear the
@@ -307,6 +298,35 @@ pub fn render(
                 }),
         );
     }
-    strip = strip.child(tabs).child(div().w(zpx(2.0)));
+    strip = strip
+        .child(tabs)
+        .child(
+            Button::new("navigation-back")
+                .ghost()
+                .xsmall()
+                .w(zpx(24.0))
+                .icon(gpui_kit::assets::IconName::ChevronLeft)
+                .tooltip("Back (Alt+Left)")
+                .accessibility_label("Navigation back")
+                .disabled(!app.tabs.can_back())
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.tabs.travel(false);
+                    this.restore_tab(window, cx);
+                })),
+        )
+        .child(
+            Button::new("navigation-forward")
+                .ghost()
+                .xsmall()
+                .w(zpx(24.0))
+                .icon(gpui_kit::assets::IconName::ChevronRight)
+                .tooltip("Forward (Alt+Right)")
+                .accessibility_label("Navigation forward")
+                .disabled(!app.tabs.can_forward())
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.tabs.travel(true);
+                    this.restore_tab(window, cx);
+                })),
+        );
     strip
 }

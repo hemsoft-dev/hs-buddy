@@ -32,7 +32,7 @@ pub fn render(view: &DashboardView, cx: &mut Context<DashboardView>) -> AnyEleme
     let overage_card_border = hex("#e89b3c").opacity(0.22);
     let overage_card_bg = linear_gradient(
         135.0,
-        linear_color_stop(hex("#e89b3c").opacity(0.08), 0.0),
+        linear_color_stop(secondary.blend(hex("#e89b3c").opacity(0.08)), 0.0),
         linear_color_stop(secondary, 1.0),
     );
 

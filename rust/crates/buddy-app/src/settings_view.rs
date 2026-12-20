@@ -4,6 +4,7 @@ mod actions;
 mod activity;
 #[cfg(test)]
 mod activity_tests;
+mod appearance;
 mod copilot;
 #[cfg(test)]
 mod parity_tests;
@@ -16,9 +17,12 @@ use buddy_core::application_settings::{
 };
 use buddy_core::config::{GitHubConfig, ThemeName, UsageProvider};
 use buddy_core::settings_backend::{self, BackendCommand, BackendError, SettingsSnapshot};
+use gpui_kit::FontWeight;
+use gpui_kit::assets::IconName;
 use gpui_kit::base::{Disableable, Selectable};
 use gpui_kit::component::IndexPath;
-use gpui_kit::component::button::Button;
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::searchable_list::SearchableVec;
@@ -57,6 +61,7 @@ const PANELS: [(Panel, &str); 7] = [
 ];
 
 pub struct SettingsView {
+    pub(crate) shell_navigation: bool,
     on_category_open: activity::OnOpen,
     panel: Panel,
     fields: BTreeMap<String, Entity<InputState>>,
@@ -137,6 +142,7 @@ impl SettingsView {
         .detach();
         let mut this = Self {
             on_category_open: std::rc::Rc::new(activity::record),
+            shell_navigation: false,
             panel: if config.github.accounts.is_empty() {
                 Panel::Accounts
             } else {
@@ -816,133 +822,6 @@ impl SettingsView {
             .child(account_help::authentication(cx))
     }
 
-    fn appearance(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let config = Settings::global(cx).config.clone();
-        let mut content = v_flex().gap_4().child(
-            h_flex().gap_2().children(
-                [(ThemeName::Dark, "Dark"), (ThemeName::Light, "Light")]
-                    .into_iter()
-                    .map(|(theme, label)| {
-                        Button::new(format!("theme-{label}"))
-                            .label(label)
-                            .selected(config.ui.theme == theme)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.local(LocalEdit::Theme(theme), cx)
-                            }))
-                    }),
-            ),
-        );
-        content = content.child(
-            Button::new("reset-appearance-colors")
-                .label("Reset colors")
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.local(LocalEdit::Theme(Settings::global(cx).config.ui.theme), cx)
-                })),
-        );
-        for (id, label, field) in [
-            ("accent", "Accent color", ColorField::Accent),
-            ("text", "Text color", ColorField::Text),
-            ("background", "Background color", ColorField::Background),
-            (
-                "secondary",
-                "Secondary background",
-                ColorField::SecondaryBackground,
-            ),
-            (
-                "status-background",
-                "Status bar background",
-                ColorField::StatusBackground,
-            ),
-            ("status-text", "Status bar text", ColorField::StatusText),
-        ] {
-            content = content.child(self.field(
-                id,
-                label,
-                move |this, value, cx| this.local(LocalEdit::Color(field, value), cx),
-                cx,
-            ));
-        }
-        for (id, label, monospace) in [
-            ("font", "Interface font", false),
-            ("mono-font", "Monospace font", true),
-        ] {
-            content = content.child(self.field(
-                id,
-                label,
-                move |this, family, cx| {
-                    if !cx
-                        .text_system()
-                        .all_font_names()
-                        .iter()
-                        .any(|font| font.eq_ignore_ascii_case(family.trim()))
-                    {
-                        this.status = Some("Choose a font installed on this computer.".into());
-                        cx.notify();
-                        return;
-                    }
-                    this.local(LocalEdit::Font { monospace, family }, cx);
-                },
-                cx,
-            ));
-            let query = self.value(id, cx).to_lowercase();
-            let mut fonts = cx.text_system().all_font_names();
-            fonts.sort_unstable();
-            fonts.dedup();
-            content = content.child(
-                h_flex().flex_wrap().gap_2().children(
-                    fonts
-                        .into_iter()
-                        .filter(|font| query.is_empty() || font.to_lowercase().contains(&query))
-                        .take(8)
-                        .enumerate()
-                        .map(|(index, font)| {
-                            Button::new(format!("font-choice-{id}-{index}"))
-                                .label(font.clone())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.pending_fields.push((id.into(), font.clone()));
-                                    this.local(
-                                        LocalEdit::Font {
-                                            monospace,
-                                            family: font.clone(),
-                                        },
-                                        cx,
-                                    );
-                                }))
-                        }),
-                ),
-            );
-        }
-        content = content.child(
-            div()
-                .text_color(cx.theme().muted_foreground)
-                .child("Use an installed system font name. Color values use #RRGGBB."),
-        );
-        for card in buddy_core::dashboard::DASHBOARD_CARDS {
-            let visible = config.is_dashboard_card_visible(card.key());
-            content = content.child(
-                Button::new(format!("card-{}", card.key()))
-                    .label(format!(
-                        "{}: {}",
-                        card.title(),
-                        if visible { "visible" } else { "hidden" }
-                    ))
-                    .selected(visible)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.local(
-                            LocalEdit::DashboardCard {
-                                id: card.key().into(),
-                                visible: !Settings::global(cx)
-                                    .config
-                                    .is_dashboard_card_visible(card.key()),
-                            },
-                            cx,
-                        );
-                    })),
-            );
-        }
-        content
-    }
-
     fn pull_requests(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let pr = self
             .snapshot
@@ -1325,6 +1204,27 @@ impl SettingsView {
         self.stop_preview();
     }
 
+    pub(crate) fn sidebar(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        use crate::shell::sidebar;
+        sidebar::panel("Settings", cx)
+            .child(
+                sidebar::tree()
+                    .child(sidebar::group(IconName::FolderOpen, "Settings", cx))
+                    .children(PANELS.into_iter().map(|(panel, label)| {
+                        sidebar::row(
+                            format!("settings-panel-{label}"),
+                            IconName::FileText,
+                            label,
+                            self.panel == panel,
+                            false,
+                            cx,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| this.open_panel(panel, cx)))
+                    })),
+            )
+            .into_any_element()
+    }
+
     fn open_panel(&mut self, panel: Panel, cx: &mut Context<Self>) {
         (self.on_category_open)(cx);
         self.select_panel(panel);
@@ -1389,40 +1289,61 @@ impl Render for SettingsView {
             Panel::Weather => self.weather(cx).into_any_element(),
             Panel::Advanced => self.advanced(cx).into_any_element(),
         };
+        let reloaded = self.status.as_deref() == Some("Settings reloaded");
         crate::settings::sound_probe::observe(
             "settings-root",
             v_flex()
                 .id("application-settings")
                 .size_full()
                 .min_h_0()
-                .gap_4()
-                .p_6()
+                .gap_2()
+                .px(zpx(30.))
+                .py(zpx(24.))
                 .text_color(cx.theme().foreground)
                 .child(
                     h_flex()
                         .gap_4()
                         .justify_between()
-                        .child(div().text_size(zpx(24.0)).child("Settings"))
+                        .child(
+                            div()
+                                .text_size(zpx(24.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(crate::theme::BuddyPalette::global(cx).text_heading)
+                                .child(PANELS.iter().find(|(p, _)| *p == self.panel).unwrap().1),
+                        )
+                        .child(div().flex_1())
+                        .children(reloaded.then(|| {
+                            div()
+                                .text_size(zpx(11.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Settings reloaded")
+                        }))
                         .child(
                             Button::new("reload-synced-settings")
+                                .ghost()
+                                .small()
                                 .label("Reload synced settings")
                                 .disabled(self.busy)
                                 .on_click(cx.listener(|this, _, _, cx| this.load_backend(cx))),
                         ),
                 )
-                .child(
-                    h_flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .children(PANELS.into_iter().map(|(panel, label)| {
-                            Button::new(format!("settings-panel-{label}"))
-                                .label(label)
-                                .selected(self.panel == panel)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.open_panel(panel, cx);
-                                }))
-                        })),
-                )
+                .when(!self.shell_navigation, |this| {
+                    this.child(
+                        h_flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .children(PANELS.into_iter().map(|(panel, label)| {
+                                Button::new(format!("settings-panel-{label}"))
+                                    .label(label)
+                                    .selected(self.panel == panel)
+                                    .on_click(
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.open_panel(panel, cx)
+                                        }),
+                                    )
+                            })),
+                    )
+                })
                 .children(
                     self.backend_warning
                         .clone()
@@ -1431,7 +1352,7 @@ impl Render for SettingsView {
                 .children(
                     self.status
                         .clone()
-                        .filter(|status| Some(status) != self.backend_warning.as_ref())
+                        .filter(|status| !reloaded && Some(status) != self.backend_warning.as_ref())
                         .map(|status| div().child(status)),
                 )
                 .child(
@@ -1568,10 +1489,7 @@ impl SettingsView {
         let _ = cx;
         crate::shell::navigation::Destination {
             key: format!("settings:{}", panel as usize),
-            label: format!(
-                "Settings: {}",
-                PANELS.iter().find(|(p, _)| *p == panel).unwrap().1
-            ),
+            label: PANELS.iter().find(|(p, _)| *p == panel).unwrap().1.into(),
             section: Some(crate::app::Section::Settings),
             badge: None,
             available: std::rc::Rc::new(|_| true),

@@ -178,10 +178,14 @@ fn apply_user_overrides(config: &AppConfig, palette: &mut BuddyPalette, cx: &mut
     let status_bar_fg = try_hex(&ui.status_bar_fg);
 
     let installed = cx.text_system().all_font_names();
+    // The theme JSON names Inter even on systems that do not ship it.
+    // Resolve CSS's system-ui fallback before GPUI substitutes an arbitrary
+    // face for missing weights.
     let font_family = installed
         .iter()
-        .any(|name| name.eq_ignore_ascii_case(&ui.font_family))
-        .then(|| SharedString::from(ui.font_family.clone()));
+        .find(|name| name.eq_ignore_ascii_case(ui.font_family.trim()))
+        .map(|name| SharedString::from(name.clone()))
+        .unwrap_or_else(|| gpui_kit::base::TypographyTokens::default().sans);
     let mono_font_family = installed
         .iter()
         .find(|name| name.eq_ignore_ascii_case(&ui.mono_font_family))
@@ -232,9 +236,7 @@ fn apply_user_overrides(config: &AppConfig, palette: &mut BuddyPalette, cx: &mut
         if let Some(bg) = status_bar_bg {
             theme.colors.status_bar = bg;
         }
-        if let Some(family) = font_family {
-            theme.font_family = family;
-        }
+        theme.font_family = font_family;
         theme.mono_font_family = mono_font_family;
     });
 }
@@ -281,6 +283,23 @@ mod tests {
     use super::wcag::{contrast, over};
     use super::*;
     use buddy_core::application_settings::LocalEdit;
+
+    #[gpui_kit::test]
+    fn missing_ui_face_uses_system_ui_for_every_theme(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            let mut config = AppConfig::default();
+            config.ui.font_family = "__Buddy_Uninstalled_UI_Fixture__".into();
+            for mode in [ThemeName::Dark, ThemeName::Light] {
+                config.ui.theme = mode;
+                install(&config, cx);
+                assert_eq!(
+                    Theme::global(cx).font_family,
+                    gpui_kit::base::TypographyTokens::default().sans
+                );
+            }
+        });
+    }
 
     #[gpui_kit::test]
     fn danger_button_labels_meet_text_contrast(cx: &mut gpui_kit::TestAppContext) {

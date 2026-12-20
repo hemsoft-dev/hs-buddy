@@ -241,8 +241,8 @@ fn current_section(data: &WeatherData, sun: Hsla, cx: &App) -> Vec<AnyElement> {
 fn wrapping_tile(tile: Div) -> Div {
     div()
         .flex_grow_1()
-        .flex_basis(zpx(150.0))
-        .min_w(zpx(150.0))
+        .flex_basis(zpx(136.0))
+        .min_w(zpx(136.0))
         .child(tile)
 }
 
@@ -490,7 +490,7 @@ pub fn render(
         cx,
     );
 
-    let mut card = section(Some(sun), view.narrow(), cx).child(card_header(heading, toggle));
+    let mut card = section(None, view.narrow(), cx).child(card_header(heading, toggle));
 
     if !expanded {
         if let Some(data) = &data {

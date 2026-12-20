@@ -10,11 +10,12 @@ use buddy_core::codex_usage::{self, UsageSnapshot};
 use buddy_core::config::{GitHubAccount, GitHubConfig, UsageProvider};
 use buddy_core::copilot_usage::history::{History, Page};
 use buddy_core::copilot_usage::{self, BillingSnapshot, UsagePool};
+use gpui_kit::FontWeight;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{Disableable, Selectable};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Icon, h_flex, progress::ProgressCircle, v_flex};
 use gpui_kit::{
     AppContext as _, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
     StatefulInteractiveElement, Styled, Window, div,
@@ -409,6 +410,9 @@ impl Render for UsageView {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let danger = theme.danger;
+        let codex_account = self.account().is_some_and(|account| {
+            self.config.effective_usage_provider(&account) == Some(UsageProvider::Codex)
+        });
         let mut accounts = h_flex().flex_wrap().gap_2();
         for (index, account) in self.config.accounts.iter().enumerate() {
             let provider =
@@ -437,10 +441,47 @@ impl Render for UsageView {
             .size_full()
             .gap_2()
             .overflow_y_scroll()
-            .child(div().text_lg().child("Usage and billing"))
+            .child(
+                h_flex()
+                    .gap_3()
+                    .pb_2()
+                    .child(
+                        h_flex()
+                            .justify_center()
+                            .size(zpx(40.))
+                            .rounded(zpx(10.))
+                            .bg(gpui_kit::linear_gradient(
+                                135.,
+                                gpui_kit::linear_color_stop(theme.success, 0.),
+                                gpui_kit::linear_color_stop(theme.info, 1.),
+                            ))
+                            .text_color(theme.background)
+                            .child(Icon::new(IconName::Zap).size(zpx(20.))),
+                    )
+                    .child(
+                        v_flex()
+                            .child(
+                                div()
+                                    .text_size(zpx(16.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(if codex_account {
+                                        "Codex Usage"
+                                    } else {
+                                        "Usage and billing"
+                                    }),
+                            )
+                            .children(codex_account.then(|| {
+                                div()
+                                    .text_color(muted)
+                                    .text_size(zpx(12.))
+                                    .child("Rolling allowance windows from the local Codex sign-in")
+                            })),
+                    ),
+            )
             .child(accounts)
             .child(
                 h_flex()
+                    .flex_wrap()
                     .gap_2()
                     .child(
                         Button::new("copilot-usage-refresh")
@@ -664,43 +705,90 @@ impl Render for UsageView {
                 .child(match billing.budget_amount {Some(amount)=>format!("Monthly Copilot budget: ${amount:.2}"),None if billing.budget_unavailable=>"Budget unavailable. Billing spend remains available.".into(),None=>"No Copilot budget was returned.".into()});
         }
         if let Some(codex) = &self.codex {
-            view = view.child(format!(
-                "Local Codex login · Plan: {}",
-                codex.plan_type.as_deref().unwrap_or("Unknown")
-            ));
-            for window in &codex.windows {
-                let pct = window.used_percent.clamp(0.0, 100.0);
-                view = view
-                    .child(format!(
-                        "{}: {:.1}% used · {:.1}% remaining · Projected {:.1}% · Resets {}",
-                        window.label,
-                        window.used_percent,
-                        window.remaining_percent,
-                        window.projected_percent,
-                        window.reset_at
-                    ))
-                    .child(
-                        div()
-                            .w(zpx(320.))
-                            .h(zpx(6.))
-                            .rounded_sm()
-                            .bg(theme.muted)
-                            .overflow_hidden()
-                            .child(div().h_full().w(zpx((320.0 * (pct / 100.0)) as f32)).bg(
-                                if pct >= 85.0 {
-                                    theme.danger
-                                } else {
-                                    theme.success
-                                },
-                            )),
-                    );
+            let mut card = v_flex()
+                .gap_3()
+                .p_4()
+                .rounded(zpx(12.))
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.secondary)
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(Icon::new(IconName::Sparkles))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(zpx(15.))
+                                .child("Codex allowance"),
+                        )
+                        .child(div().text_color(muted).text_size(zpx(11.)).child(format!(
+                            "Local Codex login · Plan: {}",
+                            codex.plan_type.as_deref().unwrap_or("Unknown")
+                        ))),
+                );
+            for (i, window) in codex.windows.iter().enumerate() {
+                let metric = |label: &'static str, value: f64| {
+                    v_flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .font_family(theme.mono_font_family.clone())
+                                .font_weight(FontWeight::BOLD)
+                                .text_size(zpx(18.))
+                                .child(format!("{value:.1}%")),
+                        )
+                        .child(div().text_size(zpx(10.)).text_color(muted).child(label))
+                };
+                let gauge = |label: &'static str, value: f64| {
+                    let color = if value >= 85. { danger } else { theme.success };
+                    ProgressCircle::new((label, i))
+                        .size(zpx(96.))
+                        .color(color)
+                        .value(value.clamp(0., 100.) as f32)
+                        .accessibility_label(format!("{} {label} {value:.1}%", window.label))
+                        .text_color(color)
+                        .child(metric(label, value))
+                };
+                card = card.child(
+                    v_flex()
+                        .p_3()
+                        .gap_2()
+                        .rounded(zpx(8.))
+                        .bg(theme.primary.opacity(0.10))
+                        .border_1()
+                        .border_color(theme.primary.opacity(0.28))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(window.label.clone()),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_wrap()
+                                .justify_around()
+                                .gap_2()
+                                .child(gauge("USED", window.used_percent))
+                                .child(metric("REMAINING", window.remaining_percent))
+                                .child(gauge("PROJECTED", window.projected_percent)),
+                        )
+                        .child(
+                            div()
+                                .text_color(muted)
+                                .text_size(zpx(11.))
+                                .child(format!("Resets {}", window.reset_at)),
+                        ),
+                );
             }
             view = view.child(
-                h_flex().child(
-                    Button::new("codex-usage-settings")
-                        .label("Usage settings")
-                        .icon(IconName::ExternalLink)
-                        .on_click(|_, _, cx| cx.open_url(CODEX_USAGE_SETTINGS_URL)),
+                card.child(
+                    h_flex().justify_end().child(
+                        Button::new("codex-usage-settings")
+                            .label("Usage settings")
+                            .icon(IconName::ExternalLink)
+                            .on_click(|_, _, cx| cx.open_url(CODEX_USAGE_SETTINGS_URL)),
+                    ),
                 ),
             );
         } else if let Some(stale) = &self.last_codex

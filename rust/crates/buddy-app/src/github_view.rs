@@ -188,6 +188,7 @@ pub struct GitHubView {
     route: Route,
     history: Vec<(Option<AccountScope>, Route)>,
     pub(crate) shell_navigation: bool,
+    show_list_tools: bool,
     prefetch: Option<Entity<crate::github_prefetch::GitHubPrefetch>>,
     coalesced_route: Option<Route>,
     coalesced_repo_commit_seq: Option<u64>,
@@ -370,6 +371,7 @@ impl GitHubView {
             route: Route::Pulls(PrMode::MyPrs),
             history: Vec::new(),
             shell_navigation: false,
+            show_list_tools: false,
             prefetch: None,
             coalesced_route: None,
             coalesced_repo_commit_seq: None,
@@ -1917,6 +1919,67 @@ impl GitHubView {
             .is_some_and(|pull| self.write_locked(pull));
     }
 
+    fn pull_list_header(&self, mode: PrMode, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        use gpui_kit::assets::IconName;
+        use gpui_kit::component::Sizable as _;
+        let title = if mode == PrMode::MyPrs {
+            "My Pull Requests"
+        } else {
+            mode.label()
+        };
+        h_flex()
+            .gap_2()
+            .h(zpx(36.))
+            .flex_shrink_0()
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(zpx(16.))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(crate::theme::BuddyPalette::global(cx).text_heading)
+                    .child(title),
+            )
+            .child(
+                Button::new("github-list-tools")
+                    .small()
+                    .icon(IconName::ListFilter)
+                    .label("Filters & navigation")
+                    .selected(self.show_list_tools)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_list_tools = !this.show_list_tools;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("github-list-refresh")
+                    .small()
+                    .icon(IconName::RefreshCw)
+                    .accessibility_label("Refresh pull requests")
+                    .tooltip("Refresh pull requests")
+                    .disabled(self.loading || self.write_busy)
+                    .on_click(cx.listener(|this, _, _, cx| this.load(true, false, cx))),
+            )
+            .into_any_element()
+    }
+
+    fn empty_pull_list(cx: &App) -> gpui_kit::AnyElement {
+        let muted = cx.theme().muted_foreground;
+        v_flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .text_color(muted)
+            .child(
+                gpui_kit::component::Icon::new(gpui_kit::assets::IconName::GitPullRequest)
+                    .size(zpx(48.))
+                    .text_color(muted.opacity(0.5)),
+            )
+            .child(div().text_size(zpx(16.)).child("No pull requests found"))
+            .child(div().text_size(zpx(13.)).child("All clear! ✨"))
+            .into_any_element()
+    }
+
     fn top(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let mut top = v_flex().gap_2();
         top = top.child(
@@ -2058,14 +2121,21 @@ impl Render for GitHubView {
                 })
                 .unwrap_or(ViewMode::Card);
         }
+        let pull_list = self.shell_navigation && matches!(self.route, Route::Pulls(_));
         let mut content = v_flex()
             .id("github-workspace")
             .size_full()
             .min_h_0()
             .gap_3()
-            .p(zpx(16.0))
-            .capture_key_down(cx.listener(|this, event, _, cx| this.handle_key_down(event, cx)))
-            .child(self.top(cx));
+            .px(zpx(if pull_list { 24. } else { 16. }))
+            .py(zpx(16.))
+            .capture_key_down(cx.listener(|this, event, _, cx| this.handle_key_down(event, cx)));
+        if pull_list && let Route::Pulls(mode) = self.route {
+            content = content.child(self.pull_list_header(mode, cx));
+        }
+        if !pull_list || self.show_list_tools || !self.filter.read(cx).value().is_empty() {
+            content = content.child(self.top(cx));
+        }
         if self.account.is_none() {
             return content.child("Add a GitHub account in Settings, then return here.");
         }
@@ -2175,8 +2245,12 @@ impl Render for GitHubView {
                 .justify_between()
                 .items_center()
                 .gap_3()
-                .child(div().text_size(zpx(20.0)).child(data.title.clone()));
-            if self.supports_view_mode() {
+                .children(
+                    (!pull_list).then(|| div().text_size(zpx(20.)).child(data.title.clone())),
+                );
+            if self.supports_view_mode()
+                && (!pull_list || !data.rows.is_empty() || self.show_list_tools)
+            {
                 heading = heading.child(self.view_mode_toggle(cx));
             }
             if let Some(limit) = self.shown_rate_limit() {
@@ -2284,7 +2358,16 @@ impl Render for GitHubView {
                         body = body.child(self.row(index, &data.rows[index], cx));
                     }
                 }
-                if !self.loading && visible.is_empty() && self.lists_rows() {
+                if pull_list
+                    && !self.loading
+                    && visible.is_empty()
+                    && query.is_empty()
+                    && data.next.is_none()
+                    && self.error.is_none()
+                    && data.warnings.is_empty()
+                {
+                    body = body.child(Self::empty_pull_list(cx));
+                } else if !self.loading && visible.is_empty() && self.lists_rows() {
                     body = body.child(match repository_filter {
                         _ if !query.is_empty() => "No loaded items match this filter.",
                         RepositoryFilter::Bookmarked(None) => {
@@ -2520,6 +2603,44 @@ impl GitHubView {
                 }),
             };
         }
+        Self::account_destination(entity, account, route)
+    }
+
+    pub(crate) fn organization_links(
+        &self,
+        entity: Entity<Self>,
+        cx: &App,
+    ) -> Vec<(String, String, crate::shell::navigation::SidebarLink)> {
+        Settings::global(cx)
+            .config
+            .github
+            .accounts
+            .iter()
+            .filter_map(|account| {
+                let scope = AccountScope::from_account(account).ok()?;
+                let destination =
+                    Self::account_destination(entity.clone(), Some(scope), Route::Repositories);
+                let view = entity.clone();
+                let link = crate::shell::navigation::SidebarLink {
+                    destination,
+                    on_open: std::rc::Rc::new(move |cx| {
+                        if let Some(activity) =
+                            open_activity(&view.read(cx).route, &Route::Repositories)
+                        {
+                            Self::record_open(activity, cx);
+                        }
+                    }),
+                };
+                Some((account.org.clone(), account.username.clone(), link))
+            })
+            .collect()
+    }
+
+    fn account_destination(
+        entity: Entity<Self>,
+        account: Option<AccountScope>,
+        route: Route,
+    ) -> crate::shell::navigation::Destination {
         let available_account = account.clone();
         let label = route_tab_label(&route, account.as_ref());
         crate::shell::navigation::Destination {
