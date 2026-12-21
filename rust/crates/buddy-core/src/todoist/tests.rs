@@ -28,7 +28,7 @@ fn date(day: i8) -> Date {
 fn zone(hours: i8) -> TimeZone {
     TimeZone::fixed(offset(hours))
 }
-fn at(text: &str) -> jiff::Zoned {
+fn at(text: &str) -> jiff::ZonedDateTime {
     crate::wire_time::rfc3339(text).unwrap().value
 }
 

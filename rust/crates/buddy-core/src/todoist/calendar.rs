@@ -1,6 +1,6 @@
 //! A captured account zone drives all grouping and overdue checks.
 use crate::account_zone::{AccountZone, CalendarError};
-use jiff::{Timestamp, Zoned, civil::Date};
+use jiff::{Timestamp, ZonedDateTime, civil::Date};
 
 use super::{DayGroup, DueDate, DueKind, Error, Profile, Task};
 
@@ -16,7 +16,7 @@ impl AccountCalendar {
     pub fn zone_name(&self) -> &str {
         self.zone.name()
     }
-    fn local_at(&self, instant: Timestamp) -> Zoned {
+    fn local_at(&self, instant: Timestamp) -> ZonedDateTime {
         self.zone.at(instant)
     }
     pub fn today_at(&self, now: Timestamp) -> Result<Date, Error> {

@@ -210,7 +210,7 @@ pub fn schedule_time(milliseconds: f64, zone: &str) -> Option<String> {
     let time = jiff::Timestamp::from_millisecond(milliseconds as i64).ok()?;
     let zone = jiff::tz::TimeZone::get(zone).ok()?;
     Some(
-        time.to_zoned(zone)
+        time.to_zoned_datetime(zone)
             .strftime("%a %Y-%m-%d %H:%M %Z")
             .to_string(),
     )

@@ -154,7 +154,7 @@ impl SessionsView {
                         this.groups.reconcile(
                             &scan.sessions,
                             this.loaded_source.as_ref() == Some(&path),
-                            &jiff::Zoned::now(),
+                            &jiff::ZonedDateTime::now(),
                         );
                         this.loaded_source = Some(path);
                         this.root = Some(root);
@@ -312,7 +312,7 @@ impl Render for SessionsView {
             };
             let modified = jiff::Timestamp::from_millisecond(session.modified_at as i64)
                 .map(|ts| {
-                    ts.to_zoned(jiff::tz::TimeZone::system())
+                    ts.to_zoned_datetime(jiff::tz::TimeZone::system())
                         .strftime("%Y-%m-%d %H:%M")
                         .to_string()
                 })
@@ -362,7 +362,7 @@ impl Render for SessionsView {
             let totals = session.totals();
             let started = jiff::Timestamp::from_millisecond(session.start_time)
                 .map(|ts| {
-                    ts.to_zoned(jiff::tz::TimeZone::system())
+                    ts.to_zoned_datetime(jiff::tz::TimeZone::system())
                         .strftime("%Y-%m-%d %H:%M")
                         .to_string()
                 })

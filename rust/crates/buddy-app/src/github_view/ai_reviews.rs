@@ -283,7 +283,7 @@ pub(crate) fn run_time(milliseconds: f64, zone: &jiff::tz::TimeZone) -> String {
     }
     jiff::Timestamp::from_millisecond(milliseconds as i64)
         .map(|at| {
-            at.to_zoned(zone.clone())
+            at.to_zoned_datetime(zone.clone())
                 .strftime("%b %-d, %-I:%M %p")
                 .to_string()
         })

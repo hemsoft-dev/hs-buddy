@@ -5,9 +5,9 @@ use super::*;
 use crate::todoist::parse_tasks;
 
 /// A wall time at a fixed number of hours from UTC.
-fn at(hours: i8, year: i16, month: i8, day: i8, hour: i8, minute: i8) -> jiff::Zoned {
+fn at(hours: i8, year: i16, month: i8, day: i8, hour: i8, minute: i8) -> jiff::ZonedDateTime {
     jiff::civil::datetime(year, month, day, hour, minute, 0, 0)
-        .to_zoned(TimeZone::fixed(offset(hours)))
+        .to_zoned_datetime(TimeZone::fixed(offset(hours)))
         .unwrap()
 }
 
