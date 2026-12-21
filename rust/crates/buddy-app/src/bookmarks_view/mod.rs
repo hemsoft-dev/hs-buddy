@@ -79,6 +79,9 @@ pub struct BookmarksView {
     load_error: Option<String>,
     /// Category and tag; the search text is read from `search`.
     filter: Filter,
+    /// Category owned by the current global tab (sidebar navigation only;
+    /// list dropdown filtering updates `filter.category` without opening tabs).
+    tab_category: String,
     search: Entity<InputState>,
     /// Expanded category paths in the tree.
     expanded: HashSet<String>,
@@ -116,7 +119,9 @@ impl BookmarksView {
 
     #[cfg(test)]
     pub(crate) fn set_category_for_test(&mut self, category: Option<&str>) {
-        self.filter.category = category.unwrap_or_default().to_owned();
+        let value = category.unwrap_or_default().to_owned();
+        self.tab_category = value.clone();
+        self.filter.category = value;
     }
 
     fn with_service(
@@ -157,6 +162,7 @@ impl BookmarksView {
             load_error: None,
             filter: Filter::default(),
             search,
+            tab_category: String::new(),
             expanded: HashSet::new(),
             editor: None,
             confirm: None,
@@ -329,6 +335,19 @@ impl BookmarksView {
         {
             self.filter.category.clear();
         }
+        let tab_category = self.tab_category.clone();
+        if !tab_category.is_empty()
+            && !self
+                .bookmarks()
+                .iter()
+                .any(|bookmark| bookmarks::in_category(&bookmark.category, &tab_category))
+            && !self
+                .data
+                .as_ref()
+                .is_some_and(|data| data.categories.contains(&tab_category))
+        {
+            self.tab_category.clear();
+        }
     }
 
     /// A click on "All bookmarks" or a category in the tree: Electron's
@@ -340,8 +359,20 @@ impl BookmarksView {
     }
 
     /// Shows a category's bookmarks, including its subcategories', and expands it in
-    /// the tree.
+    /// the tree while updating the active global tab destination.
     pub(super) fn select_category(&mut self, category: Option<String>, cx: &mut Context<Self>) {
+        if let Some(path) = &category {
+            self.expanded.insert(path.clone());
+        }
+        let value = category.unwrap_or_default();
+        self.tab_category = value.clone();
+        self.filter.category = value;
+        self.notice = None;
+        cx.notify();
+    }
+
+    /// Filters the current bookmark list by category without opening a new global tab.
+    pub(super) fn filter_category(&mut self, category: Option<String>, cx: &mut Context<Self>) {
         if let Some(path) = &category {
             self.expanded.insert(path.clone());
         }
@@ -805,7 +836,7 @@ impl BookmarksView {
         &self,
         entity: Entity<Self>,
     ) -> crate::shell::navigation::Destination {
-        let category = self.filter.category.clone();
+        let category = self.tab_category.clone();
         let mut d =
             crate::shell::navigation::Destination::section(Some(crate::app::Section::Bookmarks));
         d.key = format!("bookmarks:{category}");

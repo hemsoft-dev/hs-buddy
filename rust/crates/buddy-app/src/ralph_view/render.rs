@@ -290,6 +290,20 @@ impl RalphView {
             )
     }
 
+    pub(super) fn select_sidebar_script(
+        &mut self,
+        script: Script,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(self.page, Page::Launch)
+            && self.form.as_ref().is_some_and(|form| form.script == script)
+        {
+            return;
+        }
+        self.new_form(script, None, window, cx);
+    }
+
     pub(crate) fn sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
         let dashboard = sidebar::row(
             "ralph-dashboard",
@@ -401,7 +415,7 @@ impl RalphView {
                     .disabled(self.busy || self.catalog.is_none())
                     .tooltip(self.script_description(&script))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.new_form(script.clone(), None, window, cx)
+                        this.select_sidebar_script(script.clone(), window, cx)
                     }));
                     tree = tree.child(div().pl(zpx(12.)).child(item));
                 }

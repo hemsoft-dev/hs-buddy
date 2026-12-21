@@ -444,7 +444,7 @@ impl BookmarksView {
                                 let _ = view.update(cx, |this, cx| {
                                     let value = (!option.is_empty()).then(|| option.clone());
                                     if category {
-                                        this.select_category(value, cx)
+                                        this.filter_category(value, cx)
                                     } else {
                                         this.select_tag(value, cx)
                                     }

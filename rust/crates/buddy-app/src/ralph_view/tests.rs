@@ -956,3 +956,53 @@ fn advanced_options_are_offered_only_where_the_script_declares_them() {
         );
     }
 }
+
+#[gpui_kit::test]
+fn clicking_selected_sidebar_script_preserves_unsaved_launch_draft(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let (window, view) = open(cx, 1200., 820.);
+    let mut visual = VisualTestContext::from_window(window, cx);
+    attach(&view, root.path(), &mut visual);
+    visual.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.new_form(Script::Ralph, None, window, cx);
+            view.form.as_ref().unwrap().fields["repository"].update(cx, |input, cx| {
+                input.set_value("/unsaved/draft/repo", window, cx)
+            });
+        })
+    });
+    let draft_before = view.read_with(&visual, |view, cx| {
+        view.form.as_ref().unwrap().fields["repository"]
+            .read(cx)
+            .value()
+            .to_string()
+    });
+    assert_eq!(draft_before, "/unsaved/draft/repo");
+    visual.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.select_sidebar_script(Script::Ralph, window, cx);
+        })
+    });
+    let draft_after = view.read_with(&visual, |view, cx| {
+        view.form.as_ref().unwrap().fields["repository"]
+            .read(cx)
+            .value()
+            .to_string()
+    });
+    assert_eq!(draft_after, "/unsaved/draft/repo");
+    // Switching to a different script still opens its form.
+    visual.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.select_sidebar_script(Script::Pr, window, cx);
+        })
+    });
+    assert_eq!(
+        view.read_with(&visual, |view, _| view
+            .form
+            .as_ref()
+            .map(|form| form.script.clone())),
+        Some(Script::Pr)
+    );
+}

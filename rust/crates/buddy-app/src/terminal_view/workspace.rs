@@ -848,7 +848,8 @@ impl TerminalView {
         };
         let main = v_flex()
             .flex_1()
-            .min_w_0()
+            .min_w(zpx(120.0))
+            .overflow_hidden()
             .h_full()
             .min_h_0()
             .children((!idle).then(|| {
@@ -869,11 +870,15 @@ impl TerminalView {
                     .text_size(zpx(12.))
                     .child(format!("{state} · Ctrl+Shift+P focuses workspace controls"))
             }));
-        let mut root = h_flex().size_full().min_h_0().child(main);
+        let mut root = h_flex().size_full().min_h_0().overflow_hidden().child(main);
         if self.show_prompts {
             root = root.child(
                 div()
                     .w(zpx(320.0))
+                    .max_w(gpui_kit::relative(0.45))
+                    .min_w_0()
+                    .flex_shrink_1()
+                    .overflow_hidden()
                     .h_full()
                     .min_h_0()
                     .border_l_1()

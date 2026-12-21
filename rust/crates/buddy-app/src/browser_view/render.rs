@@ -184,7 +184,6 @@ impl BrowserView {
     fn render_toolbar(&self, index: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let tab = &self.tabs[index];
         let live = tab.page.is_some();
-        let palette = *crate::theme::BuddyPalette::global(cx);
         let theme = cx.theme();
         h_flex()
             .w_full()
@@ -230,7 +229,7 @@ impl BrowserView {
                     .py(zpx(4.))
                     .rounded(zpx(4.))
                     .bg(theme.foreground.opacity(0.05))
-                    .text_color(palette.status_bar_fg)
+                    .text_color(theme.foreground)
                     .text_size(zpx(12.0))
                     .when(tab.loading, |this| {
                         this.child(
