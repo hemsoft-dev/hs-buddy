@@ -340,7 +340,9 @@ impl TodoistView {
             }
         }
 
-        let matching_tasks = sections.iter().any(|section| !section.tasks.is_empty());
+        let matching_count: usize = sections.iter().map(|section| section.tasks.len()).sum();
+        let matching_tasks = matching_count > 0;
+        *count = matching_count;
         if self.pane != Pane::Projects {
             let mut controls = h_flex().flex_wrap().gap_1();
             for (index, section) in sections.iter().enumerate() {
@@ -378,7 +380,6 @@ impl TodoistView {
         }
 
         let total_rows: usize = sections.iter().map(|section| section.tasks.len()).sum();
-        *count = total_rows;
         let page = self.task_page.min(total_rows.saturating_sub(1) / PAGE);
         let page_start = page * PAGE;
         let page_end = page_start + PAGE;
