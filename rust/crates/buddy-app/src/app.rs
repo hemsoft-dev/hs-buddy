@@ -880,11 +880,18 @@ impl BuddyApp {
         });
         cx.observe(&github_view, |_, _, cx| cx.notify()).detach();
         let terminal_view = cx.new(|cx| TerminalView::new(window, cx));
+        cx.observe(&terminal_view, |this, _, cx| {
+            if this.active_section == Some(Section::Terminal) {
+                cx.notify();
+            }
+        })
+        .detach();
         let copilot_view = cx.new(|cx| CopilotView::new(window, cx));
         let assistant = cx.new(|cx| crate::copilot_view::chat::ChatView::new(window, cx));
         let assistant_source = cx.weak_entity();
         assistant.update(cx, |view, _| view.set_sidebar_source(assistant_source));
         let todoist_view = cx.new(|cx| TodoistView::new(window, cx));
+        todoist_view.update(cx, |view, _| view.shell_navigation = true);
         let tempo_view = cx.new(|cx| TempoView::new(window, cx));
         // The dispatcher claims queued runs whichever section is visible.
         let automation_view = cx.new(|cx| AutomationView::new(window, cx));
@@ -895,8 +902,10 @@ impl BuddyApp {
         let ralph_view = cx.new(|cx| RalphView::new(window, cx));
         ralph_view.update(cx, |view, cx| view.start(cx));
         let crew_view = cx.new(|cx| CrewView::new(window, cx));
+        crew_view.update(cx, |view, _| view.shell_navigation = true);
         crew_view.update(cx, |view, cx| view.start(cx));
         let bookmarks_view = cx.new(|cx| BookmarksView::new(window, cx));
+        bookmarks_view.update(cx, |view, _| view.shell_navigation = true);
         if section == Some(Section::Tempo) {
             tempo_view.update(cx, |view, cx| view.activate(cx));
         }
@@ -1267,6 +1276,17 @@ impl BuddyApp {
         }
         let section = self.active_section.unwrap_or(Section::GitHub);
         match section {
+            Section::Terminal => {
+                return Some(self.terminal_view.update(cx, |view, cx| view.sidebar(cx)));
+            }
+            Section::Tasks => {
+                return Some(self.todoist_view.update(cx, |view, cx| view.sidebar(cx)));
+            }
+            Section::Ralph => return Some(self.ralph_view.update(cx, |view, cx| view.sidebar(cx))),
+            Section::Crew => return Some(self.crew_view.update(cx, |view, cx| view.sidebar(cx))),
+            Section::Bookmarks if self.browser_view.read(cx).is_home() => {
+                return Some(self.bookmarks_view.update(cx, |view, cx| view.sidebar(cx)));
+            }
             Section::Settings => {
                 return Some(self.settings_view.update(cx, |view, cx| view.sidebar(cx)));
             }
@@ -1296,7 +1316,11 @@ impl BuddyApp {
         // The divider beside it is the resizable split's handle.
         let github = section == Section::GitHub;
         let list = sidebar::tree()
-            .children(github.then(|| sidebar::group(IconName::GitPullRequest, "Pull Requests", cx)))
+            .child(if github {
+                sidebar::group(IconName::GitPullRequest, "Pull Requests", cx)
+            } else {
+                sidebar::folder(section.label(), IconName::FolderOpen, cx)
+            })
             .children(links.into_iter().enumerate().map(|(i, link)| {
                 let d = &link.destination;
                 let selected = self.tabs.active.as_ref() == Some(&d.key);
@@ -1364,9 +1388,13 @@ impl BuddyApp {
                 sidebar::row(
                     ("navigation-item", i),
                     IconName::FileText,
-                    &d.label,
+                    if section == Section::Automation && d.label == "History" {
+                        "Runs"
+                    } else {
+                        &d.label
+                    },
                     selected,
-                    github,
+                    github || section == Section::Automation,
                     cx,
                 )
                 .accessibility_label(accessible_name)
@@ -1422,9 +1450,16 @@ impl BuddyApp {
                         }),
                 )
         }));
+        let footer = if section == Section::Automation {
+            self.automation_view
+                .update(cx, |view, cx| view.sidebar_footer(cx))
+        } else {
+            None
+        };
         Some(
             sidebar::panel(section.label(), cx)
                 .child(list)
+                .children(footer)
                 .into_any_element(),
         )
     }
@@ -1475,8 +1510,12 @@ impl BuddyApp {
             .and_then(|waiting| waiting.sizes)
             .unwrap_or_else(|| pane_sizes::entries(&ui.pane_sizes));
         let layout = pane_sizes::layout(&sizes, assistant_open, row);
+        let width = layout.workspace - layout.assistant.map_or(0., |a| a.assistant);
+        if self.active_section == Some(Section::Ralph) {
+            self.ralph_view
+                .update(cx, |view, _| view.set_pane_width(width as f32));
+        }
         if self.active_section.is_none() {
-            let width = layout.workspace - layout.assistant.map_or(0., |a| a.assistant);
             self.dashboard
                 .update(cx, |view, _| view.set_pane_width(width as f32));
         }
@@ -1959,6 +1998,42 @@ mod tests {
             assert!(tab.top() < first.top());
             assert!((f32::from(first.size.height) - 28.).abs() <= 1.);
         });
+    }
+
+    #[gpui_kit::test]
+    fn activity_sidebars_keep_the_workspace_aligned(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{point, px, size};
+        if status_click_child("app::tests::activity_sidebars_keep_the_workspace_aligned") {
+            return;
+        }
+        let options = gpui_kit::WindowOptions {
+            window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds {
+                origin: point(px(0.), px(0.)),
+                size: size(px(1402.), px(903.)),
+            })),
+            ..Default::default()
+        };
+        let (handle, shell) = test_shell(cx, Default::default(), options, Some(Section::GitHub));
+        let mut visual = gpui_kit::VisualTestContext::from_window(handle, cx);
+        let reference = element_bounds(&mut visual, "shell-workspace");
+        assert!(f32::from(reference.left()) > 300.);
+        for section in [
+            Section::Terminal,
+            Section::Tasks,
+            Section::Insights,
+            Section::Automation,
+            Section::Ralph,
+            Section::Crew,
+            Section::Bookmarks,
+        ] {
+            // Exercise the real split without activating services or opening a terminal.
+            shell.update(&mut visual, |app, cx| {
+                app.active_section = Some(section);
+                cx.notify();
+            });
+            let workspace = element_bounds(&mut visual, "shell-workspace");
+            assert_eq!(workspace, reference, "{}", section.label());
+        }
     }
 
     /// A shell on the GitHub section in a `width` x 800 window, after

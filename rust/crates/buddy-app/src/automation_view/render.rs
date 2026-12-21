@@ -219,6 +219,72 @@ impl AutomationView {
         cx.notify();
     }
 
+    fn commands(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let editing = self.form.is_some();
+        h_flex()
+            .flex_wrap()
+            .gap_2()
+            .child(
+                Button::new("automation-refresh")
+                    .compact()
+                    .icon(IconName::RefreshCw)
+                    .accessibility_label("Refresh")
+                    .tooltip("Refresh")
+                    .disabled(self.busy || self.handle.is_none())
+                    .on_click(
+                        cx.listener(|this, _, _, cx| this.operate(Command::Refresh, false, cx)),
+                    ),
+            )
+            .child(
+                Button::new("automation-new-job")
+                    .compact()
+                    .icon(IconName::Plus)
+                    .label("New job")
+                    .disabled(self.locked() || editing || !self.snapshot.loaded)
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.open_job(None, false, window, cx)),
+                    ),
+            )
+            .child(
+                Button::new("automation-new-schedule")
+                    .compact()
+                    .primary()
+                    .icon(IconName::Plus)
+                    .label("New schedule")
+                    .disabled(
+                        self.locked()
+                            || editing
+                            || !self.snapshot.loaded
+                            || self.snapshot.jobs.is_empty(),
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let job = this.snapshot.jobs.first().map(|job| job.id.clone());
+                        this.open_schedule(None, job, window, cx)
+                    })),
+            )
+    }
+
+    fn forecast_page(&self) -> bool {
+        self.shell_navigation
+            && self.pane == Pane::Schedules
+            && self.form.is_none()
+            && self.schedule_detail.is_none()
+            && self.snapshot.loaded
+    }
+
+    pub(crate) fn sidebar_footer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.forecast_page().then(|| {
+            v_flex()
+                .gap(zpx(8.))
+                .p(zpx(10.))
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .child(self.commands(cx))
+                .children(self.idle_connection().then(|| self.connection_label(cx)))
+                .into_any_element()
+        })
+    }
+
     fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
         let panes = [Pane::Jobs, Pane::Schedules, Pane::History];
         let view = cx.entity().downgrade();
@@ -238,48 +304,26 @@ impl AutomationView {
                 }
             })
             .children(["Jobs", "Schedules", "History"].map(|label| Tab::new().label(label)));
-        let editing = self.form.is_some();
         let header = h_flex()
             .flex_wrap()
             .items_center()
             .gap_3()
             .debug_selector(|| "automation-primary-controls".into())
-            .child(div().text_xl().child("Automation"))
+            .justify_between()
+            .pb(zpx(10.))
+            .border_b_1()
+            .border_color(cx.theme().border)
             .child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
-                        Button::new("automation-refresh")
-                            .label("Refresh")
-                            .disabled(self.busy || self.handle.is_none())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.operate(Command::Refresh, false, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("automation-new-job")
-                            .label("New job")
-                            .disabled(self.locked() || editing || !self.snapshot.loaded)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_job(None, false, window, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("automation-new-schedule")
-                            .label("New schedule")
-                            .disabled(
-                                self.locked()
-                                    || editing
-                                    || !self.snapshot.loaded
-                                    || self.snapshot.jobs.is_empty(),
-                            )
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                let job = this.snapshot.jobs.first().map(|job| job.id.clone());
-                                this.open_schedule(None, job, window, cx)
-                            })),
-                    ),
-            );
+                div()
+                    .text_size(zpx(16.))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child(match self.pane {
+                        Pane::Jobs => "Jobs",
+                        Pane::Schedules => "Schedules",
+                        Pane::History => "Runs",
+                    }),
+            )
+            .child(self.commands(cx));
         v_flex()
             .gap_3()
             .child(header)
@@ -291,7 +335,11 @@ impl AutomationView {
             .into_any_element()
     }
 
-    fn render_status(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn idle_connection(&self) -> bool {
+        self.handle.is_some() && self.snapshot.connected && self.snapshot.phase == Phase::Idle
+    }
+
+    fn connection_label(&self, cx: &App) -> gpui_kit::Div {
         let theme = cx.theme();
         let snapshot = &self.snapshot;
         let connection = if self.handle.is_none() {
@@ -305,11 +353,18 @@ impl AutomationView {
         } else {
             "Connecting…"
         };
-        let mut status = v_flex().gap_2().child(
-            div()
-                .whitespace_normal()
-                .text_color(theme.muted_foreground)
-                .child(format!("{connection} · {}", phase_label(snapshot.phase))),
+        div()
+            .text_size(zpx(12.))
+            .whitespace_normal()
+            .text_color(theme.muted_foreground)
+            .child(format!("{connection} · {}", phase_label(snapshot.phase)))
+    }
+
+    fn render_status(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let snapshot = &self.snapshot;
+        let mut status = v_flex().gap_2().children(
+            (!self.forecast_page() || !self.idle_connection()).then(|| self.connection_label(cx)),
         );
         if let Some(notice) = &snapshot.notice {
             status = status.child(div().whitespace_normal().child(notice.clone()));
@@ -1313,9 +1368,11 @@ impl AutomationView {
     fn row(index: usize, prefix: &'static str, cx: &App) -> gpui_kit::Div {
         v_flex()
             .debug_selector(move || format!("{prefix}-{index}"))
-            .gap_1()
-            .pb_3()
-            .border_b_1()
+            .gap(zpx(6.))
+            .p(zpx(12.))
+            .rounded(zpx(6.))
+            .bg(cx.theme().secondary)
+            .border_1()
             .border_color(cx.theme().border)
     }
 
@@ -1362,7 +1419,12 @@ impl AutomationView {
             );
             let runs_open = self.job_runs_id.as_deref() == Some(job.id.as_str());
             let mut row = Self::row(index, "automation-job-row", cx)
-                .child(div().whitespace_normal().child(job.name.clone()))
+                .child(
+                    div()
+                        .whitespace_normal()
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .child(job.name.clone()),
+                )
                 .child(
                     div()
                         .whitespace_normal()
@@ -1652,17 +1714,16 @@ impl AutomationView {
             .cloned()
             .collect();
         let page = page_bounds(schedules.len(), self.page);
-        // Electron shows the forecast on its own page. Here it follows the
-        // schedule list, so a filtered schedule's controls stay in view.
         let mut list = v_flex().gap_3();
+        if self.snapshot.schedules.is_empty() {
+            return self.render_forecast(cx);
+        }
         if schedules.is_empty() {
-            list = list.child(div().whitespace_normal().child(
-                if self.snapshot.schedules.is_empty() {
-                    "No schedules. Schedule a job to run it automatically."
-                } else {
-                    "No schedules match the filter."
-                },
-            ));
+            list = list.child(
+                div()
+                    .whitespace_normal()
+                    .child("No schedules match the filter."),
+            );
         }
         for (index, schedule) in schedules.iter().skip(page * PAGE).take(PAGE).enumerate() {
             let row = self.schedule_row(index, schedule, cx);
@@ -2139,7 +2200,12 @@ impl Render for AutomationView {
                 Pane::History => self.render_history(cx),
             }
         };
-        let filter = self.form.is_none().then(|| {
+        let empty_schedules = self.pane == Pane::Schedules
+            && self.snapshot.loaded
+            && self.snapshot.schedules.is_empty();
+        let filter = (self.form.is_none()
+            && (!empty_schedules || !self.filter.read(cx).value().is_empty()))
+        .then(|| {
             Self::labeled(
                 "Filter",
                 div().max_w(zpx(420.)).child(Input::new(&self.filter)),
@@ -2149,9 +2215,10 @@ impl Render for AutomationView {
             .id("automation-view")
             .size_full()
             .overflow_y_scroll()
-            .p_4()
-            .gap_3()
-            .child(self.render_header(cx))
+            .px(zpx(20.))
+            .py(zpx(16.))
+            .gap(zpx(12.))
+            .children((!self.forecast_page()).then(|| self.render_header(cx)))
             .child(self.render_status(cx))
             .children(self.render_confirmations(cx))
             .children(filter)

@@ -143,6 +143,8 @@ pub(super) enum Page {
 }
 
 pub struct RalphView {
+    script_columns: u16,
+    expanded: [bool; 3],
     store: Option<Arc<Mutex<Store>>>,
     /// `native-ralph/runs`, for showing log paths without locking the store.
     runs_root: Option<PathBuf>,
@@ -194,6 +196,8 @@ impl RalphView {
         })
         .detach();
         Self {
+            script_columns: 1,
+            expanded: [false, true, false],
             store: None,
             runs_root: None,
             executable: std::env::current_exe().ok(),

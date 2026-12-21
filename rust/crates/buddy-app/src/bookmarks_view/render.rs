@@ -16,7 +16,10 @@ use gpui_kit::{
 
 use super::editor::Editor;
 use super::{BookmarksView, CONTEXT, LoadState};
+use crate::shell::sidebar;
+use crate::theme::BuddyPalette;
 use crate::zoom::zpx;
+use gpui_kit::component::menu::DropdownMenu as _;
 
 /// The bookmark being dragged in the tree.
 #[derive(Clone)]
@@ -77,66 +80,64 @@ fn id(prefix: &str, key: &str) -> ElementId {
 pub(super) const TAG_AREA_HEIGHT: f32 = 76.0;
 
 impl BookmarksView {
-    fn render_tree(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let (border, selected_fill) = (theme.border, selected_row(cx));
+    pub(crate) fn sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let selected_fill = selected_row(cx);
         let total = self.bookmarks().len();
-        let mut tree = v_flex()
-            .gap_1()
-            .debug_selector(|| "bookmarks-tree".into())
-            .child(
-                h_flex()
-                    .justify_between()
-                    .child(div().text_sm().child("BOOKMARKS"))
-                    .when(total > 0, |row| row.child(muted(total.to_string(), cx))),
-            );
+        let mut tree = v_flex().gap_1().debug_selector(|| "bookmarks-tree".into());
         match self.load_state() {
             LoadState::Loading => tree = tree.child(muted("Loading bookmarks…", cx)),
             LoadState::Failed(_) => tree = tree.child(muted("Unavailable", cx)),
             LoadState::Ready => {
                 let all = self.filter.category.is_empty();
-                tree = tree.child(
-                    h_flex()
-                        .id("bookmarks-all")
-                        .debug_selector(|| "bookmarks-all".into())
-                        .gap_1()
-                        .px_1()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(gpui_kit::transparent_black())
-                        .when(all, |row| row.bg(selected_fill))
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| this.choose_category(None, cx)))
-                        .child(Icon::new(IconName::Globe).size(zpx(14.)))
-                        .child("All bookmarks"),
-                );
+                if total > 0 || !all {
+                    tree = tree.child(
+                        h_flex()
+                            .h(zpx(28.))
+                            .id("bookmarks-all")
+                            .debug_selector(|| "bookmarks-all".into())
+                            .gap_1()
+                            .px_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(gpui_kit::transparent_black())
+                            .when(all, |row| row.bg(selected_fill))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| this.choose_category(None, cx)))
+                            .child(Icon::new(IconName::Globe).size(zpx(14.)))
+                            .child("All bookmarks"),
+                    );
+                }
                 let data = self.data.as_ref();
                 let categories = data
                     .map(|data| data.categories.as_slice())
                     .unwrap_or_default();
                 let nodes = bookmarks::category_tree(categories, self.bookmarks());
                 if nodes.is_empty() {
-                    tree = tree.child(muted("No bookmarks yet", cx));
+                    tree = tree.child(muted("No bookmarks yet", cx).px(zpx(16.)).py(zpx(8.)));
                 }
                 for node in &nodes {
                     tree = tree.child(self.render_node(node, 0, cx));
                 }
             }
         }
-        v_flex()
-            .id("bookmarks-tree-pane")
-            .w(zpx(260.))
-            .flex_none()
-            .h_full()
-            .overflow_y_scroll()
-            .p_3()
-            .border_r_1()
-            .border_color(border)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| window.focus(&this.focus, cx)),
+        let count = div()
+            .text_size(zpx(11.))
+            .when(total > 0, |s| s.child(total.to_string()));
+        sidebar::panel_with_actions("Bookmarks", count, cx)
+            .child(
+                v_flex()
+                    .id("bookmarks-tree-pane")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px(zpx(8.))
+                    .py(zpx(4.))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| window.focus(&this.focus, cx)),
+                    )
+                    .child(tree),
             )
-            .child(tree)
             .into_any_element()
     }
 
@@ -331,26 +332,47 @@ impl BookmarksView {
                     .flex_wrap()
                     .gap_2()
                     .items_center()
-                    .child(div().flex_1().text_xl().child("Bookmarks"))
+                    .px(zpx(24.))
+                    .py(zpx(16.))
+                    .border_b_1()
+                    .border_color(BuddyPalette::global(cx).border_secondary)
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(zpx(18.))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(BuddyPalette::global(cx).text_heading)
+                            .child("Bookmarks"),
+                    )
                     .child(
                         Button::new("bookmarks-paste")
-                            .label("Paste link")
+                            .ghost()
+                            .compact()
+                            .accessibility_label("Paste link")
+                            .tooltip("Paste link")
                             .icon(IconName::ExternalLink)
                             .disabled(!idle)
                             .on_click(cx.listener(|this, _, window, cx| this.paste(window, cx))),
                     )
                     .child(
                         Button::new("bookmarks-refresh")
-                            .label(if self.loading {
+                            .ghost()
+                            .compact()
+                            .icon(IconName::RefreshCw)
+                            .accessibility_label(if self.loading {
                                 "Refreshing…"
                             } else {
                                 "Refresh"
                             })
+                            .tooltip("Refresh")
                             .disabled(!ready || self.loading)
                             .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
                     )
                     .child(
                         Button::new("bookmarks-add")
+                            .h(zpx(28.))
+                            .px(zpx(14.))
+                            .rounded(crate::zoom::scaled(cx, 4.))
                             .primary()
                             .icon(IconName::Plus)
                             .label("Add")
@@ -358,21 +380,96 @@ impl BookmarksView {
                             .on_click(cx.listener(|this, _, window, cx| this.add(window, cx))),
                     ),
             )
-            .when(idle, |column| {
-                column.child(muted(
-                    if cfg!(target_os = "macos") {
-                        "Copy a link, then press Cmd+V here to save it as a bookmark."
-                    } else {
-                        "Copy a link, then press Ctrl+V here to save it as a bookmark."
-                    },
-                    cx,
-                ))
-            })
             .into_any_element()
+    }
+
+    fn filter_menu(
+        &self,
+        category: bool,
+        options: Vec<String>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let (id, all, selected) = if category {
+            (
+                "bookmarks-category",
+                "All Categories",
+                &self.filter.category,
+            )
+        } else {
+            ("bookmarks-tag", "All Tags", &self.filter.tag)
+        };
+        let view = cx.entity().downgrade();
+        let selected = selected.clone();
+        Button::new(id)
+            .compact()
+            .w(zpx(120.))
+            .h(zpx(28.))
+            .bg(BuddyPalette::global(cx).bg_tertiary)
+            .accessibility_label(if selected.is_empty() {
+                all.to_string()
+            } else {
+                selected.clone()
+            })
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(zpx(4.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(zpx(12.))
+                            .child(if selected.is_empty() {
+                                all.to_string()
+                            } else {
+                                selected.clone()
+                            }),
+                    )
+                    .child(Icon::new(IconName::ChevronDown).size(zpx(12.))),
+            )
+            .dropdown_menu(move |mut menu, _, _| {
+                for option in std::iter::once(String::new()).chain(options.iter().cloned()) {
+                    let view = view.clone();
+                    let label = if option.is_empty() {
+                        all.to_string()
+                    } else {
+                        option.clone()
+                    };
+                    menu = menu.item(
+                        PopupMenuItem::new(label)
+                            .checked(selected == option)
+                            .on_click(move |_, _, cx| {
+                                let _ = view.update(cx, |this, cx| {
+                                    let value = (!option.is_empty()).then(|| option.clone());
+                                    if category {
+                                        this.select_category(value, cx)
+                                    } else {
+                                        this.select_tag(value, cx)
+                                    }
+                                });
+                            }),
+                    );
+                }
+                menu
+            })
     }
 
     fn render_filters(&self, cx: &mut Context<Self>) -> AnyElement {
         let tags = bookmarks::all_tags(self.bookmarks());
+        let mut categories = self
+            .data
+            .as_ref()
+            .map(|data| data.categories.clone())
+            .unwrap_or_default();
+        categories.extend(self.bookmarks().iter().map(|b| b.category.clone()));
+        categories.retain(|s| !s.is_empty());
+        categories.sort();
+        categories.dedup();
+        let category_menu = self.filter_menu(true, categories, cx);
+        let tag_menu = self.filter_menu(false, tags.clone(), cx);
+        let show_tags = !tags.is_empty();
         // A large library has many tags; their own scrolling area keeps the list
         // usable at 900 x 650 (about three rows of chips).
         let mut chips = h_flex()
@@ -409,18 +506,26 @@ impl BookmarksView {
                     })),
             );
         }
-        let category = (!self.filter.category.is_empty())
-            .then(|| muted(format!("In {}", self.filter.category), cx));
         v_flex()
-            .gap_2()
+            .px(zpx(24.))
+            .py(zpx(10.))
+            .gap(zpx(8.))
+            .border_b_1()
+            .border_color(cx.theme().border)
             .child(
                 h_flex()
-                    .gap_2()
-                    .items_end()
-                    .child(div().flex_1().child(labeled(
-                        "Search",
-                        Input::new(&self.search).prefix(Icon::new(IconName::Search)),
-                    )))
+                    .gap(zpx(8.))
+                    .flex_wrap()
+                    .child(
+                        div().flex_1().min_w(zpx(120.)).child(
+                            Input::new(&self.search)
+                                .aria_label("Search")
+                                .small()
+                                .prefix(Icon::new(IconName::Search)),
+                        ),
+                    )
+                    .child(category_menu)
+                    .child(tag_menu)
                     .when(self.current_filter(cx).is_active(), |row| {
                         row.child(
                             Button::new("bookmarks-clear-filters")
@@ -431,8 +536,7 @@ impl BookmarksView {
                         )
                     }),
             )
-            .children(category)
-            .child(chips)
+            .children(show_tags.then_some(chips))
             .into_any_element()
     }
 
@@ -499,6 +603,7 @@ impl BookmarksView {
         }
         let mut card = v_flex()
             .id(("bookmark-card", index))
+            .bg(cx.theme().secondary)
             .gap_1()
             .p_2()
             .rounded_md()
@@ -639,6 +744,8 @@ impl BookmarksView {
         }
         let mut list = v_flex()
             .id("bookmarks-list")
+            .px(zpx(24.))
+            .py(zpx(16.))
             .flex_1()
             .min_h_0()
             .gap_2()
@@ -649,13 +756,15 @@ impl BookmarksView {
                 cx.listener(|this, _, window, cx| window.focus(&this.focus, cx)),
             );
         if shown.is_empty() {
-            list = list.child(if self.bookmarks().is_empty() {
+            list = list.justify_center().child(if self.bookmarks().is_empty() {
                 v_flex()
                     .gap_1()
                     .py_4()
                     .items_center()
-                    .child(Icon::new(IconName::Globe).size(zpx(40.)))
-                    .child(div().child("No bookmarks yet"))
+                    .gap(zpx(8.))
+                    .text_color(BuddyPalette::global(cx).text_muted)
+                    .child(Icon::new(IconName::Globe).size(zpx(46.)))
+                    .child(div().text_size(zpx(16.)).child("No bookmarks yet"))
                     .child(muted(
                         "Choose Add, or paste a URL here to save your first link.",
                         cx,
@@ -823,11 +932,10 @@ impl BookmarksView {
     }
 
     fn render_failure(&self, error: String, cx: &mut Context<Self>) -> AnyElement {
-        // Vertical padding only: the pane's own padding already aligns it with
-        // the header's "Bookmarks".
         v_flex()
             .gap_2()
             .py_4()
+            .px(zpx(24.))
             .items_start()
             .debug_selector(|| "bookmarks-failure".into())
             .child(div().text_lg().child("Unable to load bookmarks"))
@@ -855,16 +963,20 @@ impl Render for BookmarksView {
             .flex_1()
             .min_w_0()
             .h_full()
-            .gap_3()
-            .p_4()
             .child(self.render_header(cx))
-            .child(self.render_messages(cx));
+            .child(div().px(zpx(24.)).child(self.render_messages(cx)));
         let main = match self.load_state() {
-            LoadState::Loading => main.child(muted("Loading bookmarks…", cx)),
+            LoadState::Loading => main.child(muted("Loading bookmarks…", cx).px(zpx(24.))),
             LoadState::Failed(error) => main.child(self.render_failure(error, cx)),
             LoadState::Ready => {
                 let body = match &self.editor {
-                    Some(editor) => self.render_editor(editor, cx),
+                    Some(editor) => v_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .px(zpx(24.))
+                        .py(zpx(12.))
+                        .child(self.render_editor(editor, cx))
+                        .into_any_element(),
                     None => self.render_list(cx),
                 };
                 main.when(self.editor.is_none(), |main| {
@@ -878,7 +990,15 @@ impl Render for BookmarksView {
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &Paste, window, cx| this.paste(window, cx)))
             .size_full()
-            .child(self.render_tree(cx))
+            .when(!self.shell_navigation, |row| {
+                row.child(
+                    div()
+                        .w(zpx(260.))
+                        .h_full()
+                        .flex_none()
+                        .child(self.sidebar(cx)),
+                )
+            })
             .child(main)
     }
 }

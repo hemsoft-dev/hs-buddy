@@ -7,12 +7,16 @@ mod tasks;
 mod tests;
 use std::{collections::HashSet, sync::Arc};
 
+use crate::shell::sidebar;
+use crate::theme::BuddyPalette;
 use buddy_core::todoist::{
     Client, Id, WritePhase, credentials,
     planner::{Coverage, Dataset, Planner, ProjectCatalog, TaskChange},
 };
+use gpui_kit::assets::IconName;
 use gpui_kit::base::{Disableable, Selectable};
-use gpui_kit::component::button::Button;
+use gpui_kit::component::Icon;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::{
@@ -46,6 +50,7 @@ type ConnectionResult = Result<Option<(Planner, Option<String>)>, String>;
 type OperationResult = (Planner, Result<String, String>, bool);
 
 pub struct TodoistView {
+    pub(crate) shell_navigation: bool,
     planner: Option<Planner>,
     data: Option<Arc<Dataset>>,
     catalog: Option<Arc<ProjectCatalog>>,
@@ -104,6 +109,7 @@ impl TodoistView {
         })
         .detach();
         Self {
+            shell_navigation: false,
             planner: None,
             data: None,
             catalog: None,
@@ -621,6 +627,109 @@ async fn write_result(
     }
 }
 
+impl Pane {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Today => "Today",
+            Self::Upcoming => "Upcoming",
+            Self::Projects => "Projects",
+        }
+    }
+}
+
+impl TodoistView {
+    fn connection_controls(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .id("todoist-connection-scroll")
+            .max_w(zpx(480.))
+            .gap(zpx(10.))
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .text_size(zpx(16.))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child("Todoist connection"),
+            )
+            .child(div().child("Todoist API token"))
+            .child(
+                Input::new(&self.token)
+                    .aria_label("Todoist API token")
+                    .disabled(self.busy),
+            )
+            .child(
+                div()
+                    .whitespace_normal()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Stored in your OS credential store for this configuration profile."),
+            )
+            .child(
+                Button::new("todoist-connect")
+                    .compact()
+                    .primary()
+                    .label("Save and connect")
+                    .disabled(self.busy || self.token.read(cx).value().is_empty())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.connect(Some(this.token.read(cx).value().to_string()), cx)
+                    })),
+            )
+            .child(
+                Button::new("todoist-recheck-connection")
+                    .compact()
+                    .label("Recheck saved connection")
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|this, _, _, cx| this.connect(None, cx))),
+            )
+            .child(
+                Button::new("todoist-forget-token")
+                    .compact()
+                    .label("Forget saved token")
+                    .disabled(
+                        self.busy
+                            || self.planner.as_ref().is_some_and(|planner| {
+                                planner.pending().is_some() || planner.recovery_blocked()
+                            }),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.forget_token(cx))),
+            )
+            .into_any_element()
+    }
+
+    pub(crate) fn sidebar(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let mut tree = sidebar::tree().child(sidebar::folder("Tasks", IconName::FolderOpen, cx));
+        for (index, pane) in [Pane::Today, Pane::Upcoming, Pane::Projects]
+            .into_iter()
+            .enumerate()
+        {
+            tree = tree.child(
+                sidebar::row(
+                    ("todoist-pane", index),
+                    IconName::FileText,
+                    pane.title(),
+                    self.pane == pane,
+                    false,
+                    cx,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.select_pane(pane, cx))),
+            );
+        }
+        sidebar::panel("Tasks", cx)
+            .child(tree.min_h(zpx(64.)))
+            .children(self.connection_form.then(|| {
+                v_flex()
+                    .min_h_0()
+                    .max_h(zpx(325.))
+                    .h(zpx(300.))
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .p(zpx(12.))
+                    .child(self.connection_controls(cx))
+            }))
+            .into_any_element()
+    }
+}
+
 impl Render for TodoistView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.clear_token {
@@ -628,62 +737,8 @@ impl Render for TodoistView {
                 .update(cx, |state, cx| state.set_value("", window, cx));
             self.clear_token = false;
         }
-        let mut tabs = h_flex().flex_wrap().gap_2();
-        for (index, (label, pane)) in [
-            ("Today", Pane::Today),
-            ("Upcoming", Pane::Upcoming),
-            ("Projects", Pane::Projects),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            tabs = tabs.child(
-                Button::new(("todoist-pane", index))
-                    .label(label)
-                    .selected(self.pane == pane)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.select_pane(pane, cx);
-                    })),
-            );
-        }
-        let header = h_flex()
-            .flex_wrap()
-            .gap_3()
-            .debug_selector(|| "todoist-primary-controls".into())
-            .child(div().text_xl().child("Task planner"))
-            .child(tabs.flex_shrink_0())
-            .child(
-                h_flex()
-                    .flex_wrap()
-                    .flex_shrink_0()
-                    .gap_2()
-                    .child(
-                        Button::new("todoist-refresh")
-                            .label("Refresh")
-                            .disabled(self.busy || self.planner.is_none())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.delete_target = None;
-                                this.operate(Operation::Refresh, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("todoist-new-task")
-                            .label("New task")
-                            .disabled(!self.can_create() || self.editor.is_some())
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_editor(None, window, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("todoist-connection")
-                            .label("Connection")
-                            .disabled(self.busy || self.editor.is_some())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.connection_form = !this.connection_form;
-                                cx.notify();
-                            })),
-                    ),
-            );
+        let palette = *BuddyPalette::global(cx);
+        let mut count = 0;
         let mut body = v_flex().gap_3();
         if let Some(data) = &self.data {
             body = body.child(
@@ -699,7 +754,25 @@ impl Render for TodoistView {
             );
         }
         if let Some(notice) = &self.notice {
-            body = body.child(div().whitespace_normal().w_full().child(notice.clone()));
+            let missing = self.planner.is_none() && !self.busy;
+            let color = if missing {
+                palette.accent_error
+            } else {
+                cx.theme().foreground
+            };
+            body = body.child(
+                h_flex()
+                    .gap(zpx(8.))
+                    .px(zpx(14.))
+                    .py(zpx(10.))
+                    .rounded(zpx(6.))
+                    .border_1()
+                    .border_color(color.opacity(0.2))
+                    .bg(color.opacity(0.07))
+                    .text_color(color)
+                    .child(Icon::new(IconName::Info).size(zpx(14.)))
+                    .child(div().flex_1().whitespace_normal().child(notice.clone())),
+            );
         }
         if let Some(error) = &self.error {
             body = body.child(
@@ -781,49 +854,11 @@ impl Render for TodoistView {
             body = body.child(self.render_task_controls(cx));
         }
         let content = if self.connection_form {
-            v_flex()
-                .flex_1()
-                .min_h_0()
-                .gap_3()
-                .id("todoist-connection-scroll")
-                .overflow_y_scroll()
-                .child(div().text_lg().child("Todoist connection"))
-                .child(div().child("Todoist API token"))
-                .child(Input::new(&self.token).disabled(self.busy))
-                .child(
-                    div()
-                        .whitespace_normal()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(
-                            "Stored in your OS credential store for this configuration profile.",
-                        ),
-                )
-                .child(
-                    Button::new("todoist-connect")
-                        .label("Save and connect")
-                        .disabled(self.busy || self.token.read(cx).value().is_empty())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.connect(Some(this.token.read(cx).value().to_string()), cx)
-                        })),
-                )
-                .child(
-                    Button::new("todoist-recheck-connection")
-                        .label("Recheck saved connection")
-                        .disabled(self.busy)
-                        .on_click(cx.listener(|this, _, _, cx| this.connect(None, cx))),
-                )
-                .child(
-                    Button::new("todoist-forget-token")
-                        .label("Forget saved token")
-                        .disabled(
-                            self.busy
-                                || self.planner.as_ref().is_some_and(|planner| {
-                                    planner.pending().is_some() || planner.recovery_blocked()
-                                }),
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.forget_token(cx))),
-                )
-                .into_any_element()
+            if self.shell_navigation {
+                div().into_any_element()
+            } else {
+                self.connection_controls(cx)
+            }
         } else if self.editor.is_some() {
             self.render_editor(cx)
         } else {
@@ -834,9 +869,78 @@ impl Render for TodoistView {
                 .gap_3()
                 .child(div().child("Filter tasks"))
                 .child(filter)
-                .child(self.render_tasks(cx))
+                .child(self.render_tasks(&mut count, cx))
                 .into_any_element()
         };
+        let header = h_flex()
+            .flex_wrap()
+            .gap_3()
+            .debug_selector(|| "todoist-primary-controls".into())
+            .justify_between()
+            .pb(zpx(12.))
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                div()
+                    .text_size(zpx(22.))
+                    .line_height(zpx(24.))
+                    .font_weight(gpui_kit::FontWeight::EXTRA_BOLD)
+                    .text_color(palette.text_heading)
+                    .child(self.pane.title()),
+            )
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .flex_shrink_0()
+                    .gap_2()
+                    .children(
+                        (self.editor.is_none() && (!self.connection_form || self.data.is_none()))
+                            .then(|| {
+                                div()
+                                    .rounded(zpx(10.))
+                                    .px(zpx(10.))
+                                    .py(zpx(3.))
+                                    .text_size(zpx(11.))
+                                    .text_color(palette.text_secondary)
+                                    .bg(palette.activity_bar_hover)
+                                    .child(format!("{count} tasks"))
+                            }),
+                    )
+                    .child(
+                        Button::new("todoist-refresh")
+                            .compact()
+                            .icon(IconName::RefreshCw)
+                            .tooltip("Refresh")
+                            .accessibility_label("Refresh")
+                            .disabled(self.busy || self.planner.is_none())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.delete_target = None;
+                                this.operate(Operation::Refresh, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("todoist-new-task")
+                            .compact()
+                            .icon(IconName::Plus)
+                            .tooltip("New task")
+                            .accessibility_label("New task")
+                            .disabled(!self.can_create() || self.editor.is_some())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_editor(None, window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("todoist-connection")
+                            .compact()
+                            .label("Connection")
+                            .selected(self.connection_form)
+                            .disabled(self.busy || self.editor.is_some())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.connection_form = !this.connection_form;
+                                cx.notify();
+                            })),
+                    ),
+            );
         // Secondary controls scroll independently. Navigation and connection
         // actions stay visible, with room for a whole task in compact windows.
         let controls_height = if window.viewport_size().height < crate::zoom::scaled(cx, 720.0) {
@@ -847,8 +951,9 @@ impl Render for TodoistView {
         v_flex()
             .size_full()
             .min_h_0()
-            .p_4()
-            .gap_3()
+            .px(zpx(24.))
+            .py(zpx(20.))
+            .gap(zpx(16.))
             .child(header)
             .child(
                 body.id("todoist-controls-scroll")
@@ -876,12 +981,7 @@ impl TodoistView {
                 pane as usize,
                 project.as_ref().map(Id::as_str)
             ),
-            label: match pane {
-                Pane::Today => "Today",
-                Pane::Upcoming => "Upcoming",
-                Pane::Projects => "Projects",
-            }
-            .into(),
+            label: pane.title().into(),
             section: Some(crate::app::Section::Tasks),
             badge: None,
             available: std::rc::Rc::new(|_| true),

@@ -68,6 +68,7 @@ pub(super) enum LoadState {
 }
 
 pub struct BookmarksView {
+    pub(crate) shell_navigation: bool,
     service: Arc<dyn Service>,
     data: Option<Snapshot>,
     loading: bool,
@@ -146,6 +147,7 @@ impl BookmarksView {
         })
         .detach();
         Self {
+            shell_navigation: false,
             service,
             data: None,
             loading: false,

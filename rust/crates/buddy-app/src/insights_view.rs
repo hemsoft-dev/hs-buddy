@@ -74,6 +74,7 @@ pub(crate) fn coming_soon(view_id: &str, cx: &App) -> impl IntoElement + use<> {
             div()
                 .px(zpx(24.0))
                 .py(zpx(16.0))
+                .flex_shrink_0()
                 .bg(theme.secondary)
                 .border_b_1()
                 .border_color(palette.border_secondary)
@@ -84,6 +85,7 @@ pub(crate) fn coming_soon(view_id: &str, cx: &App) -> impl IntoElement + use<> {
                         .aria_label(label)
                         .test_support()
                         .text_size(zpx(20.0))
+                        .line_height(zpx(28.))
                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                         .child(label),
                 ),
@@ -97,6 +99,7 @@ pub(crate) fn coming_soon(view_id: &str, cx: &App) -> impl IntoElement + use<> {
                 .flex_1()
                 .p(zpx(24.0))
                 .text_size(zpx(16.0))
+                .line_height(zpx(25.6))
                 .child(COMING_SOON),
         )
 }

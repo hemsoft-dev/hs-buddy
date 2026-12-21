@@ -1,8 +1,10 @@
 //! Project list, conversation, composer and changed files.
+use crate::shell::sidebar;
 use buddy_core::crew::changes::{Change, Kind};
 use buddy_core::crew::{Message, Project, Role, Session, Status};
+use gpui_kit::assets::IconName;
 use gpui_kit::base::{Disableable, Selectable};
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -61,47 +63,30 @@ impl CrewView {
         }
     }
 
-    fn render_projects(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
         let (primary, border) = (cx.theme().primary, cx.theme().border);
+        let browse = Button::new("crew-browse")
+            .ghost()
+            .compact()
+            .icon(IconName::Plus)
+            .accessibility_label("Browse…")
+            .tooltip("Add Project")
+            .disabled(self.busy)
+            .on_click(cx.listener(|this, _, window, cx| this.browse(window, cx)));
         let mut list = v_flex()
-            .gap_2()
+            .gap(zpx(3.))
             .debug_selector(|| "crew-projects".into())
-            .child(div().text_xl().child("The Crew"))
-            .child(muted(
-                "Add a local clone of a GitHub repository to talk about it with Copilot.",
-                cx,
-            ))
-            .child(labeled(
-                "Project folder",
-                Input::new(&self.path).disabled(self.busy),
-            ))
-            .child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
-                        Button::new("crew-add")
-                            .label(if self.busy {
-                                "Working…"
-                            } else {
-                                "Add project"
-                            })
-                            .disabled(self.busy || self.path.read(cx).value().trim().is_empty())
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.add_project(window, cx)),
-                            ),
-                    )
-                    .child(
-                        Button::new("crew-browse")
-                            .label("Browse…")
-                            .disabled(self.busy)
-                            .on_click(cx.listener(|this, _, window, cx| this.browse(window, cx))),
-                    ),
-            );
+            .child(sidebar::folder("Projects", IconName::FolderGit2, cx));
         if !self.loaded {
             list = list.child(muted("Loading projects…", cx));
         } else if self.projects.is_empty() {
-            list = list.child(muted("No projects yet.", cx));
+            list = list.child(
+                div()
+                    .pl(zpx(24.))
+                    .text_size(zpx(13.))
+                    .italic()
+                    .child("No projects yet"),
+            );
         }
         for (index, project) in self.projects.iter().enumerate() {
             let selected = self.selected.as_ref() == Some(&project.id);
@@ -154,16 +139,44 @@ impl CrewView {
                     ),
             );
         }
-        v_flex()
-            .id("crew-project-list")
-            .w(zpx(280.))
-            .flex_none()
-            .h_full()
-            .overflow_y_scroll()
-            .p_4()
-            .border_r_1()
+        list = list.child(
+            sidebar::row(
+                "crew-choose",
+                IconName::Plus,
+                "Add Project…",
+                false,
+                false,
+                cx,
+            )
+            .disabled(self.busy)
+            .on_click(cx.listener(|this, _, window, cx| this.browse(window, cx))),
+        );
+        let manual = v_flex()
+            .gap_2()
+            .px(zpx(12.))
+            .py(zpx(12.))
+            .border_t_1()
             .border_color(border)
-            .child(list)
+            .child(labeled(
+                "Project folder",
+                Input::new(&self.path)
+                    .aria_label("Project folder")
+                    .disabled(self.busy),
+            ))
+            .child(
+                Button::new("crew-add")
+                    .compact()
+                    .label(if self.busy {
+                        "Working…"
+                    } else {
+                        "Add project"
+                    })
+                    .disabled(self.busy || self.path.read(cx).value().trim().is_empty())
+                    .on_click(cx.listener(|this, _, window, cx| this.add_project(window, cx))),
+            );
+        sidebar::panel_with_actions("The Crew", browse, cx)
+            .child(sidebar::tree().child(list))
+            .child(manual)
             .into_any_element()
     }
 
@@ -494,14 +507,17 @@ impl CrewView {
                 .p_4()
                 .gap_3()
                 .child(self.render_messages(cx))
-                .child(muted(
+                .child(v_flex().flex_1().gap_2().items_center().justify_center()
+                    .child(gpui_kit::component::Icon::new(IconName::Users).size(zpx(40.)).text_color(cx.theme().muted_foreground))
+                    .child(div().text_size(zpx(16.)).child("The Crew"))
+                    .child(muted(
                     if self.projects.is_empty() {
-                        "Add a project folder on the left to start."
+                        "Add a local clone of a GitHub repository to talk about it with Copilot."
                     } else {
                         "Choose a project on the left."
                     },
                     cx,
-                ))
+                )))
                 .into_any_element();
         };
         let session = self.selected_session().cloned();
@@ -590,7 +606,15 @@ impl CrewView {
         h_flex()
             .size_full()
             .debug_selector(|| "crew-view".into())
-            .child(self.render_projects(cx))
+            .when(!self.shell_navigation, |row| {
+                row.child(
+                    div()
+                        .w(zpx(280.))
+                        .h_full()
+                        .flex_none()
+                        .child(self.sidebar(cx)),
+                )
+            })
             .child(self.render_detail(cx))
             .into_any_element()
     }

@@ -1,9 +1,12 @@
 //! The Schedules route: Electron's "Upcoming Scheduled Jobs" forecast
 //! (`ScheduleOverviewPanel.tsx`) and a schedule's detail with its recent runs
 //! (`ScheduleDetailPanel.tsx`).
+use crate::theme::BuddyPalette;
 use buddy_core::automation::cron::describe_cron;
 use buddy_core::automation::forecast::{self, DAY_OPTIONS, Forecast};
 use buddy_core::automation::models::{Run, Schedule, WorkerType};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
@@ -123,11 +126,14 @@ impl AutomationView {
 
     pub(super) fn render_forecast(&self, cx: &mut Context<Self>) -> AnyElement {
         let forecast = self.forecast(cx);
-        let (muted, border) = (cx.theme().muted_foreground, cx.theme().border);
+        let muted = cx.theme().muted_foreground;
+        let palette = *BuddyPalette::global(cx);
         let mono = cx.theme().mono_font_family.clone();
         let view = cx.entity().downgrade();
         let days = forecast.days;
         let dropdown = Button::new("automation-forecast-days")
+            .compact()
+            .icon(IconName::Clock)
             .label(forecast::count(days, "day"))
             .dropdown_menu(move |mut menu, _, _| {
                 for option in DAY_OPTIONS {
@@ -148,7 +154,18 @@ impl AutomationView {
             .items_center()
             .justify_between()
             .gap_3()
-            .child(div().text_lg().child("Upcoming Scheduled Jobs"))
+            .child(
+                h_flex()
+                    .gap(zpx(8.))
+                    .text_size(zpx(16.))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child(
+                        Icon::new(IconName::Calendar)
+                            .size(zpx(16.))
+                            .text_color(palette.accent_success),
+                    )
+                    .child("Upcoming Scheduled Jobs"),
+            )
             .child(
                 h_flex()
                     .items_center()
@@ -158,14 +175,44 @@ impl AutomationView {
             );
         let summary = h_flex()
             .flex_wrap()
-            .gap_3()
-            .text_color(muted)
+            .gap(zpx(16.))
+            .px(zpx(12.))
+            .py(zpx(8.))
+            .rounded(zpx(6.))
+            .bg(palette.activity_bar_hover)
+            .text_size(zpx(12.))
             .debug_selector(|| "automation-forecast-summary".into())
-            .children(forecast.summary().into_iter().map(|part| div().child(part)));
+            .children(
+                forecast
+                    .summary()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, part)| {
+                        let (value, label) = part.split_once(' ').unwrap_or((&part, ""));
+                        h_flex()
+                            .gap(zpx(4.))
+                            .children((index > 0).then(|| Icon::new(IconName::Play).size(zpx(12.))))
+                            .child(
+                                div()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(palette.accent_success)
+                                    .child(value.to_owned()),
+                            )
+                            .child(label.to_owned())
+                    }),
+            );
         let mut timeline = v_flex().gap_3();
         if forecast.groups.is_empty() {
             let (message, hint) = forecast.empty();
             timeline = timeline
+                .items_center()
+                .py(zpx(48.))
+                .gap(zpx(10.))
+                .child(
+                    Icon::new(IconName::Calendar)
+                        .size(zpx(30.))
+                        .text_color(muted),
+                )
                 .child(div().whitespace_normal().child(message))
                 .children(hint.map(|hint| div().text_color(muted).child(hint)));
         }
@@ -265,10 +312,7 @@ impl AutomationView {
             );
         }
         v_flex()
-            .gap_2()
-            .pb_3()
-            .border_b_1()
-            .border_color(border)
+            .gap(zpx(16.))
             .debug_selector(|| "automation-forecast".into())
             .child(header)
             .child(summary)

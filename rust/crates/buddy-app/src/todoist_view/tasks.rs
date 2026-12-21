@@ -205,7 +205,7 @@ impl TodoistView {
         body.into_any_element()
     }
 
-    pub(super) fn render_tasks(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_tasks(&self, count: &mut usize, cx: &mut Context<Self>) -> AnyElement {
         let mut body = v_flex().gap_2().flex_1().min_h_0();
         if self.pane == Pane::Projects && self.project.is_none() {
             let projects = self
@@ -378,6 +378,7 @@ impl TodoistView {
         }
 
         let total_rows: usize = sections.iter().map(|section| section.tasks.len()).sum();
+        *count = total_rows;
         let page = self.task_page.min(total_rows.saturating_sub(1) / PAGE);
         let page_start = page * PAGE;
         let page_end = page_start + PAGE;

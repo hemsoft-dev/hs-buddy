@@ -10,6 +10,10 @@ use gpui_kit::{
 };
 
 pub fn panel(title: &str, cx: &App) -> Div {
+    panel_with_actions(title, div(), cx)
+}
+
+pub fn panel_with_actions(title: &str, actions: impl IntoElement, cx: &App) -> Div {
     let theme = cx.theme();
     v_flex()
         .size_full()
@@ -25,7 +29,9 @@ pub fn panel(title: &str, cx: &App) -> Div {
                 .border_color(theme.background)
                 .text_size(zpx(11.))
                 .font_weight(FontWeight::SEMIBOLD)
-                .child(title.to_uppercase()),
+                .justify_between()
+                .child(title.to_uppercase())
+                .child(actions),
         )
 }
 
@@ -47,6 +53,26 @@ pub fn group(icon: IconName, label: &'static str, cx: &App) -> Div {
         .pl(zpx(14.))
         .text_size(zpx(13.))
         .font_weight(FontWeight::MEDIUM)
+        .child(
+            Icon::new(icon)
+                .size(zpx(15.))
+                .text_color(cx.theme().muted_foreground),
+        )
+        .child(label)
+}
+
+pub fn folder(label: &'static str, icon: IconName, cx: &App) -> Div {
+    h_flex()
+        .h(zpx(28.))
+        .flex_shrink_0()
+        .gap(zpx(4.))
+        .text_size(zpx(13.))
+        .font_weight(FontWeight::MEDIUM)
+        .child(
+            Icon::new(IconName::ChevronDown)
+                .size(zpx(12.))
+                .text_color(cx.theme().muted_foreground),
+        )
         .child(
             Icon::new(icon)
                 .size(zpx(15.))
