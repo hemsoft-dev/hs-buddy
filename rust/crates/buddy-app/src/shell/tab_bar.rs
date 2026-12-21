@@ -211,6 +211,7 @@ pub fn render(
                 .border_r_1()
                 .flex_shrink_0()
                 .max_w(zpx(200.))
+                .overflow_hidden()
                 .px(zpx(4.0))
                 .border_color(crate::theme::BuddyPalette::global(cx).border_secondary)
                 .bg(if active {
@@ -223,10 +224,15 @@ pub fn render(
                         .ghost()
                         .xsmall()
                         .h_full()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
                         .px(zpx(6.0))
                         .child(
                             div()
                                 .min_w_0()
+                                .w_full()
+                                .overflow_hidden()
                                 .text_ellipsis()
                                 .text_size(zpx(13.0))
                                 .text_color(if active {
@@ -249,6 +255,7 @@ pub fn render(
                     Button::new(("close-global-tab", index))
                         .ghost()
                         .xsmall()
+                        .flex_shrink_0()
                         .w(zpx(18.0))
                         .child(
                             div()
@@ -266,6 +273,7 @@ pub fn render(
                     Button::new(("global-tab-menu", index))
                         .ghost()
                         .xsmall()
+                        .flex_shrink_0()
                         .w(zpx(18.0))
                         .child(div().text_color(cx.theme().muted_foreground).child("⋯"))
                         .accessibility_label(format!("{} tab actions", tab.label))

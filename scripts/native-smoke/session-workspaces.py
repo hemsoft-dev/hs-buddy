@@ -103,7 +103,7 @@ def detail_pane(capture):
 
 def qualify_dark(driver, user, check):
     capture = driver.drive('session-workspaces-dark', [
-        ('content', 'Sessions'), ('input', 'VS Code User directory', str(user), 'Scan folder'),
+        ('content', 'Session Explorer'), ('input', 'VS Code User directory', str(user), 'Scan folder'),
         ('content', 'Scan folder'), ('wait_text', 'Alpha recent session'),
         ('content', 'Beta selected session'), ('wait_content', 'BETAID956'),
         ('capture', 'workspaces-expanded-dark'), ('content', 'Collapse Alpha'),

@@ -51,6 +51,45 @@ function Assert-NativePrerequisite {
     }
 }
 
+function Resolve-CargoBuildTarget([string] $RustDir) {
+    if ($env:CARGO_BUILD_TARGET) {
+        return $env:CARGO_BUILD_TARGET.Trim()
+    }
+
+    $candidates = [System.Collections.Generic.List[string]]::new()
+    $cursor = (Resolve-Path -Path $RustDir -ErrorAction SilentlyContinue)?.Path
+    if (-not $cursor) { $cursor = $RustDir }
+    while ($cursor) {
+        $candidates.Add((Join-Path $cursor '.cargo/config.toml'))
+        $candidates.Add((Join-Path $cursor '.cargo/config'))
+        $parent = Split-Path -Path $cursor -Parent
+        if (-not $parent -or $parent -eq $cursor) { break }
+        $cursor = $parent
+    }
+
+    $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+    $candidates.Add((Join-Path $cargoHome 'config.toml'))
+    $candidates.Add((Join-Path $cargoHome 'config'))
+
+    foreach ($configPath in $candidates) {
+        if (-not (Test-Path $configPath)) { continue }
+        $inBuild = $false
+        foreach ($rawLine in [IO.File]::ReadLines($configPath)) {
+            $line = ($rawLine -replace '#.*$', '').Trim()
+            if (-not $line) { continue }
+            if ($line -match '^\[(.+)\]$') {
+                $inBuild = ($Matches[1].Trim() -eq 'build')
+                continue
+            }
+            if ($inBuild -and $line -match '^target\s*=\s*["'']([^"'']+)["'']$') {
+                return $Matches[1].Trim()
+            }
+        }
+    }
+
+    return $null
+}
+
 function Resolve-BuddyBinary([string] $RustDir, [bool] $UseRelease) {
     $exe = if ($IsWindows) { 'buddy.exe' } else { 'buddy' }
     $profileDir = if ($UseRelease) { 'release' } else { 'debug' }
@@ -64,13 +103,44 @@ function Resolve-BuddyBinary([string] $RustDir, [bool] $UseRelease) {
     }
 
     if (-not $targetDir) { $targetDir = Join-Path $RustDir 'target' }
-    return Join-Path (Join-Path $targetDir $profileDir) $exe
+    $triple = Resolve-CargoBuildTarget -RustDir $RustDir
+    $baseDir = if ($triple) { Join-Path $targetDir $triple } else { $targetDir }
+    return Join-Path (Join-Path $baseDir $profileDir) $exe
 }
 
-function Test-UsesLocalConvex([string] $OverrideUrl) {
-    if (-not $OverrideUrl) { return $true }
+function Invoke-CargoBuildBuddy([string] $RustDir, [bool] $UseRelease) {
+    $profileArgs = if ($UseRelease) { @('--release') } else { @() }
+    Write-LauncherStep "Building buddy-app ($(if ($UseRelease) { 'release' } else { 'debug' }))..."
+    $builtExe = $null
+    Push-Location $RustDir
+    try {
+        & cargo build -p buddy-app @profileArgs --message-format=json-render-diagnostics | ForEach-Object {
+            if ($_ -and $_.StartsWith('{')) {
+                try {
+                    $msg = $_ | ConvertFrom-Json -ErrorAction Stop
+                    if ($msg.reason -eq 'compiler-artifact' -and $msg.target.name -eq 'buddy' -and $msg.executable) {
+                        $builtExe = $msg.executable
+                    }
+                }
+                catch {
+                    Write-Verbose "Ignoring non-JSON cargo line: $_"
+                }
+            }
+        }
+        if ($LASTEXITCODE -ne 0) {
+            throw "cargo build failed with exit code $LASTEXITCODE"
+        }
+    }
+    finally {
+        Pop-Location
+    }
+    return $builtExe
+}
+
+function Test-UsesLocalConvex([string] $Url) {
+    if (-not $Url) { return $true }
     $uri = $null
-    if (-not [System.Uri]::TryCreate($OverrideUrl, [System.UriKind]::Absolute, [ref] $uri)) {
+    if (-not [System.Uri]::TryCreate($Url, [System.UriKind]::Absolute, [ref] $uri)) {
         return $false
     }
     return ($uri.Host -in @('127.0.0.1', 'localhost')) -and ($uri.Port -eq $script:ConvexApiPort)
@@ -90,9 +160,16 @@ function Invoke-Main {
 
     Assert-NativePrerequisite
     $rustDir = Join-Path $PSScriptRoot 'rust'
-    $manageLocalConvex = Test-UsesLocalConvex -OverrideUrl $OverrideConvexUrl
+    $effectiveConvexUrl = if ($OverrideConvexUrl) { $OverrideConvexUrl } else { $env:BUDDY_CONVEX_URL }
+    $manageLocalConvex = Test-UsesLocalConvex -Url $effectiveConvexUrl
     $convex = $null
     $appExit = 1
+
+    $savedEnv = @{
+        'BUDDY_CONVEX_URL'  = [Environment]::GetEnvironmentVariable('BUDDY_CONVEX_URL', 'Process')
+        'BUDDY_CONFIG_PATH' = [Environment]::GetEnvironmentVariable('BUDDY_CONFIG_PATH', 'Process')
+        'RUST_LOG'          = [Environment]::GetEnvironmentVariable('RUST_LOG', 'Process')
+    }
 
     Push-Location $PSScriptRoot
     try {
@@ -116,18 +193,8 @@ function Invoke-Main {
             if ($SkipBuild) {
                 Write-LauncherStep "No prebuilt binary found at $binary; building..." 'Yellow'
             }
-            $profileArgs = if ($UseRelease) { @('--release') } else { @() }
-            Write-LauncherStep "Building buddy-app ($(if ($UseRelease) { 'release' } else { 'debug' }))..."
-            Push-Location $rustDir
-            try {
-                & cargo build -p buddy-app @profileArgs
-                if ($LASTEXITCODE -ne 0) {
-                    throw "cargo build failed with exit code $LASTEXITCODE"
-                }
-            }
-            finally {
-                Pop-Location
-            }
+            $builtBinary = Invoke-CargoBuildBuddy -RustDir $rustDir -UseRelease $UseRelease
+            if ($builtBinary) { $binary = $builtBinary }
         }
 
         if ($convex) {
@@ -135,7 +202,12 @@ function Invoke-Main {
             Write-LauncherStep 'Convex functions ready.' 'Green'
         }
 
-        if ($OverrideConvexUrl) { $env:BUDDY_CONVEX_URL = $OverrideConvexUrl }
+        if ($effectiveConvexUrl) {
+            $env:BUDDY_CONVEX_URL = $effectiveConvexUrl
+        }
+        elseif ($manageLocalConvex) {
+            $env:BUDDY_CONVEX_URL = Get-LocalConvexUrl
+        }
         if ($OverrideConfigPath) { $env:BUDDY_CONFIG_PATH = $OverrideConfigPath }
         if (-not $env:RUST_LOG) { $env:RUST_LOG = $RustLogLevel }
 
@@ -152,6 +224,9 @@ function Invoke-Main {
         }
     }
     finally {
+        foreach ($entry in $savedEnv.GetEnumerator()) {
+            [Environment]::SetEnvironmentVariable($entry.Key, $entry.Value, 'Process')
+        }
         if ($convex -and -not $LeaveConvexRunning) { Stop-ConvexServer -Process $convex }
         elseif ($convex) { Write-LauncherStep "Convex left running (PID $($convex.Id))." 'Yellow' }
         Pop-Location

@@ -34,6 +34,10 @@ function Invoke-Main([bool] $RunSetup, [bool] $LeaveConvexRunning, [int] $Timeou
     Push-Location $PSScriptRoot
     $convex = $null
     $appExit = 1
+    $savedEnv = @{
+        'VITE_CONVEX_URL'      = [Environment]::GetEnvironmentVariable('VITE_CONVEX_URL', 'Process')
+        'VITE_CONVEX_SITE_URL' = [Environment]::GetEnvironmentVariable('VITE_CONVEX_SITE_URL', 'Process')
+    }
     try {
         Initialize-LocalEnvFile -RepoRoot $PSScriptRoot
         Invoke-RepoSetupIfNeeded -RepoRoot $PSScriptRoot -RunSetup $RunSetup
@@ -47,11 +51,17 @@ function Invoke-Main([bool] $RunSetup, [bool] $LeaveConvexRunning, [int] $Timeou
             Write-LauncherStep 'Convex functions ready.' 'Green'
         }
 
+        $env:VITE_CONVEX_URL = Get-LocalConvexUrl
+        $env:VITE_CONVEX_SITE_URL = Get-LocalConvexSiteUrl
+
         Write-LauncherStep 'Launching legacy Electron Buddy (bun dev)...' 'Green'
         & bun dev
         $appExit = $LASTEXITCODE
     }
     finally {
+        foreach ($entry in $savedEnv.GetEnumerator()) {
+            [Environment]::SetEnvironmentVariable($entry.Key, $entry.Value, 'Process')
+        }
         if ($convex -and -not $LeaveConvexRunning) { Stop-ConvexServer -Process $convex }
         elseif ($convex) { Write-LauncherStep "Convex left running (PID $($convex.Id))." 'Yellow' }
         Pop-Location

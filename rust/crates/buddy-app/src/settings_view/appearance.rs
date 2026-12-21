@@ -84,7 +84,7 @@ impl SettingsView {
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .items_start()
+                            .gap_1()
                             .child(
                                 div()
                                     .font_weight(FontWeight::MEDIUM)
@@ -92,22 +92,33 @@ impl SettingsView {
                                     .child(label),
                             )
                             .child(
-                                Input::new(&self.fields[id])
-                                    .small()
-                                    .w(zpx(106.))
-                                    .disabled(self.busy),
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        Input::new(&self.fields[id])
+                                            .small()
+                                            .flex_1()
+                                            .min_w(zpx(96.))
+                                            .disabled(self.busy),
+                                    )
+                                    .child(
+                                        Button::new(format!("save-{id}"))
+                                            .small()
+                                            .ghost()
+                                            .label("Save")
+                                            .accessibility_label(format!("Save {group} {label}"))
+                                            .disabled(self.busy)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.local(
+                                                    LocalEdit::Color(field, this.value(id, cx)),
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
                             ),
-                    )
-                    .child(
-                        Button::new(format!("save-{id}"))
-                            .small()
-                            .ghost()
-                            .label("Save")
-                            .accessibility_label(format!("Save {group} {label}"))
-                            .disabled(self.busy)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.local(LocalEdit::Color(field, this.value(id, cx)), cx);
-                            })),
                     ),
             )
             .child(

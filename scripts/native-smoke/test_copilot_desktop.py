@@ -536,8 +536,8 @@ class CopilotQualificationTests(unittest.TestCase):
             ('input', 'GitHub account', 'synthetic-account'),
             ('wait_text', '174/300'),
             ('capture', 'copilot-usage-badge-dark'),
-            # Chat's category button would win over the row; Sessions has none.
-            ('content', 'Sessions'),
+            # Chat's category button would win over the row; Session Explorer has none.
+            ('content', 'Session Explorer'),
             ('content', 'Recent Results'),
             ('wait_text', copilot.RECENT_REVIEW_LABEL),
             ('capture', 'copilot-recent-results-dark'),

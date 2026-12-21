@@ -631,6 +631,12 @@ class Driver:
                 precise=(point is not None) if precise is None else precise)
         time.sleep(0.7)
 
+    TWO_COLUMN_FIELDS = {
+        "Accent": "Font",
+        "Interface font": "Monospace font",
+        "Monospace font": None,
+    }
+
     def locate(self, window, image, kind, text, row_control=None, between=None):
         previous = None
         content_bounds = None
@@ -638,9 +644,13 @@ class Driver:
         sparse_only = False
         for _ in range(4 if self.session == "macos" else 1):
             window.screenshot(image)
+            two_column = kind in ("field", "save") and text in self.TWO_COLUMN_FIELDS
             options = dict(navigation=kind == "nav",
                 field=kind in ("input", "field", "box", "leftfield", "rightfield", "save"),
-                save_row=self.session == "macos" and kind in ("field", "save"), tab=kind == "tab")
+                save_row=(self.session == "macos" and kind in ("field", "save")) or two_column,
+                tab=kind == "tab")
+            if two_column and self.TWO_COLUMN_FIELDS[text] is not None:
+                options["column_sibling"] = self.TWO_COLUMN_FIELDS[text]
             if self.session == "macos" and kind in ("content", "nav", "click", "tab", "between"):
                 options["sparse_only" if sparse_only else "native_macos"] = True
             if kind == "workspace":
@@ -856,6 +866,8 @@ class Driver:
             y = (control["top"] + control["height"] / 2) / scale
             if kind == "save":
                 x = (control["left"] + control["width"] / 2) / scale
+            elif kind == "field" and values[0] in self.TWO_COLUMN_FIELDS:
+                x = (label["left"] + control["left"]) / 2 / scale
         if self.session == "macos":
             if secondary:
                 # GPUI opens the menu at the press and rounds its origin to a
@@ -897,7 +909,7 @@ class Driver:
         if kind in ("input", "field", "leftfield", "rightfield"):
             if self.session == "macos":
                 helper = OwnedMacInput(window.process)
-                if kind == "field" and values[0] == "Accent color":
+                if kind == "field" and values[0] == "Accent":
                     (directory / "accent-focus-before.json").write_text(json.dumps(helper.focus_state()), encoding="utf-8")
                 helper.replace_text(values[1])
                 self.input_receipt(helper, directory, "after-typing", kind, values[0], target)
@@ -910,7 +922,7 @@ class Driver:
                         window.key("v")
                         time.sleep(0.7)
         time.sleep(0.7)
-        if self.session == "macos" and kind == "field" and values[0] == "Accent color":
+        if self.session == "macos" and kind == "field" and values[0] == "Accent":
             name = "valid" if values[1].startswith("#") else "invalid"
             window.screenshot(directory / f"typed-{name}-accent-draft.png")
             (directory / f"accent-focus-after-{name}.json").write_text(
@@ -952,7 +964,7 @@ def verify_color(path, expected, session):
         verify_text(path, expected)
         return
     import struct
-    label = ocr.locate_image(path, "Accent color", field=True, save_row=True)
+    label = ocr.locate_image(path, "Accent", field=True, save_row=True, column_sibling="Font")
     metadata = json.loads(path.with_suffix(".window.json").read_text())
     region = ocr.color_region(label, metadata["capturePixelsPerWindowPoint"],
         struct.unpack(">II", path.read_bytes()[16:24]))
@@ -1082,8 +1094,8 @@ def qualify(executable, output, session, checkout, backend, *, placement=None):
     verify_text(accounts / "accounts-auth-help-dark.png", "To authenticate:", "winget install GitHub.cli",
         "auth login", "gh auth status")
     appearance = driver.drive("appearance", [("nav", "Appearance"), ("content", "Light"),
-        ("field", "Accent color", "#8246af"), ("save", "Accent color"), ("capture", "appearance-light"),
-        ("field", "Accent color", "not-a-color"), ("save", "Accent color"), ("capture", "invalid-color-light"),
+        ("field", "Accent", "#8246af"), ("save", "Accent"), ("capture", "appearance-light"),
+        ("field", "Accent", "not-a-color"), ("save", "Accent"), ("capture", "invalid-color-light"),
         ("resize", 900, 650), ("key", "Tab"), ("capture", "keyboard-compact-light")], concurrent=True, record=True)
     saved = json.loads(config.read_text(encoding="utf-8-sig"))
     receipt = current_companion(output, "complete")
@@ -1101,7 +1113,7 @@ def qualify(executable, output, session, checkout, backend, *, placement=None):
                 ("without-theme-change", [], "#a1624b")):
                 try:
                     driver.drive("input-diagnostic-" + name, [("nav", "Appearance"), *theme_actions,
-                        ("field", "Accent color", expected), ("save", "Accent color"),
+                        ("field", "Accent", expected), ("save", "Accent"),
                         ("capture", "standalone-accent")])
                     comparison[name] = dict(saved=json.loads(config.read_text(encoding="utf-8-sig"))["ui"]["accentColor"] == expected)
                 except Exception as diagnostic_error:

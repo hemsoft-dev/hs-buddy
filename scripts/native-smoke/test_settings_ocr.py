@@ -453,6 +453,20 @@ class LabelGuards(unittest.TestCase):
             ocr.aligned_save([word("Save", 600, 367, "a"), word("Save", 1134, 367, "b")],
                 dict(left=72, top=333, width=72, height=10))
 
+    def test_two_column_appearance_card_uses_its_own_column_save_button(self):
+        label = dict(left=260, top=333, width=48, height=12)
+        words = [
+            word("Accent", 260, 333, "row"),
+            word("Font", 620, 333, "row"),
+            word("Save", 520, 365, "row-save"),
+            word("Save", 880, 365, "row-save"),
+        ]
+        save = ocr.aligned_save(words, label, column_sibling="Font")
+        self.assertEqual(save["left"], 520)
+        # Competing Save buttons within the same column are still rejected.
+        with self.assertRaisesRegex(RuntimeError, "ambiguous"):
+            ocr.aligned_save(words + [word("Save", 460, 365, "dup")], label, column_sibling="Font")
+
     def test_utf8_tesseract_output_is_independent_of_a_windows_code_page(self):
         output = ("level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
             "5\t1\t24\t1\t1\t1\t506\t387\t24\t10\t90\t‘Add\n"

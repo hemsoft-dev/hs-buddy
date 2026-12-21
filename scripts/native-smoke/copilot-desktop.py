@@ -361,9 +361,9 @@ def recent_results(driver):
     scene = driver.drive('recent-results-dark', [
         ('input', 'GitHub account', 'synthetic-account'), ('wait_text', USAGE_BADGE),
         ('capture', 'copilot-usage-badge-dark'),
-        # Sessions has no "PR Review" label, so the sidebar row is the only
-        # one. A row still opens its result in Saved results from any pane.
-        ('content', 'Sessions'),
+        # Session Explorer has no "PR Review" label, so the sidebar row is the
+        # only one. A row still opens its result in Saved results from any pane.
+        ('content', 'Session Explorer'),
         # Electron's section starts collapsed. Wait for the row before
         # clicking it: the list is read again when the section opens.
         ('content', 'Recent Results'), ('wait_text', RECENT_REVIEW_LABEL), ('sleep', 1),
@@ -455,7 +455,7 @@ def require_review_publications(requests, results):
 
 def usage_pages(driver):
     usage = driver.drive('usage-light', [
-        ('content', 'Usage'), ('content', 'Refresh usage'), ('wait_text', 'Billing snapshot saved'),
+        ('content', 'Copilot Usage'), ('content', 'Refresh usage'), ('wait_text', 'Billing snapshot saved'),
         ('content', 'Load period'), ('wait_text', 'Showing'), ('wait_text', 'Open Copilot settings on GitHub'),
         ('capture', 'usage-history-light'),
         ('wheel', -600), ('content', 'Load metrics file'), ('wait_scroll_text', 'fixture-member'), ('capture', 'enterprise-users-light'),
@@ -526,10 +526,10 @@ def qualify(executable, output, session, version, backend, api):
             usage_pages(driver)
             code_copy(driver, 'light')
             with environment(dict(BUDDY_CODEX_FIXTURE_SCENARIO='missing-auth')):
-                missing = driver.drive('codex-auth-error-light', [('content', 'Usage'), ('content', 'codex-fixture'), ('content', 'Refresh usage'), ('wait_text', 'No Codex ChatGPT login found'), ('capture', 'codex-auth-error-light')])
+                missing = driver.drive('codex-auth-error-light', [('content', 'Copilot Usage'), ('content', 'codex-fixture'), ('content', 'Refresh usage'), ('wait_text', 'No Codex ChatGPT login found'), ('capture', 'codex-auth-error-light')])
                 github.check(missing / 'codex-auth-error-light.png', 'No Codex ChatGPT login found')
             sessions = driver.drive('sessions-light', [
-                ('content', 'Sessions'), ('input', 'VS Code User directory', str(user_directory), 'Scan folder'), ('content', 'Scan folder'),
+                ('content', 'Session Explorer'), ('input', 'VS Code User directory', str(user_directory), 'Scan folder'), ('content', 'Scan folder'),
                 ('wait_text', 'Synthetic session'), ('content', 'Synthetic session'), ('wait_text', '100 prompt tokens'),
                 ('capture', 'session-detail-light'), ('resize', 900, 650), ('capture', 'session-compact-light'),
                 *session_workspaces.compact_actions(),

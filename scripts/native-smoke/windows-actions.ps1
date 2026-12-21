@@ -139,6 +139,16 @@ function Find-OwnedLabelPoint([string] $Encoded, [string] $Mode, [int] $LabelBot
         $arguments += @('--between-labels') + $BetweenLabels
     }
     if ($Mode -in @('input', 'field', 'leftfield', 'rightfield', 'save')) { $arguments += '--field' }
+    $twoColumnSiblings = @{
+        'Accent' = 'Font'
+        'Interface font' = 'Monospace font'
+        'Monospace font' = $null
+    }
+    if ($Mode -in @('field', 'save') -and $twoColumnSiblings.ContainsKey($label)) {
+        $arguments += '--save-row'
+        $sibling = $twoColumnSiblings[$label]
+        if ($sibling) { $arguments += @('--column-sibling', $sibling) }
+    }
     $raw = & python @arguments
     if ($LASTEXITCODE -ne 0) { throw 'Owned settings label was not found unambiguously' }
     $box = $raw | ConvertFrom-Json
@@ -175,6 +185,11 @@ function Get-OwnedLabelTarget($Box, [string] $Mode, [double] $Width, [double] $S
     if ($Mode -eq 'leftfield') { $x = $Width / 4 }
     if ($Mode -eq 'rightfield') { $x = 3 * $Width / 4 }
     if ($Mode -eq 'save') { $x = $Width - 49 * $Scale }
+    if ($Box.PSObject.Properties['save'] -and $null -ne $Box.save) {
+        $y = $Box.save.top + $Box.save.height / 2
+        if ($Mode -eq 'save') { $x = $Box.save.left + $Box.save.width / 2 }
+        elseif ($Mode -eq 'field') { $x = ($Box.left + $Box.save.left) / 2 }
+    }
     return @{ X=$x; Y=$y }
 }
 function Find-OwnedCellPoint([string] $EncodedRow, [string] $EncodedDate) {

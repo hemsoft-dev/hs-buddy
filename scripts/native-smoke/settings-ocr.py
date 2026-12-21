@@ -516,10 +516,30 @@ def column_text(words, anchor):
                     for line in ordered)
 
 
-def aligned_save(words, label):
-    """Find the visible button aligned with a single-column field's editor."""
+def aligned_save(words, label, column_sibling=None):
+    """Find the visible button aligned with a field's editor.
+
+    When a two-column card grid places a sibling field on the same row (for
+    example, Accent beside Font in Settings > Appearance), `column_sibling`
+    bounds the search to this card's column so competing Save buttons in the
+    same column still fail as ambiguous.
+    """
+    max_left = None
+    if column_sibling:
+        sibling_words = [
+            word for word in words
+            if word["left"] > label["left"] + label["width"]
+            and abs(word["top"] - label["top"]) <= max(24, 2 * label["height"])
+        ]
+        try:
+            sibling = find_label(sibling_words, column_sibling, field=True)
+            max_left = sibling["left"]
+        except RuntimeError:
+            # Narrow windows wrap the two-column grid into a single column.
+            max_left = None
     candidates = [word for word in words if normalize(word["text"]) == "save"
         and word["left"] > label["left"] + label["width"] + 4 * label["height"]
+        and (max_left is None or word["left"] < max_left)
         and label["top"] + label["height"] < word["top"] < label["top"] + max(64, 6 * label["height"])]
     if not candidates:
         raise RuntimeError("The field's aligned Save button is not visible")
@@ -570,7 +590,7 @@ def color_region(label, scale, dimensions):
     return dict(left=left, top=top, width=right-left, height=bottom-top)
 
 
-def locate_image(image, labels, navigation=False, field=False, save_row=False, tab=False, row_control=None, block_first=False, content=False, between=None, native_macos=False, workspace=False, sparse_only=False, sidebar=False):
+def locate_image(image, labels, navigation=False, field=False, save_row=False, tab=False, row_control=None, block_first=False, content=False, between=None, native_macos=False, workspace=False, sparse_only=False, sidebar=False, column_sibling=None):
     if sidebar:
         return sidebar_target(image, labels)
     if sparse_only:
@@ -607,7 +627,7 @@ def locate_image(image, labels, navigation=False, field=False, save_row=False, t
                 words = content_words(words, chrome)
         label = locate_label(words, labels, navigation, field, tab, content=False, between=between)
         if save_row:
-            label["save"] = aligned_save(words, label)
+            label["save"] = aligned_save(words, label, column_sibling=column_sibling)
         if row_control is not None:
             label["row_control"] = aligned_control(words, label, row_control)
         return label
@@ -620,7 +640,7 @@ def locate_image(image, labels, navigation=False, field=False, save_row=False, t
         try:
             label = locate_label(words, labels, navigation, field, tab, content=content, between=between)
             if save_row:
-                label["save"] = aligned_save(words, label)
+                label["save"] = aligned_save(words, label, column_sibling=column_sibling)
             if row_control is not None:
                 label["row_control"] = aligned_control(words, label, row_control)
             return label
@@ -652,7 +672,7 @@ def locate_image(image, labels, navigation=False, field=False, save_row=False, t
                 try:
                     label = locate_label(words, labels, navigation, field, tab, content=content, between=between)
                     if save_row:
-                        label["save"] = aligned_save(words, label)
+                        label["save"] = aligned_save(words, label, column_sibling=column_sibling)
                     if row_control is not None:
                         label["row_control"] = aligned_control(words, label, row_control)
                     return label
@@ -669,7 +689,7 @@ def locate_image(image, labels, navigation=False, field=False, save_row=False, t
             image.with_suffix(f".ocr-{sys.platform}.json").write_text(json.dumps(words), encoding="utf-8")
             label = locate_label(words, labels, navigation, field, tab, content=content, between=between)
             if save_row:
-                label["save"] = aligned_save(words, label)
+                label["save"] = aligned_save(words, label, column_sibling=column_sibling)
             if row_control is not None:
                 label["row_control"] = aligned_control(words, label, row_control)
             return label
@@ -687,8 +707,10 @@ def main():
     parser.add_argument("--between-labels", nargs="+")
     parser.add_argument("--workspace", action="store_true")
     parser.add_argument("--sidebar", action="store_true")
+    parser.add_argument("--save-row", action="store_true")
+    parser.add_argument("--column-sibling")
     args = parser.parse_args()
-    print(json.dumps(locate_image(args.image, args.label, args.navigation, args.field, tab=args.tab, content=args.content, between=args.between_labels, workspace=args.workspace, sidebar=args.sidebar)))
+    print(json.dumps(locate_image(args.image, args.label, args.navigation, args.field, save_row=args.save_row, tab=args.tab, content=args.content, between=args.between_labels, workspace=args.workspace, sidebar=args.sidebar, column_sibling=args.column_sibling)))
 
 
 if __name__ == "__main__":

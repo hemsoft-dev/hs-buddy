@@ -301,3 +301,57 @@ fn global_tab_context_reopen_and_outside_dismiss_preserve_foreign_overlay(
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn global_tab_long_label_truncates_inside_frame_and_keeps_actions_clickable(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use gpui_kit::test::TestWindowExt as _;
+    if status_click_child(
+        "app::tests::global_tab_long_label_truncates_inside_frame_and_keeps_actions_clickable",
+    ) {
+        return;
+    }
+    let (handle, shell, closed) = global_tab_context_fixture(cx);
+    let long_label = "Very long pull request title that would otherwise overflow the 200px global tab cap without truncation";
+    let closed_long = closed.clone();
+    cx.update_window(handle, |_, window, cx| {
+        shell.update(cx, |app, cx| {
+            let mut tab = crate::shell::navigation::Destination::section(Some(Section::Insights));
+            tab.key = "long".into();
+            tab.label = long_label.into();
+            tab.close = std::rc::Rc::new(move |_| closed_long.borrow_mut().push("long"));
+            app.tabs.open(tab);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        let long_index = shell.read(cx).tabs.items.len() - 1;
+        let label_btn = window.find(("global-tab", long_index)).bounds();
+        let close_btn = window.find(("close-global-tab", long_index)).bounds();
+        let menu_btn = window.find(("global-tab-menu", long_index)).bounds();
+        let total_span = f32::from(menu_btn.right()) - f32::from(label_btn.left());
+        assert!(
+            total_span <= 200.5,
+            "expected tab content+actions span <= 200px, got {total_span} (label={label_btn:?}, close={close_btn:?}, menu={menu_btn:?})"
+        );
+        assert!(
+            f32::from(label_btn.right()) <= f32::from(close_btn.left()) + 0.5,
+            "label button ({label_btn:?}) overlapped close button ({close_btn:?})"
+        );
+        assert!(
+            f32::from(close_btn.right()) <= f32::from(menu_btn.left()) + 0.5,
+            "close button ({close_btn:?}) overlapped menu button ({menu_btn:?})"
+        );
+        assert!(
+            f32::from(close_btn.size.width) >= 17.5 && f32::from(menu_btn.size.width) >= 17.5,
+            "tab action buttons shrank unexpectedly (close={close_btn:?}, menu={menu_btn:?})"
+        );
+        window.click(("close-global-tab", long_index), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert!(!shell.read(cx).tabs.items.iter().any(|tab| tab.key == "long"));
+        assert_eq!(&*closed.borrow(), &["long"]);
+    });
+}

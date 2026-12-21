@@ -7,6 +7,22 @@ $script:ConvexApiPort = 3210
 $script:ConvexLog = Join-Path ([IO.Path]::GetTempPath()) 'hs-buddy-convex-dev.log'
 $script:ConvexErrLog = Join-Path ([IO.Path]::GetTempPath()) 'hs-buddy-convex-dev.err.log'
 $script:ConvexStdin = Join-Path ([IO.Path]::GetTempPath()) 'hs-buddy-convex-dev.stdin'
+$script:ConvexEnvFile = Join-Path ([IO.Path]::GetTempPath()) 'hs-buddy-convex-local.env'
+$script:ConvexBlockedEnvVars = @(
+    'CONVEX_DEPLOY_KEY'
+    'CONVEX_DEPLOYMENT'
+    'CONVEX_URL'
+    'CONVEX_SELF_HOSTED_URL'
+    'CONVEX_SELF_HOSTED_ADMIN_KEY'
+)
+
+function Get-LocalConvexUrl {
+    return "http://127.0.0.1:$script:ConvexApiPort"
+}
+
+function Get-LocalConvexSiteUrl {
+    return "http://127.0.0.1:$($script:ConvexApiPort + 1)"
+}
 
 function Write-LauncherStep([string] $Message, [string] $Color = 'Cyan') {
     Write-Host $Message -ForegroundColor $Color
@@ -18,86 +34,32 @@ function Assert-BunPrerequisite {
     }
 }
 
-function Test-LocalConvexEndpoint([string] $Value, [int] $ExpectedPort) {
-    $trimmed = $Value.Trim().Trim('"').Trim("'")
-    $uri = $null
-    if (-not [System.Uri]::TryCreate($trimmed, [System.UriKind]::Absolute, [ref] $uri)) {
-        return $false
-    }
-    return ($uri.Scheme -eq 'http') -and ($uri.Host -in @('127.0.0.1', 'localhost')) -and ($uri.Port -eq $ExpectedPort)
+function Format-LocalConvexEnvContent {
+    return @(
+        '# Deployment used by `npx convex dev`'
+        'CONVEX_DEPLOYMENT=anonymous:anonymous-hs-buddy'
+        ''
+        "VITE_CONVEX_URL=$(Get-LocalConvexUrl)"
+        ''
+        "VITE_CONVEX_SITE_URL=$(Get-LocalConvexSiteUrl)"
+        ''
+    ) -join "`n"
 }
 
 function Initialize-LocalEnvFile([string] $RepoRoot) {
     $envPath = Join-Path $RepoRoot '.env.local'
-    $defaults = [ordered]@{
-        'CONVEX_DEPLOYMENT'   = 'anonymous:anonymous-hs-buddy'
-        'VITE_CONVEX_URL'     = 'http://127.0.0.1:3210'
-        'VITE_CONVEX_SITE_URL' = 'http://127.0.0.1:3211'
-    }
-
-    if (-not (Test-Path $envPath)) {
-        Write-LauncherStep 'Creating .env.local for local anonymous Convex backend...' 'Yellow'
-        $content = @(
-            '# Deployment used by `npx convex dev`'
-            "CONVEX_DEPLOYMENT=$($defaults['CONVEX_DEPLOYMENT'])"
-            ''
-            "VITE_CONVEX_URL=$($defaults['VITE_CONVEX_URL'])"
-            ''
-            "VITE_CONVEX_SITE_URL=$($defaults['VITE_CONVEX_SITE_URL'])"
-            ''
-        ) -join "`n"
-        [IO.File]::WriteAllText($envPath, $content, [System.Text.UTF8Encoding]::new($false))
+    if (Test-Path $envPath) {
+        # Never modify an existing .env.local; local launches override it
+        # non-destructively via --env-file in Start-ConvexServer.
         return
     }
+    Write-LauncherStep 'Creating .env.local for local anonymous Convex backend...' 'Yellow'
+    [IO.File]::WriteAllText($envPath, (Format-LocalConvexEnvContent), [System.Text.UTF8Encoding]::new($false))
+}
 
-    $raw = [IO.File]::ReadAllText($envPath)
-    $eol = if ($raw.Contains("`r`n")) { "`r`n" } else { "`n" }
-    $lines = [System.Collections.Generic.List[string]]::new()
-    if ($raw.Length -gt 0) {
-        $split = $raw -split "`r?`n"
-        # Preserve trailing newline without adding an extra blank entry on rewrite.
-        $endIndex = $split.Length
-        if ($endIndex -gt 0 -and $split[$endIndex - 1] -eq '' -and ($raw.EndsWith("`n") -or $raw.EndsWith("`r"))) {
-            $endIndex--
-        }
-        for ($i = 0; $i -lt $endIndex; $i++) {
-            $lines.Add($split[$i])
-        }
-    }
-
-    $seen = @{}
-    $changed = $false
-    for ($i = 0; $i -lt $lines.Count; $i++) {
-        $line = $lines[$i]
-        $match = [regex]::Match($line, '^\s*(?:export\s+)?(CONVEX_DEPLOYMENT|VITE_CONVEX_URL|VITE_CONVEX_SITE_URL)\s*=(.*)$')
-        if (-not $match.Success) { continue }
-
-        $key = $match.Groups[1].Value
-        $val = $match.Groups[2].Value
-        $seen[$key] = $true
-
-        $isValid = switch ($key) {
-            'CONVEX_DEPLOYMENT' { $val.Trim().Trim('"').Trim("'") -match '^anonymous:[A-Za-z0-9._-]+$' }
-            'VITE_CONVEX_URL' { Test-LocalConvexEndpoint -Value $val -ExpectedPort $script:ConvexApiPort }
-            'VITE_CONVEX_SITE_URL' { Test-LocalConvexEndpoint -Value $val -ExpectedPort ($script:ConvexApiPort + 1) }
-        }
-        if (-not $isValid) {
-            $lines[$i] = "$key=$($defaults[$key])"
-            $changed = $true
-        }
-    }
-
-    foreach ($key in $defaults.Keys) {
-        if (-not $seen.ContainsKey($key)) {
-            $lines.Add("$key=$($defaults[$key])")
-            $changed = $true
-        }
-    }
-
-    if ($changed) {
-        Write-LauncherStep 'Updating .env.local Convex entries for local anonymous backend (preserving other variables)...' 'Yellow'
-        [IO.File]::WriteAllText($envPath, ($lines -join $eol) + $eol, [System.Text.UTF8Encoding]::new($false))
-    }
+function Write-LocalConvexEnvFile {
+    [IO.File]::WriteAllText($script:ConvexEnvFile, (Format-LocalConvexEnvContent), [System.Text.UTF8Encoding]::new($false))
+    return $script:ConvexEnvFile
 }
 
 function Invoke-RepoSetupIfNeeded([string] $RepoRoot, [bool] $RunSetup) {
@@ -110,9 +72,21 @@ function Invoke-RepoSetupIfNeeded([string] $RepoRoot, [bool] $RunSetup) {
     }
 }
 
+function Format-PortOwnerSummary([int] $Port) {
+    $pids = @(Get-PortOwner -Port $Port)
+    if ($pids.Count -eq 0) {
+        return 'unknown process'
+    }
+    $parts = foreach ($processId in $pids) {
+        $proc = Get-Process -Id $processId -ErrorAction SilentlyContinue
+        if ($proc) { "$($proc.ProcessName) (PID $processId)" } else { "PID $processId" }
+    }
+    return ($parts -join ', ')
+}
+
 function Start-ConvexServer([string] $RepoRoot) {
     # A local backend left behind with no dev watcher keeps the dashboard port alive
-    # but never serves the API; clear it the same way scripts/runServer.ps1 does.
+    # but never serves the API; clear only orphaned convex-local-backend processes.
     $orphan = Get-Process -Name 'convex-local-backend' -ErrorAction SilentlyContinue
     if ($orphan) {
         Write-LauncherStep "Stopping orphaned convex-local-backend (PID $($orphan.Id -join ', '))..." 'Yellow'
@@ -120,7 +94,11 @@ function Start-ConvexServer([string] $RepoRoot) {
         Start-Sleep -Seconds 2
     }
 
-    Stop-PortOwner -Port $script:ConvexApiPort -Label "Convex port $script:ConvexApiPort"
+    if (-not (Test-PortBindable -Port $script:ConvexApiPort)) {
+        $owner = Format-PortOwnerSummary -Port $script:ConvexApiPort
+        throw ("Port $script:ConvexApiPort is already in use by $owner. " +
+            'Stop that process or point Buddy at a different Convex URL instead of letting the launcher terminate unrelated services.')
+    }
 
     foreach ($file in $script:ConvexLog, $script:ConvexErrLog) {
         if (Test-Path $file) { Remove-Item $file -Force }
@@ -129,15 +107,31 @@ function Start-ConvexServer([string] $RepoRoot) {
     # Give Convex an empty stdin instead of this console. With a console it sees a TTY
     # and can stop at an interactive question (such as "link this deployment to your
     # account?") when a Convex cloud session exists in ~/.convex/config.json. Without
-    # a TTY it runs non-interactively against the configured anonymous local backend.
+    # a TTY it runs non-interactively against the isolated anonymous local env file.
     Set-Content -Path $script:ConvexStdin -Value $null -NoNewline
+    $envFile = Write-LocalConvexEnvFile
 
     Write-LauncherStep "Starting local Convex server (log: $script:ConvexErrLog)..."
     $bun = (Get-Command bun).Source
-    return Start-Process -FilePath $bun -ArgumentList 'run', 'convex:dev' `
-        -WorkingDirectory $RepoRoot -NoNewWindow -PassThru `
-        -RedirectStandardInput $script:ConvexStdin `
-        -RedirectStandardOutput $script:ConvexLog -RedirectStandardError $script:ConvexErrLog
+
+    # Scrub cloud/remote Convex environment variables from the child process so a
+    # local launch can never target or deploy to Convex Cloud, then restore them.
+    $savedEnv = @{}
+    foreach ($name in $script:ConvexBlockedEnvVars) {
+        $savedEnv[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+        [Environment]::SetEnvironmentVariable($name, $null, 'Process')
+    }
+    try {
+        return Start-Process -FilePath $bun -ArgumentList 'run', 'convex:dev', '--', '--env-file', $envFile `
+            -WorkingDirectory $RepoRoot -NoNewWindow -PassThru `
+            -RedirectStandardInput $script:ConvexStdin `
+            -RedirectStandardOutput $script:ConvexLog -RedirectStandardError $script:ConvexErrLog
+    }
+    finally {
+        foreach ($entry in $savedEnv.GetEnumerator()) {
+            [Environment]::SetEnvironmentVariable($entry.Key, $entry.Value, 'Process')
+        }
+    }
 }
 
 function Get-ConvexLogText {
