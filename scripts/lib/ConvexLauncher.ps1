@@ -18,21 +18,86 @@ function Assert-BunPrerequisite {
     }
 }
 
+function Test-LocalConvexEndpoint([string] $Value, [int] $ExpectedPort) {
+    $trimmed = $Value.Trim().Trim('"').Trim("'")
+    $uri = $null
+    if (-not [System.Uri]::TryCreate($trimmed, [System.UriKind]::Absolute, [ref] $uri)) {
+        return $false
+    }
+    return ($uri.Scheme -eq 'http') -and ($uri.Host -in @('127.0.0.1', 'localhost')) -and ($uri.Port -eq $ExpectedPort)
+}
+
 function Initialize-LocalEnvFile([string] $RepoRoot) {
     $envPath = Join-Path $RepoRoot '.env.local'
-    if (Test-Path $envPath) { return }
+    $defaults = [ordered]@{
+        'CONVEX_DEPLOYMENT'   = 'anonymous:anonymous-hs-buddy'
+        'VITE_CONVEX_URL'     = 'http://127.0.0.1:3210'
+        'VITE_CONVEX_SITE_URL' = 'http://127.0.0.1:3211'
+    }
 
-    Write-LauncherStep 'Creating .env.local for local anonymous Convex backend...' 'Yellow'
-    $content = @(
-        '# Deployment used by `npx convex dev`'
-        'CONVEX_DEPLOYMENT=anonymous:anonymous-hs-buddy'
-        ''
-        'VITE_CONVEX_URL=http://127.0.0.1:3210'
-        ''
-        'VITE_CONVEX_SITE_URL=http://127.0.0.1:3211'
-        ''
-    ) -join "`n"
-    Set-Content -Path $envPath -Value $content -NoNewline
+    if (-not (Test-Path $envPath)) {
+        Write-LauncherStep 'Creating .env.local for local anonymous Convex backend...' 'Yellow'
+        $content = @(
+            '# Deployment used by `npx convex dev`'
+            "CONVEX_DEPLOYMENT=$($defaults['CONVEX_DEPLOYMENT'])"
+            ''
+            "VITE_CONVEX_URL=$($defaults['VITE_CONVEX_URL'])"
+            ''
+            "VITE_CONVEX_SITE_URL=$($defaults['VITE_CONVEX_SITE_URL'])"
+            ''
+        ) -join "`n"
+        [IO.File]::WriteAllText($envPath, $content, [System.Text.UTF8Encoding]::new($false))
+        return
+    }
+
+    $raw = [IO.File]::ReadAllText($envPath)
+    $eol = if ($raw.Contains("`r`n")) { "`r`n" } else { "`n" }
+    $lines = [System.Collections.Generic.List[string]]::new()
+    if ($raw.Length -gt 0) {
+        $split = $raw -split "`r?`n"
+        # Preserve trailing newline without adding an extra blank entry on rewrite.
+        $endIndex = $split.Length
+        if ($endIndex -gt 0 -and $split[$endIndex - 1] -eq '' -and ($raw.EndsWith("`n") -or $raw.EndsWith("`r"))) {
+            $endIndex--
+        }
+        for ($i = 0; $i -lt $endIndex; $i++) {
+            $lines.Add($split[$i])
+        }
+    }
+
+    $seen = @{}
+    $changed = $false
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        $line = $lines[$i]
+        $match = [regex]::Match($line, '^\s*(?:export\s+)?(CONVEX_DEPLOYMENT|VITE_CONVEX_URL|VITE_CONVEX_SITE_URL)\s*=(.*)$')
+        if (-not $match.Success) { continue }
+
+        $key = $match.Groups[1].Value
+        $val = $match.Groups[2].Value
+        $seen[$key] = $true
+
+        $isValid = switch ($key) {
+            'CONVEX_DEPLOYMENT' { $val.Trim().Trim('"').Trim("'") -match '^anonymous:[A-Za-z0-9._-]+$' }
+            'VITE_CONVEX_URL' { Test-LocalConvexEndpoint -Value $val -ExpectedPort $script:ConvexApiPort }
+            'VITE_CONVEX_SITE_URL' { Test-LocalConvexEndpoint -Value $val -ExpectedPort ($script:ConvexApiPort + 1) }
+        }
+        if (-not $isValid) {
+            $lines[$i] = "$key=$($defaults[$key])"
+            $changed = $true
+        }
+    }
+
+    foreach ($key in $defaults.Keys) {
+        if (-not $seen.ContainsKey($key)) {
+            $lines.Add("$key=$($defaults[$key])")
+            $changed = $true
+        }
+    }
+
+    if ($changed) {
+        Write-LauncherStep 'Updating .env.local Convex entries for local anonymous backend (preserving other variables)...' 'Yellow'
+        [IO.File]::WriteAllText($envPath, ($lines -join $eol) + $eol, [System.Text.UTF8Encoding]::new($false))
+    }
 }
 
 function Invoke-RepoSetupIfNeeded([string] $RepoRoot, [bool] $RunSetup) {
