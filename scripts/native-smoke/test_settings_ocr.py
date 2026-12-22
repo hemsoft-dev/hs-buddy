@@ -530,6 +530,28 @@ class LabelGuards(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             ocr.find_label(words, "Accounts", navigation=True)
 
+    def test_sidebar_target_retries_at_3x_when_1x_ocr_misses_active_row(self):
+        chrome_1x = [
+            word("File", 28, 10, "m"), word("Edit", 64, 10, "m"),
+            word("View", 101, 10, "m"), word("Help", 146, 10, "m"),
+            word("Dashboard", 312, 44, "t"),
+            word("Needs", 326, 96, "h"), word("Review", 376, 96, "h"),
+            word("Filters", 830, 96, "h"), word("&", 862, 96, "h"), word("navigation", 872, 96, "h"),
+        ]
+        words_3x = [
+            dict(w, left=w["left"] * 3, top=w["top"] * 3, width=w["width"] * 3, height=w["height"] * 3)
+            for w in chrome_1x + [word("Needs", 107, 134, "sb"), word("Review", 147, 134, "sb")]
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            image = Path(directory) / "capture.png"
+            image.write_bytes(b"\x89PNG\r\n\x1a\n")
+            engine_attr = "recognize_windows" if sys.platform == "win32" else "recognize"
+            with patch.object(ocr, engine_attr, side_effect=[chrome_1x, words_3x]), \
+                    patch.object(ocr.subprocess, "run") as ffmpeg:
+                target = ocr.sidebar_target(image, "Needs Review")
+        self.assertEqual(ffmpeg.call_count, 1)
+        self.assertEqual((target["left"], target["top"]), (107.0, 134.0))
+
     def test_utf8_tesseract_output_is_independent_of_a_windows_code_page(self):
         output = ("level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
             "5\t1\t24\t1\t1\t1\t506\t387\t24\t10\t90\t‘Add\n"

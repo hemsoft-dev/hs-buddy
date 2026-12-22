@@ -328,20 +328,49 @@ def sidebar_target(image, labels):
     # Pin one engine per platform, as for workspace tabs. A selected mode's
     # label also appears as the content heading, so content-only is ambiguous.
     engine = recognize_windows if sys.platform == "win32" else lambda path: recognize(path, 11)
+    def locate_from(words):
+        try:
+            _, bottom = chrome_rows(words)
+        except AmbiguousLabel:
+            raise
+        except RuntimeError:
+            # Sparse OCR can read File as Fie on Mac. Reuse the workspace tab
+            # locator's validated painted bands without changing target engines.
+            # Four mode tabs can occupy the default strip. The farther-right
+            # blank portion still has to pass every existing band-layout guard.
+            _, bottom = workspace_geometry(image, strip=(.8, .1))
+        return sidebar_label(words, labels, workspace_bottom=bottom)
     words = engine(image)
     if image.is_file():
         image.with_suffix('.sidebar-ocr.json').write_text(json.dumps(words), encoding='utf-8')
     try:
-        _, bottom = chrome_rows(words)
+        return locate_from(words)
     except AmbiguousLabel:
         raise
     except RuntimeError:
-        # Sparse OCR can read File as Fie on Mac. Reuse the workspace tab
-        # locator's validated painted bands without changing target engines.
-        # Four mode tabs can occupy the default strip. The farther-right
-        # blank portion still has to pass every existing band-layout guard.
-        _, bottom = workspace_geometry(image, strip=(.8, .1))
-    return sidebar_label(words, labels, workspace_bottom=bottom)
+        if not image.is_file():
+            raise
+    # Active sidebar rows render white text on the primary accent background,
+    # which 1x OCR can drop. Retry on 3x and 3x-inverted analysis copies with
+    # the same pinned platform engine, scaling bounds back to window pixels.
+    last_error = None
+    for suffix, filters in ((".sidebar-analysis-3x.png", "scale=iw*3:ih*3:flags=neighbor"),
+            (".sidebar-analysis-3x-inverted.png", "scale=iw*3:ih*3:flags=neighbor,format=gray,negate")):
+        analysis = image.with_suffix(suffix)
+        subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", str(image),
+            "-vf", filters, "-frames:v", "1", str(analysis)],
+            capture_output=True, check=True, timeout=30,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+        raw = engine(analysis)
+        scaled = [dict(word, **{key: word[key] / 3 for key in ("left", "top", "width", "height")}) for word in raw]
+        analysis.with_suffix('.sidebar-ocr.json').write_text(json.dumps(raw), encoding='utf-8')
+        try:
+            return locate_from(scaled)
+        except AmbiguousLabel:
+            raise
+        except RuntimeError as error:
+            last_error = error
+    raise last_error
 
 
 CLOCK_TIME = re.compile(r"\d:\d")
