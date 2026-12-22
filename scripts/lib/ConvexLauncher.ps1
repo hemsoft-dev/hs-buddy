@@ -1,4 +1,4 @@
-# Shared local Convex dev-server lifecycle helpers for root launcher scripts.
+﻿# Shared local Convex dev-server lifecycle helpers for root launcher scripts.
 # Dot-source from a root script: . (Join-Path $PSScriptRoot 'scripts/lib/ConvexLauncher.ps1')
 
 . (Join-Path $PSScriptRoot 'PortUtils.ps1')
@@ -187,7 +187,62 @@ function Get-ListeningPortOwners([int] $Port) {
             Select-Object -ExpandProperty OwningProcess -Unique |
             Where-Object { $_ -gt 0 })
     }
-    return @(Get-PortOwner -Port $Port | Where-Object { $_ -gt 0 })
+    if (Get-Command lsof -ErrorAction SilentlyContinue) {
+        $pids = (& lsof -nP -iTCP:${Port} -sTCP:LISTEN -t 2>$null) -split "`n" |
+            Where-Object { $_ -match '^\s*\d+\s*$' } |
+            ForEach-Object { [int]$_.Trim() } |
+            Where-Object { $_ -gt 0 } |
+            Sort-Object -Unique
+        return @($pids)
+    }
+    if (Get-Command ss -ErrorAction SilentlyContinue) {
+        $lines = & ss -H -ltnp "sport = :$Port" 2>$null
+        $pids = foreach ($line in $lines) {
+            foreach ($m in [regex]::Matches([string]$line, 'pid=(\d+)')) {
+                [int]$m.Groups[1].Value
+            }
+        }
+        return @($pids | Where-Object { $_ -gt 0 } | Sort-Object -Unique)
+    }
+    if (Get-Command fuser -ErrorAction SilentlyContinue) {
+        $raw = (& fuser "$Port/tcp" 2>$null) -join ' '
+        $pids = foreach ($m in [regex]::Matches($raw, '\b(\d+)\b')) {
+            [int]$m.Groups[1].Value
+        }
+        return @($pids | Where-Object { $_ -gt 0 } | Sort-Object -Unique)
+    }
+    # No Unix socket-owner inspection command is installed on this host.
+    return $null
+}
+
+function Get-CommandLineFlagValue([string] $CommandLine, [string] $Flag) {
+    if (-not $CommandLine -or -not $Flag) { return $null }
+    $escaped = [regex]::Escape($Flag)
+    $quoted = [regex]::Match($CommandLine, "(?:^|\s)$escaped\s+""([^""]+)""")
+    if ($quoted.Success) { return $quoted.Groups[1].Value }
+    $singleQuoted = [regex]::Match($CommandLine, "(?:^|\s)$escaped\s+'([^']+)'")
+    if ($singleQuoted.Success) { return $singleQuoted.Groups[1].Value }
+    $unquoted = [regex]::Match($CommandLine, "(?:^|\s)$escaped\s+(\S+)")
+    if ($unquoted.Success) { return $unquoted.Groups[1].Value }
+    return $null
+}
+
+function Get-ExpectedConvexStateDir([string] $RepoRoot, [string] $InstanceName) {
+    # Mirrors convex 1.48+ deploymentStateDir(): prefer <repoRoot>/.convex/local/default
+    # when its config.json exists, then an existing legacy ~/.convex directory, else
+    # <repoRoot>/.convex/local/default.
+    $normalizedRoot = Get-NormalizedRepoRoot -RepoRoot $RepoRoot
+    $localDir = Join-Path (Join-Path (Join-Path $normalizedRoot '.convex') 'local') 'default'
+    if (Test-Path (Join-Path $localDir 'config.json')) {
+        return $localDir
+    }
+    if ($InstanceName) {
+        $legacyDir = Join-Path (Join-Path (Join-Path $HOME '.convex') 'anonymous-convex-backend-state') $InstanceName
+        if (Test-Path $legacyDir -PathType Container) {
+            return $legacyDir
+        }
+    }
+    return $localDir
 }
 
 function Get-ProcessParentMap {
@@ -220,7 +275,9 @@ function Get-ProcessCommandLine([int] $ProcessId) {
 
 function Test-PortOwnedByProcessTree([int] $Port, [int] $RootPid) {
     if ($Port -le 0 -or $RootPid -le 0) { return $false }
-    $owners = @(Get-ListeningPortOwners -Port $Port)
+    $owners = Get-ListeningPortOwners -Port $Port
+    if ($null -eq $owners) { return $false }
+    $owners = @($owners)
     if ($owners.Count -eq 0) { return $false }
     if ($owners -contains $RootPid) { return $true }
 
@@ -360,6 +417,27 @@ function Resolve-LocalConvexDeployment([string] $RepoRoot) {
 
     $envPath = Join-Path $RepoRoot '.env.local'
     if (-not (Test-Path $envPath)) {
+        # Inspect .env before creating .env.local so a fresh launch never shadows
+        # an existing deployment configured in .env (Convex loads .env.local first).
+        $dotEnvPath = Join-Path $RepoRoot '.env'
+        if (Test-Path $dotEnvPath) {
+            $dotEnv = Read-EnvFileValues -Path $dotEnvPath
+            if ($dotEnv['CONVEX_SELF_HOSTED_URL'] -or $dotEnv['CONVEX_SELF_HOSTED_ADMIN_KEY']) {
+                throw (Get-LinkedDeploymentErrorMessage -Description 'self-hosted Convex settings (CONVEX_SELF_HOSTED_URL/CONVEX_SELF_HOSTED_ADMIN_KEY) in .env')
+            }
+            if ($dotEnv['CONVEX_DEPLOY_KEY']) {
+                throw (Get-LinkedDeploymentErrorMessage -Description 'a deploy-key Convex configuration (CONVEX_DEPLOY_KEY) in .env')
+            }
+            $dotEnvConfigured = $dotEnv['CONVEX_DEPLOYMENT']
+            if ($dotEnvConfigured) {
+                if (Test-ValidAnonymousDeployment -Value $dotEnvConfigured) {
+                    if ($existingLocalAnon) { return "anonymous:$existingLocalAnon" }
+                    return $dotEnvConfigured
+                }
+                throw (Get-LinkedDeploymentErrorMessage -Description "CONVEX_DEPLOYMENT=$dotEnvConfigured in .env")
+            }
+        }
+
         $deployment = if ($existingLocalAnon) { "anonymous:$existingLocalAnon" } else { Get-DefaultAnonymousDeploymentName -RepoRoot $RepoRoot }
         Write-LauncherStep "Creating .env.local for local anonymous Convex backend ($deployment)..." 'Yellow'
         [IO.File]::WriteAllText($envPath, (Format-LocalConvexEnvContent -Deployment $deployment), [System.Text.UTF8Encoding]::new($false))
@@ -423,8 +501,9 @@ function Format-StartProcessArgument([string[]] $Arguments) {
 }
 
 function Format-PortOwnerSummary([int] $Port) {
-    $pids = @(Get-ListeningPortOwners -Port $Port)
-    if ($pids.Count -eq 0) {
+    $rawOwners = Get-ListeningPortOwners -Port $Port
+    $pids = if ($null -eq $rawOwners) { @() } else { @($rawOwners) }
+    if ($pids.Count -eq 0 -and $IsWindows) {
         $pids = @(Get-PortOwner -Port $Port)
     }
     if ($pids.Count -eq 0) {
@@ -669,7 +748,9 @@ function Find-ExternalCheckoutConvexEndpoint([string] $RepoRoot, [string] $Deplo
     }
     if (-not $endpoint -or -not (Test-LoopbackHttpUrl -Value $endpoint.ApiUrl)) { return $null }
     $uri = [System.Uri]$endpoint.ApiUrl
-    $owners = @(Get-ListeningPortOwners -Port $uri.Port)
+    $rawOwners = Get-ListeningPortOwners -Port $uri.Port
+    if ($null -eq $rawOwners) { return $null }
+    $owners = @($rawOwners)
     if ($owners.Count -eq 0) { return $null }
 
     foreach ($ownerPid in $owners) {
@@ -680,10 +761,19 @@ function Find-ExternalCheckoutConvexEndpoint([string] $RepoRoot, [string] $Deplo
             ($cmdLine -match 'convex-local-backend')
         if (-not $isConvexBackend) { continue }
 
+        $actualInstance = Get-CommandLineFlagValue -CommandLine $cmdLine -Flag '--instance-name'
+        $actualStorage = Get-CommandLineFlagValue -CommandLine $cmdLine -Flag '--local-storage'
+        if (-not $actualInstance -or -not $actualStorage) { continue }
+        $normalizedActualStorage = Get-NormalizedRepoRoot -RepoRoot $actualStorage
+
         foreach ($dep in $candidateDeployments) {
             $instanceName = $dep.Substring('anonymous:'.Length)
-            $pattern = '(?:^|\s)--instance-name\s+("?)' + [regex]::Escape($instanceName) + '\1(?:\s|$)'
-            if ([regex]::IsMatch($cmdLine, $pattern)) {
+            if ($actualInstance -cne $instanceName) { continue }
+            # Verify --local-storage points to THIS checkout's exact Convex state dir
+            # so two checkouts sharing the same basename never route writes to each other.
+            $expectedStateDir = Get-ExpectedConvexStateDir -RepoRoot $normalizedRoot -InstanceName $instanceName
+            $expectedStorage = Get-NormalizedRepoRoot -RepoRoot (Join-Path $expectedStateDir 'convex_local_storage')
+            if (Test-RepoRootEqual -Left $normalizedActualStorage -Right $expectedStorage) {
                 return [pscustomobject]@{
                     ApiUrl    = $endpoint.ApiUrl
                     SiteUrl   = $endpoint.SiteUrl
@@ -894,7 +984,12 @@ function Wait-ConvexReady($Server, [int] $TimeoutSeconds) {
         if ($text -match 'Convex functions ready') {
             $endpoint = Resolve-ReadyConvexEndpoint -RepoRoot $repoRoot
             $uri = [System.Uri]$endpoint.ApiUrl
-            if (Test-PortOwnedByProcessTree -Port $uri.Port -RootPid $process.Id) {
+            $portOwned = Test-PortOwnedByProcessTree -Port $uri.Port -RootPid $process.Id
+            if (-not $portOwned -and -not $IsWindows -and ($null -eq (Get-ListeningPortOwners -Port $uri.Port))) {
+                # Unix host without lsof/ss/fuser: rely on our spawned watcher's ready log + live loopback port.
+                $portOwned = Test-PortOpen -Port $uri.Port -Address $uri.Host
+            }
+            if ($portOwned) {
                 if ($Server -isnot [System.Diagnostics.Process] -and $Server.RepoRoot) {
                     $actualDeployment = Resolve-ActiveConvexDeployment -RepoRoot $repoRoot -EnvFile $envFile -FallbackDeployment $Server.Deployment
                     $Server.Deployment = $actualDeployment
@@ -981,16 +1076,30 @@ function Exit-ManagedConvexSession([string] $RepoRoot, $StartedServer, [bool] $L
             return
         }
 
-        # This launcher borrowed an existing backend. If its original starter already
-        # exited without -KeepConvex and handed off shutdown (stopWhenIdle=true), stop
-        # the backend now that no active clients remain.
-        if ($remaining.Count -eq 0 -and $receipt -and $receipt.stopWhenIdle -and $receipt.pid) {
+        # This launcher borrowed an existing backend. If this client passed
+        # -KeepConvex, clear any pending stopWhenIdle handoff so the backend stays
+        # running even after all clients exit. Otherwise, if no clients remain and
+        # the original starter handed off shutdown (stopWhenIdle=true), stop it now.
+        if ($receipt -and $receipt.stopWhenIdle -and $receipt.pid) {
             $receiptPid = [int]$receipt.pid
             $receiptTicks = Get-ReceiptStartTicks -Receipt $receipt
-            Remove-ConvexReceiptIfOwned -RepoRoot $normalizedRoot -ServerPid $receiptPid -StartTimeTicks $receiptTicks
-            if (Test-TrackedProcessAlive -ProcessId $receiptPid -StartTimeTicks $receiptTicks) {
-                Write-LauncherStep "Stopping shared local Convex server (PID $receiptPid) now that all Buddy launchers have exited..."
-                Stop-ProcessTreeById -ProcessId $receiptPid
+            if ($LeaveConvexRunning) {
+                if (Test-TrackedProcessAlive -ProcessId $receiptPid -StartTimeTicks $receiptTicks) {
+                    $apiUrl = if ($receipt.apiUrl) { [string]$receipt.apiUrl } else { '' }
+                    $siteUrl = if ($receipt.siteUrl) { [string]$receipt.siteUrl } else { '' }
+                    $isReady = $receipt.PSObject.Properties['ready'] -and [bool]$receipt.ready
+                    Write-ConvexReceipt -RepoRoot $normalizedRoot -Deployment ([string]$receipt.deployment) -ServerPid $receiptPid `
+                        -StartTimeTicks $receiptTicks -ApiUrl $apiUrl -SiteUrl $siteUrl -Ready $isReady -StopWhenIdle $false
+                    Write-LauncherStep "Convex left running (PID $receiptPid)." 'Yellow'
+                }
+                return
+            }
+            if ($remaining.Count -eq 0) {
+                Remove-ConvexReceiptIfOwned -RepoRoot $normalizedRoot -ServerPid $receiptPid -StartTimeTicks $receiptTicks
+                if (Test-TrackedProcessAlive -ProcessId $receiptPid -StartTimeTicks $receiptTicks) {
+                    Write-LauncherStep "Stopping shared local Convex server (PID $receiptPid) now that all Buddy launchers have exited..."
+                    Stop-ProcessTreeById -ProcessId $receiptPid
+                }
             }
         }
     }
