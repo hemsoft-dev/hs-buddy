@@ -530,6 +530,20 @@ class LabelGuards(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             ocr.find_label(words, "Copilot")
 
+    def test_navigation_supports_vertical_settings_sidebar_while_excluding_content_pane(self):
+        words = [
+            word("Settings", 72, 100, "heading"),
+            word("Accounts", 82, 140, "nav-1"),
+            word("Copilot", 82, 236, "nav-4"),
+            word("Notifications", 82, 268, "nav-5"),
+            word("Advanced", 82, 396, "nav-9"),
+            word("Copilot", 360, 300, "body-provider"),
+            word("Advanced", 420, 396, "body-heading"),
+        ]
+        self.assertEqual(ocr.find_label(words, "Copilot", navigation=True)["left"], 82)
+        self.assertEqual(ocr.find_label(words, "Notifications", navigation=True)["top"], 268)
+        self.assertEqual(ocr.find_label(words, "Advanced", navigation=True)["left"], 82)
+
     def test_phrase_bounds_use_only_the_requested_words(self):
         words = [word("GitHub", 80, 300, "a"), word("username", 120, 300, "a"), word("Organization", 640, 300, "a")]
         self.assertEqual(ocr.find_label(words, "github username"), dict(left=80, top=300, width=70, height=12))

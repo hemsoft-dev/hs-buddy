@@ -299,9 +299,32 @@ def content_words(words, chrome=None, *, workspace_bottom=None):
 
 
 def sidebar_label(words, labels, *, workspace_bottom=None):
-    """PR modes sit left of the enabled Repositories control in the workspace."""
+    """PR modes sit left of the workspace Repositories control or collapsed PR header."""
     words = content_words(words, workspace_bottom=workspace_bottom)
-    boundary = find_label(words, "Repositories", field=True)["left"]
+    try:
+        boundary = find_label(words, "Repositories", field=True)["left"]
+    except AmbiguousLabel:
+        raise
+    except RuntimeError:
+        # Fresh Wave 1 PR lists collapse Repositories behind "Filters & navigation".
+        # The PR list heading sits on the same header row as "Filters & navigation",
+        # strictly right of the "GitHub" sidebar heading, marking the main pane's left edge.
+        filters = find_label(words, "Filters & navigation")
+        gh_heading = find_label(
+            [word for word in words if word["left"] + word["width"] < filters["left"]],
+            "GitHub",
+            exact_line=True,
+        )
+        row_band = max(16, 2 * filters["height"])
+        header_words = [
+            word for word in words
+            if abs(word["top"] - filters["top"]) <= row_band
+            and word["left"] > gh_heading["left"] + gh_heading["width"] + 40
+            and word["left"] < filters["left"]
+        ]
+        if not header_words:
+            raise RuntimeError("Cannot locate the PR list header boundary beside 'Filters & navigation'")
+        boundary = min(word["left"] for word in header_words)
     return locate_label([word for word in words if word["left"] + word["width"] < boundary], labels)
 
 
@@ -410,7 +433,15 @@ def find_label(words, label, navigation=False, field=False, exact_line=False, ta
                 matches.append(dict(left=left, top=top, width=right-left, height=bottom-top, exact=exact))
     if navigation:
         heading = find_label(words, "Settings", exact_line=True)
-        matches = [match for match in matches if heading["top"] < match["top"] < heading["top"] + heading["height"] + 70]
+        strip_bottom = heading["top"] + heading["height"] + 70
+        sidebar_bottom = heading["top"] + heading["height"] + 500
+        matches = [
+            match for match in matches
+            if heading["top"] < match["top"] and (
+                match["top"] < strip_bottom
+                or (match["top"] < sidebar_bottom and abs(match["left"] - heading["left"]) <= 80)
+            )
+        ]
     if tab:
         anchor = find_label(words, "Filter loaded items", field=True)
         bottom = anchor["top"] + anchor["height"]

@@ -39,20 +39,21 @@ function Invoke-Main([bool] $RunSetup, [bool] $LeaveConvexRunning, [int] $Timeou
         'VITE_CONVEX_SITE_URL' = [Environment]::GetEnvironmentVariable('VITE_CONVEX_SITE_URL', 'Process')
     }
     try {
-        Initialize-LocalEnvFile -RepoRoot $PSScriptRoot
+        $deployment = Resolve-LocalConvexDeployment -RepoRoot $PSScriptRoot
         Invoke-RepoSetupIfNeeded -RepoRoot $PSScriptRoot -RunSetup $RunSetup
 
-        if (Test-PortOpen -Port $script:ConvexApiPort) {
-            Write-LauncherStep "Using the Convex server already running on port $script:ConvexApiPort." 'Green'
+        $resolvedEndpoint = Get-ReusableLocalConvexEndpoint -RepoRoot $PSScriptRoot -Deployment $deployment
+        if ($resolvedEndpoint) {
+            Write-LauncherStep "Using this checkout's running Convex server ($($resolvedEndpoint.ApiUrl))." 'Green'
         }
         else {
-            $convex = Start-ConvexServer -RepoRoot $PSScriptRoot
-            Wait-ConvexReady -Process $convex -TimeoutSeconds $TimeoutSeconds
-            Write-LauncherStep 'Convex functions ready.' 'Green'
+            $convex = Start-ConvexServer -RepoRoot $PSScriptRoot -Deployment $deployment
+            $resolvedEndpoint = Wait-ConvexReady -Server $convex -TimeoutSeconds $TimeoutSeconds
+            Write-LauncherStep "Convex functions ready ($($resolvedEndpoint.ApiUrl))." 'Green'
         }
 
-        $env:VITE_CONVEX_URL = Get-LocalConvexUrl
-        $env:VITE_CONVEX_SITE_URL = Get-LocalConvexSiteUrl
+        $env:VITE_CONVEX_URL = $resolvedEndpoint.ApiUrl
+        $env:VITE_CONVEX_SITE_URL = $resolvedEndpoint.SiteUrl
 
         Write-LauncherStep 'Launching legacy Electron Buddy (bun dev)...' 'Green'
         & bun dev
@@ -62,8 +63,8 @@ function Invoke-Main([bool] $RunSetup, [bool] $LeaveConvexRunning, [int] $Timeou
         foreach ($entry in $savedEnv.GetEnumerator()) {
             [Environment]::SetEnvironmentVariable($entry.Key, $entry.Value, 'Process')
         }
-        if ($convex -and -not $LeaveConvexRunning) { Stop-ConvexServer -Process $convex }
-        elseif ($convex) { Write-LauncherStep "Convex left running (PID $($convex.Id))." 'Yellow' }
+        if ($convex -and -not $LeaveConvexRunning) { Stop-ConvexServer -Server $convex }
+        elseif ($convex) { Write-LauncherStep "Convex left running (PID $($convex.Process.Id))." 'Yellow' }
         Pop-Location
     }
     exit $appExit

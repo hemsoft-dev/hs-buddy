@@ -915,6 +915,29 @@ class InstalledEvidence(unittest.TestCase):
         with self.assertRaises(desktop.settings.ocr.AmbiguousLabel):
             desktop.settings.ocr.sidebar_label(words + [dict(anchor, line='duplicate-boundary', top=anchor['top']+35)], 'My PRs')
 
+    def test_sidebar_scope_uses_collapsed_pr_header_when_repositories_is_hidden(self):
+        collapsed = [
+            dict(text='File', left=10, top=8, width=24, height=12, line='m'),
+            dict(text='Edit', left=42, top=8, width=24, height=12, line='m'),
+            dict(text='View', left=74, top=8, width=28, height=12, line='m'),
+            dict(text='Help', left=110, top=8, width=28, height=12, line='m'),
+            dict(text='Dashboard', left=60, top=36, width=64, height=12, line='t'),
+            dict(text='GitHub', left=60, top=80, width=44, height=12, line='s0'),
+            dict(text='My', left=72, top=120, width=18, height=12, line='s1'),
+            dict(text='PRs', left=94, top=120, width=22, height=12, line='s1'),
+            dict(text='Needs', left=72, top=152, width=36, height=12, line='s2'),
+            dict(text='Review', left=112, top=152, width=42, height=12, line='s2'),
+            dict(text='Needs', left=280, top=80, width=38, height=14, line='h1'),
+            dict(text='Review', left=322, top=80, width=44, height=14, line='h1'),
+            dict(text='Filters', left=920, top=80, width=38, height=12, line='h2'),
+            dict(text='&', left=962, top=80, width=10, height=12, line='h2'),
+            dict(text='navigation', left=976, top=80, width=60, height=12, line='h2'),
+        ]
+        target = desktop.settings.ocr.sidebar_label(collapsed, 'Needs Review')
+        self.assertEqual((target['left'], target['top']), (72, 152))
+        my_prs = desktop.settings.ocr.sidebar_label(collapsed, 'My PRs')
+        self.assertEqual((my_prs['left'], my_prs['top']), (72, 120))
+
     def test_windows_driver_passes_the_explicit_sidebar_action_to_its_owned_input_helper(self):
         with TemporaryDirectory() as temporary:
             root = Path(temporary)

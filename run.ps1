@@ -173,15 +173,17 @@ function Invoke-Main {
 
     Push-Location $PSScriptRoot
     try {
+        $resolvedEndpoint = $null
         if ($manageLocalConvex) {
-            Initialize-LocalEnvFile -RepoRoot $PSScriptRoot
+            $deployment = Resolve-LocalConvexDeployment -RepoRoot $PSScriptRoot
             Invoke-RepoSetupIfNeeded -RepoRoot $PSScriptRoot -RunSetup $RunSetup
 
-            if (Test-PortOpen -Port $script:ConvexApiPort) {
-                Write-LauncherStep "Using the Convex server already running on port $script:ConvexApiPort." 'Green'
+            $resolvedEndpoint = Get-ReusableLocalConvexEndpoint -RepoRoot $PSScriptRoot -Deployment $deployment
+            if ($resolvedEndpoint) {
+                Write-LauncherStep "Using this checkout's running Convex server ($($resolvedEndpoint.ApiUrl))." 'Green'
             }
             else {
-                $convex = Start-ConvexServer -RepoRoot $PSScriptRoot
+                $convex = Start-ConvexServer -RepoRoot $PSScriptRoot -Deployment $deployment
             }
         }
 
@@ -198,15 +200,15 @@ function Invoke-Main {
         }
 
         if ($convex) {
-            Wait-ConvexReady -Process $convex -TimeoutSeconds $TimeoutSeconds
-            Write-LauncherStep 'Convex functions ready.' 'Green'
+            $resolvedEndpoint = Wait-ConvexReady -Server $convex -TimeoutSeconds $TimeoutSeconds
+            Write-LauncherStep "Convex functions ready ($($resolvedEndpoint.ApiUrl))." 'Green'
         }
 
-        if ($effectiveConvexUrl) {
-            $env:BUDDY_CONVEX_URL = $effectiveConvexUrl
+        if ($resolvedEndpoint) {
+            $env:BUDDY_CONVEX_URL = $resolvedEndpoint.ApiUrl
         }
-        elseif ($manageLocalConvex) {
-            $env:BUDDY_CONVEX_URL = Get-LocalConvexUrl
+        elseif ($effectiveConvexUrl) {
+            $env:BUDDY_CONVEX_URL = $effectiveConvexUrl
         }
         if ($OverrideConfigPath) { $env:BUDDY_CONFIG_PATH = $OverrideConfigPath }
         if (-not $env:RUST_LOG) { $env:RUST_LOG = $RustLogLevel }
@@ -227,8 +229,8 @@ function Invoke-Main {
         foreach ($entry in $savedEnv.GetEnumerator()) {
             [Environment]::SetEnvironmentVariable($entry.Key, $entry.Value, 'Process')
         }
-        if ($convex -and -not $LeaveConvexRunning) { Stop-ConvexServer -Process $convex }
-        elseif ($convex) { Write-LauncherStep "Convex left running (PID $($convex.Id))." 'Yellow' }
+        if ($convex -and -not $LeaveConvexRunning) { Stop-ConvexServer -Server $convex }
+        elseif ($convex) { Write-LauncherStep "Convex left running (PID $($convex.Process.Id))." 'Yellow' }
         Pop-Location
     }
 
