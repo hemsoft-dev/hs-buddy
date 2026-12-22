@@ -1986,15 +1986,15 @@ impl GitHubView {
                         cx.notify();
                     })),
             )
-            .child(
+            .children((!self.show_list_tools).then(|| {
                 Button::new("github-list-refresh")
                     .small()
                     .icon(IconName::RefreshCw)
                     .accessibility_label("Refresh pull requests")
                     .tooltip("Refresh pull requests")
                     .disabled(self.loading || self.write_busy)
-                    .on_click(cx.listener(|this, _, _, cx| this.load(true, false, cx))),
-            )
+                    .on_click(cx.listener(|this, _, _, cx| this.load(true, false, cx)))
+            }))
             .into_any_element()
     }
 

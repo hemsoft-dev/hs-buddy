@@ -414,6 +414,37 @@ function Test-ValidAnonymousDeployment([string] $Value) {
     return [regex]::IsMatch($Value, '^anonymous:anonymous-[A-Za-z0-9._-]+$')
 }
 
+function Test-ValidLinkedLocalDeployment([string] $Value) {
+    if (-not $Value) { return $false }
+    return [regex]::IsMatch($Value, '^local:local-[A-Za-z0-9._-]+$')
+}
+
+function Test-ValidManagedLocalDeployment([string] $Value) {
+    return (Test-ValidAnonymousDeployment -Value $Value) -or (Test-ValidLinkedLocalDeployment -Value $Value)
+}
+
+function Assert-NoSymlinkedProjectLocalConvexState([string] $RepoRoot) {
+    $normalizedRoot = Get-NormalizedRepoRoot -RepoRoot $RepoRoot
+    $dotConvexDir = Join-Path $normalizedRoot '.convex'
+    $localDir = Join-Path $dotConvexDir 'local'
+    $defaultDir = Join-Path $localDir 'default'
+    $pathsToCheck = @(
+        $dotConvexDir
+        $localDir
+        $defaultDir
+        (Join-Path $defaultDir 'config.json')
+        (Join-Path $defaultDir 'convex_local_storage')
+        (Join-Path $defaultDir 'convex_local_backend.sqlite3')
+    )
+    foreach ($candidatePath in $pathsToCheck) {
+        if (-not (Test-Path -LiteralPath $candidatePath)) { continue }
+        $item = Get-Item -LiteralPath $candidatePath -Force
+        if ($item.LinkType -or (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+            throw "Refusing to use symlinked project-local Convex state path: $candidatePath"
+        }
+    }
+}
+
 function Format-LocalConvexEnvContent([string] $Deployment) {
     return @(
         '# Deployment used by `npx convex dev`'
@@ -427,26 +458,32 @@ function Format-LocalConvexEnvContent([string] $Deployment) {
 }
 
 function Get-LinkedDeploymentErrorMessage([string] $Description, [string] $ResetHint = 'remove `.env.local` and `.convex/local/default`') {
-    return ("This checkout has $Description rather than an anonymous local deployment. " +
-        'Starting an anonymous local backend in the same checkout can overwrite linked, deploy-key, or self-hosted deployment configuration. ' +
+    return ("This checkout has $Description rather than a local Convex deployment. " +
+        'Starting a local backend in the same checkout can conflict with remote cloud, deploy-key, or self-hosted deployment configuration. ' +
         'Start that backend explicitly with `bun run convex:dev`, then launch native Buddy with `./run.ps1 -ConvexUrl <url>` ' +
         'or legacy Electron with `./run-electron.ps1 -ConvexUrl <url>` or `bun dev`. To switch to an anonymous local backend instead, ' +
         "$ResetHint.")
 }
 
-function Assert-NoLinkedLocalState([string] $RepoRoot) {
-    $localCfg = Read-ProjectLocalConvexConfig -RepoRoot $RepoRoot
+function Get-ProjectLocalConvexDeployment([string] $RepoRoot) {
+    $normalizedRoot = Get-NormalizedRepoRoot -RepoRoot $RepoRoot
+    Assert-NoSymlinkedProjectLocalConvexState -RepoRoot $normalizedRoot
+    $localCfg = Read-ProjectLocalConvexConfig -RepoRoot $normalizedRoot
     if (-not $localCfg) { return $null }
 
-    $depName = if ($localCfg.PSObject.Properties['deploymentName']) { [string]$localCfg.deploymentName } else { '' }
-    $hasCloudLink = ($localCfg.PSObject.Properties['projectSlug'] -and $localCfg.projectSlug) -or
+    $depName = if ($localCfg.PSObject.Properties['deploymentName'] -and $localCfg.deploymentName) { [string]$localCfg.deploymentName } else { '' }
+    $hasCloudMetadata = ($localCfg.PSObject.Properties['projectSlug'] -and $localCfg.projectSlug) -or
         ($localCfg.PSObject.Properties['teamSlug'] -and $localCfg.teamSlug) -or
-        ($depName -and -not [regex]::IsMatch($depName, '^anonymous-[A-Za-z0-9._-]+$'))
-    if ($hasCloudLink) {
-        $label = if ($depName) { "project-local linked Convex state ($depName in .convex/local/default/config.json)" } else { 'project-local linked Convex state (.convex/local/default/config.json)' }
-        throw (Get-LinkedDeploymentErrorMessage -Description $label -ResetHint 'remove `.convex/local/default` and any `.env.local`')
+        ($localCfg.PSObject.Properties['cloudProjectId'] -and $localCfg.cloudProjectId)
+
+    if ([regex]::IsMatch($depName, '^anonymous-[A-Za-z0-9._-]+$') -and -not $hasCloudMetadata) {
+        return "anonymous:$depName"
     }
-    return $depName
+    if ([regex]::IsMatch($depName, '^local-[A-Za-z0-9._-]+$')) {
+        return "local:$depName"
+    }
+    $label = if ($depName) { "project-local non-local Convex state ($depName in .convex/local/default/config.json)" } else { 'project-local non-local Convex state (.convex/local/default/config.json)' }
+    throw (Get-LinkedDeploymentErrorMessage -Description $label -ResetHint 'remove `.convex/local/default` and any `.env.local`')
 }
 
 function Resolve-ActiveConvexDeployment([string] $RepoRoot, [string] $EnvFile = '', [string] $FallbackDeployment = '') {
@@ -457,18 +494,33 @@ function Resolve-ActiveConvexDeployment([string] $RepoRoot, [string] $EnvFile = 
         if ([regex]::IsMatch($depName, '^anonymous-[A-Za-z0-9._-]+$')) {
             return "anonymous:$depName"
         }
+        if ([regex]::IsMatch($depName, '^local-[A-Za-z0-9._-]+$')) {
+            return "local:$depName"
+        }
     }
     if ($EnvFile -and (Test-Path -LiteralPath $EnvFile)) {
         $envFileValues = Read-EnvFileValues -Path $EnvFile
-        if (Test-ValidAnonymousDeployment -Value ([string]$envFileValues['CONVEX_DEPLOYMENT'])) {
+        if (Test-ValidManagedLocalDeployment -Value ([string]$envFileValues['CONVEX_DEPLOYMENT'])) {
             return [string]$envFileValues['CONVEX_DEPLOYMENT']
         }
     }
     $dotEnvValues = Read-EnvFileValues -Path (Join-Path $normalizedRoot '.env.local')
-    if (Test-ValidAnonymousDeployment -Value ([string]$dotEnvValues['CONVEX_DEPLOYMENT'])) {
+    if (Test-ValidManagedLocalDeployment -Value ([string]$dotEnvValues['CONVEX_DEPLOYMENT'])) {
         return [string]$dotEnvValues['CONVEX_DEPLOYMENT']
     }
     return $FallbackDeployment
+}
+
+function Get-LegacyConvexStateDir([string] $Deployment) {
+    if (Test-ValidAnonymousDeployment -Value $Deployment) {
+        $bare = $Deployment.Substring('anonymous:'.Length)
+        return Join-Path (Join-Path (Join-Path $HOME '.convex') 'anonymous-convex-backend-state') $bare
+    }
+    if (Test-ValidLinkedLocalDeployment -Value $Deployment) {
+        $bare = $Deployment.Substring('local:'.Length)
+        return Join-Path (Join-Path (Join-Path $HOME '.convex') 'convex-backend-state') $bare
+    }
+    return $null
 }
 
 function Get-LegacyAnonymousStateDir([string] $BareDeploymentName) {
@@ -554,24 +606,27 @@ function Copy-DirectoryWithoutSymlinks([string] $SourceDir, [string] $Destinatio
     }
 }
 
-function Import-LegacyAnonymousStateToCheckout([string] $RepoRoot, [string] $Deployment) {
-    # Non-destructively copy an existing stopped legacy anonymous Convex database
-    # into `<repoRoot>/.convex/local/default` so this checkout preserves its existing
-    # data on one-command startup while remaining completely isolated from both the
-    # user-wide legacy directory and any other checkout configured with the same name.
-    if (-not (Test-ValidAnonymousDeployment -Value $Deployment)) { return $false }
+function Import-LegacyLocalStateToCheckout([string] $RepoRoot, [string] $Deployment) {
+    # Non-destructively copy an existing stopped legacy local or anonymous Convex
+    # database into `<repoRoot>/.convex/local/default` so this checkout preserves
+    # its existing data on one-command startup while remaining completely isolated
+    # from both the user-wide legacy directory and any other checkout.
+    if (-not (Test-ValidManagedLocalDeployment -Value $Deployment)) { return $false }
     $normalizedRoot = Get-NormalizedRepoRoot -RepoRoot $RepoRoot
-    $bareName = $Deployment.Substring('anonymous:'.Length)
-    $legacyDir = Get-LegacyAnonymousStateDir -BareDeploymentName $bareName
+    $isLinkedLocal = Test-ValidLinkedLocalDeployment -Value $Deployment
+    $bareName = $Deployment.Substring($Deployment.IndexOf(':') + 1)
+    $legacyDir = Get-LegacyConvexStateDir -Deployment $Deployment
+    if (-not $legacyDir) { return $false }
     $legacyConfigPath = Join-Path $legacyDir 'config.json'
     if (-not (Test-Path -LiteralPath $legacyConfigPath -PathType Leaf)) {
         return $false
     }
 
     return (Invoke-WithConvexCheckoutLock -RepoRoot $normalizedRoot -ScriptBlock {
+        Assert-NoSymlinkedProjectLocalConvexState -RepoRoot $normalizedRoot
         $localConfigPath = Get-ProjectLocalConvexConfigPath -RepoRoot $normalizedRoot
         if (Test-Path -LiteralPath $localConfigPath) {
-            Assert-NoLinkedLocalState -RepoRoot $normalizedRoot | Out-Null
+            Get-ProjectLocalConvexDeployment -RepoRoot $normalizedRoot | Out-Null
             return $true
         }
 
@@ -604,11 +659,16 @@ function Import-LegacyAnonymousStateToCheckout([string] $RepoRoot, [string] $Dep
         else {
             ''
         }
-        $hasCloudLink = ($legacyCfg.PSObject.Properties['projectSlug'] -and $legacyCfg.projectSlug) -or
-            ($legacyCfg.PSObject.Properties['teamSlug'] -and $legacyCfg.teamSlug) -or
-            ($legacyCfg.PSObject.Properties['cloudProjectId'] -and $legacyCfg.cloudProjectId) -or
+        $hasUnexpectedLink = if ($isLinkedLocal) {
             ($cfgDepName -and ($cfgDepName -cne $bareName))
-        if ($hasCloudLink) {
+        }
+        else {
+            ($legacyCfg.PSObject.Properties['projectSlug'] -and $legacyCfg.projectSlug) -or
+                ($legacyCfg.PSObject.Properties['teamSlug'] -and $legacyCfg.teamSlug) -or
+                ($legacyCfg.PSObject.Properties['cloudProjectId'] -and $legacyCfg.cloudProjectId) -or
+                ($cfgDepName -and ($cfgDepName -cne $bareName))
+        }
+        if ($hasUnexpectedLink) {
             throw (Get-LinkedDeploymentErrorMessage -Description "legacy Convex state at $legacyDir with linked or mismatched config" -ResetHint 'remove `.env.local` and `.convex/local/default`')
         }
 
@@ -658,31 +718,36 @@ function Import-LegacyAnonymousStateToCheckout([string] $RepoRoot, [string] $Dep
 }
 
 function Assert-NoLegacyStateCollision([string] $RepoRoot, [string[]] $Deployments = @()) {
-    # When a checkout has no project-local `.convex/local/default/config.json`,
-    # Convex 1.48+ will open a user-wide legacy directory under
-    # `~/.convex/anonymous-convex-backend-state/<name>` if any requested,
-    # generated, or basename-fallback (`anonymous-<leaf>`) name exists there.
-    # Refuse cleanly so two checkouts can never attach to or push functions to
-    # the same user-wide legacy database.
+    # Always reject symlinked/junctioned `.convex` paths first so another checkout's
+    # database can never masquerade as checkout-local state. When a checkout has no
+    # project-local `.convex/local/default/config.json`, refuse if Convex 1.48+ would
+    # resolve to a user-wide legacy directory under `~/.convex/*convex-backend-state/`.
     $normalizedRoot = Get-NormalizedRepoRoot -RepoRoot $RepoRoot
+    Assert-NoSymlinkedProjectLocalConvexState -RepoRoot $normalizedRoot
     if (Test-Path -LiteralPath (Get-ProjectLocalConvexConfigPath -RepoRoot $normalizedRoot)) {
         return
     }
     $leaf = Split-Path -Leaf $normalizedRoot
-    $namesToCheck = [System.Collections.Generic.List[string]]::new()
+    $anonNames = [System.Collections.Generic.List[string]]::new()
+    $localNames = [System.Collections.Generic.List[string]]::new()
     foreach ($candidateDep in $Deployments) {
         if (Test-ValidAnonymousDeployment -Value $candidateDep) {
             $bare = $candidateDep.Substring('anonymous:'.Length)
-            if ($namesToCheck -cnotcontains $bare) { $namesToCheck.Add($bare) }
+            if ($anonNames -cnotcontains $bare) { $anonNames.Add($bare) }
+        }
+        elseif (Test-ValidLinkedLocalDeployment -Value $candidateDep) {
+            $bare = $candidateDep.Substring('local:'.Length)
+            if ($localNames -cnotcontains $bare) { $localNames.Add($bare) }
         }
     }
     $fallbackName = "anonymous-$leaf"
-    if ($namesToCheck -cnotcontains $fallbackName) {
-        $namesToCheck.Add($fallbackName)
+    if ($anonNames -cnotcontains $fallbackName) {
+        $anonNames.Add($fallbackName)
     }
-    $legacyRoot = Join-Path (Join-Path $HOME '.convex') 'anonymous-convex-backend-state'
-    foreach ($candidate in $namesToCheck) {
-        $legacyDir = Join-Path $legacyRoot $candidate
+
+    $anonLegacyRoot = Join-Path (Join-Path $HOME '.convex') 'anonymous-convex-backend-state'
+    foreach ($candidate in $anonNames) {
+        $legacyDir = Join-Path $anonLegacyRoot $candidate
         if (Test-Path -LiteralPath $legacyDir -PathType Container) {
             throw ('This checkout has no project-local Convex state (`.convex/local/default/config.json`), ' +
                 "and a legacy user-wide Convex database already exists at $legacyDir. " +
@@ -690,12 +755,28 @@ function Assert-NoLegacyStateCollision([string] $RepoRoot, [string[]] $Deploymen
                 'Move or remove that legacy directory, or start that legacy backend explicitly with `bun run convex:dev` and connect with `./run.ps1 -ConvexUrl <url>` or `./run-electron.ps1 -ConvexUrl <url>`.')
         }
     }
+
+    if ($localNames.Count -gt 0) {
+        $localLegacyRoot = Join-Path (Join-Path $HOME '.convex') 'convex-backend-state'
+        if (Test-Path -LiteralPath $localLegacyRoot -PathType Container) {
+            foreach ($dir in (Get-ChildItem -LiteralPath $localLegacyRoot -Directory -ErrorAction SilentlyContinue)) {
+                foreach ($bare in $localNames) {
+                    if ($dir.Name -ceq $bare -or $dir.Name.StartsWith("$bare-", [System.StringComparison]::Ordinal) -or $bare.StartsWith("$($dir.Name)-", [System.StringComparison]::Ordinal)) {
+                        throw ('This checkout has no project-local Convex state (`.convex/local/default/config.json`), ' +
+                            "and a legacy user-wide local Convex database already exists at $($dir.FullName). " +
+                            'Managed local launch requires checkout-isolated state so separate checkouts never share or push functions to the same legacy database. ' +
+                            'Move or remove that legacy directory, or start that legacy backend explicitly with `bun run convex:dev` and connect with `./run.ps1 -ConvexUrl <url>` or `./run-electron.ps1 -ConvexUrl <url>`.')
+                    }
+                }
+            }
+        }
+    }
 }
 
 function Resolve-LocalConvexDeployment([string] $RepoRoot) {
     $normalizedRoot = Get-NormalizedRepoRoot -RepoRoot $RepoRoot
-    # Guard against overwriting linked project-local state even when .env.local is absent.
-    $existingLocalAnon = Assert-NoLinkedLocalState -RepoRoot $normalizedRoot
+    # Guard against symlinked `.convex` paths and remote/non-local state even when .env.local is absent.
+    $existingLocalDep = Get-ProjectLocalConvexDeployment -RepoRoot $normalizedRoot
 
     $envLocalPath = Join-Path $normalizedRoot '.env.local'
     $dotEnvPath = Join-Path $normalizedRoot '.env'
@@ -740,15 +821,25 @@ function Resolve-LocalConvexDeployment([string] $RepoRoot) {
     $configuredFromDotEnv = $dotEnvValues['CONVEX_DEPLOYMENT']
     $configured = if ($configuredFromLocal) { $configuredFromLocal } else { $configuredFromDotEnv }
     if ($configured) {
-        if (Test-ValidAnonymousDeployment -Value $configured) {
-            if ($existingLocalAnon) { return "anonymous:$existingLocalAnon" }
+        if (Test-ValidManagedLocalDeployment -Value $configured) {
+            if ($existingLocalDep) {
+                $bothAnon = (Test-ValidAnonymousDeployment -Value $configured) -and (Test-ValidAnonymousDeployment -Value $existingLocalDep)
+                if ($bothAnon -or ($existingLocalDep -ceq $configured)) {
+                    return $existingLocalDep
+                }
+                $fromLocal = [bool]$configuredFromLocal
+                $source = if ($fromLocal) { '.env.local' } else { '.env' }
+                throw ("Checkout Convex deployment mismatch: $source selects $configured, " +
+                    "but .convex/local/default/config.json is configured for $existingLocalDep. " +
+                    'Align `.env.local` and `.convex/local/default`, or start Convex manually with `bun run convex:dev`.')
+            }
             # If this checkout's .env.local/.env points to an existing stopped legacy
-            # anonymous database, copy it once into checkout-local `.convex/local/default`
+            # local/anonymous database, copy it once into checkout-local `.convex/local/default`
             # so startup succeeds with existing data while never writing to or sharing
             # the user-wide legacy directory across checkouts.
-            if (Import-LegacyAnonymousStateToCheckout -RepoRoot $normalizedRoot -Deployment $configured) {
-                $importedAnon = Assert-NoLinkedLocalState -RepoRoot $normalizedRoot
-                if ($importedAnon) { return "anonymous:$importedAnon" }
+            if (Import-LegacyLocalStateToCheckout -RepoRoot $normalizedRoot -Deployment $configured) {
+                $importedDep = Get-ProjectLocalConvexDeployment -RepoRoot $normalizedRoot
+                if ($importedDep) { return $importedDep }
                 return $configured
             }
             Assert-NoLegacyStateCollision -RepoRoot $normalizedRoot -Deployments @($configured)
@@ -760,13 +851,17 @@ function Resolve-LocalConvexDeployment([string] $RepoRoot) {
         throw (Get-LinkedDeploymentErrorMessage -Description "CONVEX_DEPLOYMENT=$configured in $source" -ResetHint $hint)
     }
 
-    $deployment = if ($existingLocalAnon) { "anonymous:$existingLocalAnon" } else { Get-DefaultAnonymousDeploymentName -RepoRoot $normalizedRoot }
+    if ($existingLocalDep -and (Test-ValidLinkedLocalDeployment -Value $existingLocalDep)) {
+        return $existingLocalDep
+    }
+
+    $deployment = if ($existingLocalDep) { $existingLocalDep } else { Get-DefaultAnonymousDeploymentName -RepoRoot $normalizedRoot }
 
     # No CONVEX_DEPLOYMENT configured in .env.local or .env. If this checkout also
     # has no project-local config yet, check BOTH the generated deployment name and
     # the checkout basename fallback against user-wide legacy state before writing
     # `.env.local` or launching Convex.
-    if (-not $existingLocalAnon) {
+    if (-not $existingLocalDep) {
         Assert-NoLegacyStateCollision -RepoRoot $normalizedRoot -Deployments @($deployment)
     }
 
@@ -784,11 +879,22 @@ function Write-LocalConvexEnvFile([string] $RepoRoot, [string] $Deployment) {
 }
 
 function Invoke-RepoSetupIfNeeded([string] $RepoRoot, [bool] $RunSetup) {
-    if ($RunSetup -or -not (Test-Path -LiteralPath (Join-Path $RepoRoot 'node_modules'))) {
+    if ($RunSetup) {
         Write-LauncherStep 'Running bun run setup...'
         & bun run setup
         if ($LASTEXITCODE -ne 0) {
             throw "bun run setup failed with exit code $LASTEXITCODE"
+        }
+        return
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $RepoRoot 'node_modules'))) {
+        # Neither run.ps1 nor run-electron.ps1 invokes Aspire; only install JS
+        # dependencies on implicit first-run bootstrap so fresh checkouts without
+        # Aspire installed can still start local Convex and Buddy.
+        Write-LauncherStep 'Installing JS dependencies (bun install --frozen-lockfile)...'
+        & bun install --frozen-lockfile
+        if ($LASTEXITCODE -ne 0) {
+            throw "bun install --frozen-lockfile failed with exit code $LASTEXITCODE"
         }
     }
 }
@@ -831,25 +937,43 @@ function Write-ConvexReceipt(
     [string] $SiteUrl,
     [bool] $Ready = $false,
     [bool] $StopWhenIdle = $false,
-    [bool] $KeepRunning = $false
+    [bool] $KeepRunning = $false,
+    [int] $StarterPid = 0,
+    [long] $StarterStartTimeTicks = 0
 ) {
     $receiptPath = Get-ConvexReceiptPath -RepoRoot $RepoRoot
     $receipt = [ordered]@{
-        repoRoot       = Get-NormalizedRepoRoot -RepoRoot $RepoRoot
-        deployment     = $Deployment
-        pid            = $ServerPid
-        startTimeTicks = $StartTimeTicks
-        apiUrl         = $ApiUrl
-        siteUrl        = $SiteUrl
-        ready          = $Ready
-        stopWhenIdle   = $StopWhenIdle
-        keepRunning    = $KeepRunning
+        repoRoot              = Get-NormalizedRepoRoot -RepoRoot $RepoRoot
+        deployment            = $Deployment
+        pid                   = $ServerPid
+        startTimeTicks        = $StartTimeTicks
+        apiUrl                = $ApiUrl
+        siteUrl               = $SiteUrl
+        ready                 = $Ready
+        stopWhenIdle          = $StopWhenIdle
+        keepRunning           = $KeepRunning
+        starterPid            = $StarterPid
+        starterStartTimeTicks = $StarterStartTimeTicks
     } | ConvertTo-Json
     # Write atomically via a temp file + overwrite move so concurrent readers
     # never observe an empty or partially written receipt.
     $tmpPath = "$receiptPath.tmp.$PID"
     [IO.File]::WriteAllText($tmpPath, $receipt, [System.Text.UTF8Encoding]::new($false))
     [IO.File]::Move($tmpPath, $receiptPath, $true)
+}
+
+function Get-ReceiptStarterPid($Receipt) {
+    if ($Receipt -and $Receipt.PSObject.Properties['starterPid'] -and $Receipt.starterPid) {
+        return [int]$Receipt.starterPid
+    }
+    return 0
+}
+
+function Get-ReceiptStarterStartTicks($Receipt) {
+    if ($Receipt -and $Receipt.PSObject.Properties['starterStartTimeTicks'] -and $Receipt.starterStartTimeTicks) {
+        return [long]$Receipt.starterStartTimeTicks
+    }
+    return [long]0
 }
 
 function Read-ConvexReceipt([string] $RepoRoot) {
@@ -937,12 +1061,12 @@ function Resolve-ReadyConvexEndpoint([string] $RepoRoot) {
     }
 }
 
-function Get-CheckoutAnonymousDeployments([string] $RepoRoot, [string] $RequestedDeployment = '') {
+function Get-CheckoutLocalDeployments([string] $RepoRoot, [string] $RequestedDeployment = '') {
     $normalizedRoot = Get-NormalizedRepoRoot -RepoRoot $RepoRoot
     $deployments = [System.Collections.Generic.List[string]]::new()
     $addIfValid = {
         param([string] $Candidate)
-        if ((Test-ValidAnonymousDeployment -Value $Candidate) -and ($deployments -cnotcontains $Candidate)) {
+        if ((Test-ValidManagedLocalDeployment -Value $Candidate) -and ($deployments -cnotcontains $Candidate)) {
             $deployments.Add($Candidate)
         }
     }
@@ -952,6 +1076,9 @@ function Get-CheckoutAnonymousDeployments([string] $RepoRoot, [string] $Requeste
         $depName = [string]$localCfg.deploymentName
         if ([regex]::IsMatch($depName, '^anonymous-[A-Za-z0-9._-]+$')) {
             & $addIfValid "anonymous:$depName"
+        }
+        elseif ([regex]::IsMatch($depName, '^local-[A-Za-z0-9._-]+$')) {
+            & $addIfValid "local:$depName"
         }
     }
 
@@ -969,8 +1096,8 @@ function Get-CheckoutAnonymousDeployments([string] $RepoRoot, [string] $Requeste
 }
 
 function Test-DeploymentMatchesCheckout([string] $RepoRoot, [string] $ReceiptDeployment, [string] $RequestedDeployment) {
-    if (-not (Test-ValidAnonymousDeployment -Value $ReceiptDeployment)) { return $false }
-    $known = @(Get-CheckoutAnonymousDeployments -RepoRoot $RepoRoot -RequestedDeployment $RequestedDeployment)
+    if (-not (Test-ValidManagedLocalDeployment -Value $ReceiptDeployment)) { return $false }
+    $known = @(Get-CheckoutLocalDeployments -RepoRoot $RepoRoot -RequestedDeployment $RequestedDeployment)
     foreach ($dep in $known) {
         if ($ReceiptDeployment -ceq $dep) { return $true }
     }
@@ -1041,9 +1168,12 @@ function Get-VerifiedReusableEndpointFromReceipt([string] $RepoRoot, [string] $D
             if ($liveVerified) {
                 $stopWhenIdle = $Receipt.PSObject.Properties['stopWhenIdle'] -and [bool]$Receipt.stopWhenIdle
                 $keepRunning = $Receipt.PSObject.Properties['keepRunning'] -and [bool]$Receipt.keepRunning
+                $starterPid = Get-ReceiptStarterPid -Receipt $Receipt
+                $starterTicks = Get-ReceiptStarterStartTicks -Receipt $Receipt
                 Write-ConvexReceipt -RepoRoot $normalizedRoot -Deployment $activeDeployment -ServerPid $serverPid `
                     -StartTimeTicks $startTicks -ApiUrl $resolved.ApiUrl -SiteUrl $resolved.SiteUrl `
-                    -Ready $true -StopWhenIdle $stopWhenIdle -KeepRunning $keepRunning
+                    -Ready $true -StopWhenIdle $stopWhenIdle -KeepRunning $keepRunning `
+                    -StarterPid $starterPid -StarterStartTimeTicks $starterTicks
                 return [pscustomobject]@{
                     ApiUrl    = $resolved.ApiUrl
                     SiteUrl   = $resolved.SiteUrl
@@ -1057,13 +1187,19 @@ function Get-VerifiedReusableEndpointFromReceipt([string] $RepoRoot, [string] $D
 }
 
 function Find-ExternalCheckoutConvexEndpoint([string] $RepoRoot, [string] $Deployment) {
-    # Reuse a healthy anonymous convex-local-backend started through the documented
+    # Reuse a healthy local/anonymous convex-local-backend started through the documented
     # workflow (such as `scripts/runServer.ps1` or `bun run convex:dev`) ONLY when
     # the listening process is verified as `convex-local-backend` running with THIS
-    # checkout's exact anonymous `--instance-name`. Never accept arbitrary services
-    # or another checkout's backend.
+    # checkout's exact `--instance-name`. Never accept arbitrary services or another
+    # checkout's backend.
     $normalizedRoot = Get-NormalizedRepoRoot -RepoRoot $RepoRoot
-    $candidateDeployments = @(Get-CheckoutAnonymousDeployments -RepoRoot $normalizedRoot -RequestedDeployment $Deployment)
+    try {
+        Assert-NoSymlinkedProjectLocalConvexState -RepoRoot $normalizedRoot
+    }
+    catch {
+        return $null
+    }
+    $candidateDeployments = @(Get-CheckoutLocalDeployments -RepoRoot $normalizedRoot -RequestedDeployment $Deployment)
     if ($candidateDeployments.Count -eq 0) { return $null }
 
     try {
@@ -1093,7 +1229,7 @@ function Find-ExternalCheckoutConvexEndpoint([string] $RepoRoot, [string] $Deplo
         $normalizedActualStorage = Get-NormalizedRepoRoot -RepoRoot $actualStorage
 
         foreach ($dep in $candidateDeployments) {
-            $instanceName = $dep.Substring('anonymous:'.Length)
+            $instanceName = $dep.Substring($dep.IndexOf(':') + 1)
             if ($actualInstance -cne $instanceName) { continue }
             # Prefer strict checkout-local storage verification (<repoRoot>/.convex/local/default).
             $expectedStateDir = Get-ExpectedConvexStateDir -RepoRoot $normalizedRoot
@@ -1105,17 +1241,20 @@ function Find-ExternalCheckoutConvexEndpoint([string] $RepoRoot, [string] $Deplo
                     ServerPid = [int]$ownerPid
                 }
             }
-            # For an already-running legacy anonymous backend started through this
+            # For an already-running legacy local/anonymous backend started through this
             # checkout's documented workflow (e.g. `scripts/runServer.ps1`), accept it
             # ONLY when the backend's parent process chain proves it was spawned from
             # THIS checkout's `node_modules/convex` AND its `--local-storage` matches
             # that exact legacy directory.
-            $legacyStorage = Get-NormalizedRepoRoot -RepoRoot (Join-Path (Join-Path (Join-Path (Join-Path $HOME '.convex') 'anonymous-convex-backend-state') $instanceName) 'convex_local_storage')
-            if ((Test-RepoRootEqual -Left $normalizedActualStorage -Right $legacyStorage) -and (Test-ProcessAncestorMatchesRepo -ProcessId ([int]$ownerPid) -RepoRoot $normalizedRoot)) {
-                return [pscustomobject]@{
-                    ApiUrl    = $endpoint.ApiUrl
-                    SiteUrl   = $endpoint.SiteUrl
-                    ServerPid = [int]$ownerPid
+            $legacyDir = Get-LegacyConvexStateDir -Deployment $dep
+            if ($legacyDir) {
+                $legacyStorage = Get-NormalizedRepoRoot -RepoRoot (Join-Path $legacyDir 'convex_local_storage')
+                if ((Test-RepoRootEqual -Left $normalizedActualStorage -Right $legacyStorage) -and (Test-ProcessAncestorMatchesRepo -ProcessId ([int]$ownerPid) -RepoRoot $normalizedRoot)) {
+                    return [pscustomobject]@{
+                        ApiUrl    = $endpoint.ApiUrl
+                        SiteUrl   = $endpoint.SiteUrl
+                        ServerPid = [int]$ownerPid
+                    }
                 }
             }
         }
@@ -1158,6 +1297,12 @@ function Find-RunningCheckoutConvexEndpoint([string] $RepoRoot) {
     # and if a live managed launcher receipt exists for this checkout, return $null so
     # callers go through Enter-ManagedConvexSession and register a client lease.
     $normalizedRoot = Get-NormalizedRepoRoot -RepoRoot $RepoRoot
+    try {
+        Assert-NoSymlinkedProjectLocalConvexState -RepoRoot $normalizedRoot
+    }
+    catch {
+        return $null
+    }
 
     $envLocalPath = Join-Path $normalizedRoot '.env.local'
     $dotEnvPath = Join-Path $normalizedRoot '.env'
@@ -1241,13 +1386,13 @@ function Get-ReusableLocalConvexEndpoint([string] $RepoRoot, [string] $Deploymen
     return $null
 }
 
-function Start-ConvexServer([string] $RepoRoot, [string] $Deployment) {
+function Start-ConvexServer([string] $RepoRoot, [string] $Deployment, [int] $StarterPid = $PID) {
     $normalizedRoot = Get-NormalizedRepoRoot -RepoRoot $RepoRoot
     if (-not $Deployment) {
         $Deployment = Resolve-LocalConvexDeployment -RepoRoot $normalizedRoot
     }
-    # Final defense-in-depth: never spawn `convex:dev` against a user-wide legacy
-    # anonymous directory even if Start-ConvexServer is called directly.
+    # Final defense-in-depth: reject symlinked `.convex` paths and never spawn
+    # `convex:dev` against a user-wide legacy directory even if called directly.
     Assert-NoLegacyStateCollision -RepoRoot $normalizedRoot -Deployments @($Deployment)
 
     # Never sweep or kill unrelated convex-local-backend processes across projects.
@@ -1297,17 +1442,22 @@ function Start-ConvexServer([string] $RepoRoot, [string] $Deployment) {
             -RedirectStandardInput $stdinPath `
             -RedirectStandardOutput $logPath -RedirectStandardError $errLogPath
         $startTicks = Get-ProcessStartTicks -Process $proc
+        $starterProc = Get-Process -Id $StarterPid -ErrorAction SilentlyContinue
+        $starterTicks = Get-ProcessStartTicks -Process $starterProc
         # Write the initial receipt with ready=$false (no speculative ports) so
         # concurrent launchers wait for this watcher and -KeepConvex remains
         # discoverable without ever trusting an unverified port listener.
         Write-ConvexReceipt -RepoRoot $normalizedRoot -Deployment $Deployment -ServerPid $proc.Id `
-            -StartTimeTicks $startTicks -ApiUrl '' -SiteUrl '' -Ready $false -StopWhenIdle $false
+            -StartTimeTicks $startTicks -ApiUrl '' -SiteUrl '' -Ready $false -StopWhenIdle $false `
+            -StarterPid $StarterPid -StarterStartTimeTicks $starterTicks
         return [pscustomobject]@{
-            Process        = $proc
-            StartTimeTicks = $startTicks
-            EnvFile        = $envFile
-            Deployment     = $Deployment
-            RepoRoot       = $normalizedRoot
+            Process               = $proc
+            StartTimeTicks        = $startTicks
+            StarterPid            = $StarterPid
+            StarterStartTimeTicks = $starterTicks
+            EnvFile               = $envFile
+            Deployment            = $Deployment
+            RepoRoot              = $normalizedRoot
         }
     }
     catch {
@@ -1382,7 +1532,7 @@ function Enter-ManagedConvexSession(
 
                 # No live watcher for this checkout; start one atomically while holding the lock.
                 try {
-                    $server = Start-ConvexServer -RepoRoot $normalizedRoot -Deployment $Deployment
+                    $server = Start-ConvexServer -RepoRoot $normalizedRoot -Deployment $Deployment -StarterPid $ClientPid
                 }
                 catch {
                     Unregister-ConvexClientLease -RepoRoot $normalizedRoot -ClientPid $ClientPid
@@ -1482,9 +1632,12 @@ function Wait-ConvexReady($Server, [int] $TimeoutSeconds) {
                         $sameServer = $existing -and (Test-ReceiptMatchesServer -Receipt $existing -ServerPid $process.Id -StartTimeTicks $startTicks)
                         $stopWhenIdle = $sameServer -and $existing.PSObject.Properties['stopWhenIdle'] -and [bool]$existing.stopWhenIdle
                         $keepRunning = $sameServer -and $existing.PSObject.Properties['keepRunning'] -and [bool]$existing.keepRunning
+                        $starterPid = if ($sameServer) { Get-ReceiptStarterPid -Receipt $existing } elseif ($Server.PSObject.Properties['StarterPid']) { [int]$Server.StarterPid } else { 0 }
+                        $starterTicks = if ($sameServer) { Get-ReceiptStarterStartTicks -Receipt $existing } elseif ($Server.PSObject.Properties['StarterStartTimeTicks']) { [long]$Server.StarterStartTimeTicks } else { [long]0 }
                         Write-ConvexReceipt -RepoRoot $repoRoot -Deployment $actualDeployment -ServerPid $process.Id `
                             -StartTimeTicks $startTicks -ApiUrl $endpoint.ApiUrl -SiteUrl $endpoint.SiteUrl `
-                            -Ready $true -StopWhenIdle $stopWhenIdle -KeepRunning $keepRunning
+                            -Ready $true -StopWhenIdle $stopWhenIdle -KeepRunning $keepRunning `
+                            -StarterPid $starterPid -StarterStartTimeTicks $starterTicks
                     }
                 }
                 return $endpoint
@@ -1544,13 +1697,16 @@ function Exit-ManagedConvexSession([string] $RepoRoot, $StartedServer, [bool] $L
             }
             $sameReceipt = $receipt -and (Test-ReceiptMatchesServer -Receipt $receipt -ServerPid $serverPid -StartTimeTicks $startTicks)
             $alreadyKept = $sameReceipt -and $receipt.PSObject.Properties['keepRunning'] -and [bool]$receipt.keepRunning
+            $starterPid = if ($sameReceipt) { Get-ReceiptStarterPid -Receipt $receipt } elseif ($StartedServer.PSObject.Properties['StarterPid']) { [int]$StartedServer.StarterPid } else { $ClientPid }
+            $starterTicks = if ($sameReceipt) { Get-ReceiptStarterStartTicks -Receipt $receipt } elseif ($StartedServer.PSObject.Properties['StarterStartTimeTicks']) { [long]$StartedServer.StarterStartTimeTicks } else { [long]0 }
             if ($LeaveConvexRunning -or $alreadyKept) {
                 $apiUrl = if ($sameReceipt -and $receipt.apiUrl) { [string]$receipt.apiUrl } else { '' }
                 $siteUrl = if ($sameReceipt -and $receipt.siteUrl) { [string]$receipt.siteUrl } else { '' }
                 $isReady = $sameReceipt -and $receipt.PSObject.Properties['ready'] -and [bool]$receipt.ready
                 $actualDeployment = Resolve-ActiveConvexDeployment -RepoRoot $normalizedRoot -EnvFile (Get-ConvexEnvFilePath -RepoRoot $normalizedRoot) -FallbackDeployment $StartedServer.Deployment
                 Write-ConvexReceipt -RepoRoot $normalizedRoot -Deployment $actualDeployment -ServerPid $serverPid `
-                    -StartTimeTicks $startTicks -ApiUrl $apiUrl -SiteUrl $siteUrl -Ready $isReady -StopWhenIdle $false -KeepRunning $true
+                    -StartTimeTicks $startTicks -ApiUrl $apiUrl -SiteUrl $siteUrl -Ready $isReady -StopWhenIdle $false -KeepRunning $true `
+                    -StarterPid $starterPid -StarterStartTimeTicks $starterTicks
                 Write-LauncherStep "Convex left running (PID $serverPid)." 'Yellow'
                 return
             }
@@ -1562,7 +1718,8 @@ function Exit-ManagedConvexSession([string] $RepoRoot, $StartedServer, [bool] $L
                 $isReady = $sameReceipt -and $receipt.PSObject.Properties['ready'] -and [bool]$receipt.ready
                 $actualDeployment = Resolve-ActiveConvexDeployment -RepoRoot $normalizedRoot -EnvFile (Get-ConvexEnvFilePath -RepoRoot $normalizedRoot) -FallbackDeployment $StartedServer.Deployment
                 Write-ConvexReceipt -RepoRoot $normalizedRoot -Deployment $actualDeployment -ServerPid $serverPid `
-                    -StartTimeTicks $startTicks -ApiUrl $apiUrl -SiteUrl $siteUrl -Ready $isReady -StopWhenIdle $true -KeepRunning $false
+                    -StartTimeTicks $startTicks -ApiUrl $apiUrl -SiteUrl $siteUrl -Ready $isReady -StopWhenIdle $true -KeepRunning $false `
+                    -StarterPid $starterPid -StarterStartTimeTicks $starterTicks
                 Write-LauncherStep "Keeping local Convex running while another Buddy launcher is active (PID $($remaining -join ', '))." 'Yellow'
                 return
             }
@@ -1576,19 +1733,23 @@ function Exit-ManagedConvexSession([string] $RepoRoot, $StartedServer, [bool] $L
         if ($receipt -and $receipt.pid) {
             $receiptPid = [int]$receipt.pid
             $receiptTicks = Get-ReceiptStartTicks -Receipt $receipt
+            $starterPid = Get-ReceiptStarterPid -Receipt $receipt
+            $starterTicks = Get-ReceiptStarterStartTicks -Receipt $receipt
             if ($LeaveConvexRunning) {
                 if (Test-TrackedProcessAlive -ProcessId $receiptPid -StartTimeTicks $receiptTicks) {
                     $apiUrl = if ($receipt.apiUrl) { [string]$receipt.apiUrl } else { '' }
                     $siteUrl = if ($receipt.siteUrl) { [string]$receipt.siteUrl } else { '' }
                     $isReady = $receipt.PSObject.Properties['ready'] -and [bool]$receipt.ready
                     Write-ConvexReceipt -RepoRoot $normalizedRoot -Deployment ([string]$receipt.deployment) -ServerPid $receiptPid `
-                        -StartTimeTicks $receiptTicks -ApiUrl $apiUrl -SiteUrl $siteUrl -Ready $isReady -StopWhenIdle $false -KeepRunning $true
+                        -StartTimeTicks $receiptTicks -ApiUrl $apiUrl -SiteUrl $siteUrl -Ready $isReady -StopWhenIdle $false -KeepRunning $true `
+                        -StarterPid $starterPid -StarterStartTimeTicks $starterTicks
                     Write-LauncherStep "Convex left running (PID $receiptPid)." 'Yellow'
                 }
                 return
             }
             $keepRunning = $receipt.PSObject.Properties['keepRunning'] -and [bool]$receipt.keepRunning
-            if ($remaining.Count -eq 0 -and $receipt.stopWhenIdle -and -not $keepRunning) {
+            $starterOrphaned = ($starterPid -gt 0) -and (-not (Test-TrackedProcessAlive -ProcessId $starterPid -StartTimeTicks $starterTicks))
+            if ($remaining.Count -eq 0 -and -not $keepRunning -and ($receipt.stopWhenIdle -or $starterOrphaned)) {
                 Remove-ConvexReceiptIfOwned -RepoRoot $normalizedRoot -ServerPid $receiptPid -StartTimeTicks $receiptTicks
                 if (Test-TrackedProcessAlive -ProcessId $receiptPid -StartTimeTicks $receiptTicks) {
                     Write-LauncherStep "Stopping shared local Convex server (PID $receiptPid) now that all Buddy launchers have exited..."
