@@ -460,7 +460,7 @@ def usage_pages(driver):
         ('capture', 'usage-history-light'),
         ('wheel', -600), ('content', 'Load metrics file'), ('wait_scroll_text', 'fixture-member'), ('capture', 'enterprise-users-light'),
         ('wheel', 1200), ('content', 'codex-fixture'), ('content', 'Refresh usage'),
-        ('wait_text', 'Weekly allowance'), ('wait_text', 'Usage settings'), ('capture', 'codex-allowances-light'),
+        ('wait_text', 'Weekly allowance'), ('wait_scroll_text', 'Usage settings'), ('capture', 'codex-allowances-light'),
     ])
     # Both OCR engines read this font's "AI" prefix as "Al" on the actual
     # Mac capture. Require the complete fixture allowance and used count.
