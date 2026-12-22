@@ -38,9 +38,13 @@ function Invoke-Main([bool] $RunSetup, [bool] $LeaveConvexRunning, [int] $Timeou
         'VITE_CONVEX_URL'      = [Environment]::GetEnvironmentVariable('VITE_CONVEX_URL', 'Process')
         'VITE_CONVEX_SITE_URL' = [Environment]::GetEnvironmentVariable('VITE_CONVEX_SITE_URL', 'Process')
     }
+    $leaseRegistered = $false
     try {
         $deployment = Resolve-LocalConvexDeployment -RepoRoot $PSScriptRoot
         Invoke-RepoSetupIfNeeded -RepoRoot $PSScriptRoot -RunSetup $RunSetup
+
+        Register-ConvexClientLease -RepoRoot $PSScriptRoot | Out-Null
+        $leaseRegistered = $true
 
         $resolvedEndpoint = Get-ReusableLocalConvexEndpoint -RepoRoot $PSScriptRoot -Deployment $deployment
         if ($resolvedEndpoint) {
@@ -63,8 +67,9 @@ function Invoke-Main([bool] $RunSetup, [bool] $LeaveConvexRunning, [int] $Timeou
         foreach ($entry in $savedEnv.GetEnumerator()) {
             [Environment]::SetEnvironmentVariable($entry.Key, $entry.Value, 'Process')
         }
-        if ($convex -and -not $LeaveConvexRunning) { Stop-ConvexServer -Server $convex }
-        elseif ($convex) { Write-LauncherStep "Convex left running (PID $($convex.Process.Id))." 'Yellow' }
+        if ($leaseRegistered -or $convex) {
+            Exit-ManagedConvexSession -RepoRoot $PSScriptRoot -StartedServer $convex -LeaveConvexRunning $LeaveConvexRunning
+        }
         Pop-Location
     }
     exit $appExit
