@@ -648,7 +648,11 @@ function Write-ConvexReceipt(
         stopWhenIdle   = $StopWhenIdle
         keepRunning    = $KeepRunning
     } | ConvertTo-Json
-    [IO.File]::WriteAllText($receiptPath, $receipt, [System.Text.UTF8Encoding]::new($false))
+    # Write atomically via a temp file + overwrite move so concurrent readers
+    # never observe an empty or partially written receipt.
+    $tmpPath = "$receiptPath.tmp.$PID"
+    [IO.File]::WriteAllText($tmpPath, $receipt, [System.Text.UTF8Encoding]::new($false))
+    [IO.File]::Move($tmpPath, $receiptPath, $true)
 }
 
 function Read-ConvexReceipt([string] $RepoRoot) {
@@ -941,17 +945,42 @@ function Find-RunningCheckoutConvexEndpoint([string] $RepoRoot) {
     # anonymous) belonging strictly to THIS checkout — verified by convex-local-backend
     # identity, checkout-local storage or checkout `node_modules/convex` ancestor,
     # and live function readiness — before refusing linked state for managed startup.
-    # If a live managed launcher receipt exists for this checkout, return $null so
+    # Never override a checkout whose .env.local/.env selects a cloud/remote deployment,
+    # and if a live managed launcher receipt exists for this checkout, return $null so
     # callers go through Enter-ManagedConvexSession and register a client lease.
     $normalizedRoot = Get-NormalizedRepoRoot -RepoRoot $RepoRoot
-    $receipt = Read-ConvexReceipt -RepoRoot $normalizedRoot
-    if ($receipt -and (Test-RepoRootEqual -Left ([string]$receipt.repoRoot) -Right $normalizedRoot)) {
-        $receiptPid = if ($receipt.PSObject.Properties['pid'] -and $receipt.pid) { [int]$receipt.pid } else { 0 }
-        $receiptTicks = Get-ReceiptStartTicks -Receipt $receipt
-        if (Test-TrackedProcessAlive -ProcessId $receiptPid -StartTimeTicks $receiptTicks) {
-            return $null
-        }
+
+    $envLocalPath = Join-Path $normalizedRoot '.env.local'
+    $dotEnvPath = Join-Path $normalizedRoot '.env'
+    $envLocalValues = if (Test-Path -LiteralPath $envLocalPath) { Read-EnvFileValues -Path $envLocalPath } else { @{} }
+    $dotEnvValues = if (Test-Path -LiteralPath $dotEnvPath) { Read-EnvFileValues -Path $dotEnvPath } else { @{} }
+
+    $effectiveDeployKey = if ($envLocalValues['CONVEX_DEPLOY_KEY']) { $envLocalValues['CONVEX_DEPLOY_KEY'] } else { $dotEnvValues['CONVEX_DEPLOY_KEY'] }
+    if ($effectiveDeployKey) { return $null }
+
+    $effectiveViteUrl = if ($envLocalValues['VITE_CONVEX_URL']) { $envLocalValues['VITE_CONVEX_URL'] } else { $dotEnvValues['VITE_CONVEX_URL'] }
+    if ($effectiveViteUrl -and -not (Test-LoopbackHttpUrl -Value $effectiveViteUrl)) { return $null }
+
+    $effectiveSelfHostedUrl = if ($envLocalValues['CONVEX_SELF_HOSTED_URL']) { $envLocalValues['CONVEX_SELF_HOSTED_URL'] } else { $dotEnvValues['CONVEX_SELF_HOSTED_URL'] }
+    if ($effectiveSelfHostedUrl -and -not (Test-LoopbackHttpUrl -Value $effectiveSelfHostedUrl)) { return $null }
+
+    $effectiveDeployment = if ($envLocalValues['CONVEX_DEPLOYMENT']) { $envLocalValues['CONVEX_DEPLOYMENT'] } else { $dotEnvValues['CONVEX_DEPLOYMENT'] }
+    if ($effectiveDeployment -and -not ($effectiveDeployment -cmatch '^(?:anonymous|local):')) {
+        return $null
     }
+
+    $hasManagedReceipt = Invoke-WithConvexCheckoutLock -RepoRoot $normalizedRoot -ScriptBlock {
+        $receipt = Read-ConvexReceipt -RepoRoot $normalizedRoot
+        if ($receipt -and (Test-RepoRootEqual -Left ([string]$receipt.repoRoot) -Right $normalizedRoot)) {
+            $receiptPid = if ($receipt.PSObject.Properties['pid'] -and $receipt.pid) { [int]$receipt.pid } else { 0 }
+            $receiptTicks = Get-ReceiptStartTicks -Receipt $receipt
+            if (Test-TrackedProcessAlive -ProcessId $receiptPid -StartTimeTicks $receiptTicks) {
+                return $true
+            }
+        }
+        return $false
+    }
+    if ($hasManagedReceipt) { return $null }
     try {
         $endpoint = Resolve-ReadyConvexEndpoint -RepoRoot $normalizedRoot
     }
