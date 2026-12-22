@@ -922,6 +922,7 @@ impl Render for TodoistView {
                         Button::new("todoist-new-task")
                             .compact()
                             .icon(IconName::Plus)
+                            .label("New task")
                             .tooltip("New task")
                             .accessibility_label("New task")
                             .disabled(!self.can_create() || self.editor.is_some())

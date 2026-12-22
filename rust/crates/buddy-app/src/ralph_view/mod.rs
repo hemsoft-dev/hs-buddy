@@ -155,6 +155,8 @@ pub struct RalphView {
     loaded: bool,
     page: Page,
     form: Option<Form>,
+    /// Unsaved launch drafts preserved per script when switching between scripts.
+    drafts: Vec<Form>,
     /// The open run's last log lines, and whether earlier lines were left out.
     output: (Vec<String>, bool),
     log_scroll: ScrollHandle,
@@ -207,6 +209,7 @@ impl RalphView {
             loaded: false,
             page: Page::Dashboard,
             form: None,
+            drafts: Vec::new(),
             output: (vec![], false),
             log_scroll: ScrollHandle::new(),
             stop_confirm: None,
@@ -393,6 +396,13 @@ impl RalphView {
     }
 
     fn open_launch(&mut self, form: Form, cx: &mut Context<Self>) {
+        if let Some(previous) = self.form.take()
+            && previous.script != form.script
+        {
+            self.drafts.retain(|draft| draft.script != previous.script);
+            self.drafts.push(previous);
+        }
+        self.drafts.retain(|draft| draft.script != form.script);
         self.form = Some(form);
         self.page = Page::Launch;
         self.error = None;

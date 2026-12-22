@@ -838,7 +838,7 @@ impl TerminalView {
                 .justify_center()
                 .child(
                     self.new_project("terminal-empty-add", cx)
-                        .label("New Project")
+                        .label("Create Project")
                         .h(zpx(30.))
                         .px(zpx(12.))
                         .rounded(crate::zoom::scaled(cx, 4.))

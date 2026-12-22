@@ -88,7 +88,7 @@ impl BookmarksView {
             LoadState::Loading => tree = tree.child(muted("Loading bookmarks…", cx)),
             LoadState::Failed(_) => tree = tree.child(muted("Unavailable", cx)),
             LoadState::Ready => {
-                let all = self.filter.category.is_empty();
+                let all = self.tab_category.is_empty();
                 if total > 0 || !all {
                     tree = tree.child(
                         h_flex()
@@ -147,7 +147,7 @@ impl BookmarksView {
         let direct = bookmarks::in_order(self.bookmarks(), &node.full_path);
         let has_children = !node.children.is_empty() || !direct.is_empty();
         let expanded = self.expanded.contains(&node.full_path);
-        let selected = self.filter.category == node.full_path;
+        let selected = self.tab_category == node.full_path;
         let label = category_label(&node.name).to_string();
         let indent = zpx(4. + depth as f32 * 14.);
         let toggle = path.clone();

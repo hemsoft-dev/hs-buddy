@@ -191,7 +191,7 @@ def qualify(executable, output, session, version, backend):
             ("content", "Prompt library"), ("sleep", 1), ("content", "Insert + copy"),
             ("wait_text", "Paste written. No Enter key was added."), ("key", "Return"),
             ("wait_text", "NATIVEREADY"), ("content", "Hide prompts"),
-            ("content", "New workspace"), ("sleep", 1), ("content", "Workspace details"),
+            ("content", "New Project"), ("sleep", 1), ("content", "Workspace details"),
             ("input", "Workspace name", "Scratch workspace"), ("between", "Rename", "Workspace name", "Selected shell name"),
             ("content", "Hide workspace details"), ("capture", "new-workspace-dark"),
             ("content", "Native terminal"), ("capture", "switched-split-dark"),

@@ -296,9 +296,15 @@ impl RalphView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        crate::view_activity::record(cx);
         if matches!(self.page, Page::Launch)
             && self.form.as_ref().is_some_and(|form| form.script == script)
         {
+            return;
+        }
+        if let Some(index) = self.drafts.iter().position(|draft| draft.script == script) {
+            let saved = self.drafts.swap_remove(index);
+            self.open_launch(saved, cx);
             return;
         }
         self.new_form(script, None, window, cx);
