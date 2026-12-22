@@ -251,7 +251,8 @@ def qualify_review_sound(driver, config, output, api):
     start = len(api.requests)
     try:
         actions = [
-            ("sidebar", "My PRs"), ("input", "Filter loaded items", "First private"),
+            ("sidebar", "My PRs"), ("content", "Filters & navigation"),
+            ("input", "Filter loaded items", "First private"),
             ("content", "#7 First private navigation review"),
             ("content", "Request CodeRabbit…"), ("content", "Confirm action"),
             # Native monitoring polls every 20 seconds. This bounded wait is
@@ -323,6 +324,7 @@ def qualify_workbench(driver, config, backend):
         # Native mirrors Convex's accounts at launch, so the account is created there too.
         identity = mutate(backend, "githubAccounts:create", personal)
         workbench = driver.drive("workbench-dark", [
+            ("content", "Filters & navigation"),
             ("content", github_backend.PERSON + " / fixture-one"), ("content", "Organization"),
             ("wait_content", "Current workbench"),
             # The section sits above the repository list; its cards may be below the fold.
@@ -442,7 +444,8 @@ RALPH_FORM = ("Ralph Loop", "Launch", "Fix GitHub Issue #11", "fix/issue-11", IS
 
 
 def issue_menu_actions(theme):
-    return [("content", "Repositories"), ("content", "fixture-org/native-demo"), ("tab", "Open issues"),
+    return [("content", "Filters & navigation"), ("content", "Repositories"),
+        ("content", "fixture-org/native-demo"), ("tab", "Open issues"),
         ("wait_content", ISSUE_ROW), ("content_menu", ISSUE_ROW), ("wait_text", "Copy Link"),
         ("capture", f"issue-row-menu-{theme}")]
 
@@ -620,7 +623,8 @@ def qualify(executable, output, session, version, backend, api):
     driver = settings.Driver(executable, output, session, backend, HERE.parent.parent)
     activity_before = backend.query("buddyStats:get")
     review = driver.drive("review-dark", [
-        ("capture", "list-dark"), ("input", "Filter loaded items", "First private"),
+        ("capture", "list-dark"), ("content", "Filters & navigation"),
+        ("input", "Filter loaded items", "First private"),
         ("content", "List"), ("capture", "filter-list-dark"),
         ("sidebar", "Needs Review"), ("sidebar", "Recently Merged"), ("sidebar", "Needs a nudge"),
         ("sidebar", "My PRs"), ("sidebar", "My PRs"), ("input", "Filter loaded items", "First private"),
@@ -661,7 +665,7 @@ def qualify(executable, output, session, version, backend, api):
     activity = driver.drive("activity-restored-dark", [
         ("sidebar", "Needs Review"), ("sidebar", "Needs Review"),
         ("workspace", "Dashboard"), ("workspace", "Needs Review"),
-        ("content", "Refresh"),
+        ("content", "Filters & navigation"), ("content", "Refresh"),
         ("capture", "restored-sidebar-list-dark"), ("workspace", "My PRs"),
         ("capture", "restored-pr-list-dark"), ("workspace", "Dashboard"),
         ("wait_content", "PRs Viewed"), ("capture", "workspace-activity-dark"),
@@ -688,7 +692,7 @@ def qualify(executable, output, session, version, backend, api):
     reset_section(config)
     navigation_before = backend.query("buddyStats:get")
     navigation = driver.drive("navigation-dark", [
-        ("content", "Repositories"), ("content", "fixture-org/native-demo"), ("tab", "Commits"),
+        ("content", "Filters & navigation"), ("content", "Repositories"), ("content", "fixture-org/native-demo"), ("tab", "Commits"),
         ("content", "Improve native navigation"), ("content", "Back"), ("tab", "Open issues"),
         ("content", "#11 Fixture keyboard follow-up"), ("content", "Back"), ("tab", "Closed issues"),
         ("tab", "Open PRs"), ("tab", "Closed PRs"), ("tab", "Overview"), ("capture", "repository-dark"),
@@ -755,7 +759,8 @@ def qualify(executable, output, session, version, backend, api):
     config.write_text(json.dumps(value))
     light_start = len(api.requests)
     light = driver.drive("accounts-light", [
-        ("resize", 900, 650), ("input", "Filter loaded items", "First private"),
+        ("resize", 900, 650), ("content", "Filters & navigation"),
+        ("input", "Filter loaded items", "First private"),
         ("key", "Tab"), ("key", "Return"), ("sleep", 1), ("capture", "compact-keyboard-light"),
         # Keep fixture-one selected while clearing the filter so opening #9 proves
         # the rendered title button routes via row.account (fixture-two), not self.account.
@@ -791,7 +796,7 @@ def qualify(executable, output, session, version, backend, api):
     api.scenario = "empty"
     reset_section(config)
     empty = driver.drive("empty", [("capture", "empty-light")])
-    check(empty / "empty-light.png", "No items for this account and view")
+    check(empty / "empty-light.png", "No pull requests found")
     (output / "requests.json").write_text(json.dumps(api.requests, indent=2))
     (output / "qualification.json").write_text(json.dumps(dict(result="passed", version=version, session=session,
         **binary, largeWindow=driver.large_size,

@@ -536,8 +536,8 @@ class CopilotQualificationTests(unittest.TestCase):
             ('input', 'GitHub account', 'synthetic-account'),
             ('wait_text', '174/300'),
             ('capture', 'copilot-usage-badge-dark'),
-            # Chat's category button would win over the row; Sessions has none.
-            ('content', 'Sessions'),
+            # Chat's category button would win over the row; Session Explorer has none.
+            ('content', 'Session Explorer'),
             ('content', 'Recent Results'),
             ('wait_text', copilot.RECENT_REVIEW_LABEL),
             ('capture', 'copilot-recent-results-dark'),
@@ -549,7 +549,8 @@ class CopilotQualificationTests(unittest.TestCase):
         self.assertEqual(positions, sorted(positions))
         # The row is clicked only after the list has settled.
         self.assertIn(('sleep', 1), actions[positions[5]:positions[7]])
-        # Nothing returns to Chat before the row is clicked.
+        # Nothing returns to New Prompt (formerly Chat) before the row is clicked.
+        self.assertNotIn(('content', 'New Prompt'), actions)
         self.assertNotIn(('content', 'Chat'), actions)
         self.assertEqual([(call.args[0].name, *call.args[1:], call.kwargs) for call in screenshots.call_args_list], [
             ('copilot-usage-badge-dark.png', 'GitHub account', '174/300', {}),

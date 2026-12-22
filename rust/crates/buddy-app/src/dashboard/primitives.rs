@@ -26,7 +26,14 @@ pub fn section(accent: Option<Hsla>, narrow: bool, cx: &App) -> Div {
         .rounded(zpx(16.0))
         .border_1()
         .border_color(theme.border)
-        .bg(theme.secondary)
+        .bg(gpui_kit::linear_gradient(
+            180.,
+            gpui_kit::linear_color_stop(
+                theme.secondary.blend(gpui_kit::white().opacity(0.015)),
+                0.,
+            ),
+            gpui_kit::linear_color_stop(theme.secondary, 1.),
+        ))
         .when_some(accent, |this, accent| {
             this.border_color(accent.opacity(0.45))
                 .shadow(vec![BoxShadow {
@@ -73,7 +80,7 @@ pub fn section_heading(
                 .child(
                     div()
                         .text_size(zpx(22.0))
-                        .line_height(zpx(24.0))
+                        .line_height(zpx(22.0))
                         .font_weight(FontWeight::EXTRA_BOLD)
                         .text_color(palette.text_heading)
                         .child(title.to_string()),

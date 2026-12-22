@@ -25,7 +25,7 @@ use crate::ralph_view::RalphView;
 use crate::runtime::Runtime;
 use crate::settings::Settings;
 use crate::settings_view::{SettingsEvent, SettingsView};
-use crate::shell::{activity_bar, status_bar, tab_bar, title_bar};
+use crate::shell::{activity_bar, sidebar, status_bar, tab_bar, title_bar};
 use crate::tempo_view::TempoView;
 use crate::terminal_view::TerminalView;
 use crate::todoist_view::TodoistView;
@@ -872,6 +872,7 @@ impl BuddyApp {
         .detach();
 
         let settings_view = cx.new(|cx| SettingsView::new(window, cx));
+        settings_view.update(cx, |view, _| view.shell_navigation = true);
         let github_view = cx.new(|cx| GitHubView::new(window, cx));
         github_view.update(cx, |view, cx| {
             view.shell_navigation = true;
@@ -1260,17 +1261,22 @@ impl BuddyApp {
 
     /// The section's sidebar list, or `None` for a section without one.
     fn render_navigation(&self, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
-        use gpui_kit::component::{
-            Selectable as _,
-            button::{Button, ButtonVariants as _},
-        };
-        if self.active_section == Some(Section::Copilot) {
-            // Electron's Copilot sidebar: its own sections, not a link list.
-            return (!self.folder_open)
-                .then(|| self.copilot_view.update(cx, |view, cx| view.sidebar(cx)));
+        use gpui_kit::assets::IconName;
+        if self.folder_open {
+            return None;
+        }
+        let section = self.active_section.unwrap_or(Section::GitHub);
+        match section {
+            Section::Settings => {
+                return Some(self.settings_view.update(cx, |view, cx| view.sidebar(cx)));
+            }
+            Section::Copilot => {
+                return Some(self.copilot_view.update(cx, |view, cx| view.sidebar(cx)));
+            }
+            _ => {}
         }
         let links = match self.active_section {
-            Some(Section::GitHub) => self
+            None | Some(Section::GitHub) => self
                 .github_view
                 .read(cx)
                 .sidebar(self.github_view.clone(), cx),
@@ -1284,21 +1290,18 @@ impl BuddyApp {
                 .sidebar(self.insights_view.clone()),
             _ => Vec::new(),
         };
-        if links.is_empty() || self.folder_open {
+        if links.is_empty() {
             return None;
         }
         // The divider beside it is the resizable split's handle.
-        let list = v_flex()
-            .id("shell-sidebar")
-            .size_full()
-            .p_2()
-            .gap_1()
+        let github = section == Section::GitHub;
+        let list = sidebar::tree()
+            .children(github.then(|| sidebar::group(IconName::GitPullRequest, "Pull Requests", cx)))
             .children(links.into_iter().enumerate().map(|(i, link)| {
                 let d = &link.destination;
                 let selected = self.tabs.active.as_ref() == Some(&d.key);
                 let badge = d.badge.as_ref().map(|badge| {
                     let count_el = if let Some(progress) = badge.progress {
-                        use gpui_kit::component::Sizable as _;
                         let color = if progress <= 25.0 {
                             0x4ec9b0
                         } else if progress <= 50.0 {
@@ -1309,7 +1312,7 @@ impl BuddyApp {
                             0xe85d5d
                         };
                         gpui_kit::component::progress::ProgressCircle::new(("badge", i))
-                            .with_size(zoom::scaled(cx, 40.0))
+                            .size(zpx(18.0))
                             .text_size(zpx(10.0))
                             .value(progress)
                             .color(gpui_kit::rgb(color))
@@ -1317,7 +1320,13 @@ impl BuddyApp {
                             .child(badge.count.to_string())
                             .into_any_element()
                     } else {
-                        div().child(badge.count.to_string()).into_any_element()
+                        div()
+                            .text_size(zpx(11.))
+                            .px(zpx(5.))
+                            .rounded(zpx(9.))
+                            .bg(cx.theme().muted)
+                            .child(badge.count.to_string())
+                            .into_any_element()
                     };
                     if badge.unseen > 0 {
                         h_flex()
@@ -1352,21 +1361,72 @@ impl BuddyApp {
                     (Some(b), Some(status)) => format!("{} ({}, {status})", d.label, b.count),
                     _ => d.label.clone(),
                 };
-                Button::new(("navigation-item", i))
-                    .ghost()
-                    .label(d.label.clone())
-                    .accessibility_label(accessible_name)
-                    .selected(selected)
-                    .tooltip(badge_tooltip.unwrap_or_else(|| d.label.clone()))
-                    .children(badge)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if let Some(destination) = link.open(cx) {
-                            this.tabs.open(destination);
-                            this.restore_tab(window, cx);
-                        }
-                    }))
+                sidebar::row(
+                    ("navigation-item", i),
+                    IconName::FileText,
+                    &d.label,
+                    selected,
+                    github,
+                    cx,
+                )
+                .accessibility_label(accessible_name)
+                .tooltip(badge_tooltip.unwrap_or_else(|| d.label.clone()))
+                .children(badge)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if let Some(destination) = link.open(cx) {
+                        this.tabs.open(destination);
+                        this.restore_tab(window, cx);
+                    }
+                }))
             }));
-        Some(list.into_any_element())
+        let list = list.children(github.then(|| {
+            let links = self
+                .github_view
+                .read(cx)
+                .organization_links(self.github_view.clone(), cx);
+            v_flex()
+                .child(sidebar::group(IconName::Building2, "Organizations", cx))
+                .children(
+                    links
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, (org, user, link))| {
+                            let selected = self.tabs.active.as_ref() == Some(&link.destination.key);
+                            v_flex()
+                                .child(
+                                    sidebar::row(
+                                        ("organization", index),
+                                        IconName::Folder,
+                                        &org,
+                                        selected,
+                                        true,
+                                        cx,
+                                    )
+                                    .accessibility_label(format!("{org} repositories via @{user}"))
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            if let Some(destination) = link.open(cx) {
+                                                this.tabs.open(destination);
+                                                this.restore_tab(window, cx);
+                                            }
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    div()
+                                        .pl(zpx(44.))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .text_size(zpx(10.))
+                                        .child(format!("via @{user}")),
+                                )
+                        }),
+                )
+        }));
+        Some(
+            sidebar::panel(section.label(), cx)
+                .child(list)
+                .into_any_element(),
+        )
     }
 
     /// The sidebar beside the workspace, split as Electron's Allotment
@@ -1375,7 +1435,7 @@ impl BuddyApp {
     /// the widths it shows.
     fn render_sidebar_split(
         &mut self,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
         use buddy_core::pane_sizes::{self, Row};
@@ -1415,6 +1475,11 @@ impl BuddyApp {
             .and_then(|waiting| waiting.sizes)
             .unwrap_or_else(|| pane_sizes::entries(&ui.pane_sizes));
         let layout = pane_sizes::layout(&sizes, assistant_open, row);
+        if self.active_section.is_none() {
+            let width = layout.workspace - layout.assistant.map_or(0., |a| a.assistant);
+            self.dashboard
+                .update(cx, |view, _| view.set_pane_width(width as f32));
+        }
         let workspace = v_flex()
             .id("shell-workspace")
             .debug_selector(|| "shell-workspace".into())
@@ -1422,7 +1487,19 @@ impl BuddyApp {
             .min_w_0()
             .min_h_0()
             .h_full()
-            .child(self.render_workspace(layout.assistant, row, cx));
+            .child(tab_bar::render(
+                self,
+                zoom::scaled(cx, layout.workspace as f32),
+                window,
+                cx,
+            ))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(self.render_workspace(layout.assistant, row, cx)),
+            );
         let (Some(navigation), Some(sidebar)) = (navigation, layout.sidebar) else {
             self.sidebar_split.applied.set(None);
             return h_flex().size_full().child(workspace).into_any_element();
@@ -1740,22 +1817,7 @@ impl Render for BuddyApp {
                         .min_h_0()
                         .w_full()
                         .child(activity_bar::render(self, cx))
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .h_full()
-                                .child(tab_bar::render(self, window, cx))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .flex_1()
-                                        .min_h_0()
-                                        .w_full()
-                                        .child(sidebar_split),
-                                ),
-                        ),
+                        .child(v_flex().flex_1().min_w_0().h_full().child(sidebar_split)),
                 )
                 .child(status_bar::render(self, cx))
                 .child(zoom::wheel_listener());
@@ -1873,6 +1935,30 @@ mod tests {
                 })
             }))
             .unwrap()
+    }
+
+    #[gpui_kit::test]
+    fn dashboard_keeps_the_github_tree_beside_its_tabs(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+        if status_click_child("app::tests::dashboard_keeps_the_github_tree_beside_its_tabs") {
+            return;
+        }
+        let (handle, shell) = status_click_shell(cx);
+        let mut visual = gpui_kit::VisualTestContext::from_window(handle, cx);
+        visual.update(|window, cx| {
+            shell.update(cx, |app, cx| {
+                app.tabs
+                    .open(crate::shell::navigation::Destination::section(None));
+                cx.notify();
+            });
+            window.render_frame(cx);
+            let home = window.find("activity-home").bounds();
+            let first = window.find(("navigation-item", 0usize)).bounds();
+            let tab = window.find(("global-tab", 0usize)).bounds();
+            assert!(home.right() < first.left() && first.right() < tab.left());
+            assert!(tab.top() < first.top());
+            assert!((f32::from(first.size.height) - 28.).abs() <= 1.);
+        });
     }
 
     /// A shell on the GitHub section in a `width` x 800 window, after

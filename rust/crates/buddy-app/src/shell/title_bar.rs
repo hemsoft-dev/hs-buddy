@@ -9,7 +9,7 @@ use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::{ActiveTheme, Icon, Selectable as _, Sizable as _, TitleBar, h_flex};
 use gpui_kit::{
     Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, Styled,
-    Window, div, linear_color_stop, linear_gradient,
+    Window, div,
 };
 
 use crate::app::{About, BuddyApp, Quit, Reload, ResetZoom, ToggleFullScreen, ZoomIn, ZoomOut};
@@ -17,32 +17,51 @@ use crate::settings::Settings;
 use crate::theme::BuddyPalette;
 use crate::zoom::{self, scaled, zpx};
 
-pub const TITLE_BAR_HEIGHT: f32 = 34.0;
+pub const TITLE_BAR_HEIGHT: f32 = 32.0;
 
-fn app_icon(palette: &BuddyPalette, background: gpui_kit::Hsla) -> impl IntoElement {
-    div()
-        .size(zpx(20.0))
+fn brand(palette: &BuddyPalette) -> impl IntoElement + use<> {
+    h_flex()
         .flex_shrink_0()
-        .rounded(zpx(5.0))
-        .flex()
+        .gap(zpx(6.0))
         .items_center()
-        .justify_center()
-        .bg(linear_gradient(
-            135.0,
-            linear_color_stop(palette.gold, 0.0),
-            linear_color_stop(palette.orange, 1.0),
-        ))
-        .text_color(background)
-        .child(Icon::new(IconName::Users).size(zpx(13.0)))
+        .whitespace_nowrap()
+        .text_size(zpx(13.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(palette.gold)
+        .child("HemSoft Developments")
+        .child(Icon::new(IconName::Users).size(zpx(14.0)))
+        .child(
+            div()
+                .text_size(zpx(14.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(palette.gold_soft)
+                .child("BUDDY"),
+        )
+        .child(
+            div()
+                .text_size(zpx(10.0))
+                .px(zpx(4.0))
+                .rounded(zpx(3.0))
+                .bg(palette.gold.opacity(0.10))
+                .border_1()
+                .border_color(palette.gold.opacity(0.25))
+                .child(concat!("V", env!("BUDDY_VERSION"))),
+        )
 }
 
 fn menu_button(id: &'static str, label: &'static str) -> Button {
-    Button::new(id).ghost().xsmall().label(label).compact()
+    Button::new(id)
+        .ghost()
+        .compact()
+        .h(zpx(24.0))
+        .px(zpx(7.0))
+        .accessibility_label(label)
+        .child(div().text_size(zpx(13.0)).child(label))
 }
 
 pub fn render(
     _app: &BuddyApp,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<BuddyApp>,
 ) -> impl IntoElement + use<> {
     let palette = *BuddyPalette::global(cx);
@@ -51,9 +70,18 @@ pub fn render(
         (ui.assistant_open, ui.terminal_open)
     };
     let theme = cx.theme();
-    let title_bar_bg = theme.title_bar;
+    let title_bar_bg = theme.background;
     let foreground = theme.foreground;
-    let background = theme.background;
+    let border = theme.secondary;
+    // Center against the window, including the platform controls. At narrow
+    // widths leave room for the menus, window buttons and tool toggles.
+    let show_brand = window.viewport_size().width >= scaled(cx, 760.0);
+    let center = window.viewport_size().width * 0.5
+        - gpui_kit::px(if cfg!(target_os = "macos") {
+            80.0
+        } else {
+            12.0
+        });
 
     let content = h_flex()
         .flex_1()
@@ -62,13 +90,15 @@ pub fn render(
         .gap(zpx(10.0))
         .text_size(zpx(12.0))
         .text_color(foreground)
-        .child(app_icon(&palette, background))
-        .child(
-            div()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(palette.text_heading)
-                .child("Buddy"),
-        )
+        .children(show_brand.then(|| {
+            h_flex()
+                .absolute()
+                .left(center)
+                .w_0()
+                .h_full()
+                .justify_center()
+                .child(brand(&palette))
+        }))
         .child(
             h_flex()
                 .gap(zpx(2.0))
@@ -118,13 +148,33 @@ pub fn render(
         .child(
             h_flex()
                 .gap(zpx(2.0))
-                .pr(zpx(6.0))
+                .pr(zpx(14.0))
+                .child(
+                    // Keep this button's press out of TitleBar's window-drag handler.
+                    div()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            Button::new("toggle-terminal")
+                                .ghost()
+                                .xsmall()
+                                .compact()
+                                .w(zpx(42.0))
+                                .child(Icon::new(IconName::SquareTerminal).size(zpx(14.0)))
+                                .accessibility_label("Toggle Terminal")
+                                .tooltip("Toggle Terminal (Ctrl+`)")
+                                .selected(terminal_open)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_terminal(window, cx);
+                                })),
+                        ),
+                )
                 .child(
                     Button::new("toggle-assistant")
                         .ghost()
                         .xsmall()
                         .compact()
-                        .icon(Icon::new(IconName::Sparkles).size(zpx(14.0)))
+                        .w(zpx(42.0))
+                        .child(Icon::new(IconName::Sparkles).size(zpx(14.0)))
                         .accessibility_label("Toggle Copilot Assistant")
                         .tooltip(if cfg!(target_os = "macos") {
                             "Toggle Copilot Assistant (Cmd+Shift+A)"
@@ -136,24 +186,6 @@ pub fn render(
                             BuddyApp::toggle_assistant(cx);
                             cx.notify();
                         })),
-                )
-                .child(
-                    // Keep this button's press out of TitleBar's window-drag handler.
-                    div()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(
-                            Button::new("toggle-terminal")
-                                .ghost()
-                                .xsmall()
-                                .compact()
-                                .icon(Icon::new(IconName::SquareTerminal).size(zpx(14.0)))
-                                .accessibility_label("Toggle Terminal")
-                                .tooltip("Toggle Terminal (Ctrl+`)")
-                                .selected(terminal_open)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.toggle_terminal(window, cx);
-                                })),
-                        ),
                 ),
         );
 
@@ -165,6 +197,7 @@ pub fn render(
         TitleBar::new()
             .h(title_bar_height)
             .bg(title_bar_bg)
+            .border_color(border)
             .child(zoom::zoomed(cx, content)),
     )
 }

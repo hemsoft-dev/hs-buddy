@@ -95,6 +95,7 @@ fn item(
     div()
         .w_full()
         .h(zpx(48.0))
+        .flex_shrink_0()
         .flex()
         .items_center()
         .justify_center()
@@ -104,19 +105,28 @@ fn item(
         } else {
             gpui_kit::transparent_black()
         })
-        .when(active, |this| this.bg(palette.activity_bar_hover))
+        .hover(|s| s.bg(palette.activity_bar_hover))
+        .when(active, |this| {
+            this.bg(gpui_kit::white().opacity(if cx.theme().mode.is_dark() {
+                0.10
+            } else {
+                0.15
+            }))
+        })
         .child(
             Button::new(id)
                 .ghost()
                 .compact()
-                .w(zpx(44.0))
-                .h(zpx(44.0))
+                .size_full()
+                .p_0()
+                .rounded_none()
+                .bg(gpui_kit::transparent_black())
                 .text_color(if active {
                     palette.activity_bar_fg_active
                 } else {
                     palette.activity_bar_fg
                 })
-                .icon(Icon::new(icon).size(zpx(24.0)))
+                .child(Icon::new(icon).size(zpx(24.0)))
                 .tooltip(label)
                 .accessibility_label(label)
                 .selected(active)
@@ -141,17 +151,20 @@ pub fn render(app: &BuddyApp, cx: &mut Context<BuddyApp>) -> impl IntoElement + 
         .h_full()
         .overflow_y_scroll()
         .bg(palette.activity_bar_bg)
+        .border_r_1()
+        .border_color(palette.border_secondary)
         .child(item(
             "activity-home",
             "Dashboard",
-            IconName::LayoutDashboard,
+            IconName::House,
             dashboard_active,
             cx,
             |this, _, cx| this.open_section(None, cx),
         ))
         .child(
             div()
-                .mx(zpx(8.0))
+                .mx(zpx(10.0))
+                .flex_shrink_0()
                 .my(zpx(4.0))
                 .h(zpx(1.0))
                 .bg(palette.border_secondary),
@@ -162,7 +175,8 @@ pub fn render(app: &BuddyApp, cx: &mut Context<BuddyApp>) -> impl IntoElement + 
                 section.id(),
                 entry.label,
                 entry.icon,
-                app.active_section == Some(section),
+                app.active_section == Some(section)
+                    || (dashboard_active && section == Section::GitHub),
                 cx,
                 move |this, _, cx| this.open_section(Some(section), cx),
             )

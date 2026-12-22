@@ -140,6 +140,7 @@ impl RefreshState {
 pub struct DashboardView {
     /// The breakpoints for the current window width and zoom, set each render.
     layout: GridLayout,
+    pane_width: Option<f32>,
     http: reqwest::Client,
     weather_search: Entity<InputState>,
     finance_add: Entity<InputState>,
@@ -262,6 +263,7 @@ impl DashboardView {
         let expanded = initial_expansion(&config.native.expanded_cards);
         let mut this = Self {
             layout: GridLayout::for_viewport(1280.0),
+            pane_width: None,
             http: http::client(),
             weather_search,
             finance_add,
@@ -1010,6 +1012,10 @@ impl DashboardView {
             .map(|(username, error)| format!("{username}: {error}"))
     }
 
+    pub(crate) fn set_pane_width(&mut self, width: f32) {
+        self.pane_width = Some(width);
+    }
+
     /// Whether the dashboard uses its narrow (`max-width: 680px`) layout.
     pub fn narrow(&self) -> bool {
         self.layout.narrow
@@ -1539,7 +1545,12 @@ impl Render for DashboardView {
         let background = cx.theme().background;
         // Lay out in pixels at 100% zoom, as the CSS breakpoints are.
         let viewport = f32::from(window.viewport_size().width) / f32::from(scaled(cx, 1.0));
+        // The media queries follow the window. Tile fit follows the pane
+        // remaining after the resizable sidebar and assistant.
         self.layout = GridLayout::for_viewport(viewport);
+        if let Some(width) = self.pane_width {
+            self.layout.fit_pane(width);
+        }
         let (pad_y, pad_x) = self.layout.padding();
 
         div()
@@ -1589,9 +1600,14 @@ impl GridLayout {
             two_columns: viewport > SINGLE_COLUMN_MAX_WIDTH,
             grid_width: 0.0,
         };
-        let (_, pad_x) = layout.padding();
-        layout.grid_width = (viewport - ACTIVITY_BAR_WIDTH - 2.0 * pad_x).min(MAX_CONTENT_WIDTH);
+        layout.fit_pane(viewport - ACTIVITY_BAR_WIDTH);
         layout
+    }
+
+    fn fit_pane(&mut self, width: f32) {
+        self.narrow |= width <= 680.;
+        self.two_columns &= width > SINGLE_COLUMN_MAX_WIDTH;
+        self.grid_width = (width - 2. * self.padding().1).clamp(0., MAX_CONTENT_WIDTH);
     }
 
     /// The page's vertical and horizontal padding.
@@ -1782,6 +1798,19 @@ mod tests {
         });
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn tile_fit_accounts_for_the_sidebar_and_assistant() {
+        let mut layout = GridLayout::for_viewport(1400.);
+        layout.fit_pane(1014.);
+        assert!(layout.two_columns);
+        assert_eq!(layout.stat_columns(CardId::CommandCenter, 180.), 4);
+        assert_eq!(layout.stat_columns(CardId::WorkspacePulse, 128.), 2);
+        layout.fit_pane(664.);
+        assert!(layout.narrow);
+        assert!(!layout.two_columns);
+        assert_eq!(layout.stat_columns(CardId::CommandCenter, 180.), 2);
     }
 
     #[test]

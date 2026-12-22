@@ -177,28 +177,7 @@ impl CopilotView {
     }
 }
 impl Render for CopilotView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut tabs = h_flex().flex_wrap().gap_2();
-        let mut entries = vec![("Chat", Pane::Chat)];
-        if self.review_opened || self.pane == Pane::Review {
-            entries.push(("Review PR", Pane::Review));
-        }
-        entries.extend([
-            ("Saved results", Pane::Results),
-            ("Usage", Pane::Usage),
-            ("Sessions", Pane::Sessions),
-        ]);
-        for (index, (name, pane)) in entries.into_iter().enumerate() {
-            tabs = tabs.child(
-                Button::new(("copilot-pane", index))
-                    .label(name)
-                    .selected(self.pane == pane)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        crate::view_activity::record(cx);
-                        this.select(pane, cx);
-                    })),
-            );
-        }
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let body = div().flex_1().min_h_0().w_full();
         let body = match self.pane {
             Pane::Chat => body.child(self.chat.clone()),
@@ -207,7 +186,7 @@ impl Render for CopilotView {
             Pane::Sessions => body.child(self.sessions.clone()),
             Pane::Usage => body.child(self.usage.clone()),
         };
-        v_flex().size_full().p_4().gap_3().child(tabs).child(body)
+        v_flex().size_full().p_4().child(body)
     }
 }
 
@@ -226,22 +205,58 @@ impl CopilotView {
     pub(crate) fn sidebar(&mut self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         let quiet = palette::quiet_text(cx.theme());
         let expanded = self.recent_expanded;
+        use crate::shell::sidebar;
+        let mut entries = vec![("New Prompt", Pane::Chat, IconName::Sparkles)];
+        if self.review_opened || self.pane == Pane::Review {
+            entries.push(("Review PR", Pane::Review, IconName::GitPullRequest));
+        }
+        entries.extend([
+            ("All Results", Pane::Results, IconName::FileText),
+            ("Copilot Usage", Pane::Usage, IconName::Zap),
+            ("Session Explorer", Pane::Sessions, IconName::Database),
+        ]);
         let mut list = v_flex()
             .id("copilot-sidebar")
             .size_full()
-            .p_2()
-            .gap_1()
+            .px_2()
+            .py_1()
             .overflow_y_scroll()
+            .child(sidebar::group(IconName::Send, "Prompt", cx))
+            .children(
+                entries
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (label, pane, icon))| {
+                        sidebar::row(
+                            ("copilot-pane", index),
+                            icon,
+                            label,
+                            self.pane == pane,
+                            false,
+                            cx,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            crate::view_activity::record(cx);
+                            this.select(pane, cx);
+                        }))
+                    }),
+            )
             .child(
                 Button::new("copilot-sidebar-recent")
                     .ghost()
+                    .compact()
                     .w_full()
-                    .icon(if expanded {
-                        IconName::ChevronDown
-                    } else {
-                        IconName::ChevronRight
-                    })
-                    .label("Recent Results")
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_1()
+                            .child(Icon::new(if expanded {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            }))
+                            .child("Recent Results"),
+                    )
                     // A Kit button has no expanded state, so its name says it.
                     .accessibility_label(if expanded {
                         "Recent Results, expanded"
@@ -251,7 +266,7 @@ impl CopilotView {
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_recent(cx))),
             );
         if !expanded {
-            return list.into_any_element();
+            return sidebar::panel("Copilot", cx).child(list).into_any_element();
         }
         let shown = (self.pane == Pane::Results)
             .then(|| self.results.read(cx).selected_id().map(str::to_owned))
@@ -310,7 +325,7 @@ impl CopilotView {
                 quiet,
             ));
         }
-        list.into_any_element()
+        sidebar::panel("Copilot", cx).child(list).into_any_element()
     }
 
     pub(crate) fn destination(
@@ -333,7 +348,7 @@ impl CopilotView {
         destination.label = child.as_ref().map(|d| d.label.clone()).unwrap_or_else(|| {
             match pane {
                 Pane::Chat => "Copilot: Prompt",
-                _ => "Copilot: Usage",
+                _ => "Copilot Usage",
             }
             .into()
         });

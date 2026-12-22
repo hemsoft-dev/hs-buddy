@@ -39,7 +39,7 @@ def qualify(driver, backend, config, output, verify):
             ("nav", "Accounts"), ("nav", "Accounts"), ("nav", "Appearance"),
             ("capture", "three-category-opens-dark"),
         ], record=True)
-        verify(opened / "three-category-opens-dark.png", "Settings", "Accent color")
+        verify(opened / "three-category-opens-dark.png", "Settings", "Accent")
         after = backend.query("buddyStats:get")
         require_delta(before, after, 3)
         light = json.loads(original)

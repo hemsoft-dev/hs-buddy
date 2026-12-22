@@ -453,6 +453,57 @@ class LabelGuards(unittest.TestCase):
             ocr.aligned_save([word("Save", 600, 367, "a"), word("Save", 1134, 367, "b")],
                 dict(left=72, top=333, width=72, height=10))
 
+    def test_two_column_appearance_card_uses_its_own_column_save_button(self):
+        label = dict(left=260, top=333, width=48, height=12)
+        words = [
+            word("Accent", 260, 333, "row"),
+            word("Font", 620, 333, "row"),
+            word("Save", 520, 365, "row-save"),
+            word("Save", 880, 365, "row-save"),
+        ]
+        save = ocr.aligned_save(words, label, column_sibling="Font")
+        self.assertEqual(save["left"], 520)
+        # Competing Save buttons within the same column are still rejected.
+        with self.assertRaisesRegex(RuntimeError, "ambiguous"):
+            ocr.aligned_save(words + [word("Save", 460, 365, "dup")], label, column_sibling="Font")
+        # An OCR miss of the right sibling and left Save must not click the right Save.
+        with self.assertRaisesRegex(RuntimeError, "Column sibling"):
+            ocr.aligned_save([word("Save", 880, 365, "row-save")], label, column_sibling="Font")
+        # A wrapped single-column layout proves the sibling sits below and allows Save.
+        wrapped_words = [
+            word("Save", 520, 365, "row-save"),
+            word("Font", 260, 440, "wrapped-sibling"),
+        ]
+        self.assertEqual(ocr.aligned_save(wrapped_words, label, column_sibling="Font")["left"], 520)
+        # Competing same-row sibling matches must raise AmbiguousLabel even when
+        # a matching label also appears below the field.
+        ambiguous_sibling = [
+            word("Font", 580, 333, "row-a"),
+            word("Font", 720, 333, "row-b"),
+            word("Font", 260, 440, "below"),
+            word("Save", 880, 365, "row-save"),
+        ]
+        with self.assertRaises(ocr.AmbiguousLabel):
+            ocr.aligned_save(ambiguous_sibling, label, column_sibling="Font")
+
+    def test_settings_navigation_accepts_stacked_panel_and_group_headings(self):
+        words = [
+            word("SETTINGS", 72, 48, "panel-header"),
+            word("Settings", 82, 82, "group-header"),
+            word("Appearance", 92, 114, "cat-1"),
+            word("Accounts", 92, 146, "cat-2"),
+            word("Appearance", 320, 120, "body-heading"),
+        ]
+        target = ocr.find_label(words, "Appearance", navigation=True)
+        self.assertEqual((target["left"], target["top"]), (92, 114))
+        # Unrelated duplicate Settings headings in separate columns remain ambiguous.
+        with self.assertRaises(ocr.AmbiguousLabel):
+            ocr.find_label(
+                [word("Settings", 72, 48, "a"), word("Settings", 420, 48, "b"), word("Appearance", 92, 114, "c")],
+                "Appearance",
+                navigation=True,
+            )
+
     def test_utf8_tesseract_output_is_independent_of_a_windows_code_page(self):
         output = ("level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
             "5\t1\t24\t1\t1\t1\t506\t387\t24\t10\t90\t‘Add\n"
@@ -515,6 +566,22 @@ class LabelGuards(unittest.TestCase):
         self.assertEqual(ocr.find_label(words, "Copilot", True)["top"], 150)
         with self.assertRaises(RuntimeError):
             ocr.find_label(words, "Copilot")
+
+    def test_navigation_supports_vertical_settings_sidebar_while_excluding_content_pane(self):
+        words = [
+            word("Settings", 72, 100, "heading"),
+            word("Accounts", 82, 140, "nav-1"),
+            word("Accounts", 310, 120, "workspace-heading-in-70px-band"),
+            word("Copilot", 82, 236, "nav-4"),
+            word("Notifications", 82, 268, "nav-5"),
+            word("Advanced", 82, 396, "nav-9"),
+            word("Copilot", 360, 300, "body-provider"),
+            word("Advanced", 420, 396, "body-heading"),
+        ]
+        self.assertEqual(ocr.find_label(words, "Accounts", navigation=True)["left"], 82)
+        self.assertEqual(ocr.find_label(words, "Copilot", navigation=True)["left"], 82)
+        self.assertEqual(ocr.find_label(words, "Notifications", navigation=True)["top"], 268)
+        self.assertEqual(ocr.find_label(words, "Advanced", navigation=True)["left"], 82)
 
     def test_phrase_bounds_use_only_the_requested_words(self):
         words = [word("GitHub", 80, 300, "a"), word("username", 120, 300, "a"), word("Organization", 640, 300, "a")]

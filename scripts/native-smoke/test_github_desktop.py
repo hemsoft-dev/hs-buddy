@@ -425,9 +425,9 @@ class InstalledEvidence(unittest.TestCase):
                 self.assertEqual(seen['section'], 'github')
                 self.assertEqual(seen['name'], f'issue-row-menu-{theme}')
                 actions = seen['actions']
-                self.assertEqual(actions[:7], [('content', 'Repositories'), ('content', 'fixture-org/native-demo'),
-                    ('tab', 'Open issues'), ('wait_content', desktop.ISSUE_ROW), ('content_menu', desktop.ISSUE_ROW),
-                    ('wait_text', 'Copy Link'), ('capture', f'issue-row-menu-{theme}')])
+                self.assertEqual(actions[:8], [('content', 'Filters & navigation'), ('content', 'Repositories'),
+                    ('content', 'fixture-org/native-demo'), ('tab', 'Open issues'), ('wait_content', desktop.ISSUE_ROW),
+                    ('content_menu', desktop.ISSUE_ROW), ('wait_text', 'Copy Link'), ('capture', f'issue-row-menu-{theme}')])
                 menu = check.call_args_list[0]
                 self.assertEqual(menu.args[0].name, f'issue-row-menu-{theme}.png')
                 self.assertEqual(menu.args[1:], (desktop.ISSUE_ROW_UNDER_MENU, *desktop.ISSUE_MENU))
@@ -436,14 +436,14 @@ class InstalledEvidence(unittest.TestCase):
                 self.assertEqual(seen['record'], theme == 'dark')
                 if theme == 'dark':
                     # Content scope keeps the wait off the "Launch Ralph" workspace tab.
-                    self.assertEqual(actions[7:], [('content', 'Start Ralph Loop…'), ('wait_content', 'Launch'),
+                    self.assertEqual(actions[8:], [('content', 'Start Ralph Loop…'), ('wait_content', 'Launch'),
                         ('sleep', 1), ('capture', 'issue-row-ralph-dark')])
                     form = check.call_args_list[1]
                     self.assertEqual(form.args[0].name, 'issue-row-ralph-dark.png')
                     self.assertEqual(form.args[1:], ('Ralph Loop', 'Launch', 'Fix GitHub Issue #11', 'fix/issue-11',
                         'Synthetic issue body'))
                 else:
-                    self.assertEqual(actions[7:], [('key', 'Escape'), ('sleep', 1)])
+                    self.assertEqual(actions[8:], [('key', 'Escape'), ('sleep', 1)])
                     self.assertEqual(check.call_count, 1)
 
     def test_start_ralph_loop_must_read_issue_11_as_the_listed_account(self):
@@ -914,6 +914,31 @@ class InstalledEvidence(unittest.TestCase):
         anchor = next(word for word in words if word['text'] == 'Repositories')
         with self.assertRaises(desktop.settings.ocr.AmbiguousLabel):
             desktop.settings.ocr.sidebar_label(words + [dict(anchor, line='duplicate-boundary', top=anchor['top']+35)], 'My PRs')
+
+    def test_sidebar_scope_uses_collapsed_pr_header_when_repositories_is_hidden(self):
+        # Put the sidebar "GitHub" heading on the same row as the workspace tab bar (top=36)
+        # so content_words strips it, proving collapsed PR lookup needs no "GitHub" anchor.
+        collapsed = [
+            dict(text='File', left=10, top=8, width=24, height=12, line='m'),
+            dict(text='Edit', left=42, top=8, width=24, height=12, line='m'),
+            dict(text='View', left=74, top=8, width=28, height=12, line='m'),
+            dict(text='Help', left=110, top=8, width=28, height=12, line='m'),
+            dict(text='GitHub', left=60, top=36, width=44, height=12, line='t'),
+            dict(text='Dashboard', left=280, top=36, width=64, height=12, line='t'),
+            dict(text='My', left=72, top=120, width=18, height=12, line='s1'),
+            dict(text='PRs', left=94, top=120, width=22, height=12, line='s1'),
+            dict(text='Needs', left=72, top=152, width=36, height=12, line='s2'),
+            dict(text='Review', left=112, top=152, width=42, height=12, line='s2'),
+            dict(text='Needs', left=280, top=80, width=38, height=14, line='h1'),
+            dict(text='Review', left=322, top=80, width=44, height=14, line='h1'),
+            dict(text='Filters', left=920, top=80, width=38, height=12, line='h2'),
+            dict(text='&', left=962, top=80, width=10, height=12, line='h2'),
+            dict(text='navigation', left=976, top=80, width=60, height=12, line='h2'),
+        ]
+        target = desktop.settings.ocr.sidebar_label(collapsed, 'Needs Review')
+        self.assertEqual((target['left'], target['top']), (72, 152))
+        my_prs = desktop.settings.ocr.sidebar_label(collapsed, 'My PRs')
+        self.assertEqual((my_prs['left'], my_prs['top']), (72, 120))
 
     def test_windows_driver_passes_the_explicit_sidebar_action_to_its_owned_input_helper(self):
         with TemporaryDirectory() as temporary:
