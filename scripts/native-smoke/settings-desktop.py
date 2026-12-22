@@ -973,6 +973,11 @@ def verify_color(path, expected, session):
             return
         except MissingVisibleText:
             pass
+        if session == "windows":
+            words = ocr.recognize_windows(path)
+            path.with_suffix(".color-ocr-win32.json").write_text(json.dumps(words), encoding="utf-8")
+            if any(word["text"].strip().casefold() == expected.casefold() for word in words):
+                return
     import struct
     label = ocr.locate_image(path, "Accent", field=True, save_row=True, column_sibling="Font")
     if session == "macos":

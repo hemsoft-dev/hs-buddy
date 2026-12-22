@@ -377,12 +377,17 @@ class ColorReadVerification(unittest.TestCase):
                 patch.object(desktop, "run", side_effect=["", "#8246al", "#8246af"]):
             desktop.verify_color(self.capture(), "#8246af", "macos")
 
-    def test_windows_falls_back_to_cropped_hex_ocr_when_1x_full_window_ocr_misreads(self):
+    def test_windows_falls_back_to_native_and_cropped_hex_ocr_when_1x_full_window_ocr_misreads(self):
         label = dict(left=385, save=dict(left=613, top=452, height=10))
-        with patch.object(desktop.ocr, "locate_image", return_value=label), \
+        with patch.object(desktop.ocr, "recognize_windows", return_value=[dict(text="#8246af", left=395, top=453, width=50, height=10, line="35")]), \
+                patch.object(desktop, "run", return_value="brand #824606 save"):
+            desktop.verify_color(self.capture(), "#8246af", "windows")
+        with patch.object(desktop.ocr, "recognize_windows", return_value=[]), \
+                patch.object(desktop.ocr, "locate_image", return_value=label), \
                 patch.object(desktop, "run", side_effect=["brand #824606 save", "", "#8246af"]):
             desktop.verify_color(self.capture(), "#8246af", "windows")
-        with patch.object(desktop.ocr, "locate_image", return_value=label), \
+        with patch.object(desktop.ocr, "recognize_windows", return_value=[dict(text="#824606", left=395, top=453, width=50, height=10, line="35")]), \
+                patch.object(desktop.ocr, "locate_image", return_value=label), \
                 patch.object(desktop, "run", side_effect=["brand #824606 save", "", "#824606", "#824606"]):
             with self.assertRaisesRegex(RuntimeError, "exact saved hex"):
                 desktop.verify_color(self.capture(), "#8246af", "windows")
