@@ -1487,7 +1487,12 @@ impl BuddyApp {
             .min_w_0()
             .min_h_0()
             .h_full()
-            .child(tab_bar::render(self, window, cx))
+            .child(tab_bar::render(
+                self,
+                zoom::scaled(cx, layout.workspace as f32),
+                window,
+                cx,
+            ))
             .child(
                 v_flex()
                     .flex_1()

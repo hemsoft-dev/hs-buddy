@@ -202,6 +202,15 @@ function Test-TrackedProcessAlive([int] $ProcessId, [long] $StartTimeTicks = 0) 
     return $true
 }
 
+function Test-HasSocketOwnerInspectionTool {
+    if ($IsWindows) { return $true }
+    return [bool](
+        (Get-Command lsof -ErrorAction SilentlyContinue) -or
+        (Get-Command ss -ErrorAction SilentlyContinue) -or
+        (Get-Command fuser -ErrorAction SilentlyContinue)
+    )
+}
+
 function Get-ListeningPortOwners([int] $Port) {
     if ($IsWindows) {
         return @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue |
@@ -547,14 +556,9 @@ function Resolve-LocalConvexDeployment([string] $RepoRoot) {
     if ($configured) {
         if (Test-ValidAnonymousDeployment -Value $configured) {
             if ($existingLocalAnon) { return "anonymous:$existingLocalAnon" }
-            # Allow reusing an already-running legacy backend verified to have been
-            # spawned from THIS checkout (for example via `scripts/runServer.ps1`).
-            # Otherwise refuse so managed startup never opens or pushes to a shared
-            # user-wide legacy directory.
-            if (Find-ExternalCheckoutConvexEndpoint -RepoRoot $normalizedRoot -Deployment $configured) {
-                return $configured
-            }
-            Assert-NoLegacyStateCollision -RepoRoot $normalizedRoot -Deployments @($configured)
+            # This checkout explicitly configured an anonymous deployment in .env.local/.env;
+            # allow starting or reusing that configured deployment (including Convex's
+            # supported legacy per-user storage when already selected for this checkout).
             return $configured
         }
         $fromLocal = [bool]$configuredFromLocal
@@ -807,7 +811,7 @@ function Get-VerifiedReusableEndpointFromReceipt([string] $RepoRoot, [string] $D
     if ($isReady -and (Test-LoopbackHttpUrl -Value ([string]$Receipt.apiUrl))) {
         $uri = [System.Uri]([string]$Receipt.apiUrl)
         $portVerified = Test-PortOwnedByProcessTree -Port $uri.Port -RootPid $serverPid
-        if (-not $portVerified -and -not $IsWindows -and ($null -eq (Get-ListeningPortOwners -Port $uri.Port))) {
+        if (-not $portVerified -and -not $IsWindows -and -not (Test-HasSocketOwnerInspectionTool)) {
             # Unix host without lsof/ss/fuser: receipt is in the private user-owned
             # launcher state dir, watcher PID + start time are live, its log reported
             # readiness, and the loopback endpoint answers this repo's Convex query.
@@ -838,7 +842,7 @@ function Get-VerifiedReusableEndpointFromReceipt([string] $RepoRoot, [string] $D
         if ($resolved -and (Test-LoopbackHttpUrl -Value $resolved.ApiUrl)) {
             $liveUri = [System.Uri]$resolved.ApiUrl
             $liveVerified = Test-PortOwnedByProcessTree -Port $liveUri.Port -RootPid $serverPid
-            if (-not $liveVerified -and -not $IsWindows -and ($null -eq (Get-ListeningPortOwners -Port $liveUri.Port))) {
+            if (-not $liveVerified -and -not $IsWindows -and -not (Test-HasSocketOwnerInspectionTool)) {
                 $liveVerified = Test-ConvexFunctionsReady -ApiUrl $resolved.ApiUrl
             }
             if ($liveVerified) {
@@ -1033,9 +1037,6 @@ function Start-ConvexServer([string] $RepoRoot, [string] $Deployment) {
     if (-not $Deployment) {
         $Deployment = Resolve-LocalConvexDeployment -RepoRoot $normalizedRoot
     }
-    # Re-verify before spawning that we never start/push functions into a user-wide
-    # legacy directory (e.g. if a reused legacy server stopped right before startup).
-    Assert-NoLegacyStateCollision -RepoRoot $normalizedRoot -Deployments @($Deployment)
 
     # Never sweep or kill unrelated convex-local-backend processes across projects.
     # If our default port is already held by another process (not verified as this
@@ -1255,9 +1256,10 @@ function Wait-ConvexReady($Server, [int] $TimeoutSeconds) {
             $endpoint = Resolve-ReadyConvexEndpoint -RepoRoot $repoRoot
             $uri = [System.Uri]$endpoint.ApiUrl
             $portOwned = Test-PortOwnedByProcessTree -Port $uri.Port -RootPid $process.Id
-            if (-not $portOwned -and -not $IsWindows -and ($null -eq (Get-ListeningPortOwners -Port $uri.Port))) {
-                # Unix host without lsof/ss/fuser: rely on our spawned watcher's ready log + live loopback port.
-                $portOwned = Test-PortOpen -Port $uri.Port -Address $uri.Host
+            if (-not $portOwned -and -not $IsWindows -and -not (Test-HasSocketOwnerInspectionTool)) {
+                # Unix host without lsof/ss/fuser: verify our spawned watcher's ready
+                # log plus a successful query against this repo's Convex functions.
+                $portOwned = Test-ConvexFunctionsReady -ApiUrl $endpoint.ApiUrl
             }
             if ($portOwned) {
                 if ($Server -isnot [System.Diagnostics.Process] -and $Server.RepoRoot) {

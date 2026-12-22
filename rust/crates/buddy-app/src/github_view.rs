@@ -1927,8 +1927,13 @@ impl GitHubView {
         } else {
             mode.label()
         };
-        let active_filter = self.filter.read(cx).value().trim().to_string();
+        let active_filter = self.filter.read(cx).value().to_string();
         let show_filter_badge = !self.show_list_tools && !active_filter.is_empty();
+        let filter_badge_label = if active_filter.trim().is_empty() {
+            "Filtered: (whitespace)".to_string()
+        } else {
+            format!("Filtered: {active_filter:?}")
+        };
         h_flex()
             .gap_2()
             .h(zpx(36.))
@@ -1944,7 +1949,7 @@ impl GitHubView {
             .children(show_filter_badge.then(|| {
                 Button::new("github-active-filter")
                     .xsmall()
-                    .label(format!("Filtered: {active_filter}"))
+                    .label(filter_badge_label.clone())
                     .tooltip("Show filters to edit or clear this filter")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.show_list_tools = true;

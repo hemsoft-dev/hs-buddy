@@ -98,12 +98,18 @@ fn menu_overlay(owner: WeakEntity<BuddyApp>, open: Overlay, cx: &mut Context<Pop
 
 pub fn render(
     app: &BuddyApp,
+    workspace_width: gpui_kit::Pixels,
     window: &mut gpui_kit::Window,
     cx: &mut Context<BuddyApp>,
 ) -> impl IntoElement + use<> {
-    let width = window.viewport_size().width;
     let state = window.use_keyed_state("global-tab-scroll", cx, |_, _| TabScroll::default());
     let scroll = state.update(cx, |state, _| {
+        let measured = state.handle.bounds().size.width;
+        let width = if measured > gpui_kit::px(0.) {
+            measured
+        } else {
+            workspace_width
+        };
         let keys: Vec<_> = app.tabs.items.iter().map(|d| d.key.clone()).collect();
         if state.active != app.tabs.active || state.keys != keys || state.width != width {
             if let Some(index) = app
