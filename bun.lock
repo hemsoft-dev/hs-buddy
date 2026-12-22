@@ -99,7 +99,7 @@
       "optionalDependencies": {
         "@github/copilot-darwin-arm64": "^1.0.95",
         "@github/copilot-darwin-x64": "^1.0.110",
-        "@github/copilot-linux-x64": "^1.0.91",
+        "@github/copilot-linux-x64": "^1.0.129",
         "@github/copilot-win32-x64": "^1.0.128",
       },
     },
@@ -433,7 +433,7 @@
 
     "@github/copilot-darwin-x64": ["@github/copilot-darwin-x64@1.0.110", "", { "os": "darwin", "cpu": "x64", "bin": { "copilot-darwin-x64": "copilot" } }, "sha512-y0ZsD0jUJzy0ed8beZsnYjwzLgj8el0zgLlT11Xnz+O7CaZ57GgcIOc+lVdMQNKtYZKWdAWNsQwRnkfQGLBF8w=="],
 
-    "@github/copilot-linux-x64": ["@github/copilot-linux-x64@1.0.93", "", { "os": "linux", "cpu": "x64", "bin": { "copilot-linux-x64": "copilot" } }, "sha512-tEXAZDdA1lHl6AGcYFGb+qaFWxCbYYQosXw+PVQFMdnDsc85uZ7xDPaxD7oW7cQpbwkrqUCioR88tcPpV0rJrA=="],
+    "@github/copilot-linux-x64": ["@github/copilot-linux-x64@1.0.129", "", { "os": "linux", "cpu": "x64", "bin": { "copilot-linux-x64": "copilot" } }, "sha512-1LcDFLzfkcIRhGK4nyaPLaASjb28THwld+Q1ZLLihVL1ok1AjRk0y7BRzvVvaefQnd1nDTAybAuq/6/XGqw8Rw=="],
 
     "@github/copilot-sdk": ["@github/copilot-sdk@1.0.28", "", { "dependencies": { "koffi": "3.2.1", "vscode-jsonrpc": "8.2.1", "zod": "4.3.6" }, "optionalDependencies": { "@github/copilot-sdk-darwin-arm64": "1.0.28", "@github/copilot-sdk-darwin-x64": "1.0.28", "@github/copilot-sdk-linux-arm64": "1.0.28", "@github/copilot-sdk-linux-x64": "1.0.28", "@github/copilot-sdk-linuxmusl-arm64": "1.0.28", "@github/copilot-sdk-linuxmusl-x64": "1.0.28", "@github/copilot-sdk-win32-arm64": "1.0.28", "@github/copilot-sdk-win32-x64": "1.0.28" } }, "sha512-FCbSH9R0j9Wg2BYRAdurw2rncmXV9YTwdUzL75W561uqm3grSXwcJnYjCpc1nlDCa84lJriFC634Luigg4yqOg=="],
 
