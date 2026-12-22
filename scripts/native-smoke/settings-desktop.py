@@ -968,12 +968,19 @@ def verify_text(path, *markers, mode=11):
 
 def verify_color(path, expected, session):
     if session != "macos":
-        verify_text(path, expected)
-        return
+        try:
+            verify_text(path, expected)
+            return
+        except MissingVisibleText:
+            pass
     import struct
     label = ocr.locate_image(path, "Accent", field=True, save_row=True, column_sibling="Font")
-    metadata = json.loads(path.with_suffix(".window.json").read_text())
-    region = ocr.color_region(label, metadata["capturePixelsPerWindowPoint"],
+    if session == "macos":
+        metadata = json.loads(path.with_suffix(".window.json").read_text())
+        scale = metadata["capturePixelsPerWindowPoint"]
+    else:
+        scale = 1.0
+    region = ocr.color_region(label, scale,
         struct.unpack(">II", path.read_bytes()[16:24]))
     # OCR analysis only. The original screenshot remains the review evidence.
     cropped = path.with_suffix(".color-ocr.png")
