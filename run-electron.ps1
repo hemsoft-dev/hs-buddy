@@ -41,17 +41,14 @@ function Invoke-Main([bool] $RunSetup, [bool] $LeaveConvexRunning, [string] $Ove
     }
     $leaseRegistered = $false
     try {
-        if ($RunSetup) {
-            Invoke-RepoSetupIfNeeded -RepoRoot $PSScriptRoot -RunSetup $true
-        }
+        # Electron always launches `bun dev`, which requires `node_modules` even when
+        # connecting to an explicit -ConvexUrl or inherited VITE_CONVEX_URL.
+        Invoke-RepoSetupIfNeeded -RepoRoot $PSScriptRoot -RunSetup $RunSetup
 
         $effectiveConvexUrl = if ($OverrideConvexUrl) { $OverrideConvexUrl } else { $env:VITE_CONVEX_URL }
         $resolvedEndpoint = $null
         if ([string]::IsNullOrWhiteSpace($effectiveConvexUrl)) {
             $deployment = Resolve-LocalConvexDeployment -RepoRoot $PSScriptRoot
-            if (-not $RunSetup) {
-                Invoke-RepoSetupIfNeeded -RepoRoot $PSScriptRoot -RunSetup $false
-            }
 
             $session = Enter-ManagedConvexSession -RepoRoot $PSScriptRoot -Deployment $deployment -TimeoutSeconds $TimeoutSeconds
             $leaseRegistered = $session.LeaseRegistered
