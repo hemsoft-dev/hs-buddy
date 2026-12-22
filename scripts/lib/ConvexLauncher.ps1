@@ -24,7 +24,7 @@ function Assert-BunPrerequisite {
 }
 
 function Get-NormalizedRepoRoot([string] $RepoRoot) {
-    $resolved = Resolve-Path -Path $RepoRoot -ErrorAction SilentlyContinue
+    $resolved = Resolve-Path -LiteralPath $RepoRoot -ErrorAction SilentlyContinue
     if ($resolved) { return $resolved.Path }
     return [IO.Path]::GetFullPath($RepoRoot)
 }
@@ -63,7 +63,7 @@ function Get-ConvexLauncherStateDir {
         $base = if ($localAppData) { Join-Path $localAppData 'hs-buddy' } else { Join-Path $HOME '.hs-buddy' }
         $dir = Join-Path $base 'launcher'
     }
-    elseif ($env:XDG_RUNTIME_DIR -and (Test-Path $env:XDG_RUNTIME_DIR -PathType Container)) {
+    elseif ($env:XDG_RUNTIME_DIR -and (Test-Path -LiteralPath $env:XDG_RUNTIME_DIR -PathType Container)) {
         $dir = Join-Path $env:XDG_RUNTIME_DIR 'hs-buddy-launcher'
     }
     else {
@@ -71,7 +71,7 @@ function Get-ConvexLauncherStateDir {
     }
 
     if (-not (Test-Path -LiteralPath $dir)) {
-        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        [IO.Directory]::CreateDirectory($dir) | Out-Null
     }
     $item = Get-Item -LiteralPath $dir -Force
     if ($item.LinkType) {
@@ -151,7 +151,7 @@ function Register-ConvexClientLease([string] $RepoRoot, [int] $ClientPid = $PID)
 
 function Unregister-ConvexClientLease([string] $RepoRoot, [int] $ClientPid = $PID) {
     $leasePath = Get-ConvexLeasePath -RepoRoot $RepoRoot -ClientPid $ClientPid
-    if (Test-Path $leasePath) {
+    if (Test-Path -LiteralPath $leasePath) {
         Remove-Item -LiteralPath $leasePath -Force -ErrorAction SilentlyContinue
     }
 }
@@ -160,7 +160,7 @@ function Get-ActiveConvexClientLeases([string] $RepoRoot) {
     $prefix = Get-ConvexLeasePrefix -RepoRoot $RepoRoot
     $stateDir = Get-ConvexLauncherStateDir
     $active = [System.Collections.Generic.List[int]]::new()
-    foreach ($file in (Get-ChildItem -Path $stateDir -Filter "$prefix*" -File -ErrorAction SilentlyContinue)) {
+    foreach ($file in (Get-ChildItem -LiteralPath $stateDir -Filter "$prefix*" -File -ErrorAction SilentlyContinue)) {
         $suffix = $file.Name.Substring($prefix.Length)
         $leasePid = 0
         if ([int]::TryParse($suffix, [ref]$leasePid) -and $leasePid -gt 0 -and (Get-Process -Id $leasePid -ErrorAction SilentlyContinue)) {
@@ -337,9 +337,9 @@ function Get-ProjectLocalConvexConfigPath([string] $RepoRoot) {
 
 function Read-ProjectLocalConvexConfig([string] $RepoRoot) {
     $configPath = Get-ProjectLocalConvexConfigPath -RepoRoot $RepoRoot
-    if (-not (Test-Path $configPath)) { return $null }
+    if (-not (Test-Path -LiteralPath $configPath)) { return $null }
     try {
-        return (Get-Content -Path $configPath -Raw | ConvertFrom-Json -ErrorAction Stop)
+        return (Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json -ErrorAction Stop)
     }
     catch {
         Write-Verbose "Ignoring unreadable project-local Convex config ${configPath}: $_"
@@ -359,15 +359,19 @@ function Get-DefaultAnonymousDeploymentName([string] $RepoRoot) {
 
 function Read-EnvFileValues([string] $Path) {
     $values = @{}
-    if (-not (Test-Path $Path)) { return $values }
+    if (-not (Test-Path -LiteralPath $Path)) { return $values }
     foreach ($line in [IO.File]::ReadLines($Path)) {
         $match = [regex]::Match($line, '^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$')
         if (-not $match.Success) { continue }
         $key = $match.Groups[1].Value
         $raw = $match.Groups[2].Value.Trim()
-        # Strip matching single/double quotes or trailing unquoted comments.
-        if (($raw.StartsWith('"') -and $raw.EndsWith('"')) -or ($raw.StartsWith("'") -and $raw.EndsWith("'"))) {
-            $raw = $raw.Substring(1, $raw.Length - 2)
+        # Handle quoted values (with optional trailing inline # comment) or
+        # unquoted values with trailing inline # comments stripped.
+        if ($raw -match '^"((?:[^"\\]|\\.)*)"(?:\s*(?:#.*)?)?$') {
+            $raw = $Matches[1]
+        }
+        elseif ($raw -match "^'([^']*)'(?:\s*(?:#.*)?)?$") {
+            $raw = $Matches[1]
         }
         else {
             $raw = ($raw -replace '\s+#.*$', '').Trim()
@@ -445,7 +449,7 @@ function Resolve-ActiveConvexDeployment([string] $RepoRoot, [string] $EnvFile = 
             return "anonymous:$depName"
         }
     }
-    if ($EnvFile -and (Test-Path $EnvFile)) {
+    if ($EnvFile -and (Test-Path -LiteralPath $EnvFile)) {
         $envFileValues = Read-EnvFileValues -Path $EnvFile
         if (Test-ValidAnonymousDeployment -Value ([string]$envFileValues['CONVEX_DEPLOYMENT'])) {
             return [string]$envFileValues['CONVEX_DEPLOYMENT']
@@ -583,7 +587,7 @@ function Write-LocalConvexEnvFile([string] $RepoRoot, [string] $Deployment) {
 }
 
 function Invoke-RepoSetupIfNeeded([string] $RepoRoot, [bool] $RunSetup) {
-    if ($RunSetup -or -not (Test-Path (Join-Path $RepoRoot 'node_modules'))) {
+    if ($RunSetup -or -not (Test-Path -LiteralPath (Join-Path $RepoRoot 'node_modules'))) {
         Write-LauncherStep 'Running bun run setup...'
         & bun run setup
         if ($LASTEXITCODE -ne 0) {
@@ -649,9 +653,9 @@ function Write-ConvexReceipt(
 
 function Read-ConvexReceipt([string] $RepoRoot) {
     $receiptPath = Get-ConvexReceiptPath -RepoRoot $RepoRoot
-    if (-not (Test-Path $receiptPath)) { return $null }
+    if (-not (Test-Path -LiteralPath $receiptPath)) { return $null }
     try {
-        return (Get-Content -Path $receiptPath -Raw | ConvertFrom-Json -ErrorAction Stop)
+        return (Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json -ErrorAction Stop)
     }
     catch {
         Write-Verbose "Ignoring unreadable Convex receipt ${receiptPath}: $_"
@@ -679,7 +683,7 @@ function Remove-ConvexReceiptIfOwned([string] $RepoRoot, [int] $ServerPid, [long
     $receipt = Read-ConvexReceipt -RepoRoot $RepoRoot
     if ($receipt -and (Test-ReceiptMatchesServer -Receipt $receipt -ServerPid $ServerPid -StartTimeTicks $StartTimeTicks)) {
         $receiptPath = Get-ConvexReceiptPath -RepoRoot $RepoRoot
-        if (Test-Path $receiptPath) {
+        if (Test-Path -LiteralPath $receiptPath) {
             Remove-Item -LiteralPath $receiptPath -Force -ErrorAction SilentlyContinue
         }
     }
@@ -687,7 +691,7 @@ function Remove-ConvexReceiptIfOwned([string] $RepoRoot, [int] $ServerPid, [long
 
 function Get-ConvexLogText([string] $RepoRoot) {
     $text = foreach ($file in (Get-ConvexLogPath -RepoRoot $RepoRoot), (Get-ConvexErrLogPath -RepoRoot $RepoRoot)) {
-        if (Test-Path $file) { Get-Content $file -Raw -ErrorAction SilentlyContinue }
+        if (Test-Path -LiteralPath $file) { Get-Content -LiteralPath $file -Raw -ErrorAction SilentlyContinue }
     }
     return ($text -join "`n")
 }
@@ -751,7 +755,7 @@ function Get-CheckoutAnonymousDeployments([string] $RepoRoot, [string] $Requeste
     }
 
     $envFile = Get-ConvexEnvFilePath -RepoRoot $normalizedRoot
-    if (Test-Path $envFile) {
+    if (Test-Path -LiteralPath $envFile) {
         $envValues = Read-EnvFileValues -Path $envFile
         & $addIfValid ([string]$envValues['CONVEX_DEPLOYMENT'])
     }
@@ -1018,14 +1022,14 @@ function Start-ConvexServer([string] $RepoRoot, [string] $Deployment) {
     $stdinPath = Get-ConvexStdinPath -RepoRoot $normalizedRoot
 
     foreach ($file in $logPath, $errLogPath) {
-        if (Test-Path $file) { Remove-Item -LiteralPath $file -Force }
+        if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force }
     }
 
     # Give Convex an empty stdin instead of this console. With a console it sees a TTY
     # and can stop at an interactive question (such as "link this deployment to your
     # account?") when a Convex cloud session exists in ~/.convex/config.json. Without
     # a TTY it runs non-interactively against the isolated anonymous local env file.
-    Set-Content -Path $stdinPath -Value $null -NoNewline
+    Set-Content -LiteralPath $stdinPath -Value $null -NoNewline
     $envFile = Write-LocalConvexEnvFile -RepoRoot $normalizedRoot -Deployment $Deployment
 
     Write-LauncherStep "Starting local Convex server ($Deployment; log: $errLogPath)..."

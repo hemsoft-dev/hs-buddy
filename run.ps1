@@ -43,7 +43,7 @@ function Assert-NativePrerequisite {
     Assert-BunPrerequisite
 
     $cargoBin = Join-Path $HOME '.cargo/bin'
-    if ((Test-Path $cargoBin) -and ($env:PATH -notlike "*$cargoBin*")) {
+    if ((Test-Path -LiteralPath $cargoBin) -and ($env:PATH -notlike "*$cargoBin*")) {
         $env:PATH = "$cargoBin$([IO.Path]::PathSeparator)$env:PATH"
     }
     if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
@@ -57,7 +57,7 @@ function Resolve-CargoBuildTarget([string] $RustDir) {
     }
 
     $candidates = [System.Collections.Generic.List[string]]::new()
-    $resolvedRustDir = Resolve-Path -Path $RustDir -ErrorAction SilentlyContinue
+    $resolvedRustDir = Resolve-Path -LiteralPath $RustDir -ErrorAction SilentlyContinue
     $cursor = if ($resolvedRustDir) { $resolvedRustDir.Path } else { $RustDir }
     while ($cursor) {
         $candidates.Add((Join-Path $cursor '.cargo/config.toml'))
@@ -72,7 +72,7 @@ function Resolve-CargoBuildTarget([string] $RustDir) {
     $candidates.Add((Join-Path $cargoHome 'config'))
 
     foreach ($configPath in $candidates) {
-        if (-not (Test-Path $configPath)) { continue }
+        if (-not (Test-Path -LiteralPath $configPath)) { continue }
         $inBuild = $false
         foreach ($rawLine in [IO.File]::ReadLines($configPath)) {
             $line = ($rawLine -replace '#.*$', '').Trim()
@@ -94,7 +94,7 @@ function Resolve-BuddyBinary([string] $RustDir, [bool] $UseRelease) {
     $exe = if ($IsWindows) { 'buddy.exe' } else { 'buddy' }
     $profileDir = if ($UseRelease) { 'release' } else { 'debug' }
 
-    Push-Location $RustDir
+    Push-Location -LiteralPath $RustDir
     try {
         $targetDir = (& cargo metadata --format-version 1 --no-deps | ConvertFrom-Json).target_directory
     }
@@ -112,7 +112,7 @@ function Invoke-CargoBuildBuddy([string] $RustDir, [bool] $UseRelease) {
     $profileArgs = if ($UseRelease) { @('--release') } else { @() }
     Write-LauncherStep "Building buddy-app ($(if ($UseRelease) { 'release' } else { 'debug' }))..."
     $builtExe = $null
-    Push-Location $RustDir
+    Push-Location -LiteralPath $RustDir
     try {
         & cargo build -p buddy-app @profileArgs --message-format=json-render-diagnostics | ForEach-Object {
             if ($_ -and $_.StartsWith('{')) {
@@ -176,7 +176,7 @@ function Invoke-Main {
         'RUST_LOG'          = [Environment]::GetEnvironmentVariable('RUST_LOG', 'Process')
     }
 
-    Push-Location $PSScriptRoot
+    Push-Location -LiteralPath $PSScriptRoot
     $leaseRegistered = $false
     try {
         if ($RunSetup) {
@@ -204,7 +204,7 @@ function Invoke-Main {
         }
 
         $binary = Resolve-BuddyBinary -RustDir $rustDir -UseRelease $UseRelease
-        if ($SkipBuild -and (Test-Path $binary)) {
+        if ($SkipBuild -and (Test-Path -LiteralPath $binary)) {
             Write-LauncherStep "Skipping build; using existing binary: $binary" 'Green'
         }
         else {

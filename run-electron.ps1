@@ -32,7 +32,7 @@ $InformationPreference = 'Continue'
 
 function Invoke-Main([bool] $RunSetup, [bool] $LeaveConvexRunning, [string] $OverrideConvexUrl, [int] $TimeoutSeconds) {
     Assert-BunPrerequisite
-    Push-Location $PSScriptRoot
+    Push-Location -LiteralPath $PSScriptRoot
     $convex = $null
     $appExit = 1
     $savedEnv = @{
