@@ -64,6 +64,27 @@ class CategoryActivity(unittest.TestCase):
     def test_actual_macos_ocr_requires_unique_accounts_content_without_button_ocr(self):
         self.require_captured_accounts_content("settings-category-restored-macos-intel.json")
 
+    def test_appearance_capture_accepts_wave1_swatch_layout_without_accent_word(self):
+        with TemporaryDirectory() as directory:
+            output = Path(directory)
+            config = output / "config.json"
+            config.write_text('{"ui":{"theme":"dark"}}')
+            backend = Mock()
+            backend.query.side_effect = [{}, {"tabsOpened": 4, "appLaunches": 1, "totalUptimeMs": 900},
+                {"tabsOpened": 5, "appLaunches": 2, "totalUptimeMs": 1800}]
+            driver = Mock()
+            def drive(name, *_args, **_kwargs):
+                target = output / name
+                target.mkdir()
+                return target
+            driver.drive.side_effect = drive
+            wave1_appearance = "settings\nappearance\ntheme\ndark\nlight\ncolors\nbrand\n#0e639c\nsave\nstatus bar\nbackground"
+            restored_accounts = "settings\nwelcome to buddy. add your first account to get started.\ngithub enterprise slug"
+            def ocr(_tool, path, *_args, **_kwargs):
+                return wave1_appearance if Path(path).name == "three-category-opens-dark.png" else restored_accounts
+            with patch.object(settings, "run", side_effect=ocr):
+                activity.qualify(driver, backend, config, output, settings.verify_text)
+
     def require_captured_accounts_content(self, filename):
         fixture = json.loads(Path(__file__).with_name("fixtures").joinpath(filename).read_text())
         for missing in (None, "Welcome to Buddy", "enterprise slug"):

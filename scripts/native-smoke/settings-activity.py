@@ -39,7 +39,9 @@ def qualify(driver, backend, config, output, verify):
             ("nav", "Accounts"), ("nav", "Accounts"), ("nav", "Appearance"),
             ("capture", "three-category-opens-dark"),
         ], record=True)
-        verify(opened / "three-category-opens-dark.png", "Settings", "Accent")
+        # Theme tiles and Status bar colors are unique to Appearance and avoid
+        # 1x Tesseract misreading the short "Accent" label beside its color swatch.
+        verify(opened / "three-category-opens-dark.png", "Settings", "Dark", "Light", "Status bar")
         after = backend.query("buddyStats:get")
         require_delta(before, after, 3)
         light = json.loads(original)

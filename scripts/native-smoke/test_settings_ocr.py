@@ -504,6 +504,18 @@ class LabelGuards(unittest.TestCase):
                 navigation=True,
             )
 
+    def test_find_settings_heading_supports_scaled_stacked_pair_and_rejects_duplicates(self):
+        # 3x upscaled OCR coordinates (e.g. 3x analysis image on Windows/Linux).
+        scaled = [
+            dict(text="SETTINGS", left=171, top=124, width=186, height=39, line="panel"),
+            dict(text="Settings", left=210, top=224, width=225, height=49, line="group"),
+        ]
+        self.assertEqual(ocr.find_settings_heading(scaled)["top"], 224)
+        with self.assertRaises(ocr.AmbiguousLabel):
+            ocr.find_settings_heading(scaled + [dict(text="Settings", left=210, top=320, width=225, height=49, line="extra")])
+        with self.assertRaises(RuntimeError):
+            ocr.find_settings_heading([word("Accounts", 92, 146, "other")])
+
     def test_utf8_tesseract_output_is_independent_of_a_windows_code_page(self):
         output = ("level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
             "5\t1\t24\t1\t1\t1\t506\t387\t24\t10\t90\t‘Add\n"

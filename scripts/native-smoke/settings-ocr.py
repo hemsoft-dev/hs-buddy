@@ -347,6 +347,56 @@ def sidebar_target(image, labels):
 CLOCK_TIME = re.compile(r"\d:\d")
 
 
+def spatial_groups(words):
+    lines = {}
+    for word in words:
+        lines.setdefault(word["line"], []).append(word)
+    groups = []
+    for line in lines.values():
+        line.sort(key=lambda word: word["left"])
+        group = []
+        for word in line:
+            if group:
+                previous = group[-1]
+                gap = word["left"] - previous["left"] - previous["width"]
+                if gap > max(24, 2 * max(previous["height"], word["height"])):
+                    groups.append(group)
+                    group = []
+            group.append(word)
+        if group:
+            groups.append(group)
+    return groups
+
+
+def find_settings_heading(words):
+    """Locate the Settings sidebar heading, accepting the stacked 'SETTINGS'
+    panel header and 'Settings' tree group header pair while rejecting
+    unrelated duplicate 'Settings' headings elsewhere in the window."""
+    filtered = [word for word in words if normalize(word["text"])]
+    heading_matches = []
+    for line in spatial_groups(filtered):
+        if "".join(normalize(word["text"]) for word in line) != "settings":
+            continue
+        left = min(word["left"] for word in line)
+        top = min(word["top"] for word in line)
+        right = max(word["left"] + word["width"] for word in line)
+        bottom = max(word["top"] + word["height"] for word in line)
+        heading_matches.append(dict(left=left, top=top, width=right - left, height=bottom - top))
+    if len(heading_matches) == 1:
+        return heading_matches[0]
+    if len(heading_matches) == 2:
+        ordered = sorted(heading_matches, key=lambda item: item["top"])
+        top_heading, lower_heading = ordered[0], ordered[1]
+        vertical_gap = lower_heading["top"] - top_heading["top"]
+        scale_limit = max(80, 6 * max(top_heading["height"], lower_heading["height"]))
+        if abs(lower_heading["left"] - top_heading["left"]) <= scale_limit and 0 < vertical_gap <= scale_limit:
+            return lower_heading
+        raise AmbiguousLabel(f"Cannot locate 'Settings' unambiguously: observed {len(heading_matches)} visible matches")
+    if len(heading_matches) > 2:
+        raise AmbiguousLabel(f"Cannot locate 'Settings' unambiguously: observed {len(heading_matches)} visible matches")
+    raise RuntimeError("Expected exactly one visible 'Settings' label, observed 0")
+
+
 def find_label(words, label, navigation=False, field=False, exact_line=False, tab=False, content=False, between=None):
     wanted = normalize(label)
     if not wanted:
@@ -371,7 +421,7 @@ def find_label(words, label, navigation=False, field=False, exact_line=False, ta
         words = [word for word in words if start["top"] < word["top"] and (end is None or word["top"] < end["top"])]
     if field:
         try:
-            heading = find_label(words, "Settings", exact_line=True)
+            heading = find_settings_heading(words)
             # Glyph bounding boxes differ slightly even at the same layout x.
             # The recorded heading S starts at 81 while Accent's A starts at 80.
             content_left = heading["left"] - max(4, heading["height"] // 2)
@@ -385,24 +435,8 @@ def find_label(words, label, navigation=False, field=False, exact_line=False, ta
     # so grouping, gaps and exact-group ranking are unchanged; only a span
     # that contains it cannot match.
     clock_free = ":" not in label
-    lines = {}
-    for word in words:
-        lines.setdefault(word["line"], []).append(word)
     matches = []
-    groups = []
-    for line in lines.values():
-        line.sort(key=lambda word: word["left"])
-        group = []
-        for word in line:
-            if group:
-                previous = group[-1]
-                gap = word["left"] - previous["left"] - previous["width"]
-                if gap > max(24, 2 * max(previous["height"], word["height"])):
-                    groups.append(group)
-                    group = []
-            group.append(word)
-        if group:
-            groups.append(group)
+    groups = spatial_groups(words)
     # Field labels are short, so longer groups are prose. A requested label
     # with more words still bounds its own group, never a longer line.
     longest = max(5, len(label.split()))
@@ -428,33 +462,7 @@ def find_label(words, label, navigation=False, field=False, exact_line=False, ta
                 bottom = max(word["top"] + word["height"] for word in span)
                 matches.append(dict(left=left, top=top, width=right-left, height=bottom-top, exact=exact))
     if navigation:
-        # The Settings sidebar renders both a "SETTINGS" panel header and a
-        # "Settings" tree group header stacked in the left sidebar column.
-        # Accept either a single heading or that stacked pair while rejecting
-        # unrelated duplicate headings elsewhere in the window.
-        heading_matches = []
-        for line in groups:
-            if "".join(normalize(word["text"]) for word in line) != "settings":
-                continue
-            left = min(word["left"] for word in line)
-            top = min(word["top"] for word in line)
-            right = max(word["left"] + word["width"] for word in line)
-            bottom = max(word["top"] + word["height"] for word in line)
-            heading_matches.append(dict(left=left, top=top, width=right - left, height=bottom - top))
-        if len(heading_matches) == 1:
-            heading = heading_matches[0]
-        elif len(heading_matches) == 2:
-            ordered = sorted(heading_matches, key=lambda item: item["top"])
-            top_heading, lower_heading = ordered[0], ordered[1]
-            vertical_gap = lower_heading["top"] - top_heading["top"]
-            if abs(lower_heading["left"] - top_heading["left"]) <= 80 and 0 < vertical_gap <= 80:
-                heading = lower_heading
-            else:
-                raise AmbiguousLabel(f"Cannot locate 'Settings' unambiguously: observed {len(heading_matches)} visible matches")
-        elif len(heading_matches) > 2:
-            raise AmbiguousLabel(f"Cannot locate 'Settings' unambiguously: observed {len(heading_matches)} visible matches")
-        else:
-            raise RuntimeError("Expected exactly one visible 'Settings' label, observed 0")
+        heading = find_settings_heading(words)
         strip_bottom = heading["top"] + heading["height"] + 70
         sidebar_bottom = heading["top"] + heading["height"] + 500
         sidebar_matches = [
