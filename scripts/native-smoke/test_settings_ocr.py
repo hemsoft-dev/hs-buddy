@@ -475,6 +475,16 @@ class LabelGuards(unittest.TestCase):
             word("Font", 260, 440, "wrapped-sibling"),
         ]
         self.assertEqual(ocr.aligned_save(wrapped_words, label, column_sibling="Font")["left"], 520)
+        # Competing same-row sibling matches must raise AmbiguousLabel even when
+        # a matching label also appears below the field.
+        ambiguous_sibling = [
+            word("Font", 580, 333, "row-a"),
+            word("Font", 720, 333, "row-b"),
+            word("Font", 260, 440, "below"),
+            word("Save", 880, 365, "row-save"),
+        ]
+        with self.assertRaises(ocr.AmbiguousLabel):
+            ocr.aligned_save(ambiguous_sibling, label, column_sibling="Font")
 
     def test_settings_navigation_accepts_stacked_panel_and_group_headings(self):
         words = [

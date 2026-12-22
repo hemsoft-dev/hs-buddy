@@ -589,6 +589,10 @@ def aligned_save(words, label, column_sibling=None):
         try:
             sibling = find_label(sibling_words, column_sibling, field=True)
             max_left = sibling["left"]
+        except AmbiguousLabel:
+            # Competing same-row sibling matches must fail as ambiguous rather
+            # than falling through to the wrapped single-column check.
+            raise
         except RuntimeError:
             # Narrow windows wrap the two-column grid into a single column with the
             # sibling below this field. Require that wrapped sibling so an OCR miss

@@ -4,13 +4,6 @@
 . (Join-Path $PSScriptRoot 'PortUtils.ps1')
 
 $script:ConvexApiPort = 3210
-$script:ConvexBlockedEnvVars = @(
-    'CONVEX_DEPLOY_KEY'
-    'CONVEX_DEPLOYMENT'
-    'CONVEX_URL'
-    'CONVEX_SELF_HOSTED_URL'
-    'CONVEX_SELF_HOSTED_ADMIN_KEY'
-)
 
 function Get-LocalConvexUrl([int] $Port = $script:ConvexApiPort) {
     return "http://127.0.0.1:$Port"
@@ -490,6 +483,18 @@ function Resolve-LocalConvexDeployment([string] $RepoRoot) {
         throw (Get-LinkedDeploymentErrorMessage -Description "a deploy-key Convex configuration (CONVEX_DEPLOY_KEY) in $source" -ResetHint $hint)
     }
 
+    foreach ($urlKey in @('VITE_CONVEX_URL', 'VITE_CONVEX_SITE_URL')) {
+        $valFromLocal = $envLocalValues[$urlKey]
+        $valFromDotEnv = $dotEnvValues[$urlKey]
+        $effectiveUrl = if ($valFromLocal) { $valFromLocal } else { $valFromDotEnv }
+        if ($effectiveUrl -and -not (Test-LoopbackHttpUrl -Value $effectiveUrl)) {
+            $fromLocal = [bool]$valFromLocal
+            $source = if ($fromLocal) { '.env.local' } else { '.env' }
+            $hint = if ($fromLocal) { 'remove `.env.local` and `.convex/local/default`' } else { 'remove `' + $urlKey + '` from `.env` (and any `.env.local` or `.convex/local/default`)' }
+            throw (Get-LinkedDeploymentErrorMessage -Description "a non-loopback $urlKey ($effectiveUrl) in $source" -ResetHint $hint)
+        }
+    }
+
     $configuredFromLocal = $envLocalValues['CONVEX_DEPLOYMENT']
     $configuredFromDotEnv = $dotEnvValues['CONVEX_DEPLOYMENT']
     $configured = if ($configuredFromLocal) { $configuredFromLocal } else { $configuredFromDotEnv }
@@ -841,11 +846,26 @@ function Find-ExternalCheckoutConvexEndpoint([string] $RepoRoot, [string] $Deplo
     return $null
 }
 
+function Test-ConvexFunctionsReady([string] $ApiUrl) {
+    if (-not (Test-LoopbackHttpUrl -Value $ApiUrl)) { return $false }
+    try {
+        $body = '{"path":"bookmarks:listCategories","args":{},"format":"json"}'
+        $response = Invoke-RestMethod -Method Post -Uri ($ApiUrl.TrimEnd('/') + '/api/query') `
+            -ContentType 'application/json' -Body $body -TimeoutSec 2 -ErrorAction Stop
+        return ($null -ne $response -and $response.PSObject.Properties['status'] -and $response.status -eq 'success')
+    }
+    catch {
+        return $false
+    }
+}
+
 function Get-ReusableLocalConvexEndpoint([string] $RepoRoot, [string] $Deployment) {
     $receipt = Read-ConvexReceipt -RepoRoot $RepoRoot
     $managed = Get-VerifiedReusableEndpointFromReceipt -RepoRoot $RepoRoot -Deployment $Deployment -Receipt $receipt
     if ($managed) { return $managed }
-    return (Find-ExternalCheckoutConvexEndpoint -RepoRoot $RepoRoot -Deployment $Deployment)
+    $external = Find-ExternalCheckoutConvexEndpoint -RepoRoot $RepoRoot -Deployment $Deployment
+    if ($external -and (Test-ConvexFunctionsReady -ApiUrl $external.ApiUrl)) { return $external }
+    return $null
 }
 
 function Start-ConvexServer([string] $RepoRoot, [string] $Deployment) {
@@ -882,12 +902,17 @@ function Start-ConvexServer([string] $RepoRoot, [string] $Deployment) {
     $bun = (Get-Command bun).Source
     $argsList = Format-StartProcessArgument -Arguments @('run', 'convex:dev', '--', '--env-file', $envFile)
 
-    # Scrub cloud/remote Convex environment variables from the child process so a
-    # local launch can never target or deploy to Convex Cloud, then restore them.
+    # Scrub ALL inherited CONVEX_* environment variables (including CONVEX_AGENT_MODE,
+    # CONVEX_DEPLOY_KEY, CONVEX_DEPLOYMENT, CONVEX_URL, CONVEX_SELF_HOSTED_*) from the
+    # child process so an inherited mode or credential can never redirect a local launch
+    # to Convex Cloud or to another checkout's legacy database, then restore them.
     $savedEnv = @{}
-    foreach ($name in $script:ConvexBlockedEnvVars) {
-        $savedEnv[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
-        [Environment]::SetEnvironmentVariable($name, $null, 'Process')
+    foreach ($entry in [Environment]::GetEnvironmentVariables('Process').GetEnumerator()) {
+        $name = [string]$entry.Key
+        if ($name -match '^CONVEX_') {
+            $savedEnv[$name] = [string]$entry.Value
+            [Environment]::SetEnvironmentVariable($name, $null, 'Process')
+        }
     }
     $proc = $null
     try {
@@ -967,11 +992,13 @@ function Enter-ManagedConvexSession(
                 }
 
                 # Reuse a healthy anonymous backend already started in this checkout
-                # (for example via `scripts/runServer.ps1` or `bun run convex:dev`).
+                # (for example via `scripts/runServer.ps1` or `bun run convex:dev`),
+                # verifying function readiness outside the checkout lock before returning.
                 $external = Find-ExternalCheckoutConvexEndpoint -RepoRoot $normalizedRoot -Deployment $Deployment
                 if ($external) {
                     return [pscustomobject]@{
-                        Action        = 'Reuse'
+                        Action        = 'VerifyExternal'
+                        ServerPid     = $external.ServerPid
                         Endpoint      = $external
                         StartedServer = $null
                     }
@@ -1001,6 +1028,18 @@ function Enter-ManagedConvexSession(
                     StartedServer   = $null
                     Endpoint        = $attempt.Endpoint
                     LeaseRegistered = $true
+                }
+            }
+
+            if ($attempt.Action -eq 'VerifyExternal') {
+                if (Test-ConvexFunctionsReady -ApiUrl $attempt.Endpoint.ApiUrl) {
+                    Write-LauncherStep "Using this checkout's running Convex server ($($attempt.Endpoint.ApiUrl))." 'Green'
+                    $sessionReturned = $true
+                    return [pscustomobject]@{
+                        StartedServer   = $null
+                        Endpoint        = $attempt.Endpoint
+                        LeaseRegistered = $true
+                    }
                 }
             }
 
