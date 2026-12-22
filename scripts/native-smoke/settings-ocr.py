@@ -824,6 +824,29 @@ def locate_image(image, labels, navigation=False, field=False, save_row=False, t
                     analysis.with_suffix(f".ocr-{mode}.json").write_text(json.dumps(raw), encoding="utf-8")
                     if isinstance(error, AmbiguousLabel):
                         raise
+        # White text on saturated blue primary buttons (e.g. light-theme "+ Add")
+        # loses contrast in standard grayscale negation because blue contributes
+        # luminance. Negating the red plane maps pure blue to white and white text
+        # to black while keeping bounds in window pixels.
+        red_inverted = image.with_suffix(".ocr-analysis-3x-red-inverted.png")
+        subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", str(image),
+            "-vf", "scale=iw*3:ih*3:flags=neighbor,format=gbrp,extractplanes=r,negate,format=gray",
+            "-frames:v", "1", str(red_inverted)],
+            capture_output=True, check=True, timeout=30,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+        raw = recognize(red_inverted, 6)
+        words = [dict(word, **{key: word[key] / 3 for key in ("left", "top", "width", "height")}) for word in raw]
+        try:
+            label = locate_label(words, labels, navigation, field, tab, content=content, between=between)
+            if save_row:
+                label["save"] = aligned_save(words, label, column_sibling=column_sibling)
+            if row_control is not None:
+                label["row_control"] = aligned_control(words, label, row_control)
+            return label
+        except RuntimeError as error:
+            red_inverted.with_suffix(".ocr-6.json").write_text(json.dumps(raw), encoding="utf-8")
+            if isinstance(error, AmbiguousLabel):
+                raise
         if sys.platform in ("win32", "darwin"):
             # Native OCR can read controls that Tesseract's sparse
             # segmentation misses. Use the untouched capture and identical

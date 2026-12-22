@@ -386,6 +386,20 @@ class LabelGuards(unittest.TestCase):
             # Each copy is converted once; the block pass rereads the same files.
             self.assertEqual(convert.call_count, 2)
 
+    def test_white_on_blue_button_is_read_from_negated_red_plane_copy(self):
+        red_block = [dict(text="+", left=2421, top=282, width=30, height=30, line="1/1/2"),
+            dict(text="Add", left=2487, top=282, width=72, height=30, line="1/1/2")]
+        with tempfile.TemporaryDirectory() as folder:
+            image = Path(folder) / "owned.png"
+            image.write_bytes(b"untouched original capture")
+            with patch.object(ocr.shutil, "which", return_value="tesseract"), \
+                    patch.object(ocr, "recognize", side_effect=[[], [], [], [], [], [], [], red_block]) as recognize, \
+                    patch.object(ocr.subprocess, "run") as convert:
+                self.assertEqual(ocr.locate_image(image, "Add"), dict(left=829, top=94, width=24, height=10))
+            self.assertEqual(image.read_bytes(), b"untouched original capture")
+            self.assertEqual(recognize.call_args.args, (image.with_suffix(".ocr-analysis-3x-red-inverted.png"), 6))
+            self.assertIn("extractplanes=r,negate,format=gray", " ".join(convert.call_args.args[0]))
+
     def test_button_label_wins_over_the_same_word_in_status_prose(self):
         words = [word("Refresh", 142, 188, "button"),
             word("Comment", 64, 282, "status"), word("posted.", 99, 282, "status"),
