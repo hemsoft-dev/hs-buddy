@@ -7,7 +7,7 @@
 
 use jiff::civil::{Date, DateTime, Time};
 use jiff::tz::{Offset, TimeZone};
-use jiff::{Timestamp, Zoned};
+use jiff::{Timestamp, ZonedDateTime};
 
 /// A value parsed from text. jiff has no 60th second, so `:60` reads as `:59`
 /// and is flagged for callers that must refuse it.
@@ -190,7 +190,7 @@ fn fixed(bytes: &[u8], start: usize, length: usize) -> Option<i16> {
 /// RFC 3339 as section 5.6 writes it: four digit year, two digit fields, `T`,
 /// `t` or a space between date and time, and `Z`, `z` or `±HH:MM` at the end.
 /// The result keeps the written offset.
-pub fn rfc3339(text: &str) -> Option<Parsed<Zoned>> {
+pub fn rfc3339(text: &str) -> Option<Parsed<ZonedDateTime>> {
     let bytes = text.as_bytes();
     if bytes.len() < 19
         || bytes[4] != b'-'
@@ -216,7 +216,7 @@ pub fn rfc3339(text: &str) -> Option<Parsed<Zoned>> {
     let offset = offset(scan.0)?;
     let instant = offset.to_timestamp(date.to_datetime(time.value)).ok()?;
     Some(Parsed {
-        value: Zoned::new(instant, TimeZone::fixed(offset)),
+        value: ZonedDateTime::new(instant, TimeZone::fixed(offset)),
         leap_second: time.leap_second,
     })
 }

@@ -6,7 +6,7 @@ use gpui_kit::{AppContext as _, VisualTestContext};
 use std::sync::Arc;
 
 /// A fixed viewing time: 15:00 on 2026-06-17 in New York.
-fn now() -> jiff::Zoned {
+fn now() -> jiff::ZonedDateTime {
     jiff::civil::date(2026, 6, 17)
         .at(15, 0, 0, 0)
         .in_tz("America/New_York")

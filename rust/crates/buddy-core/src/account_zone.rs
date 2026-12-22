@@ -1,6 +1,6 @@
 //! One captured IANA zone, resolved against the same bundled data on every OS.
 use jiff::{
-    Timestamp, Zoned,
+    Timestamp, ZonedDateTime,
     tz::{TimeZone, TimeZoneDatabase},
 };
 
@@ -26,7 +26,7 @@ impl AccountZone {
     pub(crate) fn name(&self) -> &str {
         &self.name
     }
-    pub(crate) fn at(&self, instant: Timestamp) -> Zoned {
-        instant.to_zoned(self.zone.clone())
+    pub(crate) fn at(&self, instant: Timestamp) -> ZonedDateTime {
+        instant.to_zoned_datetime(self.zone.clone())
     }
 }

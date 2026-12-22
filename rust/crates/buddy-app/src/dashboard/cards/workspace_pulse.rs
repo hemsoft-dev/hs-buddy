@@ -18,7 +18,7 @@ fn member_since(first_launch_ms: u64) -> String {
     // `toLocaleDateString` formats in the host time zone, so convert first.
     jiff::Timestamp::from_millisecond(first_launch_ms as i64)
         .ok()
-        .and_then(|date| month_year(date.to_zoned(jiff::tz::TimeZone::system()).date()))
+        .and_then(|date| month_year(date.to_zoned_datetime(jiff::tz::TimeZone::system()).date()))
         .unwrap_or_else(|| "Today".to_string())
 }
 

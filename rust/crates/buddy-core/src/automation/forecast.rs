@@ -47,7 +47,7 @@ pub struct Occurrence {
     pub job_id: String,
     pub cron: String,
     /// The occurrence in the viewer's zone.
-    pub at: jiff::Zoned,
+    pub at: jiff::ZonedDateTime,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -151,9 +151,9 @@ pub fn forecast(schedules: &[Schedule], now: Timestamp, viewer: &TimeZone, days:
     }
     // Stable, so schedules at the same minute keep their list order.
     all.sort_by_key(|(time, _)| *time);
-    let today = now.to_zoned(viewer.clone()).date();
+    let today = now.to_zoned_datetime(viewer.clone()).date();
     for (time, schedule) in all {
-        let at = time.to_zoned(viewer.clone());
+        let at = time.to_zoned_datetime(viewer.clone());
         let date = at.date();
         if forecast.groups.last().map(|group| group.date) != Some(date) {
             forecast.groups.push(DayGroup {

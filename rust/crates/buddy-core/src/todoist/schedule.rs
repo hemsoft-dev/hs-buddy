@@ -1,5 +1,5 @@
 //! Calendar grouping uses one captured clock and its timezone for the whole view.
-use jiff::{ToSpan, Zoned, civil::Date};
+use jiff::{ToSpan, ZonedDateTime, civil::Date};
 
 use super::{DueDate, Error, Id, Task};
 
@@ -30,7 +30,7 @@ fn sort(tasks: &mut [Task]) {
 /// tasks on the captured current day remain in Today even after their due time.
 /// Undated tasks remain accessible through their project rather than acquiring
 /// an invented due date. The range is exclusive of its end date.
-pub fn schedule(tasks: &[Task], now: &Zoned, days: u8) -> Result<Vec<DayGroup>, Error> {
+pub fn schedule(tasks: &[Task], now: &ZonedDateTime, days: u8) -> Result<Vec<DayGroup>, Error> {
     let zone = now.time_zone();
     schedule_by_day(tasks, now.date(), days, |due| Ok(due.day_in(zone)))
 }

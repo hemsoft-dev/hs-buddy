@@ -5,7 +5,7 @@
 //! for Yesterday and a fixed 7 x 24 hours for This Week. Those two boundaries
 //! are elapsed time, not calendar days, so across a daylight-saving change they
 //! land an hour off local midnight, exactly as Electron's do.
-use jiff::Zoned;
+use jiff::ZonedDateTime;
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
@@ -29,7 +29,7 @@ impl DateBucket {
 }
 
 /// The local midnight that starts `now`'s day, in epoch milliseconds.
-fn start_of_today(now: &Zoned) -> i64 {
+fn start_of_today(now: &ZonedDateTime) -> i64 {
     now.start_of_day()
         .map(|start| start.timestamp().as_millisecond())
         .unwrap_or_else(|_| now.timestamp().as_millisecond())
@@ -37,7 +37,7 @@ fn start_of_today(now: &Zoned) -> i64 {
 
 /// Buckets one session by its modification time. A future time counts as
 /// Today, and an unknown time (0) is Older, as in Electron.
-pub fn date_bucket(modified_ms: u64, now: &Zoned) -> DateBucket {
+pub fn date_bucket(modified_ms: u64, now: &ZonedDateTime) -> DateBucket {
     let modified = i64::try_from(modified_ms).unwrap_or(i64::MAX);
     let today = start_of_today(now);
     if modified >= today {
@@ -57,14 +57,14 @@ mod tests {
     use jiff::civil::date;
     use jiff::tz::TimeZone;
 
-    fn at(zone: &str, y: i16, m: i8, d: i8, h: i8, min: i8) -> Zoned {
+    fn at(zone: &str, y: i16, m: i8, d: i8, h: i8, min: i8) -> ZonedDateTime {
         date(y, m, d)
             .at(h, min, 0, 0)
-            .to_zoned(TimeZone::get(zone).unwrap())
+            .to_zoned_datetime(TimeZone::get(zone).unwrap())
             .unwrap()
     }
 
-    fn ms(zoned: &Zoned) -> u64 {
+    fn ms(zoned: &ZonedDateTime) -> u64 {
         zoned.timestamp().as_millisecond() as u64
     }
 

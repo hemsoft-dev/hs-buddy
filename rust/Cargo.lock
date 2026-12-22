@@ -1007,7 +1007,7 @@ dependencies = [
  "futures",
  "gpui-kit",
  "image",
- "jiff 0.2.43",
+ "jiff 1.1.0",
  "log",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -1050,7 +1050,7 @@ dependencies = [
  "icu_locale_core",
  "icu_time",
  "image",
- "jiff 0.2.43",
+ "jiff 1.1.0",
  "keyring",
  "libc",
  "log",
@@ -5295,7 +5295,6 @@ checksum = "26699905cc795a23e3949585cc7ba3ee8ade090872a27e4316304a777297894a"
 dependencies = [
  "jiff-core 0.1.8",
  "jiff-static 0.2.43",
- "jiff-tzdb 0.1.9",
  "jiff-tzdb-platform 0.1.3",
  "js-sys",
  "log",
@@ -5314,6 +5313,7 @@ checksum = "379ed44bd4e16d3926160e2b3a78b79ca0952ef5c037f124f554842ba272ef92"
 dependencies = [
  "jiff-core 1.1.0",
  "jiff-static 1.1.0",
+ "jiff-tzdb 1.0.0",
  "jiff-tzdb-platform 1.0.0",
  "js-sys",
  "log",

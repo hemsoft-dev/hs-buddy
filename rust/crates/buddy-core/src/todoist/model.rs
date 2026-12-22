@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use jiff::Zoned;
+use jiff::ZonedDateTime;
 use serde::{Deserialize, de::DeserializeOwned};
 
 use super::dates::RawDue;
@@ -62,7 +62,7 @@ pub struct Task {
     pub labels: Vec<String>,
     pub completed: bool,
     pub deleted: bool,
-    pub created_at: Option<Zoned>,
+    pub created_at: Option<ZonedDateTime>,
     pub order: i64,
 }
 #[derive(Clone)]

@@ -75,7 +75,7 @@ pub fn render(app: &BuddyApp, cx: &mut Context<BuddyApp>) -> impl IntoElement + 
     // merely the first configured account. Hidden when there is none.
     let account = app.active_account.clone();
     // `formatTime(now, { seconds: true })`: the locale's clock convention.
-    let now = jiff::Zoned::now();
+    let now = jiff::ZonedDateTime::now();
     let clock = buddy_core::format::clock(now.time())
         .unwrap_or_else(|| now.strftime("%-I:%M:%S %p").to_string());
     let date = buddy_core::format::weekday_date(now.date())

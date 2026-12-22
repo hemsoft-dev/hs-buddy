@@ -28,7 +28,12 @@ pub(super) struct Group {
     latest: u64,
 }
 impl Groups {
-    pub fn reconcile(&mut self, sessions: &[SessionSummary], same_source: bool, now: &jiff::Zoned) {
+    pub fn reconcile(
+        &mut self,
+        sessions: &[SessionSummary],
+        same_source: bool,
+        now: &jiff::ZonedDateTime,
+    ) {
         self.buckets = Arc::new(
             sessions
                 .iter()

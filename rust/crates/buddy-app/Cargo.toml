@@ -22,7 +22,7 @@ buddy-core = { path = "../buddy-core" }
 serde_json.workspace = true
 uuid = { version = "1", features = ["v4"] }
 gpui-kit = { workspace = true, features = ["syntect"] }
-jiff = { version = "=0.2.43", default-features = false, features = ["std", "tz-system"] }
+jiff = { version = "=1.1.0", default-features = false, features = ["std", "tz-system"] }
 env_logger = "0.11"
 log.workspace = true
 # OpenTelemetry's diagnostics under OTEL_LOG_LEVEL=debug (`logging.rs`).

@@ -552,7 +552,7 @@ impl ResultsView {
         };
         let created = jiff::Timestamp::from_millisecond(result.created_at as i64)
             .map(|ts| {
-                ts.to_zoned(jiff::tz::TimeZone::system())
+                ts.to_zoned_datetime(jiff::tz::TimeZone::system())
                     .strftime("%Y-%m-%d %H:%M:%S")
                     .to_string()
             })
@@ -818,7 +818,7 @@ impl Render for ResultsView {
             }
             if let Ok(ts) = jiff::Timestamp::from_millisecond(row.created_at as i64) {
                 meta_parts.push(
-                    ts.to_zoned(jiff::tz::TimeZone::system())
+                    ts.to_zoned_datetime(jiff::tz::TimeZone::system())
                         .strftime("%m-%d %H:%M")
                         .to_string(),
                 );

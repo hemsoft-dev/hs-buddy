@@ -1,4 +1,4 @@
-use jiff::Zoned;
+use jiff::ZonedDateTime;
 use jiff::civil::{Date, DateTime};
 use jiff::tz::TimeZone;
 use serde::Deserialize;
@@ -9,7 +9,7 @@ use super::{Error, bounded_text};
 pub enum DueKind {
     Calendar(Date),
     Floating(DateTime),
-    Instant(Zoned),
+    Instant(ZonedDateTime),
 }
 
 /// Keep the source representation for display and explicit edits. No Debug:
@@ -120,7 +120,7 @@ impl DueDate {
         }
     }
 
-    pub fn overdue_at(&self, now: &Zoned) -> bool {
+    pub fn overdue_at(&self, now: &ZonedDateTime) -> bool {
         match &self.kind {
             DueKind::Calendar(date) => *date < now.date(),
             DueKind::Floating(date) => *date < now.datetime(),
