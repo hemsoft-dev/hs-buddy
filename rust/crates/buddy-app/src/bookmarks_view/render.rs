@@ -359,6 +359,11 @@ impl BookmarksView {
                             .ghost()
                             .compact()
                             .icon(IconName::RefreshCw)
+                            .label(if self.loading {
+                                "Refreshing…"
+                            } else {
+                                "Refresh"
+                            })
                             .accessibility_label(if self.loading {
                                 "Refreshing…"
                             } else {
@@ -423,6 +428,8 @@ impl BookmarksView {
                             .text_size(zpx(12.))
                             .child(if selected.is_empty() {
                                 all.to_string()
+                            } else if category {
+                                format!("In {selected}")
                             } else {
                                 selected.clone()
                             }),

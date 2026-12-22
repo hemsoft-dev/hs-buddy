@@ -143,7 +143,7 @@ impl CrewView {
             sidebar::row(
                 "crew-choose",
                 IconName::Plus,
-                "Add Project…",
+                "Browse Folder…",
                 false,
                 false,
                 cx,

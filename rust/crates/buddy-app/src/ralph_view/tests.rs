@@ -1034,4 +1034,20 @@ fn clicking_selected_sidebar_script_preserves_unsaved_launch_draft(
             .to_string()
     });
     assert_eq!(restored_pr, "/pr/draft/repo");
+    // Returning from a run detail view back to the same script also preserves the draft.
+    visual.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.open_detail("existing-run".into(), cx);
+            assert_eq!(view.page, Page::Detail("existing-run".into()));
+            view.select_sidebar_script(Script::Pr, window, cx);
+            assert_eq!(view.page, Page::Launch);
+        })
+    });
+    let restored_after_detail = view.read_with(&visual, |view, cx| {
+        view.form.as_ref().unwrap().fields["repository"]
+            .read(cx)
+            .value()
+            .to_string()
+    });
+    assert_eq!(restored_after_detail, "/pr/draft/repo");
 }

@@ -1381,24 +1381,25 @@ impl BuddyApp {
                         b.tooltip.clone()
                     }
                 });
+                let display_label = if section == Section::Automation && d.label == "History" {
+                    "Runs"
+                } else {
+                    &d.label
+                };
                 let accessible_name = match (&d.badge, &badge_tooltip) {
-                    (Some(b), Some(status)) => format!("{} ({}, {status})", d.label, b.count),
-                    _ => d.label.clone(),
+                    (Some(b), Some(status)) => format!("{display_label} ({}, {status})", b.count),
+                    _ => display_label.to_string(),
                 };
                 sidebar::row(
                     ("navigation-item", i),
                     IconName::FileText,
-                    if section == Section::Automation && d.label == "History" {
-                        "Runs"
-                    } else {
-                        &d.label
-                    },
+                    display_label,
                     selected,
                     github || section == Section::Automation,
                     cx,
                 )
                 .accessibility_label(accessible_name)
-                .tooltip(badge_tooltip.unwrap_or_else(|| d.label.clone()))
+                .tooltip(badge_tooltip.unwrap_or_else(|| display_label.to_string()))
                 .children(badge)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if let Some(destination) = link.open(cx) {

@@ -910,6 +910,7 @@ impl Render for TodoistView {
                         Button::new("todoist-refresh")
                             .compact()
                             .icon(IconName::RefreshCw)
+                            .label("Refresh")
                             .tooltip("Refresh")
                             .accessibility_label("Refresh")
                             .disabled(self.busy || self.planner.is_none())
