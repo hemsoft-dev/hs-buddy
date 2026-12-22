@@ -63,7 +63,7 @@ class CaptureFraming(unittest.TestCase):
                 ('capture', 'today-overdue-collapsed-dark'),
                 ('content', 'Expand Overdue'), ('wait_text', 'Synthetic overdue task'),
                 ('capture', 'today-overdue-expanded-dark'), ('content', 'Upcoming'),
-                ('wait_scroll_text', 'Synthetic upcoming task', 'Synthetic today task')])
+                ('reveal_text', 'Synthetic upcoming task', 'Synthetic today task')])
 
 
 class ElectronCarryOver(unittest.TestCase):

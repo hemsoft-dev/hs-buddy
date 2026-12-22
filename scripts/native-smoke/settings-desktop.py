@@ -171,7 +171,7 @@ def drag_values(values):
     return tuple(values)
 
 
-REVEAL_MIN_SCROLL_STEPS = 3
+REVEAL_MIN_SCROLL_STEPS = 5
 
 
 def wait_visible(window, directory, text, timeout=15, scroll=None, content=False, min_scroll_steps=0):

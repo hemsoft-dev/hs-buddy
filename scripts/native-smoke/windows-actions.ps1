@@ -282,19 +282,25 @@ try {
                 # revealed the target and moved its anchor out of view.
                 $scrollPoint = $null
                 $scrollDelta = if ($parts[0] -eq 'revealtext64') { -120 } elseif ($parts[0] -eq 'waituptext64') { 1200 } else { -1200 }
+                # Match Unix wait_visible's bounded minimum scroll steps for
+                # reveal_text so slow OCR probes cannot abort before reaching
+                # targets pushed down by wrapped day chips or headers.
+                $minScrollSteps = if ($parts[0] -eq 'revealtext64') { 5 } else { 0 }
+                $scrollSteps = 0
                 # Model discovery includes the existing bounded cold SDK bootstrap.
                 $timeoutSeconds = if ($parts[0] -eq 'waitmodeltext64') { 200 } else { 15 }
                 $timer = [Diagnostics.Stopwatch]::StartNew()
                 while ($true) {
                     # A slow OCR pass can outlast the timeout. Give up only after a
-                    # probe that started at or after the deadline.
+                    # probe that started at or after the deadline (and after the
+                    # minimum reveal scroll steps have run).
                     $started = $timer.Elapsed.TotalSeconds
                     try {
                         $mode = if ($parts[0] -eq 'waitcontent64') { 'content' } else { 'button' }
                         Find-OwnedLabelPoint $parts[1] $mode | Out-Null
                         break
                     } catch {
-                        if ($started -ge $timeoutSeconds) { throw }
+                        if ($started -ge $timeoutSeconds -and $scrollSteps -ge $minScrollSteps) { throw }
                         if ($parts[0] -in 'waitscrolltext64', 'waitscrollend64', 'waituptext64', 'revealtext64') {
                             if ($hasAnchor -and $null -eq $scrollPoint) { $scrollPoint = Find-OwnedLabelPoint $parts[2] 'button' }
                             # A bounded page's end matches the Unix above-anchor
@@ -302,6 +308,7 @@ try {
                             # take two coarse steps before inspecting another frame.
                             $steps = if ($parts[0] -eq 'waitscrollend64') { 2 } else { 1 }
                             for ($step = 0; $step -lt $steps; $step++) { Scroll-OwnedWindow $scrollDelta $scrollPoint }
+                            $scrollSteps++
                         }
                         Start-Sleep -Milliseconds 100
                     }
