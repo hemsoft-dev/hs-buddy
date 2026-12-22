@@ -46,6 +46,20 @@ fn write_lock_key(account: &AccountScope, pull: &PullRef) -> String {
     format!("{}:{}", account.key(), pull.key())
 }
 
+fn open_activity_for_account(
+    from_account: Option<&AccountScope>,
+    from: &Route,
+    to_account: Option<&AccountScope>,
+    to: &Route,
+) -> Option<GitHubOpen> {
+    // Switching organizations while already on Repositories expands a different
+    // organization's repository list in Electron and records reposBrowsed.
+    if matches!(to, Route::Repositories) && from_account != to_account {
+        return Some(GitHubOpen::RepositoryList);
+    }
+    open_activity(from, to)
+}
+
 /// Electron counts every `openTab` call, including a repeated one. PR lists
 /// record their own combined increment through `open_pr_list`.
 fn open_activity(from: &Route, to: &Route) -> Option<GitHubOpen> {
@@ -1058,7 +1072,12 @@ impl GitHubView {
                 self.open_pr_list(mode, cx);
                 return;
             }
-            if let Some(open) = open_activity(&self.route, &route) {
+            if let Some(open) = open_activity_for_account(
+                self.account.as_ref(),
+                &self.route,
+                Some(&target_account),
+                &route,
+            ) {
                 record(open, cx);
             }
             self.history
@@ -2635,15 +2654,20 @@ impl GitHubView {
             .iter()
             .filter_map(|account| {
                 let scope = AccountScope::from_account(account).ok()?;
+                let target_scope = scope.clone();
                 let destination =
                     Self::account_destination(entity.clone(), Some(scope), Route::Repositories);
                 let view = entity.clone();
                 let link = crate::shell::navigation::SidebarLink {
                     destination,
                     on_open: std::rc::Rc::new(move |cx| {
-                        if let Some(activity) =
-                            open_activity(&view.read(cx).route, &Route::Repositories)
-                        {
+                        let current = view.read(cx);
+                        if let Some(activity) = open_activity_for_account(
+                            current.account.as_ref(),
+                            &current.route,
+                            Some(&target_scope),
+                            &Route::Repositories,
+                        ) {
                             Self::record_open(activity, cx);
                         }
                     }),

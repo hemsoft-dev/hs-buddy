@@ -5,8 +5,9 @@
   Start the legacy Electron version of Buddy together with its local Convex backend.
 
 .DESCRIPTION
-  Reuses a local Convex dev server already listening on port 3210. Otherwise it
-  starts `bun run convex:dev` non-interactively (no prompts), waits until Convex
+  Reuses a running local Convex dev server started for this checkout (or pass
+  `-ConvexUrl` to connect to an external server). Otherwise it starts
+  `bun run convex:dev` non-interactively (no prompts), waits until Convex
   reports its functions ready, launches Electron with `bun dev`, and stops that
   Convex server again when the app exits.
 

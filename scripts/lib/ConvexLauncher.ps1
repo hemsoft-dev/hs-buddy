@@ -471,6 +471,192 @@ function Resolve-ActiveConvexDeployment([string] $RepoRoot, [string] $EnvFile = 
     return $FallbackDeployment
 }
 
+function Get-LegacyAnonymousStateDir([string] $BareDeploymentName) {
+    return Join-Path (Join-Path (Join-Path $HOME '.convex') 'anonymous-convex-backend-state') $BareDeploymentName
+}
+
+function Test-LegacyStateDirInUse([string] $LegacyDir) {
+    $normalizedLegacy = (Get-NormalizedRepoRoot -RepoRoot $LegacyDir) -replace '[\\/]+$', ''
+    $legacyForward = ($normalizedLegacy -replace '[\\/]', '/') + '/'
+    $comparison = if ($IsWindows) { [System.StringComparison]::OrdinalIgnoreCase } else { [System.StringComparison]::Ordinal }
+
+    if ($IsWindows) {
+        $cimProcs = @(Get-CimInstance -ClassName Win32_Process -Property ProcessId, Name, CommandLine -ErrorAction SilentlyContinue |
+            Where-Object {
+                ($_.Name -like '*convex-local-backend*') -or
+                ($_.CommandLine -and $_.CommandLine -match 'convex-local-backend')
+            })
+        $seenPids = @{}
+        foreach ($proc in $cimProcs) {
+            $seenPids[[int]$proc.ProcessId] = $true
+            if (-not $proc.CommandLine) { return $true }
+            $cmdForward = ([string]$proc.CommandLine) -replace '[\\/]', '/'
+            if ($cmdForward.IndexOf($legacyForward, $comparison) -ge 0) {
+                return $true
+            }
+            $storageFlag = Get-CommandLineFlagValue -CommandLine ([string]$proc.CommandLine) -Flag '--local-storage'
+            if ($storageFlag) {
+                $storageForward = ((Get-NormalizedRepoRoot -RepoRoot $storageFlag) -replace '[\\/]', '/') + '/'
+                if ($storageForward.StartsWith($legacyForward, $comparison)) {
+                    return $true
+                }
+            }
+        }
+        # Fail closed if a running convex-local-backend process was not visible via CIM.
+        foreach ($proc in (Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -like '*convex-local-backend*' })) {
+            if (-not $seenPids.ContainsKey([int]$proc.Id)) {
+                return $true
+            }
+        }
+        return $false
+    }
+
+    $psLines = & ps -eo pid=,args= 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        # Fail closed if running processes cannot be inspected on Unix.
+        return $true
+    }
+    foreach ($line in $psLines) {
+        $text = [string]$line
+        if ($text -notmatch 'convex-local-backend') { continue }
+        $cmdForward = $text -replace '[\\/]', '/'
+        if ($cmdForward.IndexOf($legacyForward, $comparison) -ge 0) {
+            return $true
+        }
+        $storageFlag = Get-CommandLineFlagValue -CommandLine $text -Flag '--local-storage'
+        if ($storageFlag) {
+            $storageForward = ((Get-NormalizedRepoRoot -RepoRoot $storageFlag) -replace '[\\/]', '/') + '/'
+            if ($storageForward.StartsWith($legacyForward, $comparison)) {
+                return $true
+            }
+        }
+    }
+    return $false
+}
+
+function Copy-DirectoryWithoutSymlinks([string] $SourceDir, [string] $DestinationDir) {
+    $srcItem = Get-Item -LiteralPath $SourceDir -Force
+    if ($srcItem.LinkType -or (($srcItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+        throw "Refusing to import symlinked legacy Convex state directory: $SourceDir"
+    }
+    [IO.Directory]::CreateDirectory($DestinationDir) | Out-Null
+    foreach ($child in (Get-ChildItem -LiteralPath $SourceDir -Force)) {
+        if ($child.LinkType -or (($child.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+            throw "Refusing to import symlinked entry inside legacy Convex state: $($child.FullName)"
+        }
+        $target = Join-Path $DestinationDir $child.Name
+        if ($child.PSIsContainer) {
+            Copy-DirectoryWithoutSymlinks -SourceDir $child.FullName -DestinationDir $target
+        }
+        else {
+            [IO.File]::Copy($child.FullName, $target, $false)
+        }
+    }
+}
+
+function Import-LegacyAnonymousStateToCheckout([string] $RepoRoot, [string] $Deployment) {
+    # Non-destructively copy an existing stopped legacy anonymous Convex database
+    # into `<repoRoot>/.convex/local/default` so this checkout preserves its existing
+    # data on one-command startup while remaining completely isolated from both the
+    # user-wide legacy directory and any other checkout configured with the same name.
+    if (-not (Test-ValidAnonymousDeployment -Value $Deployment)) { return $false }
+    $normalizedRoot = Get-NormalizedRepoRoot -RepoRoot $RepoRoot
+    $bareName = $Deployment.Substring('anonymous:'.Length)
+    $legacyDir = Get-LegacyAnonymousStateDir -BareDeploymentName $bareName
+    $legacyConfigPath = Join-Path $legacyDir 'config.json'
+    if (-not (Test-Path -LiteralPath $legacyConfigPath -PathType Leaf)) {
+        return $false
+    }
+
+    return (Invoke-WithConvexCheckoutLock -RepoRoot $normalizedRoot -ScriptBlock {
+        $localConfigPath = Get-ProjectLocalConvexConfigPath -RepoRoot $normalizedRoot
+        if (Test-Path -LiteralPath $localConfigPath) {
+            Assert-NoLinkedLocalState -RepoRoot $normalizedRoot | Out-Null
+            return $true
+        }
+
+        $localDefaultDir = Get-ExpectedConvexStateDir -RepoRoot $normalizedRoot
+        if (Test-Path -LiteralPath $localDefaultDir) {
+            throw ('This checkout already has an incomplete `.convex/local/default` directory without `config.json`. ' +
+                'Remove `.convex/local/default` or start Convex manually with `bun run convex:dev`.')
+        }
+
+        $legacyDirItem = Get-Item -LiteralPath $legacyDir -Force
+        $legacyCfgItem = Get-Item -LiteralPath $legacyConfigPath -Force
+        if ($legacyDirItem.LinkType -or (($legacyDirItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) -or
+            $legacyCfgItem.LinkType -or (($legacyCfgItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+            throw "Refusing to import symlinked legacy Convex state at $legacyDir."
+        }
+
+        try {
+            $legacyCfg = Get-Content -LiteralPath $legacyConfigPath -Raw | ConvertFrom-Json -ErrorAction Stop
+        }
+        catch {
+            throw "Legacy Convex config at $legacyConfigPath is unreadable JSON: $_"
+        }
+        if ($legacyCfg -isnot [System.Management.Automation.PSCustomObject]) {
+            throw "Legacy Convex config at $legacyConfigPath must be a JSON object."
+        }
+
+        $cfgDepName = if ($legacyCfg -and $legacyCfg.PSObject.Properties['deploymentName'] -and $legacyCfg.deploymentName) {
+            [string]$legacyCfg.deploymentName
+        }
+        else {
+            ''
+        }
+        $hasCloudLink = ($legacyCfg.PSObject.Properties['projectSlug'] -and $legacyCfg.projectSlug) -or
+            ($legacyCfg.PSObject.Properties['teamSlug'] -and $legacyCfg.teamSlug) -or
+            ($legacyCfg.PSObject.Properties['cloudProjectId'] -and $legacyCfg.cloudProjectId) -or
+            ($cfgDepName -and ($cfgDepName -cne $bareName))
+        if ($hasCloudLink) {
+            throw (Get-LinkedDeploymentErrorMessage -Description "legacy Convex state at $legacyDir with linked or mismatched config" -ResetHint 'remove `.env.local` and `.convex/local/default`')
+        }
+
+        if (Test-LegacyStateDirInUse -LegacyDir $legacyDir) {
+            throw ("Legacy Convex database at $legacyDir is currently in use by a running convex-local-backend process. " +
+                'Stop that process before letting this checkout import an isolated project-local copy, ' +
+                'or connect directly with `./run.ps1 -ConvexUrl <url>` or `./run-electron.ps1 -ConvexUrl <url>`.')
+        }
+
+        $dotConvexDir = Join-Path $normalizedRoot '.convex'
+        $localParent = Join-Path $dotConvexDir 'local'
+        foreach ($dirPath in $dotConvexDir, $localParent) {
+            if (Test-Path -LiteralPath $dirPath) {
+                $item = Get-Item -LiteralPath $dirPath -Force
+                if ($item.LinkType -or (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+                    throw "Refusing to write project-local Convex state through symlinked path: $dirPath"
+                }
+            }
+            else {
+                [IO.Directory]::CreateDirectory($dirPath) | Out-Null
+            }
+        }
+
+        $gitignorePath = Join-Path $dotConvexDir '.gitignore'
+        if (-not (Test-Path -LiteralPath $gitignorePath)) {
+            [IO.File]::WriteAllText($gitignorePath, "/*`n", [System.Text.UTF8Encoding]::new($false))
+        }
+
+        $stagingDir = Join-Path $localParent (".default.import-$PID-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        try {
+            Copy-DirectoryWithoutSymlinks -SourceDir $legacyDir -DestinationDir $stagingDir
+            $legacyCfg | Add-Member -NotePropertyName deploymentName -NotePropertyValue $bareName -Force
+            $stagedConfigPath = Join-Path $stagingDir 'config.json'
+            [IO.File]::WriteAllText($stagedConfigPath, ($legacyCfg | ConvertTo-Json -Depth 10), [System.Text.UTF8Encoding]::new($false))
+            [IO.Directory]::Move($stagingDir, $localDefaultDir)
+            $stagingDir = $null
+        }
+        finally {
+            if ($stagingDir -and (Test-Path -LiteralPath $stagingDir)) {
+                Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+
+        Write-LauncherStep "Imported legacy Convex database ($bareName) into checkout-local .convex/local/default." 'Yellow'
+        return $true
+    })
+}
+
 function Assert-NoLegacyStateCollision([string] $RepoRoot, [string[]] $Deployments = @()) {
     # When a checkout has no project-local `.convex/local/default/config.json`,
     # Convex 1.48+ will open a user-wide legacy directory under
@@ -556,9 +742,16 @@ function Resolve-LocalConvexDeployment([string] $RepoRoot) {
     if ($configured) {
         if (Test-ValidAnonymousDeployment -Value $configured) {
             if ($existingLocalAnon) { return "anonymous:$existingLocalAnon" }
-            # This checkout explicitly configured an anonymous deployment in .env.local/.env;
-            # allow starting or reusing that configured deployment (including Convex's
-            # supported legacy per-user storage when already selected for this checkout).
+            # If this checkout's .env.local/.env points to an existing stopped legacy
+            # anonymous database, copy it once into checkout-local `.convex/local/default`
+            # so startup succeeds with existing data while never writing to or sharing
+            # the user-wide legacy directory across checkouts.
+            if (Import-LegacyAnonymousStateToCheckout -RepoRoot $normalizedRoot -Deployment $configured) {
+                $importedAnon = Assert-NoLinkedLocalState -RepoRoot $normalizedRoot
+                if ($importedAnon) { return "anonymous:$importedAnon" }
+                return $configured
+            }
+            Assert-NoLegacyStateCollision -RepoRoot $normalizedRoot -Deployments @($configured)
             return $configured
         }
         $fromLocal = [bool]$configuredFromLocal
@@ -944,6 +1137,18 @@ function Test-ConvexFunctionsReady([string] $ApiUrl) {
     }
 }
 
+function Test-HasLiveManagedConvexReceipt([string] $NormalizedRoot) {
+    $receipt = Read-ConvexReceipt -RepoRoot $NormalizedRoot
+    if ($receipt -and (Test-RepoRootEqual -Left ([string]$receipt.repoRoot) -Right $NormalizedRoot)) {
+        $receiptPid = if ($receipt.PSObject.Properties['pid'] -and $receipt.pid) { [int]$receipt.pid } else { 0 }
+        $receiptTicks = Get-ReceiptStartTicks -Receipt $receipt
+        if (Test-TrackedProcessAlive -ProcessId $receiptPid -StartTimeTicks $receiptTicks) {
+            return $true
+        }
+    }
+    return $false
+}
+
 function Find-RunningCheckoutConvexEndpoint([string] $RepoRoot) {
     # Detect an already-running UNMANAGED local Convex backend (linked local OR
     # anonymous) belonging strictly to THIS checkout — verified by convex-local-backend
@@ -974,15 +1179,7 @@ function Find-RunningCheckoutConvexEndpoint([string] $RepoRoot) {
     }
 
     $hasManagedReceipt = Invoke-WithConvexCheckoutLock -RepoRoot $normalizedRoot -ScriptBlock {
-        $receipt = Read-ConvexReceipt -RepoRoot $normalizedRoot
-        if ($receipt -and (Test-RepoRootEqual -Left ([string]$receipt.repoRoot) -Right $normalizedRoot)) {
-            $receiptPid = if ($receipt.PSObject.Properties['pid'] -and $receipt.pid) { [int]$receipt.pid } else { 0 }
-            $receiptTicks = Get-ReceiptStartTicks -Receipt $receipt
-            if (Test-TrackedProcessAlive -ProcessId $receiptPid -StartTimeTicks $receiptTicks) {
-                return $true
-            }
-        }
-        return $false
+        return (Test-HasLiveManagedConvexReceipt -NormalizedRoot $normalizedRoot)
     }
     if ($hasManagedReceipt) { return $null }
     try {
@@ -1004,6 +1201,7 @@ function Find-RunningCheckoutConvexEndpoint([string] $RepoRoot) {
         $cmdLine = Get-ProcessCommandLine -ProcessId ([int]$ownerPid)
         if (-not $cmdLine) { continue }
         $proc = Get-Process -Id ([int]$ownerPid) -ErrorAction SilentlyContinue
+        $ownerTicks = Get-ProcessStartTicks -Process $proc
         $isConvexBackend = ($proc -and $proc.ProcessName -like '*convex-local-backend*') -or
             ($cmdLine -match 'convex-local-backend')
         if (-not $isConvexBackend) { continue }
@@ -1012,6 +1210,17 @@ function Find-RunningCheckoutConvexEndpoint([string] $RepoRoot) {
         $storageMatchesCheckout = $actualStorage -and (Test-RepoRootEqual -Left (Get-NormalizedRepoRoot -RepoRoot $actualStorage) -Right $expectedStorage)
         $ancestorMatchesCheckout = Test-ProcessAncestorMatchesRepo -ProcessId ([int]$ownerPid) -RepoRoot $normalizedRoot
         if (($storageMatchesCheckout -or $ancestorMatchesCheckout) -and (Test-ConvexFunctionsReady -ApiUrl $endpoint.ApiUrl)) {
+            # Re-verify under the checkout lock after probing readiness: Start-ConvexServer
+            # spawns its watcher and writes the receipt atomically under this lock, so any
+            # managed backend started in the gap will have a live receipt here and we return
+            # $null so the caller enters Enter-ManagedConvexSession and registers its lease.
+            $stillUnmanaged = Invoke-WithConvexCheckoutLock -RepoRoot $normalizedRoot -ScriptBlock {
+                if (Test-HasLiveManagedConvexReceipt -NormalizedRoot $normalizedRoot) {
+                    return $false
+                }
+                return (Test-TrackedProcessAlive -ProcessId ([int]$ownerPid) -StartTimeTicks $ownerTicks)
+            }
+            if (-not $stillUnmanaged) { return $null }
             return [pscustomobject]@{
                 ApiUrl    = $endpoint.ApiUrl
                 SiteUrl   = $endpoint.SiteUrl
@@ -1037,6 +1246,9 @@ function Start-ConvexServer([string] $RepoRoot, [string] $Deployment) {
     if (-not $Deployment) {
         $Deployment = Resolve-LocalConvexDeployment -RepoRoot $normalizedRoot
     }
+    # Final defense-in-depth: never spawn `convex:dev` against a user-wide legacy
+    # anonymous directory even if Start-ConvexServer is called directly.
+    Assert-NoLegacyStateCollision -RepoRoot $normalizedRoot -Deployments @($Deployment)
 
     # Never sweep or kill unrelated convex-local-backend processes across projects.
     # If our default port is already held by another process (not verified as this

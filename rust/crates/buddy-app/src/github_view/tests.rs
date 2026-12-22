@@ -1169,6 +1169,29 @@ fn open_activity_matches_electron_open_tab_and_org_expansion() {
     ] {
         assert_eq!(open_activity(&from, &to), expected, "{from:?} -> {to:?}");
     }
+
+    let org_a = AccountScope::new("octocat", "org-a").unwrap();
+    let org_b = AccountScope::new("octocat", "org-b").unwrap();
+    assert_eq!(
+        open_activity_for_account(
+            Some(&org_a),
+            &Route::Repositories,
+            Some(&org_b),
+            &Route::Repositories,
+        ),
+        Some(GitHubOpen::RepositoryList),
+        "switching organizations on Repositories should record reposBrowsed"
+    );
+    assert_eq!(
+        open_activity_for_account(
+            Some(&org_a),
+            &Route::Repositories,
+            Some(&org_a),
+            &Route::Repositories,
+        ),
+        None,
+        "re-selecting the same organization's Repositories should not double count"
+    );
 }
 
 #[gpui_kit::test]

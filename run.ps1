@@ -5,10 +5,11 @@
   Start the native Rust (GPUI) Buddy app together with its local Convex backend.
 
 .DESCRIPTION
-  Reuses a local Convex dev server already listening on port 3210. Otherwise it
-  starts `bun run convex:dev` non-interactively (no prompts) while building
-  `buddy-app`, waits until Convex reports its functions ready, launches Buddy,
-  and stops that Convex server again when the app exits.
+  Reuses a running local Convex dev server started for this checkout (or pass
+  `-ConvexUrl` to connect to an external server). Otherwise it starts
+  `bun run convex:dev` non-interactively (no prompts) while building `buddy-app`,
+  waits until Convex reports its functions ready, launches Buddy, and stops that
+  Convex server again when the app exits.
 
 .EXAMPLE
   ./run.ps1                    # start Convex if needed, build & run native Buddy
