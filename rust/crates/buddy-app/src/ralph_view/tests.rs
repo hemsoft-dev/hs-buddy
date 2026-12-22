@@ -1102,4 +1102,42 @@ fn clicking_selected_sidebar_script_preserves_unsaved_launch_draft(
             .to_string()
     });
     assert_eq!(restored_after_tab, "/unsaved/draft/repo");
+    // Starting script A and switching to script B's tab before A completes clears
+    // only script A's draft while preserving script B's draft.
+    visual.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.executable = Some(root.path().join("buddy"));
+            view.operate_unlocked(
+                |_, _| Ok(Some("launched-ralph".into())),
+                "Loop started.",
+                None,
+                Some(Script::Ralph),
+                cx,
+            );
+            view.select_sidebar_script(Script::Pr, window, cx);
+        });
+    });
+    visual.run_until_parked();
+    view.read_with(&visual, |view, _| {
+        assert_eq!(view.page, Page::Detail("launched-ralph".into()));
+        assert!(
+            !view
+                .drafts
+                .iter()
+                .any(|draft| draft.script == Script::Ralph)
+        );
+        assert!(view.drafts.iter().any(|draft| draft.script == Script::Pr));
+    });
+    visual.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.select_sidebar_script(Script::Pr, window, cx);
+        });
+    });
+    let preserved_pr = view.read_with(&visual, |view, cx| {
+        view.form.as_ref().unwrap().fields["repository"]
+            .read(cx)
+            .value()
+            .to_string()
+    });
+    assert_eq!(preserved_pr, "/pr/draft/repo");
 }

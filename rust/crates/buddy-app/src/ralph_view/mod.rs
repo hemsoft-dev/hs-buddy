@@ -478,6 +478,7 @@ impl RalphView {
         + 'static,
         notice: &'static str,
         subject: Option<String>,
+        launched_script: Option<Script>,
         cx: &mut Context<Self>,
     ) {
         if self.busy {
@@ -501,8 +502,11 @@ impl RalphView {
                 this.busy = false;
                 match result {
                     Ok(Some(id)) => {
-                        if let Some(launched) = this.form.take() {
-                            this.drafts.retain(|draft| draft.script != launched.script);
+                        if let Some(script) = launched_script {
+                            if this.form.as_ref().is_some_and(|form| form.script == script) {
+                                this.form = None;
+                            }
+                            this.drafts.retain(|draft| draft.script != script);
                         }
                         crate::view_activity::record(cx);
                         this.open_detail(id.clone(), cx);
@@ -536,6 +540,7 @@ impl RalphView {
     }
 
     fn start_run(&mut self, launch: Launch, cx: &mut Context<Self>) {
+        let launched_script = launch.script.clone();
         self.operate_unlocked(
             move |store, executable| {
                 let root = {
@@ -549,6 +554,7 @@ impl RalphView {
             },
             "Loop started. It keeps running if Buddy closes.",
             None,
+            Some(launched_script),
             cx,
         );
     }
@@ -575,6 +581,7 @@ impl RalphView {
                     .map(Some)
             },
             "Started again as a new run.",
+            None,
             None,
             cx,
         );

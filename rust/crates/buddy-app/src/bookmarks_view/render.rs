@@ -465,15 +465,24 @@ impl BookmarksView {
 
     fn render_filters(&self, cx: &mut Context<Self>) -> AnyElement {
         let tags = bookmarks::all_tags(self.bookmarks());
-        let mut categories = self
+        let stored_categories = self
             .data
             .as_ref()
-            .map(|data| data.categories.clone())
+            .map(|data| data.categories.as_slice())
             .unwrap_or_default();
-        categories.extend(self.bookmarks().iter().map(|b| b.category.clone()));
-        categories.retain(|s| !s.is_empty());
-        categories.sort();
-        categories.dedup();
+        let mut categories = Vec::new();
+        fn collect_category_paths(nodes: &[CategoryNode], out: &mut Vec<String>) {
+            for node in nodes {
+                if !node.full_path.is_empty() {
+                    out.push(node.full_path.clone());
+                }
+                collect_category_paths(&node.children, out);
+            }
+        }
+        collect_category_paths(
+            &bookmarks::category_tree(stored_categories, self.bookmarks()),
+            &mut categories,
+        );
         let category_menu = self.filter_menu(true, categories, cx);
         let tag_menu = self.filter_menu(false, tags.clone(), cx);
         let show_tags = !tags.is_empty();

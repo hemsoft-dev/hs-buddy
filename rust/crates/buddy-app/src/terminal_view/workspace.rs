@@ -142,7 +142,7 @@ impl TerminalView {
             .unwrap_or_default();
         let active = self.active_node().map(|node| node["id"].clone());
         let add = self
-            .new_project("terminal-sidebar-add", cx)
+            .new_project("terminal-sidebar-add", "New Project", cx)
             .icon(IconName::Plus)
             .ghost()
             .compact()
@@ -201,7 +201,7 @@ impl TerminalView {
                     }),
             )
             .child(
-                self.new_project("terminal-new-workspace", cx)
+                self.new_project("terminal-new-workspace", "New Project", cx)
                     .label("+ New Project")
                     .ghost()
                     .border_1()
@@ -244,9 +244,14 @@ impl TerminalView {
             && self.pending_send.is_none()
     }
 
-    fn new_project(&self, id: &'static str, cx: &mut Context<Self>) -> Button {
+    fn new_project(
+        &self,
+        id: &'static str,
+        accessible_name: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Button {
         Button::new(id)
-            .accessibility_label("New workspace")
+            .accessibility_label(accessible_name)
             .disabled(self.editor.is_none())
             .on_click(cx.listener(|this, _, _, cx| {
                 this.remember_fields(cx);
@@ -837,7 +842,7 @@ impl TerminalView {
                 .size_full()
                 .justify_center()
                 .child(
-                    self.new_project("terminal-empty-add", cx)
+                    self.new_project("terminal-empty-add", "Create Project", cx)
                         .label("Create Project")
                         .h(zpx(30.))
                         .px(zpx(12.))

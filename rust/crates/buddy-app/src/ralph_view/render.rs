@@ -592,7 +592,7 @@ impl RalphView {
                     .child(card)
                     .disabled(self.catalog.is_none() || self.busy)
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.new_form(script.clone(), None, window, cx)
+                        this.select_sidebar_script(script.clone(), window, cx)
                     })),
             );
         }
