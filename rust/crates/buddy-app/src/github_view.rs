@@ -46,6 +46,20 @@ fn write_lock_key(account: &AccountScope, pull: &PullRef) -> String {
     format!("{}:{}", account.key(), pull.key())
 }
 
+fn format_filter_badge_label(active_filter: &str) -> String {
+    const MAX_PREVIEW_CHARS: usize = 24;
+    if active_filter.trim().is_empty() {
+        return "Filtered: (whitespace)".to_string();
+    }
+    let char_count = active_filter.chars().count();
+    if char_count > MAX_PREVIEW_CHARS {
+        let preview: String = active_filter.chars().take(MAX_PREVIEW_CHARS).collect();
+        format!("Filtered: {preview:?}…")
+    } else {
+        format!("Filtered: {active_filter:?}")
+    }
+}
+
 fn open_activity_for_account(
     from_account: Option<&AccountScope>,
     from: &Route,
@@ -1948,11 +1962,9 @@ impl GitHubView {
         };
         let active_filter = self.filter.read(cx).value().to_string();
         let show_filter_badge = !self.show_list_tools && !active_filter.is_empty();
-        let filter_badge_label = if active_filter.trim().is_empty() {
-            "Filtered: (whitespace)".to_string()
-        } else {
-            format!("Filtered: {active_filter:?}")
-        };
+        let filter_badge_label = format_filter_badge_label(&active_filter);
+        let filter_badge_tooltip =
+            format!("Filter: {active_filter:?} (click to show filters and edit or clear)");
         h_flex()
             .gap_2()
             .h(zpx(36.))
@@ -1960,6 +1972,7 @@ impl GitHubView {
             .child(
                 div()
                     .flex_1()
+                    .min_w_0()
                     .text_size(zpx(16.))
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                     .text_color(crate::theme::BuddyPalette::global(cx).text_heading)
@@ -1969,7 +1982,7 @@ impl GitHubView {
                 Button::new("github-active-filter")
                     .xsmall()
                     .label(filter_badge_label.clone())
-                    .tooltip("Show filters to edit or clear this filter")
+                    .tooltip(filter_badge_tooltip.clone())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.show_list_tools = true;
                         cx.notify();
@@ -1978,6 +1991,7 @@ impl GitHubView {
             .child(
                 Button::new("github-list-tools")
                     .small()
+                    .flex_shrink_0()
                     .icon(IconName::ListFilter)
                     .label("Filters & navigation")
                     .selected(self.show_list_tools)
@@ -1989,6 +2003,7 @@ impl GitHubView {
             .children((!self.show_list_tools).then(|| {
                 Button::new("github-list-refresh")
                     .small()
+                    .flex_shrink_0()
                     .icon(IconName::RefreshCw)
                     .accessibility_label("Refresh pull requests")
                     .tooltip("Refresh pull requests")

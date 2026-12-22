@@ -1194,6 +1194,19 @@ fn open_activity_matches_electron_open_tab_and_org_expansion() {
     );
 }
 
+#[test]
+fn filter_badge_label_truncates_long_queries_and_marks_whitespace() {
+    assert_eq!(format_filter_badge_label("   "), "Filtered: (whitespace)");
+    assert_eq!(format_filter_badge_label(" bug "), "Filtered: \" bug \"");
+    let long = "a very long pasted pull request filter string that would overflow";
+    let badge = format_filter_badge_label(long);
+    assert!(badge.ends_with('…'), "expected ellipsis in {badge:?}");
+    assert!(
+        badge.chars().count() < 40,
+        "badge should stay compact, got {badge:?}"
+    );
+}
+
 #[gpui_kit::test]
 fn explicit_view_opens_record_each_request_but_restored_tabs_do_not(
     cx: &mut gpui_kit::TestAppContext,

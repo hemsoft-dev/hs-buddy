@@ -252,9 +252,39 @@ function Get-CommandLineFlagValue([string] $CommandLine, [string] $Flag) {
     if ($quoted.Success) { return $quoted.Groups[1].Value }
     $singleQuoted = [regex]::Match($CommandLine, "(?:^|\s)$escaped\s+'([^']+)'")
     if ($singleQuoted.Success) { return $singleQuoted.Groups[1].Value }
-    $unquoted = [regex]::Match($CommandLine, "(?:^|\s)$escaped\s+(\S+)")
-    if ($unquoted.Success) { return $unquoted.Groups[1].Value }
+    # On Unix `ps -o args=` flattens argv with spaces and no quotes, so capture up to
+    # the next `--flag` boundary to preserve checkout paths containing spaces.
+    $unquoted = [regex]::Match($CommandLine, "(?:^|\s)$escaped\s+(.+?)(?=\s+--[A-Za-z0-9-]+(?:\s|$)|$)")
+    if ($unquoted.Success) { return $unquoted.Groups[1].Value.Trim() }
     return $null
+}
+
+function Get-ProcessArgv([int] $ProcessId) {
+    if ($IsWindows -or $ProcessId -le 0) { return $null }
+    $cmdlinePath = "/proc/$ProcessId/cmdline"
+    if (-not (Test-Path -LiteralPath $cmdlinePath -PathType Leaf)) { return $null }
+    try {
+        $bytes = [IO.File]::ReadAllBytes($cmdlinePath)
+        if ($bytes.Length -eq 0) { return $null }
+        $decoded = [Text.Encoding]::UTF8.GetString($bytes).TrimEnd([char]0)
+        if (-not $decoded) { return $null }
+        return @($decoded.Split([char]0))
+    }
+    catch {
+        return $null
+    }
+}
+
+function Get-ProcessFlagValue([int] $ProcessId, [string] $CommandLine, [string] $Flag) {
+    $argv = Get-ProcessArgv -ProcessId $ProcessId
+    if ($argv -and $argv.Count -gt 1) {
+        for ($i = 0; $i -lt ($argv.Count - 1); $i++) {
+            if ($argv[$i] -ceq $Flag) {
+                return [string]$argv[$i + 1]
+            }
+        }
+    }
+    return (Get-CommandLineFlagValue -CommandLine $CommandLine -Flag $Flag)
 }
 
 function Get-ExpectedConvexStateDir([string] $RepoRoot) {
@@ -586,12 +616,35 @@ function Test-LegacyStateDirInUse([string] $LegacyDir) {
     return $false
 }
 
+function Set-PrivateUnixDirectoryMode([string] $Path) {
+    if ($IsWindows) { return }
+    if (-not (Get-Command chmod -ErrorAction SilentlyContinue)) {
+        throw "Refusing to import legacy Convex state without chmod to enforce owner-only permissions on $Path."
+    }
+    & chmod 700 -- $Path 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to set owner-only permissions (0700) on $Path."
+    }
+}
+
+function Set-PrivateUnixFileMode([string] $Path) {
+    if ($IsWindows) { return }
+    if (-not (Get-Command chmod -ErrorAction SilentlyContinue)) {
+        throw "Refusing to import legacy Convex state without chmod to enforce owner-only permissions on $Path."
+    }
+    & chmod 600 -- $Path 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to set owner-only permissions (0600) on $Path."
+    }
+}
+
 function Copy-DirectoryWithoutSymlinks([string] $SourceDir, [string] $DestinationDir) {
     $srcItem = Get-Item -LiteralPath $SourceDir -Force
     if ($srcItem.LinkType -or (($srcItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
         throw "Refusing to import symlinked legacy Convex state directory: $SourceDir"
     }
     [IO.Directory]::CreateDirectory($DestinationDir) | Out-Null
+    Set-PrivateUnixDirectoryMode -Path $DestinationDir
     foreach ($child in (Get-ChildItem -LiteralPath $SourceDir -Force)) {
         if ($child.LinkType -or (($child.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
             throw "Refusing to import symlinked entry inside legacy Convex state: $($child.FullName)"
@@ -602,6 +655,7 @@ function Copy-DirectoryWithoutSymlinks([string] $SourceDir, [string] $Destinatio
         }
         else {
             [IO.File]::Copy($child.FullName, $target, $false)
+            Set-PrivateUnixFileMode -Path $target
         }
     }
 }
@@ -692,6 +746,11 @@ function Import-LegacyLocalStateToCheckout([string] $RepoRoot, [string] $Deploym
             }
         }
 
+        # Enforce owner-only permissions on `.convex/local` before staging any
+        # credential-bearing config or SQLite database files so shared checkouts
+        # on Unix never expose private legacy state to other local users.
+        Set-PrivateUnixDirectoryMode -Path $localParent
+
         $gitignorePath = Join-Path $dotConvexDir '.gitignore'
         if (-not (Test-Path -LiteralPath $gitignorePath)) {
             [IO.File]::WriteAllText($gitignorePath, "/*`n", [System.Text.UTF8Encoding]::new($false))
@@ -703,6 +762,7 @@ function Import-LegacyLocalStateToCheckout([string] $RepoRoot, [string] $Deploym
             $legacyCfg | Add-Member -NotePropertyName deploymentName -NotePropertyValue $bareName -Force
             $stagedConfigPath = Join-Path $stagingDir 'config.json'
             [IO.File]::WriteAllText($stagedConfigPath, ($legacyCfg | ConvertTo-Json -Depth 10), [System.Text.UTF8Encoding]::new($false))
+            Set-PrivateUnixFileMode -Path $stagedConfigPath
             [IO.Directory]::Move($stagingDir, $localDefaultDir)
             $stagingDir = $null
         }
@@ -1223,8 +1283,8 @@ function Find-ExternalCheckoutConvexEndpoint([string] $RepoRoot, [string] $Deplo
             ($cmdLine -match 'convex-local-backend')
         if (-not $isConvexBackend) { continue }
 
-        $actualInstance = Get-CommandLineFlagValue -CommandLine $cmdLine -Flag '--instance-name'
-        $actualStorage = Get-CommandLineFlagValue -CommandLine $cmdLine -Flag '--local-storage'
+        $actualInstance = Get-ProcessFlagValue -ProcessId ([int]$ownerPid) -CommandLine $cmdLine -Flag '--instance-name'
+        $actualStorage = Get-ProcessFlagValue -ProcessId ([int]$ownerPid) -CommandLine $cmdLine -Flag '--local-storage'
         if (-not $actualInstance -or -not $actualStorage) { continue }
         $normalizedActualStorage = Get-NormalizedRepoRoot -RepoRoot $actualStorage
 
@@ -1314,11 +1374,11 @@ function Test-PortOwnedByWatcherChildOnUnix([int] $Port, [int] $RootPid, [string
                 $queue.Enqueue($child)
                 $cmdLine = Get-ProcessCommandLine -ProcessId $child
                 if (-not $cmdLine -or $cmdLine -notmatch 'convex-local-backend') { continue }
-                $actualPort = Get-CommandLineFlagValue -CommandLine $cmdLine -Flag '--port'
+                $actualPort = Get-ProcessFlagValue -ProcessId $child -CommandLine $cmdLine -Flag '--port'
                 $parsedPort = 0
                 if (-not $actualPort -or -not [int]::TryParse($actualPort, [ref]$parsedPort) -or $parsedPort -ne $Port) { continue }
-                $actualStorage = Get-CommandLineFlagValue -CommandLine $cmdLine -Flag '--local-storage'
-                $actualInstance = Get-CommandLineFlagValue -CommandLine $cmdLine -Flag '--instance-name'
+                $actualStorage = Get-ProcessFlagValue -ProcessId $child -CommandLine $cmdLine -Flag '--local-storage'
+                $actualInstance = Get-ProcessFlagValue -ProcessId $child -CommandLine $cmdLine -Flag '--instance-name'
                 if (-not $actualStorage -or -not $actualInstance) { continue }
                 if (Test-RepoRootEqual -Left (Get-NormalizedRepoRoot -RepoRoot $actualStorage) -Right $expectedStorage) {
                     $matchedInstance = $actualInstance
@@ -1427,6 +1487,13 @@ function Find-RunningCheckoutConvexEndpoint([string] $RepoRoot) {
     if ($owners.Count -eq 0) { return $null }
 
     $expectedStorage = Get-NormalizedRepoRoot -RepoRoot (Join-Path (Get-ExpectedConvexStateDir -RepoRoot $normalizedRoot) 'convex_local_storage')
+    $localCfg = Read-ProjectLocalConvexConfig -RepoRoot $normalizedRoot
+    $localCfgDepName = if ($localCfg -and $localCfg.PSObject.Properties['deploymentName'] -and $localCfg.deploymentName) {
+        [string]$localCfg.deploymentName
+    }
+    else {
+        ''
+    }
 
     foreach ($ownerPid in $owners) {
         $cmdLine = Get-ProcessCommandLine -ProcessId ([int]$ownerPid)
@@ -1437,10 +1504,35 @@ function Find-RunningCheckoutConvexEndpoint([string] $RepoRoot) {
             ($cmdLine -match 'convex-local-backend')
         if (-not $isConvexBackend) { continue }
 
-        $actualStorage = Get-CommandLineFlagValue -CommandLine $cmdLine -Flag '--local-storage'
+        $actualStorage = Get-ProcessFlagValue -ProcessId ([int]$ownerPid) -CommandLine $cmdLine -Flag '--local-storage'
+        $actualInstance = Get-ProcessFlagValue -ProcessId ([int]$ownerPid) -CommandLine $cmdLine -Flag '--instance-name'
         $storageMatchesCheckout = $actualStorage -and (Test-RepoRootEqual -Left (Get-NormalizedRepoRoot -RepoRoot $actualStorage) -Right $expectedStorage)
         $ancestorMatchesCheckout = Test-ProcessAncestorMatchesRepo -ProcessId ([int]$ownerPid) -RepoRoot $normalizedRoot
-        if (($storageMatchesCheckout -or $ancestorMatchesCheckout) -and (Test-ConvexFunctionsReady -ApiUrl $endpoint.ApiUrl)) {
+        if (-not ($storageMatchesCheckout -or $ancestorMatchesCheckout)) { continue }
+
+        # Never let a stale manually started backend override a different local
+        # deployment now selected by .env.local/.env or .convex/local/default.
+        if ($effectiveDeployment) {
+            if (-not $actualInstance) { continue }
+            $expectedBare = $effectiveDeployment.Substring($effectiveDeployment.IndexOf(':') + 1)
+            if (Test-ValidLinkedLocalDeployment -Value $effectiveDeployment) {
+                if ($actualInstance -cne $expectedBare) { continue }
+            }
+            elseif (Test-ValidAnonymousDeployment -Value $effectiveDeployment) {
+                $renamedLocalAnon = $storageMatchesCheckout -and
+                    $actualInstance -cmatch '^anonymous-[A-Za-z0-9._-]+$' -and
+                    $localCfgDepName -and ($localCfgDepName -ceq $actualInstance)
+                if (($actualInstance -cne $expectedBare) -and -not $renamedLocalAnon) { continue }
+            }
+            else {
+                continue
+            }
+        }
+        elseif ($localCfgDepName) {
+            if (-not $actualInstance -or ($actualInstance -cne $localCfgDepName)) { continue }
+        }
+
+        if (Test-ConvexFunctionsReady -ApiUrl $endpoint.ApiUrl) {
             # Re-verify under the checkout lock after probing readiness: Start-ConvexServer
             # spawns its watcher and writes the receipt atomically under this lock, so any
             # managed backend started in the gap will have a live receipt here and we return
