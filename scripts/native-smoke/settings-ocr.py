@@ -428,7 +428,33 @@ def find_label(words, label, navigation=False, field=False, exact_line=False, ta
                 bottom = max(word["top"] + word["height"] for word in span)
                 matches.append(dict(left=left, top=top, width=right-left, height=bottom-top, exact=exact))
     if navigation:
-        heading = find_label(words, "Settings", exact_line=True)
+        # The Settings sidebar renders both a "SETTINGS" panel header and a
+        # "Settings" tree group header stacked in the left sidebar column.
+        # Accept either a single heading or that stacked pair while rejecting
+        # unrelated duplicate headings elsewhere in the window.
+        heading_matches = []
+        for line in groups:
+            if "".join(normalize(word["text"]) for word in line) != "settings":
+                continue
+            left = min(word["left"] for word in line)
+            top = min(word["top"] for word in line)
+            right = max(word["left"] + word["width"] for word in line)
+            bottom = max(word["top"] + word["height"] for word in line)
+            heading_matches.append(dict(left=left, top=top, width=right - left, height=bottom - top))
+        if len(heading_matches) == 1:
+            heading = heading_matches[0]
+        elif len(heading_matches) == 2:
+            ordered = sorted(heading_matches, key=lambda item: item["top"])
+            top_heading, lower_heading = ordered[0], ordered[1]
+            vertical_gap = lower_heading["top"] - top_heading["top"]
+            if abs(lower_heading["left"] - top_heading["left"]) <= 80 and 0 < vertical_gap <= 80:
+                heading = lower_heading
+            else:
+                raise AmbiguousLabel(f"Cannot locate 'Settings' unambiguously: observed {len(heading_matches)} visible matches")
+        elif len(heading_matches) > 2:
+            raise AmbiguousLabel(f"Cannot locate 'Settings' unambiguously: observed {len(heading_matches)} visible matches")
+        else:
+            raise RuntimeError("Expected exactly one visible 'Settings' label, observed 0")
         strip_bottom = heading["top"] + heading["height"] + 70
         sidebar_bottom = heading["top"] + heading["height"] + 500
         sidebar_matches = [

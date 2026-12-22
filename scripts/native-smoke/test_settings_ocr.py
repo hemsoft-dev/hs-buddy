@@ -476,6 +476,24 @@ class LabelGuards(unittest.TestCase):
         ]
         self.assertEqual(ocr.aligned_save(wrapped_words, label, column_sibling="Font")["left"], 520)
 
+    def test_settings_navigation_accepts_stacked_panel_and_group_headings(self):
+        words = [
+            word("SETTINGS", 72, 48, "panel-header"),
+            word("Settings", 82, 82, "group-header"),
+            word("Appearance", 92, 114, "cat-1"),
+            word("Accounts", 92, 146, "cat-2"),
+            word("Appearance", 320, 120, "body-heading"),
+        ]
+        target = ocr.find_label(words, "Appearance", navigation=True)
+        self.assertEqual((target["left"], target["top"]), (92, 114))
+        # Unrelated duplicate Settings headings in separate columns remain ambiguous.
+        with self.assertRaises(ocr.AmbiguousLabel):
+            ocr.find_label(
+                [word("Settings", 72, 48, "a"), word("Settings", 420, 48, "b"), word("Appearance", 92, 114, "c")],
+                "Appearance",
+                navigation=True,
+            )
+
     def test_utf8_tesseract_output_is_independent_of_a_windows_code_page(self):
         output = ("level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
             "5\t1\t24\t1\t1\t1\t506\t387\t24\t10\t90\t‘Add\n"
