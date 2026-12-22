@@ -489,7 +489,8 @@ impl BuddyApp {
 
     /// An activity-bar click. Electron's `openTab` counts the Dashboard,
     /// Bookmarks (`bookmarks-all`), Ralph (`ralph-dashboard`), and Terminal
-    /// (`terminal-workspace`) opens directly; Tempo opens its single timesheet directly too.
+    /// (`terminal-workspace`) opens directly; Tempo has no separate native
+    /// sidebar so its activity-bar click opens the timesheet directly too.
     /// Sections with their own sidebars or views count their own opens.
     pub(crate) fn open_section(&mut self, section: Option<Section>, cx: &mut Context<Self>) {
         self.set_section(section, cx);
@@ -1271,31 +1272,6 @@ impl BuddyApp {
             }
             Section::Copilot => {
                 return Some(self.copilot_view.update(cx, |view, cx| view.sidebar(cx)));
-            }
-            Section::Tempo => {
-                return Some(
-                    sidebar::panel("Tempo", cx)
-                        .child(
-                            sidebar::tree()
-                                .child(sidebar::group(IconName::FolderOpen, "Tempo", cx))
-                                .child(
-                                    sidebar::row(
-                                        "tempo-timesheet",
-                                        IconName::FileText,
-                                        "Timesheet",
-                                        true,
-                                        false,
-                                        cx,
-                                    )
-                                    .on_click(cx.listener(
-                                        |this, _, _, cx| {
-                                            this.open_section(Some(Section::Tempo), cx)
-                                        },
-                                    )),
-                                ),
-                        )
-                        .into_any_element(),
-                );
             }
             _ => {}
         }

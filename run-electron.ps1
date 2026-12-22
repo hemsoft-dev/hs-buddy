@@ -21,6 +21,7 @@
 param(
     [switch] $Setup,
     [switch] $KeepConvex,
+    [string] $ConvexUrl,
     [ValidateRange(10, 600)]
     [int] $ConvexTimeoutSeconds = 120
 )
@@ -29,7 +30,7 @@ $ErrorActionPreference = 'Stop'
 $InformationPreference = 'Continue'
 . (Join-Path $PSScriptRoot 'scripts/lib/ConvexLauncher.ps1')
 
-function Invoke-Main([bool] $RunSetup, [bool] $LeaveConvexRunning, [int] $TimeoutSeconds) {
+function Invoke-Main([bool] $RunSetup, [bool] $LeaveConvexRunning, [string] $OverrideConvexUrl, [int] $TimeoutSeconds) {
     Assert-BunPrerequisite
     Push-Location $PSScriptRoot
     $convex = $null
@@ -40,20 +41,35 @@ function Invoke-Main([bool] $RunSetup, [bool] $LeaveConvexRunning, [int] $Timeou
     }
     $leaseRegistered = $false
     try {
-        $deployment = Resolve-LocalConvexDeployment -RepoRoot $PSScriptRoot
-        Invoke-RepoSetupIfNeeded -RepoRoot $PSScriptRoot -RunSetup $RunSetup
-
-        $session = Enter-ManagedConvexSession -RepoRoot $PSScriptRoot -Deployment $deployment -TimeoutSeconds $TimeoutSeconds
-        $leaseRegistered = $session.LeaseRegistered
-        $convex = $session.StartedServer
-        $resolvedEndpoint = $session.Endpoint
-        if ($convex) {
-            $resolvedEndpoint = Wait-ConvexReady -Server $convex -TimeoutSeconds $TimeoutSeconds
-            Write-LauncherStep "Convex functions ready ($($resolvedEndpoint.ApiUrl))." 'Green'
+        if ($RunSetup) {
+            Invoke-RepoSetupIfNeeded -RepoRoot $PSScriptRoot -RunSetup $true
         }
 
-        $env:VITE_CONVEX_URL = $resolvedEndpoint.ApiUrl
-        $env:VITE_CONVEX_SITE_URL = $resolvedEndpoint.SiteUrl
+        $effectiveConvexUrl = if ($OverrideConvexUrl) { $OverrideConvexUrl } else { $env:VITE_CONVEX_URL }
+        $resolvedEndpoint = $null
+        if ([string]::IsNullOrWhiteSpace($effectiveConvexUrl)) {
+            $deployment = Resolve-LocalConvexDeployment -RepoRoot $PSScriptRoot
+            if (-not $RunSetup) {
+                Invoke-RepoSetupIfNeeded -RepoRoot $PSScriptRoot -RunSetup $false
+            }
+
+            $session = Enter-ManagedConvexSession -RepoRoot $PSScriptRoot -Deployment $deployment -TimeoutSeconds $TimeoutSeconds
+            $leaseRegistered = $session.LeaseRegistered
+            $convex = $session.StartedServer
+            $resolvedEndpoint = $session.Endpoint
+            if ($convex) {
+                $resolvedEndpoint = Wait-ConvexReady -Server $convex -TimeoutSeconds $TimeoutSeconds
+                Write-LauncherStep "Convex functions ready ($($resolvedEndpoint.ApiUrl))." 'Green'
+            }
+        }
+
+        if ($resolvedEndpoint) {
+            $env:VITE_CONVEX_URL = $resolvedEndpoint.ApiUrl
+            $env:VITE_CONVEX_SITE_URL = $resolvedEndpoint.SiteUrl
+        }
+        elseif ($effectiveConvexUrl) {
+            $env:VITE_CONVEX_URL = $effectiveConvexUrl
+        }
 
         Write-LauncherStep 'Launching legacy Electron Buddy (bun dev)...' 'Green'
         & bun dev
@@ -74,5 +90,5 @@ function Invoke-Main([bool] $RunSetup, [bool] $LeaveConvexRunning, [int] $Timeou
 # Dot-sourcing the script (`. ./run-electron.ps1`) loads the functions without running it.
 if ($MyInvocation.InvocationName -ne '.') {
     Invoke-Main -RunSetup $Setup.IsPresent -LeaveConvexRunning $KeepConvex.IsPresent `
-        -TimeoutSeconds $ConvexTimeoutSeconds
+        -OverrideConvexUrl $ConvexUrl -TimeoutSeconds $ConvexTimeoutSeconds
 }
