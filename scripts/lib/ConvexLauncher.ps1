@@ -145,7 +145,10 @@ function Invoke-WithConvexCheckoutLock([string] $RepoRoot, [scriptblock] $Script
 
 function Register-ConvexClientLease([string] $RepoRoot, [int] $ClientPid = $PID) {
     $leasePath = Get-ConvexLeasePath -RepoRoot $RepoRoot -ClientPid $ClientPid
-    [IO.File]::WriteAllText($leasePath, "$ClientPid", [System.Text.UTF8Encoding]::new($false))
+    $proc = Get-Process -Id $ClientPid -ErrorAction SilentlyContinue
+    $startTicks = Get-ProcessStartTicks -Process $proc
+    $payload = if ($startTicks -gt 0) { "$ClientPid|$startTicks" } else { "$ClientPid" }
+    [IO.File]::WriteAllText($leasePath, $payload, [System.Text.UTF8Encoding]::new($false))
     return $leasePath
 }
 
@@ -163,7 +166,15 @@ function Get-ActiveConvexClientLeases([string] $RepoRoot) {
     foreach ($file in (Get-ChildItem -LiteralPath $stateDir -Filter "$prefix*" -File -ErrorAction SilentlyContinue)) {
         $suffix = $file.Name.Substring($prefix.Length)
         $leasePid = 0
-        if ([int]::TryParse($suffix, [ref]$leasePid) -and $leasePid -gt 0 -and (Get-Process -Id $leasePid -ErrorAction SilentlyContinue)) {
+        $leaseTicks = [long]0
+        $raw = Get-Content -LiteralPath $file.FullName -Raw -ErrorAction SilentlyContinue
+        if ($raw) {
+            $parts = $raw.Trim().Split('|', 2)
+            if ($parts.Count -eq 2) {
+                [void][long]::TryParse($parts[1], [ref]$leaseTicks)
+            }
+        }
+        if ([int]::TryParse($suffix, [ref]$leasePid) -and $leasePid -gt 0 -and (Test-TrackedProcessAlive -ProcessId $leasePid -StartTimeTicks $leaseTicks)) {
             $active.Add($leasePid)
         }
         else {
@@ -439,14 +450,26 @@ function Format-RedactedUrlForError([string] $Value) {
     return "$($uri.Scheme)://$($uri.Host)$portSuffix$($uri.AbsolutePath)"
 }
 
+function Test-ValidBareDeploymentName([string] $Value, [string] $RequiredPrefix) {
+    if (-not $Value -or -not $Value.StartsWith($RequiredPrefix, [System.StringComparison]::Ordinal)) { return $false }
+    if ($Value.Length -le $RequiredPrefix.Length) { return $false }
+    # Convex 1.48+ builds anonymous deployment names from `path.basename(cwd)` which
+    # may contain spaces or other valid folder characters. Reject path separators,
+    # colons, control characters, quotes, and leading/trailing whitespace so names
+    # stay safe single path segments and single-line env values.
+    if ($Value -match '[/\\:\r\n\t\x00-\x1F\x7F"''`]') { return $false }
+    if ($Value.Trim() -cne $Value) { return $false }
+    return $true
+}
+
 function Test-ValidAnonymousDeployment([string] $Value) {
-    if (-not $Value) { return $false }
-    return [regex]::IsMatch($Value, '^anonymous:anonymous-[A-Za-z0-9._-]+$')
+    if (-not $Value -or -not $Value.StartsWith('anonymous:', [System.StringComparison]::Ordinal)) { return $false }
+    return (Test-ValidBareDeploymentName -Value $Value.Substring('anonymous:'.Length) -RequiredPrefix 'anonymous-')
 }
 
 function Test-ValidLinkedLocalDeployment([string] $Value) {
-    if (-not $Value) { return $false }
-    return [regex]::IsMatch($Value, '^local:local-[A-Za-z0-9._-]+$')
+    if (-not $Value -or -not $Value.StartsWith('local:', [System.StringComparison]::Ordinal)) { return $false }
+    return (Test-ValidBareDeploymentName -Value $Value.Substring('local:'.Length) -RequiredPrefix 'local-')
 }
 
 function Test-ValidManagedLocalDeployment([string] $Value) {
@@ -476,9 +499,10 @@ function Assert-NoSymlinkedProjectLocalConvexState([string] $RepoRoot) {
 }
 
 function Format-LocalConvexEnvContent([string] $Deployment) {
+    $formattedDeployment = if ($Deployment -match '[\s#]') { "`"$Deployment`"" } else { $Deployment }
     return @(
         '# Deployment used by `npx convex dev`'
-        "CONVEX_DEPLOYMENT=$Deployment"
+        "CONVEX_DEPLOYMENT=$formattedDeployment"
         ''
         "VITE_CONVEX_URL=$(Get-LocalConvexUrl)"
         ''
@@ -506,10 +530,10 @@ function Get-ProjectLocalConvexDeployment([string] $RepoRoot) {
         ($localCfg.PSObject.Properties['teamSlug'] -and $localCfg.teamSlug) -or
         ($localCfg.PSObject.Properties['cloudProjectId'] -and $localCfg.cloudProjectId)
 
-    if ([regex]::IsMatch($depName, '^anonymous-[A-Za-z0-9._-]+$') -and -not $hasCloudMetadata) {
+    if ((Test-ValidBareDeploymentName -Value $depName -RequiredPrefix 'anonymous-') -and -not $hasCloudMetadata) {
         return "anonymous:$depName"
     }
-    if ([regex]::IsMatch($depName, '^local-[A-Za-z0-9._-]+$')) {
+    if (Test-ValidBareDeploymentName -Value $depName -RequiredPrefix 'local-') {
         return "local:$depName"
     }
     $label = if ($depName) { "project-local non-local Convex state ($depName in .convex/local/default/config.json)" } else { 'project-local non-local Convex state (.convex/local/default/config.json)' }
@@ -521,10 +545,10 @@ function Resolve-ActiveConvexDeployment([string] $RepoRoot, [string] $EnvFile = 
     $localCfg = Read-ProjectLocalConvexConfig -RepoRoot $normalizedRoot
     if ($localCfg -and $localCfg.PSObject.Properties['deploymentName']) {
         $depName = [string]$localCfg.deploymentName
-        if ([regex]::IsMatch($depName, '^anonymous-[A-Za-z0-9._-]+$')) {
+        if (Test-ValidBareDeploymentName -Value $depName -RequiredPrefix 'anonymous-') {
             return "anonymous:$depName"
         }
-        if ([regex]::IsMatch($depName, '^local-[A-Za-z0-9._-]+$')) {
+        if (Test-ValidBareDeploymentName -Value $depName -RequiredPrefix 'local-') {
             return "local:$depName"
         }
     }
@@ -616,8 +640,27 @@ function Test-LegacyStateDirInUse([string] $LegacyDir) {
     return $false
 }
 
-function Set-PrivateUnixDirectoryMode([string] $Path) {
-    if ($IsWindows) { return }
+function Set-PrivateDirectoryPermissions([string] $Path) {
+    if ($IsWindows) {
+        $currentUser = [Security.Principal.WindowsIdentity]::GetCurrent().User
+        if (-not $currentUser) {
+            throw "Could not determine current Windows user SID to restrict permissions on $Path."
+        }
+        # Build a fresh DACL-only DirectorySecurity so SetAccessControl never requires
+        # SeSecurityPrivilege (non-elevated users can protect DACLs on directories they own).
+        $acl = [Security.AccessControl.DirectorySecurity]::new()
+        $acl.SetAccessRuleProtection($true, $false)
+        $rule = [Security.AccessControl.FileSystemAccessRule]::new(
+            $currentUser,
+            [Security.AccessControl.FileSystemRights]::FullControl,
+            ([Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [Security.AccessControl.InheritanceFlags]::ObjectInherit),
+            [Security.AccessControl.PropagationFlags]::None,
+            [Security.AccessControl.AccessControlType]::Allow
+        )
+        $acl.AddAccessRule($rule)
+        [IO.FileSystemAclExtensions]::SetAccessControl([IO.DirectoryInfo]::new($Path), $acl)
+        return
+    }
     if (-not (Get-Command chmod -ErrorAction SilentlyContinue)) {
         throw "Refusing to import legacy Convex state without chmod to enforce owner-only permissions on $Path."
     }
@@ -627,8 +670,23 @@ function Set-PrivateUnixDirectoryMode([string] $Path) {
     }
 }
 
-function Set-PrivateUnixFileMode([string] $Path) {
-    if ($IsWindows) { return }
+function Set-PrivateFilePermissions([string] $Path) {
+    if ($IsWindows) {
+        $currentUser = [Security.Principal.WindowsIdentity]::GetCurrent().User
+        if (-not $currentUser) {
+            throw "Could not determine current Windows user SID to restrict permissions on $Path."
+        }
+        $acl = [Security.AccessControl.FileSecurity]::new()
+        $acl.SetAccessRuleProtection($true, $false)
+        $rule = [Security.AccessControl.FileSystemAccessRule]::new(
+            $currentUser,
+            [Security.AccessControl.FileSystemRights]::FullControl,
+            [Security.AccessControl.AccessControlType]::Allow
+        )
+        $acl.AddAccessRule($rule)
+        [IO.FileSystemAclExtensions]::SetAccessControl([IO.FileInfo]::new($Path), $acl)
+        return
+    }
     if (-not (Get-Command chmod -ErrorAction SilentlyContinue)) {
         throw "Refusing to import legacy Convex state without chmod to enforce owner-only permissions on $Path."
     }
@@ -644,7 +702,7 @@ function Copy-DirectoryWithoutSymlinks([string] $SourceDir, [string] $Destinatio
         throw "Refusing to import symlinked legacy Convex state directory: $SourceDir"
     }
     [IO.Directory]::CreateDirectory($DestinationDir) | Out-Null
-    Set-PrivateUnixDirectoryMode -Path $DestinationDir
+    Set-PrivateDirectoryPermissions -Path $DestinationDir
     foreach ($child in (Get-ChildItem -LiteralPath $SourceDir -Force)) {
         if ($child.LinkType -or (($child.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
             throw "Refusing to import symlinked entry inside legacy Convex state: $($child.FullName)"
@@ -655,7 +713,7 @@ function Copy-DirectoryWithoutSymlinks([string] $SourceDir, [string] $Destinatio
         }
         else {
             [IO.File]::Copy($child.FullName, $target, $false)
-            Set-PrivateUnixFileMode -Path $target
+            Set-PrivateFilePermissions -Path $target
         }
     }
 }
@@ -748,8 +806,8 @@ function Import-LegacyLocalStateToCheckout([string] $RepoRoot, [string] $Deploym
 
         # Enforce owner-only permissions on `.convex/local` before staging any
         # credential-bearing config or SQLite database files so shared checkouts
-        # on Unix never expose private legacy state to other local users.
-        Set-PrivateUnixDirectoryMode -Path $localParent
+        # on both Windows and Unix never expose private legacy state to other users.
+        Set-PrivateDirectoryPermissions -Path $localParent
 
         $gitignorePath = Join-Path $dotConvexDir '.gitignore'
         if (-not (Test-Path -LiteralPath $gitignorePath)) {
@@ -762,7 +820,7 @@ function Import-LegacyLocalStateToCheckout([string] $RepoRoot, [string] $Deploym
             $legacyCfg | Add-Member -NotePropertyName deploymentName -NotePropertyValue $bareName -Force
             $stagedConfigPath = Join-Path $stagingDir 'config.json'
             [IO.File]::WriteAllText($stagedConfigPath, ($legacyCfg | ConvertTo-Json -Depth 10), [System.Text.UTF8Encoding]::new($false))
-            Set-PrivateUnixFileMode -Path $stagedConfigPath
+            Set-PrivateFilePermissions -Path $stagedConfigPath
             [IO.Directory]::Move($stagingDir, $localDefaultDir)
             $stagingDir = $null
         }
@@ -928,8 +986,34 @@ function Resolve-LocalConvexDeployment([string] $RepoRoot) {
     }
 
     if (-not $hasEnvLocal) {
-        Write-LauncherStep "Creating .env.local for local anonymous Convex backend ($deployment)..." 'Yellow'
-        [IO.File]::WriteAllText($envLocalPath, (Format-LocalConvexEnvContent -Deployment $deployment), [System.Text.UTF8Encoding]::new($false))
+        $deployment = Invoke-WithConvexCheckoutLock -RepoRoot $normalizedRoot -ScriptBlock {
+            if (Test-Path -LiteralPath $envLocalPath) {
+                $existingEnv = Read-EnvFileValues -Path $envLocalPath
+                $existingDep = [string]$existingEnv['CONVEX_DEPLOYMENT']
+                if (Test-ValidManagedLocalDeployment -Value $existingDep) {
+                    return $existingDep
+                }
+                return $deployment
+            }
+            Write-LauncherStep "Creating .env.local for local anonymous Convex backend ($deployment)..." 'Yellow'
+            $tmpEnvPath = "$envLocalPath.tmp.$PID"
+            try {
+                [IO.File]::WriteAllText($tmpEnvPath, (Format-LocalConvexEnvContent -Deployment $deployment), [System.Text.UTF8Encoding]::new($false))
+                # Create-only move: if another process created .env.local concurrently,
+                # keep that file instead of overwriting endpoint values Convex saved.
+                [IO.File]::Move($tmpEnvPath, $envLocalPath)
+                $tmpEnvPath = $null
+            }
+            catch [IO.IOException] {
+                if (-not (Test-Path -LiteralPath $envLocalPath)) { throw }
+            }
+            finally {
+                if ($tmpEnvPath -and (Test-Path -LiteralPath $tmpEnvPath)) {
+                    Remove-Item -LiteralPath $tmpEnvPath -Force -ErrorAction SilentlyContinue
+                }
+            }
+            return $deployment
+        }
     }
     return $deployment
 }
@@ -1136,10 +1220,10 @@ function Get-CheckoutLocalDeployments([string] $RepoRoot, [string] $RequestedDep
     $localCfg = Read-ProjectLocalConvexConfig -RepoRoot $normalizedRoot
     if ($localCfg -and $localCfg.PSObject.Properties['deploymentName']) {
         $depName = [string]$localCfg.deploymentName
-        if ([regex]::IsMatch($depName, '^anonymous-[A-Za-z0-9._-]+$')) {
+        if (Test-ValidBareDeploymentName -Value $depName -RequiredPrefix 'anonymous-') {
             & $addIfValid "anonymous:$depName"
         }
-        elseif ([regex]::IsMatch($depName, '^local-[A-Za-z0-9._-]+$')) {
+        elseif (Test-ValidBareDeploymentName -Value $depName -RequiredPrefix 'local-') {
             & $addIfValid "local:$depName"
         }
     }
@@ -1520,7 +1604,7 @@ function Find-RunningCheckoutConvexEndpoint([string] $RepoRoot) {
             }
             elseif (Test-ValidAnonymousDeployment -Value $effectiveDeployment) {
                 $renamedLocalAnon = $storageMatchesCheckout -and
-                    $actualInstance -cmatch '^anonymous-[A-Za-z0-9._-]+$' -and
+                    (Test-ValidBareDeploymentName -Value $actualInstance -RequiredPrefix 'anonymous-') -and
                     $localCfgDepName -and ($localCfgDepName -ceq $actualInstance)
                 if (($actualInstance -cne $expectedBare) -and -not $renamedLocalAnon) { continue }
             }
