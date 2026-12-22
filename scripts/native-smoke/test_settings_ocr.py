@@ -516,6 +516,20 @@ class LabelGuards(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             ocr.find_settings_heading([word("Accounts", 92, 146, "other")])
 
+    def test_vertical_settings_sidebar_never_falls_back_to_content_heading(self):
+        # Reproduces Windows run 51010358426: 1x Tesseract missed the active
+        # blue-highlighted "Accounts" row in the sidebar while reading the
+        # non-clickable "Accounts" content heading at left=331, top=103.
+        words = [
+            word("SETTINGS", 68, 45, "panel"),
+            word("Settings", 98, 78, "group"),
+            word("Appearance", 106, 141, "nav-2"),
+            word("Copilot", 106, 205, "nav-4"),
+            word("Accounts", 331, 103, "content-heading"),
+        ]
+        with self.assertRaises(RuntimeError):
+            ocr.find_label(words, "Accounts", navigation=True)
+
     def test_utf8_tesseract_output_is_independent_of_a_windows_code_page(self):
         output = ("level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
             "5\t1\t24\t1\t1\t1\t506\t387\t24\t10\t90\t‘Add\n"

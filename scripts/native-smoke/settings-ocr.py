@@ -464,13 +464,28 @@ def find_label(words, label, navigation=False, field=False, exact_line=False, ta
     if navigation:
         heading = find_settings_heading(words)
         strip_bottom = heading["top"] + heading["height"] + 70
-        sidebar_bottom = heading["top"] + heading["height"] + 500
+        sidebar_bottom = heading["top"] + heading["height"] + max(500, 35 * heading["height"])
+        column_limit = max(80, 6 * heading["height"])
         sidebar_matches = [
             match for match in matches
             if heading["top"] < match["top"] < sidebar_bottom
-            and abs(match["left"] - heading["left"]) <= 80
+            and abs(match["left"] - heading["left"]) <= column_limit
         ]
-        if sidebar_matches:
+        # In the vertical Settings sidebar layout, never fall back to the legacy
+        # horizontal strip band when the active sidebar row is missed by 1x OCR;
+        # doing so would click the non-clickable content heading (e.g. Accounts
+        # at left=331, top=103) instead of letting locate_image retry at 3x/WinRT.
+        settings_categories = (
+            "accounts", "appearance", "pullrequests", "copilot",
+            "notifications", "weather", "advanced",
+        )
+        has_vertical_sidebar = any(
+            strip_bottom <= min(w["top"] for w in line) < sidebar_bottom
+            and abs(min(w["left"] for w in line) - heading["left"]) <= column_limit
+            and any(cat in "".join(normalize(w["text"]) for w in line) for cat in settings_categories)
+            for line in groups
+        )
+        if sidebar_matches or has_vertical_sidebar:
             matches = sidebar_matches
         else:
             matches = [match for match in matches if heading["top"] < match["top"] < strip_bottom]
