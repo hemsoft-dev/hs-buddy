@@ -69,7 +69,9 @@ def replay(actions):
     tabs, frames, journal = Tabs(), {}, []
     for index, (kind, *values) in enumerate(actions):
         following = actions[index + 1] if index + 1 < len(actions) else None
-        if kind == "content" and values[0] == scene.REPOSITORIES:
+        if kind == "content" and values[0] == scene.FILTERS_AND_NAV:
+            assert tabs.menu is None
+        elif kind == "content" and values[0] == scene.REPOSITORIES:
             assert tabs.menu is None
             tabs.items.append(scene.REPOSITORIES)
             tabs.active = scene.REPOSITORIES
@@ -122,7 +124,14 @@ class ActionOrder(unittest.TestCase):
         self.assertEqual(scene.TABS, ("Dashboard", "My PRs", "Repositories"))
         for name, actions in self.passes().items():
             with self.subTest(name=name):
-                self.assertEqual(actions[:2], [("content", "Repositories"), ("wait_content", "fixture-org/native-demo")])
+                self.assertEqual(
+                    actions[:3],
+                    [
+                        ("content", "Filters & navigation"),
+                        ("content", "Repositories"),
+                        ("wait_content", "fixture-org/native-demo"),
+                    ],
+                )
                 _, journal = replay(actions)
                 first = next(entry for entry in journal if entry[0] == "menu")
                 self.assertEqual(first[3], list(scene.TABS))

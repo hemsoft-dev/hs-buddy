@@ -27,6 +27,7 @@ ACCOUNTS = ("fixture-one", "fixture-two")
 # minimum at both window sizes, left of where the 210px one ended.
 PANE_SIZES = (200, 1000)
 DASHBOARD, MY_PRS, REPOSITORIES = "Dashboard", "My PRs", "Repositories"
+FILTERS_AND_NAV = "Filters & navigation"
 # Left to right once the repository list is open (rust/crates/buddy-app/src/app.rs).
 TABS = (DASHBOARD, MY_PRS, REPOSITORIES)
 # shell/tab_bar.rs lists Close first; every other command names it uniquely.
@@ -67,7 +68,11 @@ def open_tabs():
     expansion, which counts reposBrowsed and nothing else, so a pass that only
     opens tabs and menus must leave every other counter as it found it.
     """
-    return [("content", REPOSITORIES), ("wait_content", "fixture-org/native-demo")]
+    return [
+        ("content", FILTERS_AND_NAV),
+        ("content", REPOSITORIES),
+        ("wait_content", "fixture-org/native-demo"),
+    ]
 
 
 def dismissed_actions(theme, compact):

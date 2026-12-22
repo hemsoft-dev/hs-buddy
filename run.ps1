@@ -157,7 +157,15 @@ function Invoke-Main {
 
     Assert-NativePrerequisite
     $rustDir = Join-Path $PSScriptRoot 'rust'
-    $effectiveConvexUrl = if ($OverrideConvexUrl) { $OverrideConvexUrl } else { $env:BUDDY_CONVEX_URL }
+    $effectiveConvexUrl = if ($OverrideConvexUrl) {
+        $OverrideConvexUrl
+    }
+    elseif ($env:BUDDY_CONVEX_URL) {
+        $env:BUDDY_CONVEX_URL
+    }
+    else {
+        $env:VITE_CONVEX_URL
+    }
     $manageLocalConvex = Test-UsesLocalConvex -Url $effectiveConvexUrl
     $convex = $null
     $appExit = 1

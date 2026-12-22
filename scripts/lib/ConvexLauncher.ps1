@@ -284,6 +284,31 @@ function Get-ProcessCommandLine([int] $ProcessId) {
     return $line.Trim()
 }
 
+function Test-ProcessAncestorMatchesRepo([int] $ProcessId, [string] $RepoRoot) {
+    if ($ProcessId -le 0) { return $false }
+    $normalizedRoot = Get-NormalizedRepoRoot -RepoRoot $RepoRoot
+    $repoConvexMarker = (Join-Path (Join-Path $normalizedRoot 'node_modules') 'convex') -replace '[\\/]', '/'
+    $parentMap = Get-ProcessParentMap
+    $current = $ProcessId
+    for ($depth = 0; $depth -lt 16; $depth++) {
+        $cmdLine = (Get-ProcessCommandLine -ProcessId $current) -replace '[\\/]', '/'
+        if ($cmdLine) {
+            $matched = if ($IsWindows) {
+                $cmdLine.IndexOf($repoConvexMarker, [System.StringComparison]::OrdinalIgnoreCase) -ge 0
+            }
+            else {
+                $cmdLine.IndexOf($repoConvexMarker, [System.StringComparison]::Ordinal) -ge 0
+            }
+            if ($matched) { return $true }
+        }
+        if (-not $parentMap.ContainsKey($current)) { break }
+        $next = [int]$parentMap[$current]
+        if ($next -le 0 -or $next -eq $current) { break }
+        $current = $next
+    }
+    return $false
+}
+
 function Test-PortOwnedByProcessTree([int] $Port, [int] $RootPid) {
     if ($Port -le 0 -or $RootPid -le 0) { return $false }
     $owners = Get-ListeningPortOwners -Port $Port
@@ -423,18 +448,24 @@ function Resolve-ActiveConvexDeployment([string] $RepoRoot, [string] $EnvFile = 
     return $FallbackDeployment
 }
 
-function Assert-NoLegacyStateCollision([string] $RepoRoot, [string] $ConfiguredDeployment = '') {
+function Assert-NoLegacyStateCollision([string] $RepoRoot, [string[]] $Deployments = @()) {
     # When a checkout has no project-local `.convex/local/default/config.json`,
     # Convex 1.48+ will open a user-wide legacy directory under
-    # `~/.convex/anonymous-convex-backend-state/<name>` if either the configured
-    # deployment name or the basename fallback (`anonymous-<leaf>`) exists there.
+    # `~/.convex/anonymous-convex-backend-state/<name>` if any requested,
+    # generated, or basename-fallback (`anonymous-<leaf>`) name exists there.
     # Refuse cleanly so two checkouts can never attach to or push functions to
     # the same user-wide legacy database.
     $normalizedRoot = Get-NormalizedRepoRoot -RepoRoot $RepoRoot
+    if (Test-Path -LiteralPath (Get-ProjectLocalConvexConfigPath -RepoRoot $normalizedRoot)) {
+        return
+    }
     $leaf = Split-Path -Leaf $normalizedRoot
     $namesToCheck = [System.Collections.Generic.List[string]]::new()
-    if (Test-ValidAnonymousDeployment -Value $ConfiguredDeployment) {
-        $namesToCheck.Add($ConfiguredDeployment.Substring('anonymous:'.Length))
+    foreach ($candidateDep in $Deployments) {
+        if (Test-ValidAnonymousDeployment -Value $candidateDep) {
+            $bare = $candidateDep.Substring('anonymous:'.Length)
+            if ($namesToCheck -cnotcontains $bare) { $namesToCheck.Add($bare) }
+        }
     }
     $fallbackName = "anonymous-$leaf"
     if ($namesToCheck -cnotcontains $fallbackName) {
@@ -501,9 +532,14 @@ function Resolve-LocalConvexDeployment([string] $RepoRoot) {
     if ($configured) {
         if (Test-ValidAnonymousDeployment -Value $configured) {
             if ($existingLocalAnon) { return "anonymous:$existingLocalAnon" }
-            # Refuse if this anonymous name (or basename fallback) resolves to a
-            # user-wide legacy directory rather than checkout-local state.
-            Assert-NoLegacyStateCollision -RepoRoot $normalizedRoot -ConfiguredDeployment $configured
+            # Allow reusing an already-running legacy backend verified to have been
+            # spawned from THIS checkout (for example via `scripts/runServer.ps1`).
+            # Otherwise refuse so managed startup never opens or pushes to a shared
+            # user-wide legacy directory.
+            if (Find-ExternalCheckoutConvexEndpoint -RepoRoot $normalizedRoot -Deployment $configured) {
+                return $configured
+            }
+            Assert-NoLegacyStateCollision -RepoRoot $normalizedRoot -Deployments @($configured)
             return $configured
         }
         $fromLocal = [bool]$configuredFromLocal
@@ -512,14 +548,16 @@ function Resolve-LocalConvexDeployment([string] $RepoRoot) {
         throw (Get-LinkedDeploymentErrorMessage -Description "CONVEX_DEPLOYMENT=$configured in $source" -ResetHint $hint)
     }
 
+    $deployment = if ($existingLocalAnon) { "anonymous:$existingLocalAnon" } else { Get-DefaultAnonymousDeploymentName -RepoRoot $normalizedRoot }
+
     # No CONVEX_DEPLOYMENT configured in .env.local or .env. If this checkout also
-    # has no project-local config yet, block silent fallback to another checkout's
-    # legacy user-wide database before creating .env.local or launching Convex.
+    # has no project-local config yet, check BOTH the generated deployment name and
+    # the checkout basename fallback against user-wide legacy state before writing
+    # `.env.local` or launching Convex.
     if (-not $existingLocalAnon) {
-        Assert-NoLegacyStateCollision -RepoRoot $normalizedRoot
+        Assert-NoLegacyStateCollision -RepoRoot $normalizedRoot -Deployments @($deployment)
     }
 
-    $deployment = if ($existingLocalAnon) { "anonymous:$existingLocalAnon" } else { Get-DefaultAnonymousDeploymentName -RepoRoot $normalizedRoot }
     if (-not $hasEnvLocal) {
         Write-LauncherStep "Creating .env.local for local anonymous Convex backend ($deployment)..." 'Yellow'
         [IO.File]::WriteAllText($envLocalPath, (Format-LocalConvexEnvContent -Deployment $deployment), [System.Text.UTF8Encoding]::new($false))
@@ -828,12 +866,23 @@ function Find-ExternalCheckoutConvexEndpoint([string] $RepoRoot, [string] $Deplo
         foreach ($dep in $candidateDeployments) {
             $instanceName = $dep.Substring('anonymous:'.Length)
             if ($actualInstance -cne $instanceName) { continue }
-            # Verify --local-storage points to THIS checkout's exact project-local
-            # state dir (<repoRoot>/.convex/local/default/convex_local_storage) so
-            # two checkouts never route writes to each other or a legacy directory.
+            # Prefer strict checkout-local storage verification (<repoRoot>/.convex/local/default).
             $expectedStateDir = Get-ExpectedConvexStateDir -RepoRoot $normalizedRoot
             $expectedStorage = Get-NormalizedRepoRoot -RepoRoot (Join-Path $expectedStateDir 'convex_local_storage')
             if (Test-RepoRootEqual -Left $normalizedActualStorage -Right $expectedStorage) {
+                return [pscustomobject]@{
+                    ApiUrl    = $endpoint.ApiUrl
+                    SiteUrl   = $endpoint.SiteUrl
+                    ServerPid = [int]$ownerPid
+                }
+            }
+            # For an already-running legacy anonymous backend started through this
+            # checkout's documented workflow (e.g. `scripts/runServer.ps1`), accept it
+            # ONLY when the backend's parent process chain proves it was spawned from
+            # THIS checkout's `node_modules/convex` AND its `--local-storage` matches
+            # that exact legacy directory.
+            $legacyStorage = Get-NormalizedRepoRoot -RepoRoot (Join-Path (Join-Path (Join-Path (Join-Path $HOME '.convex') 'anonymous-convex-backend-state') $instanceName) 'convex_local_storage')
+            if ((Test-RepoRootEqual -Left $normalizedActualStorage -Right $legacyStorage) -and (Test-ProcessAncestorMatchesRepo -ProcessId ([int]$ownerPid) -RepoRoot $normalizedRoot)) {
                 return [pscustomobject]@{
                     ApiUrl    = $endpoint.ApiUrl
                     SiteUrl   = $endpoint.SiteUrl
@@ -873,6 +922,9 @@ function Start-ConvexServer([string] $RepoRoot, [string] $Deployment) {
     if (-not $Deployment) {
         $Deployment = Resolve-LocalConvexDeployment -RepoRoot $normalizedRoot
     }
+    # Re-verify before spawning that we never start/push functions into a user-wide
+    # legacy directory (e.g. if a reused legacy server stopped right before startup).
+    Assert-NoLegacyStateCollision -RepoRoot $normalizedRoot -Deployments @($Deployment)
 
     # Never sweep or kill unrelated convex-local-backend processes across projects.
     # If our default port is already held by another process (not verified as this
