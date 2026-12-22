@@ -522,14 +522,15 @@ impl BookmarksView {
             .child(
                 h_flex()
                     .gap(zpx(8.))
+                    .items_end()
                     .flex_wrap()
                     .child(
-                        div().flex_1().min_w(zpx(120.)).child(
+                        div().flex_1().min_w(zpx(120.)).child(labeled(
+                            "Search",
                             Input::new(&self.search)
-                                .aria_label("Search")
                                 .small()
                                 .prefix(Icon::new(IconName::Search)),
-                        ),
+                        )),
                     )
                     .child(category_menu)
                     .child(tag_menu)

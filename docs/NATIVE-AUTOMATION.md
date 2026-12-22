@@ -2,7 +2,7 @@
 
 Open Automation in Buddy Native to manage jobs, their schedules and run
 history. The data lives in the same Convex deployment as Electron Buddy, so
-both apps show and edit the same jobs. Jobs, Schedules and History are tabs.
+both apps show and edit the same jobs. Jobs, Schedules and Runs are tabs.
 Filter searches the loaded names, commands, prompts, cron expressions and run
 states. Lists show eight rows per page with Previous and Next; Tab reaches
 every input and action.
@@ -34,7 +34,7 @@ AI and skill jobs use the GitHub account and model from Copilot settings
 unless the job names a model. When the account setting is empty, Buddy uses
 the GitHub CLI's active account, checked again every few minutes. Each run
 keeps the account it started with. Skills are read from `~/.agents/skills`.
-An AI or skill run shows its response in History as it arrives. Its private
+An AI or skill run shows its response in Runs as it arrives. Its private
 working state is removed when the run ends, including after a cancel or
 timeout.
 
@@ -45,7 +45,7 @@ request with its own ID before sending it. If the reply is lost, the request
 stays on screen: Check again asks the server whether it arrived, and Retry
 same request sends the same ID, which the server accepts at most once. Discard
 removes a request the server rejected, for example because the job was
-deleted; if the server did receive it, the run still appears in History. No
+deleted; if the server did receive it, the run still appears in Runs. No
 new run can be queued until the request is resolved or discarded.
 
 ## Schedules
@@ -77,11 +77,11 @@ server what happened to that run and reports a result it already has. It
 never starts the same run a second time. If the outcome cannot be settled
 safely, the status says the dispatcher needs attention and no other run starts.
 Cancel stuck run, shown in the status area, settles it even when the run is no
-longer in the recent History list.
+longer in the recent Runs list.
 
 Each run's output is captured up to 512,000 bytes. The editor allows up to
 1,024 environment variables with 65,536 bytes of names and values, the same
-limit the command worker enforces. Cancel run on the History
+limit the command worker enforces. Cancel run on the Runs
 tab asks the server to cancel. Once the server records it, a run this app is
 executing stops its process and every process that process started, at once;
 Buddy then waits up to five seconds for the remaining output. If the server
@@ -89,9 +89,9 @@ cannot be reached, the job keeps running and Cancel can be tried again.
 Processes the job did not start are left alone. A timeout stops the run the
 same way and records a failure.
 
-## History
+## Runs
 
-History lists recent runs with their state, job, whether a schedule or a
+Runs lists recent runs with their state, job, whether a schedule or a
 person started them, start time in local time and duration. Failures show
 their error. Show output opens the run's standard output, followed by any
 standard error; a running job's output updates live. Very long output shows

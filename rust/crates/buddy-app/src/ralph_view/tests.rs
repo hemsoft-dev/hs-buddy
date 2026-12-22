@@ -1050,4 +1050,56 @@ fn clicking_selected_sidebar_script_preserves_unsaved_launch_draft(
             .to_string()
     });
     assert_eq!(restored_after_detail, "/pr/draft/repo");
+    // Navigating to Dashboard and then opening a different script keeps both drafts
+    // and produces distinct tab destinations per script.
+    let pr_key = view.read_with(&visual, |view_state, cx| {
+        view_state.destination(view.clone(), cx).key
+    });
+    visual.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.open_dashboard(cx);
+            assert_eq!(view.page, Page::Dashboard);
+            view.select_sidebar_script(Script::Issues, window, cx);
+            assert_eq!(view.page, Page::Launch);
+        })
+    });
+    let issues_key = view.read_with(&visual, |view_state, cx| {
+        view_state.destination(view.clone(), cx).key
+    });
+    assert_ne!(pr_key, issues_key);
+    visual.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.select_sidebar_script(Script::Pr, window, cx);
+            assert_eq!(view.page, Page::Launch);
+        })
+    });
+    let restored_after_dashboard = view.read_with(&visual, |view, cx| {
+        view.form.as_ref().unwrap().fields["repository"]
+            .read(cx)
+            .value()
+            .to_string()
+    });
+    assert_eq!(restored_after_dashboard, "/pr/draft/repo");
+    // Restoring a Dashboard tab destination also preserves the active draft.
+    let dashboard_destination = view.update(&mut visual, |view_state, cx| {
+        view_state.open_dashboard(cx);
+        view_state.destination(view.clone(), cx)
+    });
+    visual.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.select_sidebar_script(Script::Ralph, window, cx);
+        });
+        (dashboard_destination.restore)(window, cx);
+        view.update(cx, |view, cx| {
+            assert_eq!(view.page, Page::Dashboard);
+            view.select_sidebar_script(Script::Ralph, window, cx);
+        });
+    });
+    let restored_after_tab = view.read_with(&visual, |view, cx| {
+        view.form.as_ref().unwrap().fields["repository"]
+            .read(cx)
+            .value()
+            .to_string()
+    });
+    assert_eq!(restored_after_tab, "/unsaved/draft/repo");
 }

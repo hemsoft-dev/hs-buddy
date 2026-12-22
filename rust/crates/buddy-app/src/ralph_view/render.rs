@@ -821,7 +821,7 @@ impl RalphView {
                         Button::new("ralph-close")
                             .label("Close")
                             .disabled(busy)
-                            .on_click(cx.listener(|this, _, _, cx| this.open_dashboard(cx))),
+                            .on_click(cx.listener(|this, _, _, cx| this.close_launch(cx))),
                     ),
             )
             .child(muted(self.script_description(&script), cx))

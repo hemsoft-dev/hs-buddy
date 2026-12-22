@@ -374,7 +374,15 @@ impl RalphView {
         self.runs.iter().find(|run| run.request.id == id)
     }
 
+    fn stash_active_form(&mut self) {
+        if let Some(previous) = self.form.take() {
+            self.drafts.retain(|draft| draft.script != previous.script);
+            self.drafts.push(previous);
+        }
+    }
+
     fn open_detail(&mut self, id: String, cx: &mut Context<Self>) {
+        self.stash_active_form();
         self.page = Page::Detail(id);
         self.output = (vec![], false);
         self.stop_confirm = None;
@@ -386,8 +394,20 @@ impl RalphView {
     }
 
     fn open_dashboard(&mut self, cx: &mut Context<Self>) {
+        self.stash_active_form();
         self.page = Page::Dashboard;
-        self.form = None;
+        self.stop_confirm = None;
+        self.error = None;
+        self.notice = None;
+        self.notice_run = None;
+        cx.notify();
+    }
+
+    fn close_launch(&mut self, cx: &mut Context<Self>) {
+        if let Some(active) = self.form.take() {
+            self.drafts.retain(|draft| draft.script != active.script);
+        }
+        self.page = Page::Dashboard;
         self.stop_confirm = None;
         self.error = None;
         self.notice = None;
@@ -481,7 +501,9 @@ impl RalphView {
                 this.busy = false;
                 match result {
                     Ok(Some(id)) => {
-                        this.form = None;
+                        if let Some(launched) = this.form.take() {
+                            this.drafts.retain(|draft| draft.script != launched.script);
+                        }
                         crate::view_activity::record(cx);
                         this.open_detail(id.clone(), cx);
                         this.notice = Some(notice.into());
@@ -612,13 +634,29 @@ impl RalphView {
         let page = self.page.clone();
         let form = self.form.clone();
         let _ = cx;
-        crate::shell::navigation::Destination {
-            key: format!("ralph:{page:?}"),
-            label: match &page {
-                Page::Detail(id) => format!("Ralph: {id}"),
-                Page::Launch => "Launch Ralph".into(),
-                Page::Dashboard => "Ralph Loops".into(),
+        let key = match &page {
+            Page::Launch => match &form {
+                Some(form) => format!("ralph:Launch:{:?}", form.script),
+                None => "ralph:Launch".into(),
             },
+            _ => format!("ralph:{page:?}"),
+        };
+        let label = match &page {
+            Page::Detail(id) => format!("Ralph: {id}"),
+            Page::Launch => form
+                .as_ref()
+                .map(|form| {
+                    format!(
+                        "Launch {}",
+                        form::script_name(&form.script, &self.templates)
+                    )
+                })
+                .unwrap_or_else(|| "Launch Ralph".into()),
+            Page::Dashboard => "Ralph Loops".into(),
+        };
+        crate::shell::navigation::Destination {
+            key,
+            label,
             section: Some(crate::app::Section::Ralph),
             badge: None,
             available: std::rc::Rc::new(|_| true),
@@ -627,10 +665,13 @@ impl RalphView {
                 let _ = window;
                 entity.update(cx, |view, cx| match &page {
                     Page::Detail(id) => view.open_detail(id.clone(), cx),
-                    _ => {
-                        view.form = form.clone();
-                        view.page = page.clone();
-                        cx.notify();
+                    Page::Dashboard => view.open_dashboard(cx),
+                    Page::Launch => {
+                        if let Some(form) = form.clone() {
+                            view.open_launch(form, cx);
+                        } else {
+                            view.open_dashboard(cx);
+                        }
                     }
                 });
             }),
