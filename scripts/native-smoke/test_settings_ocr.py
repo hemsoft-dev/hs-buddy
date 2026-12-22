@@ -534,12 +534,14 @@ class LabelGuards(unittest.TestCase):
         words = [
             word("Settings", 72, 100, "heading"),
             word("Accounts", 82, 140, "nav-1"),
+            word("Accounts", 310, 120, "workspace-heading-in-70px-band"),
             word("Copilot", 82, 236, "nav-4"),
             word("Notifications", 82, 268, "nav-5"),
             word("Advanced", 82, 396, "nav-9"),
             word("Copilot", 360, 300, "body-provider"),
             word("Advanced", 420, 396, "body-heading"),
         ]
+        self.assertEqual(ocr.find_label(words, "Accounts", navigation=True)["left"], 82)
         self.assertEqual(ocr.find_label(words, "Copilot", navigation=True)["left"], 82)
         self.assertEqual(ocr.find_label(words, "Notifications", navigation=True)["top"], 268)
         self.assertEqual(ocr.find_label(words, "Advanced", navigation=True)["left"], 82)

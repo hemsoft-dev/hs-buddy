@@ -307,24 +307,20 @@ def sidebar_label(words, labels, *, workspace_bottom=None):
         raise
     except RuntimeError:
         # Fresh Wave 1 PR lists collapse Repositories behind "Filters & navigation".
-        # The PR list heading sits on the same header row as "Filters & navigation",
-        # strictly right of the "GitHub" sidebar heading, marking the main pane's left edge.
+        # Match the pull_list_header title on the exact same row as "Filters & navigation"
+        # (independent of the sidebar "GitHub" heading, which can share the tab bar row).
         filters = find_label(words, "Filters & navigation")
-        gh_heading = find_label(
-            [word for word in words if word["left"] + word["width"] < filters["left"]],
-            "GitHub",
-            exact_line=True,
-        )
         row_band = max(16, 2 * filters["height"])
-        header_words = [
+        row_words = [
             word for word in words
             if abs(word["top"] - filters["top"]) <= row_band
-            and word["left"] > gh_heading["left"] + gh_heading["width"] + 40
-            and word["left"] < filters["left"]
+            and word["left"] + word["width"] < filters["left"]
         ]
-        if not header_words:
-            raise RuntimeError("Cannot locate the PR list header boundary beside 'Filters & navigation'")
-        boundary = min(word["left"] for word in header_words)
+        header = locate_label(
+            row_words,
+            "My Pull Requests|Needs Review|Recently Merged|Needs a nudge",
+        )
+        boundary = header["left"]
     return locate_label([word for word in words if word["left"] + word["width"] < boundary], labels)
 
 
@@ -435,13 +431,15 @@ def find_label(words, label, navigation=False, field=False, exact_line=False, ta
         heading = find_label(words, "Settings", exact_line=True)
         strip_bottom = heading["top"] + heading["height"] + 70
         sidebar_bottom = heading["top"] + heading["height"] + 500
-        matches = [
+        sidebar_matches = [
             match for match in matches
-            if heading["top"] < match["top"] and (
-                match["top"] < strip_bottom
-                or (match["top"] < sidebar_bottom and abs(match["left"] - heading["left"]) <= 80)
-            )
+            if heading["top"] < match["top"] < sidebar_bottom
+            and abs(match["left"] - heading["left"]) <= 80
         ]
+        if sidebar_matches:
+            matches = sidebar_matches
+        else:
+            matches = [match for match in matches if heading["top"] < match["top"] < strip_bottom]
     if tab:
         anchor = find_label(words, "Filter loaded items", field=True)
         bottom = anchor["top"] + anchor["height"]

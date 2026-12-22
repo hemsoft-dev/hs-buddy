@@ -257,7 +257,7 @@ def chat_turns(driver):
         ('wait_text', 'Synthetic assistant'), ('capture', 'saved-result-dark'),
         # A new conversation starts from the saved account or the active gh
         # login; the runner has neither, so name the synthetic account again.
-        ('content', 'Prompt'), ('content', 'New conversation'), ('input', 'GitHub account', 'synthetic-account'),
+        ('content', 'New Prompt'), ('content', 'New conversation'), ('input', 'GitHub account', 'synthetic-account'),
         # RECENTROW tells this saved prompt apart from the headless runner's.
         ('input', 'Message', 'BUDDYCANCEL73429 RECENTROW'),
         ('content', 'Run and save'), ('wait_text', 'Partial synthetic answer'), ('content', 'Cancel response'),

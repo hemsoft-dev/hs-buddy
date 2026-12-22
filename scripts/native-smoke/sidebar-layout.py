@@ -217,7 +217,7 @@ def qualify(driver, config, check, run):
         edit_ui(config, paneSizes=SAVED_SIZES, zoomLevel=100, assistantOpen=False)
         saved = driver.drive("sidebar-width-dark", [("sleep", 2), ("capture", "sidebar-width-dark")])
         width = saved / "sidebar-width-dark.png"
-        check(width, "My PRs", "Repositories")
+        check(width, "My PRs", "Filters & navigation")
         launched = measure(width, run)
         require_share(launched, SAVED_SHARE, "launched")
 
@@ -242,7 +242,7 @@ def qualify(driver, config, check, run):
         edit_ui(config, paneSizes=[300, 900], zoomLevel=ZOOM_LEVEL)
         zoomed = driver.drive("zoom-125-dark", [("sleep", 2), ("capture", "zoom-125-dark")])
         zoom = zoomed / "zoom-125-dark.png"
-        check(zoom, "My PRs", "Needs Review", "Repositories")
+        check(zoom, "My PRs", "Needs Review", "Filters & navigation")
         scaled = measure(zoom, run)
         require_share(scaled, DEFAULT_SHARE, "zoomed")
         # The activity bar is 48px at 100%; ui.zoomLevel scales the shell.

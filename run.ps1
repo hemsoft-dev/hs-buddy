@@ -138,12 +138,9 @@ function Invoke-CargoBuildBuddy([string] $RustDir, [bool] $UseRelease) {
 }
 
 function Test-UsesLocalConvex([string] $Url) {
-    if (-not $Url) { return $true }
-    $uri = $null
-    if (-not [System.Uri]::TryCreate($Url, [System.UriKind]::Absolute, [ref] $uri)) {
-        return $false
-    }
-    return ($uri.Host -in @('127.0.0.1', 'localhost')) -and ($uri.Port -eq $script:ConvexApiPort)
+    # Any explicit URL (-ConvexUrl or inherited BUDDY_CONVEX_URL), including a
+    # user-managed loopback backend, skips launcher-managed Convex startup.
+    return [string]::IsNullOrWhiteSpace($Url)
 }
 
 function Invoke-Main {

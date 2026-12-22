@@ -54,6 +54,22 @@ function Get-ConvexEnvFilePath([string] $RepoRoot) {
     return Join-Path ([IO.Path]::GetTempPath()) "hs-buddy-convex-$(Get-RepoHash -RepoRoot $RepoRoot).env"
 }
 
+function Get-ProjectLocalConvexConfigPath([string] $RepoRoot) {
+    return Join-Path (Join-Path (Join-Path (Get-NormalizedRepoRoot -RepoRoot $RepoRoot) '.convex') 'local') 'default/config.json'
+}
+
+function Read-ProjectLocalConvexConfig([string] $RepoRoot) {
+    $configPath = Get-ProjectLocalConvexConfigPath -RepoRoot $RepoRoot
+    if (-not (Test-Path $configPath)) { return $null }
+    try {
+        return (Get-Content -Path $configPath -Raw | ConvertFrom-Json -ErrorAction Stop)
+    }
+    catch {
+        Write-Verbose "Ignoring unreadable project-local Convex config ${configPath}: $_"
+        return $null
+    }
+}
+
 function Get-DefaultAnonymousDeploymentName([string] $RepoRoot) {
     $leaf = Split-Path -Leaf (Get-NormalizedRepoRoot -RepoRoot $RepoRoot)
     $slug = ($leaf -replace '[^A-Za-z0-9_-]', '-').Trim('-')
@@ -102,10 +118,35 @@ function Format-LocalConvexEnvContent([string] $Deployment) {
     ) -join "`n"
 }
 
+function Get-LinkedDeploymentErrorMessage([string] $Description) {
+    return ("This checkout has $Description rather than an anonymous local deployment. " +
+        'Starting an anonymous local backend in the same checkout can overwrite linked local deployment metadata. ' +
+        'Start that backend explicitly with `bun run convex:dev`, then launch native Buddy with `./run.ps1 -ConvexUrl <url>` ' +
+        'or legacy Electron with `bun dev`. To switch to an anonymous local backend instead, remove `.env.local` and `.convex/local/default`.')
+}
+
+function Assert-NoLinkedLocalState([string] $RepoRoot) {
+    $localCfg = Read-ProjectLocalConvexConfig -RepoRoot $RepoRoot
+    if (-not $localCfg) { return $null }
+
+    $depName = if ($localCfg.PSObject.Properties['deploymentName']) { [string]$localCfg.deploymentName } else { '' }
+    $hasCloudLink = ($localCfg.PSObject.Properties['projectSlug'] -and $localCfg.projectSlug) -or
+        ($localCfg.PSObject.Properties['teamSlug'] -and $localCfg.teamSlug) -or
+        ($depName -and -not ($depName -match '^anonymous-[A-Za-z0-9._-]+$'))
+    if ($hasCloudLink) {
+        $label = if ($depName) { "project-local linked Convex state ($depName in .convex/local/default/config.json)" } else { 'project-local linked Convex state (.convex/local/default/config.json)' }
+        throw (Get-LinkedDeploymentErrorMessage -Description $label)
+    }
+    return $depName
+}
+
 function Resolve-LocalConvexDeployment([string] $RepoRoot) {
+    # Guard against overwriting linked project-local state even when .env.local is absent.
+    $existingLocalAnon = Assert-NoLinkedLocalState -RepoRoot $RepoRoot
+
     $envPath = Join-Path $RepoRoot '.env.local'
     if (-not (Test-Path $envPath)) {
-        $deployment = Get-DefaultAnonymousDeploymentName -RepoRoot $RepoRoot
+        $deployment = if ($existingLocalAnon) { "anonymous:$existingLocalAnon" } else { Get-DefaultAnonymousDeploymentName -RepoRoot $RepoRoot }
         Write-LauncherStep "Creating .env.local for local anonymous Convex backend ($deployment)..." 'Yellow'
         [IO.File]::WriteAllText($envPath, (Format-LocalConvexEnvContent -Deployment $deployment), [System.Text.UTF8Encoding]::new($false))
         return $deployment
@@ -114,6 +155,7 @@ function Resolve-LocalConvexDeployment([string] $RepoRoot) {
     $existing = Read-EnvFileValues -Path $envPath
     $configured = $existing['CONVEX_DEPLOYMENT']
     if (-not $configured) {
+        if ($existingLocalAnon) { return "anonymous:$existingLocalAnon" }
         return (Get-DefaultAnonymousDeploymentName -RepoRoot $RepoRoot)
     }
 
@@ -121,9 +163,7 @@ function Resolve-LocalConvexDeployment([string] $RepoRoot) {
         return $configured
     }
 
-    throw ("This checkout's .env.local configures CONVEX_DEPLOYMENT=$configured rather than an anonymous local deployment. " +
-        'Starting an anonymous local backend in the same checkout can overwrite a linked local deployment state. ' +
-        'Either start that backend explicitly with `bun run convex:dev` and pass `-ConvexUrl <url>`, or move/remove .env.local to use an anonymous local backend.')
+    throw (Get-LinkedDeploymentErrorMessage -Description "CONVEX_DEPLOYMENT=$configured in .env.local")
 }
 
 function Write-LocalConvexEnvFile([string] $RepoRoot, [string] $Deployment) {
@@ -154,60 +194,6 @@ function Format-StartProcessArgument([string[]] $Arguments) {
     })
 }
 
-function Get-ProcessInfoWithCommandLine([int[]] $ProcessIds, [string] $ProcessName) {
-    $results = [System.Collections.Generic.List[pscustomobject]]::new()
-    if ($IsWindows) {
-        $filter = if ($ProcessIds -and $ProcessIds.Count -gt 0) {
-            ($ProcessIds | ForEach-Object { "ProcessId = $_" }) -join ' OR '
-        }
-        elseif ($ProcessName) {
-            "Name = '$ProcessName.exe' OR Name = '$ProcessName'"
-        }
-        else {
-            return $results
-        }
-        $procs = Get-CimInstance -ClassName Win32_Process -Filter $filter -ErrorAction SilentlyContinue
-        foreach ($p in $procs) {
-            $results.Add([pscustomobject]@{
-                Id              = [int]$p.ProcessId
-                ParentProcessId = [int]$p.ParentProcessId
-                Name            = [string]$p.Name
-                CommandLine     = [string]$p.CommandLine
-            })
-        }
-        return $results
-    }
-
-    $psArgs = if ($ProcessIds -and $ProcessIds.Count -gt 0) {
-        @('-ww', '-o', 'pid=,ppid=,comm=,args=', '-p', ($ProcessIds -join ','))
-    }
-    elseif ($ProcessName) {
-        @('-ww', '-o', 'pid=,ppid=,comm=,args=', '-C', $ProcessName)
-    }
-    else {
-        return $results
-    }
-    foreach ($line in (& ps @psArgs 2>$null)) {
-        if ($line -match '^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.*)$') {
-            $results.Add([pscustomobject]@{
-                Id              = [int]$Matches[1]
-                ParentProcessId = [int]$Matches[2]
-                Name            = $Matches[3]
-                CommandLine     = $Matches[4]
-            })
-        }
-    }
-    return $results
-}
-
-function Test-CommandLineMatchesDeployment([string] $CommandLine, [string] $Deployment) {
-    if (-not $CommandLine -or -not $Deployment) { return $false }
-    $suffix = $Deployment -replace '^anonymous:', ''
-    if (-not $suffix) { return $false }
-    $escaped = [regex]::Escape($suffix)
-    return ($CommandLine -match "(^|[\\/\s`"'])$escaped($|[\\/\s`"'])")
-}
-
 function Format-PortOwnerSummary([int] $Port) {
     $pids = @(Get-PortOwner -Port $Port)
     if ($pids.Count -eq 0) {
@@ -221,63 +207,69 @@ function Format-PortOwnerSummary([int] $Port) {
 }
 
 function Get-ReusableLocalConvexEndpoint([string] $RepoRoot, [string] $Deployment) {
+    # Only reuse a backend verified by THIS checkout's per-repo receipt (exact
+    # normalized repo root, matching deployment, live PID, and listening port).
+    # Never trust an unverified listener on port 3210 or match solely by basename.
     $normalizedRoot = Get-NormalizedRepoRoot -RepoRoot $RepoRoot
     $receiptPath = Get-ConvexReceiptPath -RepoRoot $RepoRoot
-    if (Test-Path $receiptPath) {
-        try {
-            $receipt = Get-Content -Path $receiptPath -Raw | ConvertFrom-Json -ErrorAction Stop
-            $alive = $receipt.pid -and (Get-Process -Id ([int]$receipt.pid) -ErrorAction SilentlyContinue)
-            if ($alive -and $receipt.repoRoot -eq $normalizedRoot -and $receipt.deployment -eq $Deployment -and (Test-LoopbackHttpUrl -Value $receipt.apiUrl)) {
-                $uri = [System.Uri]$receipt.apiUrl
-                if (Test-PortOpen -Port $uri.Port -Address $uri.Host) {
-                    return [pscustomobject]@{
-                        ApiUrl  = [string]$receipt.apiUrl
-                        SiteUrl = if (Test-LoopbackHttpUrl -Value $receipt.siteUrl) { [string]$receipt.siteUrl } else { Get-LocalConvexSiteUrl -Port ($uri.Port + 1) }
-                    }
+    if (-not (Test-Path $receiptPath)) { return $null }
+
+    try {
+        $receipt = Get-Content -Path $receiptPath -Raw | ConvertFrom-Json -ErrorAction Stop
+        $alive = $receipt.pid -and (Get-Process -Id ([int]$receipt.pid) -ErrorAction SilentlyContinue)
+        if ($alive -and $receipt.repoRoot -eq $normalizedRoot -and $receipt.deployment -eq $Deployment -and (Test-LoopbackHttpUrl -Value $receipt.apiUrl)) {
+            $uri = [System.Uri]$receipt.apiUrl
+            if (Test-PortOpen -Port $uri.Port -Address $uri.Host) {
+                return [pscustomobject]@{
+                    ApiUrl  = [string]$receipt.apiUrl
+                    SiteUrl = if (Test-LoopbackHttpUrl -Value $receipt.siteUrl) { [string]$receipt.siteUrl } else { Get-LocalConvexSiteUrl -Port ($uri.Port + 1) }
                 }
             }
         }
-        catch {
-            Write-Verbose "Ignoring unreadable Convex receipt ${receiptPath}: $_"
-        }
     }
-
-    if (Test-PortOpen -Port $script:ConvexApiPort) {
-        $ownerPids = @(Get-PortOwner -Port $script:ConvexApiPort)
-        $ownerInfo = Get-ProcessInfoWithCommandLine -ProcessIds $ownerPids
-        $matching = $ownerInfo | Where-Object {
-            ($_.Name -match '^convex-local-backend(\.exe)?$') -and
-            (Test-CommandLineMatchesDeployment -CommandLine $_.CommandLine -Deployment $Deployment)
-        }
-        if ($matching) {
-            return [pscustomobject]@{
-                ApiUrl  = Get-LocalConvexUrl -Port $script:ConvexApiPort
-                SiteUrl = Get-LocalConvexSiteUrl -Port ($script:ConvexApiPort + 1)
-            }
-        }
+    catch {
+        Write-Verbose "Ignoring unreadable Convex receipt ${receiptPath}: $_"
     }
 
     return $null
 }
 
-function Stop-OwnedOrphanConvexBackend([string] $Deployment) {
-    $backends = Get-ProcessInfoWithCommandLine -ProcessName 'convex-local-backend'
-    $orphans = @(foreach ($proc in $backends) {
-        if (-not (Test-CommandLineMatchesDeployment -CommandLine $proc.CommandLine -Deployment $Deployment)) {
-            continue
+function Resolve-ReadyConvexEndpoint([string] $RepoRoot) {
+    # Prefer the live ports Convex 1.48+ writes to .convex/local/default/config.json,
+    # then fall back to the checkout's .env.local (which Convex updates on startup).
+    $localCfg = Read-ProjectLocalConvexConfig -RepoRoot $RepoRoot
+    if ($localCfg -and $localCfg.PSObject.Properties['ports'] -and $localCfg.ports) {
+        $cloudPort = if ($localCfg.ports.PSObject.Properties['cloud']) { [int]$localCfg.ports.cloud } else { 0 }
+        $sitePort = if ($localCfg.ports.PSObject.Properties['site']) { [int]$localCfg.ports.site } else { 0 }
+        if ($cloudPort -gt 0) {
+            return [pscustomobject]@{
+                ApiUrl  = Get-LocalConvexUrl -Port $cloudPort
+                SiteUrl = Get-LocalConvexSiteUrl -Port $(if ($sitePort -gt 0) { $sitePort } else { $cloudPort + 1 })
+            }
         }
-        $parentAlive = ($proc.ParentProcessId -gt 0) -and (Get-Process -Id $proc.ParentProcessId -ErrorAction SilentlyContinue)
-        if (-not $parentAlive) {
-            $proc
+    }
+
+    $dotEnvLocal = Read-EnvFileValues -Path (Join-Path $RepoRoot '.env.local')
+    if ($dotEnvLocal['VITE_CONVEX_URL']) {
+        if (-not (Test-LoopbackHttpUrl -Value $dotEnvLocal['VITE_CONVEX_URL'])) {
+            throw "Convex wrote a non-loopback VITE_CONVEX_URL ($($dotEnvLocal['VITE_CONVEX_URL'])) to .env.local during local launch."
         }
-    })
-    if ($orphans.Count -gt 0) {
-        $ids = $orphans | ForEach-Object { $_.Id }
-        Write-LauncherStep "Stopping orphaned convex-local-backend for $Deployment (PID $($ids -join ', '))..." 'Yellow'
-        foreach ($id in $ids) {
-            Stop-Process -Id $id -Force -ErrorAction SilentlyContinue
+        $apiUrl = $dotEnvLocal['VITE_CONVEX_URL']
+        $siteUrl = if ($dotEnvLocal['VITE_CONVEX_SITE_URL'] -and (Test-LoopbackHttpUrl -Value $dotEnvLocal['VITE_CONVEX_SITE_URL'])) {
+            $dotEnvLocal['VITE_CONVEX_SITE_URL']
         }
-        Start-Sleep -Seconds 2
+        else {
+            Get-LocalConvexSiteUrl -Port (([System.Uri]$apiUrl).Port + 1)
+        }
+        return [pscustomobject]@{
+            ApiUrl  = $apiUrl
+            SiteUrl = $siteUrl
+        }
+    }
+
+    return [pscustomobject]@{
+        ApiUrl  = Get-LocalConvexUrl -Port $script:ConvexApiPort
+        SiteUrl = Get-LocalConvexSiteUrl -Port ($script:ConvexApiPort + 1)
     }
 }
 
@@ -286,14 +278,13 @@ function Start-ConvexServer([string] $RepoRoot, [string] $Deployment) {
         $Deployment = Resolve-LocalConvexDeployment -RepoRoot $RepoRoot
     }
 
-    # Clear only orphaned convex-local-backend processes owned by THIS checkout's
-    # deployment; never terminate healthy backends serving other projects.
-    Stop-OwnedOrphanConvexBackend -Deployment $Deployment
-
+    # Never sweep or kill unrelated convex-local-backend processes across projects.
+    # If our default port is already held by another process (not verified by our
+    # per-checkout receipt), fail cleanly so the user decides how to handle it.
     if (-not (Test-PortBindable -Port $script:ConvexApiPort)) {
         $owner = Format-PortOwnerSummary -Port $script:ConvexApiPort
-        throw ("Port $script:ConvexApiPort is already in use by $owner (not verified as this checkout's $Deployment backend). " +
-            'Stop that process or pass `-ConvexUrl <url>` to target a specific Convex deployment.')
+        throw ("Port $script:ConvexApiPort is already in use by $owner (not verified as a backend started for this checkout). " +
+            'Stop that process, or connect directly with `./run.ps1 -ConvexUrl <url>`.')
     }
 
     foreach ($file in $script:ConvexLog, $script:ConvexErrLog) {
@@ -353,36 +344,27 @@ function Wait-ConvexReady($Server, [int] $TimeoutSeconds) {
         }
         $text = Get-ConvexLogText
         if ($text -match 'Convex functions ready') {
-            $apiUrl = Get-LocalConvexUrl -Port $script:ConvexApiPort
-            $siteUrl = Get-LocalConvexSiteUrl -Port ($script:ConvexApiPort + 1)
-            if ($Server -isnot [System.Diagnostics.Process] -and $Server.EnvFile) {
-                $actual = Read-EnvFileValues -Path $Server.EnvFile
-                if ($actual['VITE_CONVEX_URL']) {
-                    if (-not (Test-LoopbackHttpUrl -Value $actual['VITE_CONVEX_URL'])) {
-                        throw "Convex reported a non-loopback VITE_CONVEX_URL ($($actual['VITE_CONVEX_URL'])) during local launch."
-                    }
-                    $apiUrl = $actual['VITE_CONVEX_URL']
+            $endpoint = if ($Server -isnot [System.Diagnostics.Process] -and $Server.RepoRoot) {
+                Resolve-ReadyConvexEndpoint -RepoRoot $Server.RepoRoot
+            }
+            else {
+                [pscustomobject]@{
+                    ApiUrl  = Get-LocalConvexUrl -Port $script:ConvexApiPort
+                    SiteUrl = Get-LocalConvexSiteUrl -Port ($script:ConvexApiPort + 1)
                 }
-                if ($actual['VITE_CONVEX_SITE_URL'] -and (Test-LoopbackHttpUrl -Value $actual['VITE_CONVEX_SITE_URL'])) {
-                    $siteUrl = $actual['VITE_CONVEX_SITE_URL']
-                }
-                else {
-                    $siteUrl = Get-LocalConvexSiteUrl -Port (([System.Uri]$apiUrl).Port + 1)
-                }
+            }
+            if ($Server -isnot [System.Diagnostics.Process] -and $Server.RepoRoot) {
                 $receiptPath = Get-ConvexReceiptPath -RepoRoot $Server.RepoRoot
                 $receipt = [ordered]@{
                     repoRoot   = $Server.RepoRoot
                     deployment = $Server.Deployment
                     pid        = $process.Id
-                    apiUrl     = $apiUrl
-                    siteUrl    = $siteUrl
+                    apiUrl     = $endpoint.ApiUrl
+                    siteUrl    = $endpoint.SiteUrl
                 } | ConvertTo-Json
                 [IO.File]::WriteAllText($receiptPath, $receipt, [System.Text.UTF8Encoding]::new($false))
             }
-            return [pscustomobject]@{
-                ApiUrl  = $apiUrl
-                SiteUrl = $siteUrl
-            }
+            return $endpoint
         }
         # Convex prompts start a line with "? "; nobody can answer them here.
         $question = [regex]::Match($text, '(?m)^\? .*(\r?\n(?!\s*$).*)?')

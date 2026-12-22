@@ -206,7 +206,7 @@ impl CopilotView {
         let quiet = palette::quiet_text(cx.theme());
         let expanded = self.recent_expanded;
         use crate::shell::sidebar;
-        let mut entries = vec![("Prompt", Pane::Chat, IconName::Sparkles)];
+        let mut entries = vec![("New Prompt", Pane::Chat, IconName::Sparkles)];
         if self.review_opened || self.pane == Pane::Review {
             entries.push(("Review PR", Pane::Review, IconName::GitPullRequest));
         }

@@ -796,7 +796,7 @@ def qualify(executable, output, session, version, backend, api):
     api.scenario = "empty"
     reset_section(config)
     empty = driver.drive("empty", [("capture", "empty-light")])
-    check(empty / "empty-light.png", "No items for this account and view")
+    check(empty / "empty-light.png", "No pull requests found")
     (output / "requests.json").write_text(json.dumps(api.requests, indent=2))
     (output / "qualification.json").write_text(json.dumps(dict(result="passed", version=version, session=session,
         **binary, largeWindow=driver.large_size,

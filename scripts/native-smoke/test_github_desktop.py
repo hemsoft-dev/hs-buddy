@@ -916,13 +916,15 @@ class InstalledEvidence(unittest.TestCase):
             desktop.settings.ocr.sidebar_label(words + [dict(anchor, line='duplicate-boundary', top=anchor['top']+35)], 'My PRs')
 
     def test_sidebar_scope_uses_collapsed_pr_header_when_repositories_is_hidden(self):
+        # Put the sidebar "GitHub" heading on the same row as the workspace tab bar (top=36)
+        # so content_words strips it, proving collapsed PR lookup needs no "GitHub" anchor.
         collapsed = [
             dict(text='File', left=10, top=8, width=24, height=12, line='m'),
             dict(text='Edit', left=42, top=8, width=24, height=12, line='m'),
             dict(text='View', left=74, top=8, width=28, height=12, line='m'),
             dict(text='Help', left=110, top=8, width=28, height=12, line='m'),
-            dict(text='Dashboard', left=60, top=36, width=64, height=12, line='t'),
-            dict(text='GitHub', left=60, top=80, width=44, height=12, line='s0'),
+            dict(text='GitHub', left=60, top=36, width=44, height=12, line='t'),
+            dict(text='Dashboard', left=280, top=36, width=64, height=12, line='t'),
             dict(text='My', left=72, top=120, width=18, height=12, line='s1'),
             dict(text='PRs', left=94, top=120, width=22, height=12, line='s1'),
             dict(text='Needs', left=72, top=152, width=36, height=12, line='s2'),

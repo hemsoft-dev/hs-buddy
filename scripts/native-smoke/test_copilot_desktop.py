@@ -549,8 +549,8 @@ class CopilotQualificationTests(unittest.TestCase):
         self.assertEqual(positions, sorted(positions))
         # The row is clicked only after the list has settled.
         self.assertIn(('sleep', 1), actions[positions[5]:positions[7]])
-        # Nothing returns to Prompt (formerly Chat) before the row is clicked.
-        self.assertNotIn(('content', 'Prompt'), actions)
+        # Nothing returns to New Prompt (formerly Chat) before the row is clicked.
+        self.assertNotIn(('content', 'New Prompt'), actions)
         self.assertNotIn(('content', 'Chat'), actions)
         self.assertEqual([(call.args[0].name, *call.args[1:], call.kwargs) for call in screenshots.call_args_list], [
             ('copilot-usage-badge-dark.png', 'GitHub account', '174/300', {}),
