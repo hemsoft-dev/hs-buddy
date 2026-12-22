@@ -57,8 +57,8 @@ function Resolve-CargoBuildTarget([string] $RustDir) {
     }
 
     $candidates = [System.Collections.Generic.List[string]]::new()
-    $cursor = (Resolve-Path -Path $RustDir -ErrorAction SilentlyContinue)?.Path
-    if (-not $cursor) { $cursor = $RustDir }
+    $resolvedRustDir = Resolve-Path -Path $RustDir -ErrorAction SilentlyContinue
+    $cursor = if ($resolvedRustDir) { $resolvedRustDir.Path } else { $RustDir }
     while ($cursor) {
         $candidates.Add((Join-Path $cursor '.cargo/config.toml'))
         $candidates.Add((Join-Path $cursor '.cargo/config'))
@@ -171,21 +171,21 @@ function Invoke-Main {
     Push-Location $PSScriptRoot
     $leaseRegistered = $false
     try {
+        if ($RunSetup) {
+            Invoke-RepoSetupIfNeeded -RepoRoot $PSScriptRoot -RunSetup $true
+        }
+
         $resolvedEndpoint = $null
         if ($manageLocalConvex) {
             $deployment = Resolve-LocalConvexDeployment -RepoRoot $PSScriptRoot
-            Invoke-RepoSetupIfNeeded -RepoRoot $PSScriptRoot -RunSetup $RunSetup
-
-            Register-ConvexClientLease -RepoRoot $PSScriptRoot | Out-Null
-            $leaseRegistered = $true
-
-            $resolvedEndpoint = Get-ReusableLocalConvexEndpoint -RepoRoot $PSScriptRoot -Deployment $deployment
-            if ($resolvedEndpoint) {
-                Write-LauncherStep "Using this checkout's running Convex server ($($resolvedEndpoint.ApiUrl))." 'Green'
+            if (-not $RunSetup) {
+                Invoke-RepoSetupIfNeeded -RepoRoot $PSScriptRoot -RunSetup $false
             }
-            else {
-                $convex = Start-ConvexServer -RepoRoot $PSScriptRoot -Deployment $deployment
-            }
+
+            $session = Enter-ManagedConvexSession -RepoRoot $PSScriptRoot -Deployment $deployment -TimeoutSeconds $TimeoutSeconds
+            $leaseRegistered = $session.LeaseRegistered
+            $convex = $session.StartedServer
+            $resolvedEndpoint = $session.Endpoint
         }
 
         $binary = Resolve-BuddyBinary -RustDir $rustDir -UseRelease $UseRelease

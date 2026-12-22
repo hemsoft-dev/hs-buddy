@@ -43,15 +43,11 @@ function Invoke-Main([bool] $RunSetup, [bool] $LeaveConvexRunning, [int] $Timeou
         $deployment = Resolve-LocalConvexDeployment -RepoRoot $PSScriptRoot
         Invoke-RepoSetupIfNeeded -RepoRoot $PSScriptRoot -RunSetup $RunSetup
 
-        Register-ConvexClientLease -RepoRoot $PSScriptRoot | Out-Null
-        $leaseRegistered = $true
-
-        $resolvedEndpoint = Get-ReusableLocalConvexEndpoint -RepoRoot $PSScriptRoot -Deployment $deployment
-        if ($resolvedEndpoint) {
-            Write-LauncherStep "Using this checkout's running Convex server ($($resolvedEndpoint.ApiUrl))." 'Green'
-        }
-        else {
-            $convex = Start-ConvexServer -RepoRoot $PSScriptRoot -Deployment $deployment
+        $session = Enter-ManagedConvexSession -RepoRoot $PSScriptRoot -Deployment $deployment -TimeoutSeconds $TimeoutSeconds
+        $leaseRegistered = $session.LeaseRegistered
+        $convex = $session.StartedServer
+        $resolvedEndpoint = $session.Endpoint
+        if ($convex) {
             $resolvedEndpoint = Wait-ConvexReady -Server $convex -TimeoutSeconds $TimeoutSeconds
             Write-LauncherStep "Convex functions ready ($($resolvedEndpoint.ApiUrl))." 'Green'
         }

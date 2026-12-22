@@ -564,7 +564,20 @@ def aligned_save(words, label, column_sibling=None):
             sibling = find_label(sibling_words, column_sibling, field=True)
             max_left = sibling["left"]
         except RuntimeError:
-            # Narrow windows wrap the two-column grid into a single column.
+            # Narrow windows wrap the two-column grid into a single column with the
+            # sibling below this field. Require that wrapped sibling so an OCR miss
+            # of the right column cannot redirect Save to the adjacent card.
+            wrapped_words = [
+                word for word in words
+                if word["top"] > label["top"] + label["height"]
+                and abs(word["left"] - label["left"]) <= max(48, 4 * label["height"])
+            ]
+            try:
+                find_label(wrapped_words, column_sibling, field=True)
+            except RuntimeError as error:
+                raise RuntimeError(
+                    f"Column sibling {column_sibling!r} is not visible to bound the Save button"
+                ) from error
             max_left = None
     candidates = [word for word in words if normalize(word["text"]) == "save"
         and word["left"] > label["left"] + label["width"] + 4 * label["height"]

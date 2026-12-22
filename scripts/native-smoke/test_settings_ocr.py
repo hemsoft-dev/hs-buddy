@@ -466,6 +466,15 @@ class LabelGuards(unittest.TestCase):
         # Competing Save buttons within the same column are still rejected.
         with self.assertRaisesRegex(RuntimeError, "ambiguous"):
             ocr.aligned_save(words + [word("Save", 460, 365, "dup")], label, column_sibling="Font")
+        # An OCR miss of the right sibling and left Save must not click the right Save.
+        with self.assertRaisesRegex(RuntimeError, "Column sibling"):
+            ocr.aligned_save([word("Save", 880, 365, "row-save")], label, column_sibling="Font")
+        # A wrapped single-column layout proves the sibling sits below and allows Save.
+        wrapped_words = [
+            word("Save", 520, 365, "row-save"),
+            word("Font", 260, 440, "wrapped-sibling"),
+        ]
+        self.assertEqual(ocr.aligned_save(wrapped_words, label, column_sibling="Font")["left"], 520)
 
     def test_utf8_tesseract_output_is_independent_of_a_windows_code_page(self):
         output = ("level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
