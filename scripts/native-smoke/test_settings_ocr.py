@@ -400,6 +400,57 @@ class LabelGuards(unittest.TestCase):
             self.assertEqual(recognize.call_args.args, (image.with_suffix(".ocr-analysis-3x-red-inverted.png"), 6))
             self.assertIn("extractplanes=r,negate,format=gray", " ".join(convert.call_args.args[0]))
 
+    def test_macos_settings_heading_tolerates_single_glyph_folder_icon_prefix(self):
+        words = [
+            dict(text="D", left=70, top=75, width=17, height=16, line="4"),
+            dict(text="Settings", left=88, top=74, width=54, height=17, line="4"),
+            dict(text="Accounts", left=97, top=106, width=71, height=15, line="5"),
+            dict(text="Appearance", left=96, top=137, width=93, height=18, line="6"),
+            dict(text="Accounts", left=362, top=100, width=100, height=25, line="7"),
+            dict(text="Reload", left=1000, top=100, width=50, height=14, line="8"),
+            dict(text="synced", left=1055, top=100, width=50, height=14, line="8"),
+            dict(text="settings", left=1110, top=100, width=60, height=14, line="8"),
+        ]
+        heading = ocr.find_settings_heading(words)
+        self.assertEqual((heading["left"], heading["top"]), (88, 74))
+        target = ocr.locate_label(words, "Accounts", navigation=True)
+        self.assertEqual((target["left"], target["top"]), (97, 106))
+
+    def test_blue_plane_pass_recovers_save_beside_focused_input(self):
+        blue_words = [
+            word("SETTINGS", 60, 44, "1"),
+            word("Settings", 91, 78, "2"),
+            word("Accent", 421, 455, "3"),
+            word("Font", 830, 455, "4"),
+            word("Save", 707, 480, "5"),
+            word("Save", 1115, 480, "6"),
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            image = Path(folder) / "owned.png"
+            image.write_bytes(b"untouched original capture")
+            with patch.object(ocr.shutil, "which", return_value="tesseract"), \
+                    patch.object(ocr, "recognize", side_effect=[[], [], [], [], [], [], [], [], [], blue_words]) as recognize, \
+                    patch.object(ocr.subprocess, "run") as convert:
+                result = ocr.locate_image(image, "Accent", field=True, save_row=True, column_sibling="Font")
+            self.assertEqual(result["save"]["left"], 707)
+            self.assertEqual(recognize.call_args.args, (image.with_suffix(".ocr-analysis-blue.png"), 11))
+            self.assertIn("extractplanes=b,format=gray", " ".join(convert.call_args.args[0]))
+
+    def test_windows_native_ocr_falls_back_to_negated_red_plane_copy(self):
+        red_native = [dict(text="+", left=2418, top=282, width=30, height=30, line="1"),
+            dict(text="Add", left=2484, top=282, width=75, height=30, line="1")]
+        with tempfile.TemporaryDirectory() as folder:
+            image = Path(folder) / "owned.png"
+            image.write_bytes(b"untouched original capture")
+            with patch.object(ocr.shutil, "which", return_value="tesseract"), \
+                    patch.object(ocr.sys, "platform", "win32"), \
+                    patch.object(ocr, "recognize", return_value=[]), \
+                    patch.object(ocr, "recognize_windows", side_effect=[[], red_native], create=True) as native, \
+                    patch.object(ocr.subprocess, "run"):
+                self.assertEqual(ocr.locate_image(image, "Add"), dict(left=828, top=94, width=25, height=10))
+            self.assertEqual([call.args[0] for call in native.call_args_list],
+                [image, image.with_suffix(".ocr-analysis-3x-red-inverted.png")])
+
     def test_button_label_wins_over_the_same_word_in_status_prose(self):
         words = [word("Refresh", 142, 188, "button"),
             word("Comment", 64, 282, "status"), word("posted.", 99, 282, "status"),

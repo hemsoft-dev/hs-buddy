@@ -424,12 +424,19 @@ def find_settings_heading(words):
     filtered = [word for word in words if normalize(word["text"])]
     heading_matches = []
     for line in spatial_groups(filtered):
-        if "".join(normalize(word["text"]) for word in line) != "settings":
+        if "".join(normalize(word["text"]) for word in line) == "settings":
+            span = line
+        elif (len(line) == 2 and len(normalize(line[0]["text"])) == 1
+                and normalize(line[1]["text"]) == "settings"):
+            # Apple Vision can read the folder icon beside the "Settings" tree
+            # group header as a single glyph (e.g. "D") in the same spatial group.
+            span = line[1:]
+        else:
             continue
-        left = min(word["left"] for word in line)
-        top = min(word["top"] for word in line)
-        right = max(word["left"] + word["width"] for word in line)
-        bottom = max(word["top"] + word["height"] for word in line)
+        left = min(word["left"] for word in span)
+        top = min(word["top"] for word in span)
+        right = max(word["left"] + word["width"] for word in span)
+        bottom = max(word["top"] + word["height"] for word in span)
         heading_matches.append(dict(left=left, top=top, width=right - left, height=bottom - top))
     if len(heading_matches) == 1:
         return heading_matches[0]
@@ -827,39 +834,68 @@ def locate_image(image, labels, navigation=False, field=False, save_row=False, t
         # White text on saturated blue primary buttons (e.g. light-theme "+ Add")
         # loses contrast in standard grayscale negation because blue contributes
         # luminance. Negating the red plane maps pure blue to white and white text
-        # to black while keeping bounds in window pixels.
+        # to black while keeping bounds in window pixels; checking psm 3 as well
+        # recovers buttons beside bright blue focus rings (Ubuntu Appearance Save).
         red_inverted = image.with_suffix(".ocr-analysis-3x-red-inverted.png")
         subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", str(image),
             "-vf", "scale=iw*3:ih*3:flags=neighbor,format=gbrp,extractplanes=r,negate,format=gray",
             "-frames:v", "1", str(red_inverted)],
             capture_output=True, check=True, timeout=30,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
-        raw = recognize(red_inverted, 6)
-        words = [dict(word, **{key: word[key] / 3 for key in ("left", "top", "width", "height")}) for word in raw]
+        for mode in (6, 3):
+            raw = recognize(red_inverted, mode)
+            words = [dict(word, **{key: word[key] / 3 for key in ("left", "top", "width", "height")}) for word in raw]
+            try:
+                label = locate_label(words, labels, navigation, field, tab, content=content, between=between)
+                if save_row:
+                    label["save"] = aligned_save(words, label, column_sibling=column_sibling)
+                if row_control is not None:
+                    label["row_control"] = aligned_control(words, label, row_control)
+                return label
+            except RuntimeError as error:
+                red_inverted.with_suffix(f".ocr-{mode}.json").write_text(json.dumps(raw), encoding="utf-8")
+                if isinstance(error, AmbiguousLabel):
+                    raise
+        # A light-theme blue focus ring can hide an adjacent Save button from
+        # grayscale Tesseract; the blue plane fades blue rings into the white card.
+        blue_plane = image.with_suffix(".ocr-analysis-blue.png")
+        subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", str(image),
+            "-vf", "format=gbrp,extractplanes=b,format=gray",
+            "-frames:v", "1", str(blue_plane)],
+            capture_output=True, check=True, timeout=30,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+        raw = recognize(blue_plane, 11)
         try:
-            label = locate_label(words, labels, navigation, field, tab, content=content, between=between)
+            label = locate_label(raw, labels, navigation, field, tab, content=content, between=between)
             if save_row:
-                label["save"] = aligned_save(words, label, column_sibling=column_sibling)
+                label["save"] = aligned_save(raw, label, column_sibling=column_sibling)
             if row_control is not None:
-                label["row_control"] = aligned_control(words, label, row_control)
+                label["row_control"] = aligned_control(raw, label, row_control)
             return label
         except RuntimeError as error:
-            red_inverted.with_suffix(".ocr-6.json").write_text(json.dumps(raw), encoding="utf-8")
+            blue_plane.with_suffix(".ocr-11.json").write_text(json.dumps(raw), encoding="utf-8")
             if isinstance(error, AmbiguousLabel):
                 raise
         if sys.platform in ("win32", "darwin"):
             # Native OCR can read controls that Tesseract's sparse
-            # segmentation misses. Use the untouched capture and identical
-            # matching rules, never a guessed point or a relaxed label.
+            # segmentation misses. Use the untouched capture first and fall back
+            # to the 3x negated red-plane copy for white-on-blue primary buttons,
+            # keeping identical matching rules and window-pixel bounds.
             engine = recognize_windows if sys.platform == "win32" else recognize_macos
-            words = engine(image)
-            image.with_suffix(f".ocr-{sys.platform}.json").write_text(json.dumps(words), encoding="utf-8")
-            label = locate_label(words, labels, navigation, field, tab, content=content, between=between)
-            if save_row:
-                label["save"] = aligned_save(words, label, column_sibling=column_sibling)
-            if row_control is not None:
-                label["row_control"] = aligned_control(words, label, row_control)
-            return label
+            for target_image, scale in ((image, 1), (red_inverted, 3)):
+                raw = engine(target_image)
+                target_image.with_suffix(f".ocr-{sys.platform}.json").write_text(json.dumps(raw), encoding="utf-8")
+                words = raw if scale == 1 else [dict(word, **{key: word[key] / scale for key in ("left", "top", "width", "height")}) for word in raw]
+                try:
+                    label = locate_label(words, labels, navigation, field, tab, content=content, between=between)
+                    if save_row:
+                        label["save"] = aligned_save(words, label, column_sibling=column_sibling)
+                    if row_control is not None:
+                        label["row_control"] = aligned_control(words, label, row_control)
+                    return label
+                except RuntimeError as error:
+                    if isinstance(error, AmbiguousLabel) or target_image == red_inverted:
+                        raise
     raise RuntimeError(f"No OCR mode found the visible label {labels!r} unambiguously")
 
 
