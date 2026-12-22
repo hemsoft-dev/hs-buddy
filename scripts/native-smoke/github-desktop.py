@@ -440,7 +440,8 @@ RALPH_ENTRY = "Start Ralph Loop…"
 # five lines, as Electron's rows=5 textarea does, so the body's line is on
 # screen.
 ISSUE_BODY = "Synthetic issue body"
-RALPH_FORM = ("Ralph Loop", "Launch", "Fix GitHub Issue #11", "fix/issue-11", ISSUE_BODY)
+RALPH_FORM_HEADER = ("Ralph Loop", "Launch", "Fix GitHub Issue #11", "fix/issue-11")
+RALPH_FORM = (*RALPH_FORM_HEADER, ISSUE_BODY)
 
 
 def issue_menu_actions(theme):
@@ -471,14 +472,18 @@ def qualify_issue_row_menu(driver, config, api, theme="dark"):
         if theme == "dark":
             # Content scope: the workspace tab "Launch Ralph" also reads
             # "Launch" (Windows run 46387294547), the form's button only below it.
+            # With the Ralph sidebar open, the 5-line prompt body can sit below
+            # Windows' 788px viewport, so verify the header and scroll to the body.
             actions += [("content", RALPH_ENTRY), ("wait_content", "Launch"), ("sleep", 1),
-                ("capture", "issue-row-ralph-dark")]
+                ("capture", "issue-row-ralph-dark"),
+                ("wait_scroll_text", ISSUE_BODY), ("capture", "issue-row-ralph-body-dark")]
         else:
             actions += [("key", "Escape"), ("sleep", 1)]
         directory = driver.drive(f"issue-row-menu-{theme}", actions, record=theme == "dark")
         check(directory / f"issue-row-menu-{theme}.png", ISSUE_ROW_UNDER_MENU, *ISSUE_MENU)
         if theme == "dark":
-            check(directory / "issue-row-ralph-dark.png", *RALPH_FORM)
+            check(directory / "issue-row-ralph-dark.png", *RALPH_FORM_HEADER)
+            check(directory / "issue-row-ralph-body-dark.png", "Fix GitHub Issue #11", ISSUE_BODY)
         if any(request["method"] != "GET" and request["path"] != "/graphql" for request in api.requests[start:]):
             raise RuntimeError("The issue row menu wrote to GitHub")
         if any(request["path"] == "/graphql" and graphql_operation(request) != "query"

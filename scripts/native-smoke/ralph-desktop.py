@@ -158,13 +158,16 @@ def qualify(executable, output, session, version):
             ("wait_text", "AVAILABLE SCRIPTS"), ("capture", "dashboard-dark"),
             ("content", "New loop"), ("sleep", 1),
             ("input", "Repository", repo), ("input", "Prompt", "quick"), ("capture", "form-dark"),
+            ("wait_scroll_text", "Merge the PR when it is clean"), ("capture", "form-merge-option-dark"),
+            ("wheel", 2400),
             ("content", "Launch"), ("wait_cold_start", "RALPH STUB TOOL FOUND IN stub-tools"), ("capture", "running-dark"),
             ("sleep", 8), ("wait_text", "Completed"), ("capture", "completed-dark"),
             ("content", "All loops"), ("sleep", 2), ("capture", "recent-dark"),
         ], record=True)
         github.check(launched / "dashboard-dark.png", "Ralph Loops", "AVAILABLE SCRIPTS", "Ralph Loop", "Ralph PR", "Ralph Issues")
         github.check(launched / "form-dark.png", "Ralph Loop", "Launch", "Repository", "Provider", "Model",
-            "Work agent", "Review agents", "Work iterations", "Repeat cycles", "Merge the PR when it is clean")
+            "Work agent", "Review agents", "Work iterations", "Repeat cycles")
+        github.check(launched / "form-merge-option-dark.png", "Merge the PR when it is clean")
         # The quick loop ends about 12 s after this line appears; on a slow runner OCR can take
         # longer, so the capture may already show it Completed. The long loop below, which
         # runs until stopped, proves the Running state.
@@ -235,12 +238,12 @@ def qualify(executable, output, session, version):
         os.environ["PATH"] = original_path
         missing = driver.drive("missing-light", [
             ("content", "New loop"), ("sleep", 1), ("input", "Prompt", "quick"),
-            # The form's on states: merging checked, one review agent with its model picker.
-            # The prompt shows five lines (Electron's rows=5). Selecting a review
-            # agent adds its model row, which pushes the merge option below
-            # Windows' 788-pixel window. So capture the checked merge option
-            # first, then the model row, with no scrolling: Launch stays in view.
+            # With the Ralph sidebar open, the merge option sits below the
+            # 5-line prompt in Windows' 788px viewport. Scroll down to toggle
+            # and capture it, then scroll back to the top for review agents and Launch.
+            ("wait_scroll_text", "Merge the PR when it is clean"),
             ("content", "Merge the PR when it is clean"), ("sleep", 1), ("capture", "form-merge-light"),
+            ("wheel", 2400), ("wait_content", "pr-review-general"),
             ("content", "pr-review-general"), ("sleep", 1), ("capture", "form-options-light"),
             ("content", "Launch"), ("wait_text", "GitHub Copilot CLI (copilot) was not found."),
             ("capture", "missing-tool-light"),

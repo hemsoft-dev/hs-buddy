@@ -437,11 +437,14 @@ class InstalledEvidence(unittest.TestCase):
                 if theme == 'dark':
                     # Content scope keeps the wait off the "Launch Ralph" workspace tab.
                     self.assertEqual(actions[8:], [('content', 'Start Ralph Loop…'), ('wait_content', 'Launch'),
-                        ('sleep', 1), ('capture', 'issue-row-ralph-dark')])
+                        ('sleep', 1), ('capture', 'issue-row-ralph-dark'),
+                        ('wait_scroll_text', 'Synthetic issue body'), ('capture', 'issue-row-ralph-body-dark')])
                     form = check.call_args_list[1]
                     self.assertEqual(form.args[0].name, 'issue-row-ralph-dark.png')
-                    self.assertEqual(form.args[1:], ('Ralph Loop', 'Launch', 'Fix GitHub Issue #11', 'fix/issue-11',
-                        'Synthetic issue body'))
+                    self.assertEqual(form.args[1:], ('Ralph Loop', 'Launch', 'Fix GitHub Issue #11', 'fix/issue-11'))
+                    body = check.call_args_list[2]
+                    self.assertEqual(body.args[0].name, 'issue-row-ralph-body-dark.png')
+                    self.assertEqual(body.args[1:], ('Fix GitHub Issue #11', 'Synthetic issue body'))
                 else:
                     self.assertEqual(actions[8:], [('key', 'Escape'), ('sleep', 1)])
                     self.assertEqual(check.call_count, 1)
