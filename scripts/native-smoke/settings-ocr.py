@@ -299,28 +299,48 @@ def content_words(words, chrome=None, *, workspace_bottom=None):
 
 
 def sidebar_label(words, labels, *, workspace_bottom=None):
-    """PR modes sit left of the workspace Repositories control or collapsed PR header."""
+    """PR modes sit left of the workspace Repositories control or collapsed PR header,
+    and Automation views sit stacked below the sidebar Automation folder."""
     words = content_words(words, workspace_bottom=workspace_bottom)
     try:
         boundary = find_label(words, "Repositories", field=True)["left"]
     except AmbiguousLabel:
         raise
     except RuntimeError:
-        # Fresh Wave 1 PR lists collapse Repositories behind "Filters & navigation".
-        # Match the pull_list_header title on the exact same row as "Filters & navigation"
-        # (independent of the sidebar "GitHub" heading, which can share the tab bar row).
-        filters = find_label(words, "Filters & navigation")
-        row_band = max(16, 2 * filters["height"])
-        row_words = [
-            word for word in words
-            if abs(word["top"] - filters["top"]) <= row_band
-            and word["left"] + word["width"] < filters["left"]
-        ]
-        header = locate_label(
-            row_words,
-            "My Pull Requests|Needs Review|Recently Merged|Needs a nudge",
-        )
-        boundary = header["left"]
+        try:
+            # Fresh Wave 1 PR lists collapse Repositories behind "Filters & navigation".
+            # Match the pull_list_header title on the exact same row as "Filters & navigation"
+            # (independent of the sidebar "GitHub" heading, which can share the tab bar row).
+            filters = find_label(words, "Filters & navigation")
+            row_band = max(16, 2 * filters["height"])
+            row_words = [
+                word for word in words
+                if abs(word["top"] - filters["top"]) <= row_band
+                and word["left"] + word["width"] < filters["left"]
+            ]
+            header = locate_label(
+                row_words,
+                "My Pull Requests|Needs Review|Recently Merged|Needs a nudge",
+            )
+            boundary = header["left"]
+        except AmbiguousLabel:
+            raise
+        except RuntimeError:
+            # Automation sidebar items ("Jobs", "Schedules", "Runs") sit stacked
+            # directly below the top-row "Automation" folder heading, keeping
+            # them separate from content controls like "Recent runs" and
+            # "Upcoming Scheduled Jobs" (and ignoring "AUTOMATION" inside job commands).
+            top_edge = min(word["top"] for word in words) if words else 0
+            top_words = [word for word in words if word["top"] <= top_edge + 64]
+            heading = find_label(top_words, "Automation")
+            column_limit = max(80, 6 * heading["height"])
+            sidebar_bottom = heading["top"] + heading["height"] + max(300, 25 * heading["height"])
+            scoped = [
+                word for word in words
+                if heading["top"] < word["top"] < sidebar_bottom
+                and abs(word["left"] - heading["left"]) <= column_limit
+            ]
+            return locate_label(scoped, labels)
     return locate_label([word for word in words if word["left"] + word["width"] < boundary], labels)
 
 

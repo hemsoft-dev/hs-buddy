@@ -552,6 +552,23 @@ class LabelGuards(unittest.TestCase):
         self.assertEqual(ffmpeg.call_count, 1)
         self.assertEqual((target["left"], target["top"]), (107.0, 134.0))
 
+    def test_sidebar_label_locates_automation_runs_despite_recent_runs_button(self):
+        words = [
+            word("File", 28, 10, "m"), word("Edit", 64, 10, "m"),
+            word("View", 101, 10, "m"), word("Help", 146, 10, "m"),
+            word("Dashboard", 312, 44, "t"),
+            word("Automation", 99, 78, "sb-folder"),
+            word("Jobs", 106, 106, "sb-1"),
+            word("Schedules", 106, 134, "sb-2"),
+            word("Runs", 107, 163, "sb-3"),
+            word("Jobs", 321, 94, "heading"),
+            word("AUTOMATION", 512, 361, "cmd"),
+            word("Recent", 661, 393, "btn"), word("runs", 707, 396, "btn"),
+        ]
+        self.assertEqual(ocr.sidebar_label(words, "Runs")["left"], 107)
+        self.assertEqual(ocr.sidebar_label(words, "Jobs")["left"], 106)
+        self.assertEqual(ocr.sidebar_label(words, "Schedules")["left"], 106)
+
     def test_utf8_tesseract_output_is_independent_of_a_windows_code_page(self):
         output = ("level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
             "5\t1\t24\t1\t1\t1\t506\t387\t24\t10\t90\t‘Add\n"
