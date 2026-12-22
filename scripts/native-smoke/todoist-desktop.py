@@ -333,7 +333,7 @@ def qualify(executable, output, session, version, backend):
                 ('wait_text', 'Synthetic today task'), ('capture', 'today-dark'),
                 ('content', 'Collapse Overdue'), ('wait_text', 'Expand Overdue'), ('capture', 'today-overdue-collapsed-dark'),
                 ('content', 'Expand Overdue'), ('wait_text', 'Synthetic overdue task'), ('capture', 'today-overdue-expanded-dark'),
-                ('content', 'Upcoming'), ('reveal_text', 'Synthetic upcoming task', 'Synthetic today task'), ('capture', 'upcoming-dark'),
+                ('content', 'Upcoming'), ('wait_scroll_text', 'Synthetic upcoming task', 'Synthetic today task'), ('capture', 'upcoming-dark'),
                 ('content', 'Projects'), ('content', 'Synthetic Beta'),
                 ('wait_scroll_text', 'No due date', 'Synthetic undated task'),
                 ('capture', 'project-undated-dark'), ('resize', 900, 650), ('key', 'Tab'),
@@ -495,7 +495,7 @@ def qualify(executable, output, session, version, backend):
                 ('wait_text', 'Synthetic today task'), ('content', 'Load all tasks'),
                 ('wait_text', 'Choose a smaller scope'), ('capture', 'large-account-limit-light'),
                 ('content', 'Load calendar tasks'), ('wait_text', 'Task scope loaded'),
-                ('reveal_text', 'Synthetic upcoming task', 'Synthetic today task'), ('capture', 'calendar-scope-light'),
+                ('wait_scroll_text', 'Synthetic upcoming task', 'Synthetic today task'), ('capture', 'calendar-scope-light'),
                 ('content', 'Projects'), ('content', 'Synthetic Alpha'),
                 ('wait_scroll_text', 'Synthetic created task', 'Synthetic today task'),
                 ('capture', 'project-scope-undated-light'),
@@ -510,7 +510,7 @@ def qualify(executable, output, session, version, backend):
                 ('wait_text', 'Synthetic today task'), ('content', 'Projects'), ('content', 'Synthetic Empty'),
                 ('wait_text', 'No tasks in this view'), ('content', 'Connection'),
                 ('content', 'Recheck saved connection'), ('wait_text', 'The previous project is unavailable'),
-                ('reveal_text', 'Synthetic upcoming task', 'Synthetic today task'), ('capture', 'scope-fallback-light'),
+                ('wait_scroll_text', 'Synthetic upcoming task', 'Synthetic today task'), ('capture', 'scope-fallback-light'),
             ])
             github.check(fallback / 'scope-fallback-light.png', 'previous project is unavailable', 'Synthetic upcoming task', 'Loaded scope:')
             if not next(project for project in api.snapshot()['projects'] if project['id'] == 'project-empty')['is_archived'] or len(posts(api)) != 7:

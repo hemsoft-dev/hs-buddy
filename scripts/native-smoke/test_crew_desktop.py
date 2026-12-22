@@ -78,6 +78,12 @@ class CrewDesktopTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "not offline"):
                 desktop.provider_report(root)
 
+    def test_crew_waits_avoid_ambiguous_sidebar_and_empty_state_heading(self):
+        source = Path(desktop.__file__).read_text(encoding="utf-8")
+        self.assertNotIn('("wait_content", "The Crew")', source)
+        self.assertIn('("wait_content", "No projects yet")', source)
+        self.assertIn('("wait_content", "Project folder")', source)
+
 
 if __name__ == "__main__":
     unittest.main()

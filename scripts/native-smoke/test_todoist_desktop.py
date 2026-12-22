@@ -58,11 +58,12 @@ class CaptureFraming(unittest.TestCase):
                     desktop.qualify(root / 'unused.exe', root, 'windows', 'test', Mock(url='http://127.0.0.1:9'))
             actions = driver.drive.call_args.args[1]
             today = actions.index(('capture', 'today-dark'))
-            self.assertEqual(actions[today + 1:today + 8], [
+            self.assertEqual(actions[today + 1:today + 9], [
                 ('content', 'Collapse Overdue'), ('wait_text', 'Expand Overdue'),
                 ('capture', 'today-overdue-collapsed-dark'),
                 ('content', 'Expand Overdue'), ('wait_text', 'Synthetic overdue task'),
-                ('capture', 'today-overdue-expanded-dark'), ('content', 'Upcoming')])
+                ('capture', 'today-overdue-expanded-dark'), ('content', 'Upcoming'),
+                ('wait_scroll_text', 'Synthetic upcoming task', 'Synthetic today task')])
 
 
 class ElectronCarryOver(unittest.TestCase):
