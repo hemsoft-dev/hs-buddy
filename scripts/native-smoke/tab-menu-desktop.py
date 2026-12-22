@@ -37,9 +37,10 @@ COMMANDS = (CLOSE_OTHERS, CLOSE_RIGHT, "Close All", "Move Left", "Move Right")
 MENU_OPEN = "Close All|Move Left|Move Right"
 ALWAYS_ENABLED = ("Close All", "Move Left", "Move Right")
 # Only the Dashboard draws this header button (dashboard/header.rs), at the
-# window's right edge, and only the GitHub view lists this sidebar mode, at its
-# left edge. A menu opened on a tab covers neither.
-DASHBOARD_ONLY, GITHUB_ONLY = "Customize", "Needs a nudge"
+# window's right edge, and only the GitHub workspace draws this filter label
+# (github_view.rs `top()`), below the account and route rows (Dashboard shares
+# the GitHub sidebar). A menu opened on a tab covers neither.
+DASHBOARD_ONLY, GITHUB_ONLY = "Customize", "Filter loaded items"
 
 
 def load(name):

@@ -108,16 +108,17 @@ function Resolve-CargoBuildTarget([string] $RustDir) {
     $resolvedRustDir = Resolve-Path -LiteralPath $RustDir -ErrorAction SilentlyContinue
     $cursor = if ($resolvedRustDir) { $resolvedRustDir.Path } else { $RustDir }
     while ($cursor) {
-        $candidates.Add((Join-Path $cursor '.cargo/config.toml'))
+        # Cargo prefers extensionless `.cargo/config` over `.cargo/config.toml` in the same directory.
         $candidates.Add((Join-Path $cursor '.cargo/config'))
+        $candidates.Add((Join-Path $cursor '.cargo/config.toml'))
         $parent = Split-Path -Path $cursor -Parent
         if (-not $parent -or $parent -eq $cursor) { break }
         $cursor = $parent
     }
 
     $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
-    $candidates.Add((Join-Path $cargoHome 'config.toml'))
     $candidates.Add((Join-Path $cargoHome 'config'))
+    $candidates.Add((Join-Path $cargoHome 'config.toml'))
 
     foreach ($configPath in $candidates) {
         if (-not (Test-Path -LiteralPath $configPath)) { continue }

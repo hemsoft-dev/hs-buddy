@@ -447,7 +447,9 @@ function Format-RedactedUrlForError([string] $Value) {
         return '<unparseable URL>'
     }
     $portSuffix = if (-not $uri.IsDefaultPort -and $uri.Port -gt 0) { ":$($uri.Port)" } else { '' }
-    return "$($uri.Scheme)://$($uri.Host)$portSuffix$($uri.AbsolutePath)"
+    # Omit userinfo, path, query, and fragment so tokens carried in reverse-proxy
+    # URLs are never exposed in launcher errors or logs.
+    return "$($uri.Scheme)://$($uri.Host)$portSuffix"
 }
 
 function Test-ValidBareDeploymentName([string] $Value, [string] $RequiredPrefix) {
@@ -2022,10 +2024,27 @@ function Exit-ManagedConvexSession([string] $RepoRoot, $StartedServer, [bool] $L
             $sameReceipt = $receipt -and (Test-ReceiptMatchesServer -Receipt $receipt -ServerPid $serverPid -StartTimeTicks $startTicks)
             $alreadyKept = $sameReceipt -and $receipt.PSObject.Properties['keepRunning'] -and [bool]$receipt.keepRunning
             if (-not (Test-TrackedProcessAlive -ProcessId $serverPid -StartTimeTicks $startTicks)) {
-                Remove-ConvexReceiptIfOwned -RepoRoot $normalizedRoot -ServerPid $serverPid -StartTimeTicks $startTicks
-                if ($remaining.Count -eq 0 -and -not $LeaveConvexRunning -and -not $alreadyKept) {
-                    Stop-OrphanedCheckoutConvexBackend -RepoRoot $normalizedRoot
+                if ($remaining.Count -eq 0) {
+                    Remove-ConvexReceiptIfOwned -RepoRoot $normalizedRoot -ServerPid $serverPid -StartTimeTicks $startTicks
+                    if (-not $LeaveConvexRunning -and -not $alreadyKept) {
+                        Stop-OrphanedCheckoutConvexBackend -RepoRoot $normalizedRoot
+                    }
+                    return
                 }
+                # Watcher exited while another launcher still holds a lease; preserve the
+                # receipt with stopWhenIdle/keepRunning so the last borrower cleans up any
+                # surviving convex-local-backend child when all launchers exit.
+                $apiUrl = if ($sameReceipt -and $receipt.apiUrl) { [string]$receipt.apiUrl } else { '' }
+                $siteUrl = if ($sameReceipt -and $receipt.siteUrl) { [string]$receipt.siteUrl } else { '' }
+                $isReady = $sameReceipt -and $receipt.PSObject.Properties['ready'] -and [bool]$receipt.ready
+                $actualDeployment = Resolve-ActiveConvexDeployment -RepoRoot $normalizedRoot -EnvFile (Get-ConvexEnvFilePath -RepoRoot $normalizedRoot) -FallbackDeployment $StartedServer.Deployment
+                $starterPid = if ($sameReceipt) { Get-ReceiptStarterPid -Receipt $receipt } elseif ($StartedServer.PSObject.Properties['StarterPid']) { [int]$StartedServer.StarterPid } else { $ClientPid }
+                $starterTicks = if ($sameReceipt) { Get-ReceiptStarterStartTicks -Receipt $receipt } elseif ($StartedServer.PSObject.Properties['StarterStartTimeTicks']) { [long]$StartedServer.StarterStartTimeTicks } else { [long]0 }
+                $keepFlag = [bool]($LeaveConvexRunning -or $alreadyKept)
+                Write-ConvexReceipt -RepoRoot $normalizedRoot -Deployment $actualDeployment -ServerPid $serverPid `
+                    -StartTimeTicks $startTicks -ApiUrl $apiUrl -SiteUrl $siteUrl -Ready $isReady `
+                    -StopWhenIdle (-not $keepFlag) -KeepRunning $keepFlag `
+                    -StarterPid $starterPid -StarterStartTimeTicks $starterTicks
                 return
             }
             $starterPid = if ($sameReceipt) { Get-ReceiptStarterPid -Receipt $receipt } elseif ($StartedServer.PSObject.Properties['StarterPid']) { [int]$StartedServer.StarterPid } else { $ClientPid }
