@@ -460,7 +460,8 @@ def usage_pages(driver):
         ('capture', 'usage-history-light'),
         ('wheel', -600), ('content', 'Load metrics file'), ('wait_scroll_text', 'fixture-member'), ('capture', 'enterprise-users-light'),
         ('wheel', 1200), ('content', 'codex-fixture'), ('content', 'Refresh usage'),
-        ('wait_text', 'Weekly allowance'), ('wait_scroll_text', 'Usage settings'), ('capture', 'codex-allowances-light'),
+        ('wait_text', 'Weekly allowance'), ('capture', 'codex-allowances-light'),
+        ('wait_scroll_text', 'Usage settings'), ('capture', 'codex-usage-settings-light'),
     ])
     # Both OCR engines read this font's "AI" prefix as "Al" on the actual
     # Mac capture. Require the complete fixture allowance and used count.
@@ -469,7 +470,8 @@ def usage_pages(driver):
     github.check(usage / 'usage-history-light.png', 'Credits: 1200 used / 3900 included', 'Projected period spend',
         'Open Copilot settings on GitHub', 'Copilot billing history')
     github.check(usage / 'enterprise-users-light.png', 'Enterprise users', 'fixture-member')
-    github.check(usage / 'codex-allowances-light.png', 'Weekly allowance', '5-hour allowance', 'remaining', 'Usage settings')
+    github.check(usage / 'codex-allowances-light.png', 'Weekly allowance', '5-hour allowance', 'remaining')
+    github.check(usage / 'codex-usage-settings-light.png', 'Usage settings')
 
 
 def qualify(executable, output, session, version, backend, api):

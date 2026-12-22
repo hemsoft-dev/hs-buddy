@@ -406,7 +406,7 @@ class CopilotQualificationTests(unittest.TestCase):
         with patch.object(copilot.github, 'check') as checks:
             copilot.usage_pages(driver)
         self.assertTrue(driver.captured)
-        self.assertEqual(checks.call_count, 3)
+        self.assertEqual(checks.call_count, 4)
 
     def test_streaming_capture_handshake_is_scoped_and_restored_after_failure(self):
         with TemporaryDirectory() as temporary, patch.dict(os.environ, {'BUDDY_COPILOT_STREAM_CAPTURE': 'previous'}):
