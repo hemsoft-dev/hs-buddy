@@ -696,6 +696,47 @@ function Set-PrivateFilePermissions([string] $Path) {
     }
 }
 
+function Ensure-PrivateProjectLocalConvexDir([string] $RepoRoot) {
+    $normalizedRoot = Get-NormalizedRepoRoot -RepoRoot $RepoRoot
+    Assert-NoSymlinkedProjectLocalConvexState -RepoRoot $normalizedRoot
+
+    $dotConvexDir = Join-Path $normalizedRoot '.convex'
+    $localParent = Join-Path $dotConvexDir 'local'
+    foreach ($dirPath in $dotConvexDir, $localParent) {
+        if (Test-Path -LiteralPath $dirPath) {
+            $item = Get-Item -LiteralPath $dirPath -Force
+            if ($item.LinkType -or (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+                throw "Refusing to write project-local Convex state through symlinked path: $dirPath"
+            }
+        }
+        else {
+            [IO.Directory]::CreateDirectory($dirPath) | Out-Null
+        }
+    }
+
+    # Enforce owner-only permissions on `.convex/local` BEFORE Convex or legacy
+    # import creates `.convex/local/default/config.json` (which stores adminKey
+    # and instanceSecret) so shared checkouts on Windows and Unix never expose
+    # credentials or database contents to other local users.
+    Set-PrivateDirectoryPermissions -Path $localParent
+
+    $localDefaultDir = Get-ExpectedConvexStateDir -RepoRoot $normalizedRoot
+    if (Test-Path -LiteralPath $localDefaultDir -PathType Container) {
+        Set-PrivateDirectoryPermissions -Path $localDefaultDir
+        $localConfigPath = Get-ProjectLocalConvexConfigPath -RepoRoot $normalizedRoot
+        if (Test-Path -LiteralPath $localConfigPath -PathType Leaf) {
+            Set-PrivateFilePermissions -Path $localConfigPath
+        }
+    }
+
+    $gitignorePath = Join-Path $dotConvexDir '.gitignore'
+    if (-not (Test-Path -LiteralPath $gitignorePath)) {
+        [IO.File]::WriteAllText($gitignorePath, "/*`n", [System.Text.UTF8Encoding]::new($false))
+    }
+
+    return $localParent
+}
+
 function Copy-DirectoryWithoutSymlinks([string] $SourceDir, [string] $DestinationDir) {
     $srcItem = Get-Item -LiteralPath $SourceDir -Force
     if ($srcItem.LinkType -or (($srcItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
@@ -790,29 +831,7 @@ function Import-LegacyLocalStateToCheckout([string] $RepoRoot, [string] $Deploym
                 'or connect directly with `./run.ps1 -ConvexUrl <url>` or `./run-electron.ps1 -ConvexUrl <url>`.')
         }
 
-        $dotConvexDir = Join-Path $normalizedRoot '.convex'
-        $localParent = Join-Path $dotConvexDir 'local'
-        foreach ($dirPath in $dotConvexDir, $localParent) {
-            if (Test-Path -LiteralPath $dirPath) {
-                $item = Get-Item -LiteralPath $dirPath -Force
-                if ($item.LinkType -or (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
-                    throw "Refusing to write project-local Convex state through symlinked path: $dirPath"
-                }
-            }
-            else {
-                [IO.Directory]::CreateDirectory($dirPath) | Out-Null
-            }
-        }
-
-        # Enforce owner-only permissions on `.convex/local` before staging any
-        # credential-bearing config or SQLite database files so shared checkouts
-        # on both Windows and Unix never expose private legacy state to other users.
-        Set-PrivateDirectoryPermissions -Path $localParent
-
-        $gitignorePath = Join-Path $dotConvexDir '.gitignore'
-        if (-not (Test-Path -LiteralPath $gitignorePath)) {
-            [IO.File]::WriteAllText($gitignorePath, "/*`n", [System.Text.UTF8Encoding]::new($false))
-        }
+        $localParent = Ensure-PrivateProjectLocalConvexDir -RepoRoot $normalizedRoot
 
         $stagingDir = Join-Path $localParent (".default.import-$PID-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
         try {
@@ -1653,9 +1672,11 @@ function Start-ConvexServer([string] $RepoRoot, [string] $Deployment, [int] $Sta
     if (-not $Deployment) {
         $Deployment = Resolve-LocalConvexDeployment -RepoRoot $normalizedRoot
     }
-    # Final defense-in-depth: reject symlinked `.convex` paths and never spawn
-    # `convex:dev` against a user-wide legacy directory even if called directly.
+    # Final defense-in-depth: reject symlinked `.convex` paths, refuse user-wide
+    # legacy collisions, and ensure `.convex/local` is created with owner-only
+    # permissions BEFORE Convex writes admin credentials into `config.json`.
     Assert-NoLegacyStateCollision -RepoRoot $normalizedRoot -Deployments @($Deployment)
+    Ensure-PrivateProjectLocalConvexDir -RepoRoot $normalizedRoot | Out-Null
 
     # Never sweep or kill unrelated convex-local-backend processes across projects.
     # If our default port is already held by another process (not verified as this
@@ -1932,6 +1953,50 @@ function Stop-ProcessTreeById([int] $ProcessId) {
     try { $proc.WaitForExit(10000) | Out-Null } catch { Write-Verbose "WaitForExit skipped: $_" }
 }
 
+function Stop-OrphanedCheckoutConvexBackend([string] $RepoRoot) {
+    # When a managed Bun watcher exits before its convex-local-backend child, stop
+    # ONLY a surviving backend whose `--local-storage` strictly matches THIS
+    # checkout's `.convex/local/default/convex_local_storage` directory.
+    $normalizedRoot = Get-NormalizedRepoRoot -RepoRoot $RepoRoot
+    try {
+        Assert-NoSymlinkedProjectLocalConvexState -RepoRoot $normalizedRoot
+    }
+    catch {
+        return
+    }
+    $expectedStorage = Get-NormalizedRepoRoot -RepoRoot (Join-Path (Get-ExpectedConvexStateDir -RepoRoot $normalizedRoot) 'convex_local_storage')
+
+    if ($IsWindows) {
+        $procs = @(Get-CimInstance -ClassName Win32_Process -Property ProcessId, Name, CommandLine -ErrorAction SilentlyContinue |
+            Where-Object {
+                ($_.Name -like '*convex-local-backend*') -or
+                ($_.CommandLine -and $_.CommandLine -match 'convex-local-backend')
+            })
+        foreach ($proc in $procs) {
+            if (-not $proc.CommandLine) { continue }
+            $actualStorage = Get-ProcessFlagValue -ProcessId ([int]$proc.ProcessId) -CommandLine ([string]$proc.CommandLine) -Flag '--local-storage'
+            if ($actualStorage -and (Test-RepoRootEqual -Left (Get-NormalizedRepoRoot -RepoRoot $actualStorage) -Right $expectedStorage)) {
+                Write-LauncherStep "Stopping orphaned local Convex backend for this checkout (PID $($proc.ProcessId))..."
+                Stop-ProcessTreeById -ProcessId ([int]$proc.ProcessId)
+            }
+        }
+        return
+    }
+
+    foreach ($line in (& ps -eo pid=,args= 2>$null)) {
+        $match = [regex]::Match([string]$line, '^\s*(\d+)\s+(.*)$')
+        if (-not $match.Success) { continue }
+        $candidatePid = [int]$match.Groups[1].Value
+        $cmdLine = $match.Groups[2].Value
+        if ($cmdLine -notmatch 'convex-local-backend') { continue }
+        $actualStorage = Get-ProcessFlagValue -ProcessId $candidatePid -CommandLine $cmdLine -Flag '--local-storage'
+        if ($actualStorage -and (Test-RepoRootEqual -Left (Get-NormalizedRepoRoot -RepoRoot $actualStorage) -Right $expectedStorage)) {
+            Write-LauncherStep "Stopping orphaned local Convex backend for this checkout (PID $candidatePid)..."
+            Stop-ProcessTreeById -ProcessId $candidatePid
+        }
+    }
+}
+
 function Stop-ConvexServer($Server) {
     $process = if ($Server -is [System.Diagnostics.Process]) { $Server } elseif ($Server) { $Server.Process } else { $null }
     if ($Server -and $Server -isnot [System.Diagnostics.Process] -and $Server.RepoRoot -and $process) {
@@ -1954,12 +2019,15 @@ function Exit-ManagedConvexSession([string] $RepoRoot, $StartedServer, [bool] $L
         if ($StartedServer) {
             $serverPid = $StartedServer.Process.Id
             $startTicks = if ($StartedServer.PSObject.Properties['StartTimeTicks']) { [long]$StartedServer.StartTimeTicks } else { [long]0 }
-            if (-not (Test-TrackedProcessAlive -ProcessId $serverPid -StartTimeTicks $startTicks)) {
-                Remove-ConvexReceiptIfOwned -RepoRoot $normalizedRoot -ServerPid $serverPid -StartTimeTicks $startTicks
-                return
-            }
             $sameReceipt = $receipt -and (Test-ReceiptMatchesServer -Receipt $receipt -ServerPid $serverPid -StartTimeTicks $startTicks)
             $alreadyKept = $sameReceipt -and $receipt.PSObject.Properties['keepRunning'] -and [bool]$receipt.keepRunning
+            if (-not (Test-TrackedProcessAlive -ProcessId $serverPid -StartTimeTicks $startTicks)) {
+                Remove-ConvexReceiptIfOwned -RepoRoot $normalizedRoot -ServerPid $serverPid -StartTimeTicks $startTicks
+                if ($remaining.Count -eq 0 -and -not $LeaveConvexRunning -and -not $alreadyKept) {
+                    Stop-OrphanedCheckoutConvexBackend -RepoRoot $normalizedRoot
+                }
+                return
+            }
             $starterPid = if ($sameReceipt) { Get-ReceiptStarterPid -Receipt $receipt } elseif ($StartedServer.PSObject.Properties['StarterPid']) { [int]$StartedServer.StarterPid } else { $ClientPid }
             $starterTicks = if ($sameReceipt) { Get-ReceiptStarterStartTicks -Receipt $receipt } elseif ($StartedServer.PSObject.Properties['StarterStartTimeTicks']) { [long]$StartedServer.StarterStartTimeTicks } else { [long]0 }
             if ($LeaveConvexRunning -or $alreadyKept) {
@@ -2017,6 +2085,9 @@ function Exit-ManagedConvexSession([string] $RepoRoot, $StartedServer, [bool] $L
                 if (Test-TrackedProcessAlive -ProcessId $receiptPid -StartTimeTicks $receiptTicks) {
                     Write-LauncherStep "Stopping shared local Convex server (PID $receiptPid) now that all Buddy launchers have exited..."
                     Stop-ProcessTreeById -ProcessId $receiptPid
+                }
+                else {
+                    Stop-OrphanedCheckoutConvexBackend -RepoRoot $normalizedRoot
                 }
             }
         }

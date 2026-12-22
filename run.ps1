@@ -52,11 +52,58 @@ function Assert-NativePrerequisite {
     }
 }
 
+function Get-RustHostTargetTriple([string] $RustDir = '') {
+    $rustcCmd = Get-Command rustc -ErrorAction SilentlyContinue
+    if (-not $rustcCmd) { return $null }
+    $pushed = $false
+    if ($RustDir -and (Test-Path -LiteralPath $RustDir -PathType Container)) {
+        Push-Location -LiteralPath $RustDir
+        $pushed = $true
+    }
+    try {
+        $out = (& $rustcCmd.Source -vV 2>$null) -join "`n"
+    }
+    finally {
+        if ($pushed) { Pop-Location }
+    }
+    $match = [regex]::Match($out, '(?m)^host:\s*(\S+)\s*$')
+    if ($match.Success) { return $match.Groups[1].Value.Trim() }
+    return $null
+}
+
+function Select-HostBuddyExecutable([string[]] $Executables, [string] $HostTriple) {
+    $candidates = @($Executables | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    if ($candidates.Count -eq 0) { return $null }
+    if ($candidates.Count -eq 1) { return $candidates[0] }
+
+    if ($HostTriple) {
+        $escapedHost = [regex]::Escape($HostTriple)
+        foreach ($candidate in $candidates) {
+            $forward = $candidate -replace '\\', '/'
+            if ($forward -match "/$escapedHost/(?:debug|release)/") {
+                return $candidate
+            }
+        }
+    }
+
+    # Prefer the default (non-cross-compiled) target/<profile>/buddy executable over
+    # foreign target/<triple>/<profile>/buddy artifacts when present.
+    foreach ($candidate in $candidates) {
+        $forward = $candidate -replace '\\', '/'
+        if ($forward -match '/target/(?:debug|release)/buddy(?:\.exe)?$') {
+            return $candidate
+        }
+    }
+
+    return $candidates[0]
+}
+
 function Resolve-CargoBuildTarget([string] $RustDir) {
     if ($env:CARGO_BUILD_TARGET) {
         return $env:CARGO_BUILD_TARGET.Trim()
     }
 
+    $hostTriple = Get-RustHostTargetTriple -RustDir $RustDir
     $candidates = [System.Collections.Generic.List[string]]::new()
     $resolvedRustDir = Resolve-Path -LiteralPath $RustDir -ErrorAction SilentlyContinue
     $cursor = if ($resolvedRustDir) { $resolvedRustDir.Path } else { $RustDir }
@@ -85,6 +132,15 @@ function Resolve-CargoBuildTarget([string] $RustDir) {
             if ($inBuild -and $line -match '^target\s*=\s*["'']([^"'']+)["'']$') {
                 return $Matches[1].Trim()
             }
+            if ($inBuild -and $line -match '^target\s*=\s*\[(.*)\]$') {
+                $triples = @([regex]::Matches($Matches[1], '["'']([^"'']+)["'']') | ForEach-Object { $_.Groups[1].Value.Trim() })
+                if ($hostTriple -and ($triples -contains $hostTriple)) {
+                    return $hostTriple
+                }
+                if ($triples.Count -gt 0) {
+                    return $triples[0]
+                }
+            }
         }
     }
 
@@ -112,7 +168,7 @@ function Resolve-BuddyBinary([string] $RustDir, [bool] $UseRelease) {
 function Invoke-CargoBuildBuddy([string] $RustDir, [bool] $UseRelease) {
     $profileArgs = if ($UseRelease) { @('--release') } else { @() }
     Write-LauncherStep "Building buddy-app ($(if ($UseRelease) { 'release' } else { 'debug' }))..."
-    $builtExe = $null
+    $builtExes = [System.Collections.Generic.List[string]]::new()
     Push-Location -LiteralPath $RustDir
     try {
         & cargo build -p buddy-app @profileArgs --message-format=json-render-diagnostics | ForEach-Object {
@@ -120,7 +176,7 @@ function Invoke-CargoBuildBuddy([string] $RustDir, [bool] $UseRelease) {
                 try {
                     $msg = $_ | ConvertFrom-Json -ErrorAction Stop
                     if ($msg.reason -eq 'compiler-artifact' -and $msg.target.name -eq 'buddy' -and $msg.executable) {
-                        $builtExe = $msg.executable
+                        $builtExes.Add([string]$msg.executable)
                     }
                 }
                 catch {
@@ -135,7 +191,7 @@ function Invoke-CargoBuildBuddy([string] $RustDir, [bool] $UseRelease) {
     finally {
         Pop-Location
     }
-    return $builtExe
+    return (Select-HostBuddyExecutable -Executables @($builtExes) -HostTriple (Get-RustHostTargetTriple -RustDir $RustDir))
 }
 
 function Test-UsesLocalConvex([string] $Url) {
