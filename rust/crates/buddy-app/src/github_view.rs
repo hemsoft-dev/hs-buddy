@@ -2133,7 +2133,7 @@ impl Render for GitHubView {
         if pull_list && let Route::Pulls(mode) = self.route {
             content = content.child(self.pull_list_header(mode, cx));
         }
-        if !pull_list || self.show_list_tools || !self.filter.read(cx).value().is_empty() {
+        if !pull_list || self.show_list_tools {
             content = content.child(self.top(cx));
         }
         if self.account.is_none() {

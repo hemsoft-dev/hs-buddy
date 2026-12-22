@@ -48,15 +48,22 @@ function Invoke-Main([bool] $RunSetup, [bool] $LeaveConvexRunning, [string] $Ove
         $effectiveConvexUrl = if ($OverrideConvexUrl) { $OverrideConvexUrl } else { $env:VITE_CONVEX_URL }
         $resolvedEndpoint = $null
         if ([string]::IsNullOrWhiteSpace($effectiveConvexUrl)) {
-            $deployment = Resolve-LocalConvexDeployment -RepoRoot $PSScriptRoot
+            $runningCheckout = Find-RunningCheckoutConvexEndpoint -RepoRoot $PSScriptRoot
+            if ($runningCheckout) {
+                $resolvedEndpoint = $runningCheckout
+                Write-LauncherStep "Using this checkout's running Convex server ($($resolvedEndpoint.ApiUrl))." 'Green'
+            }
+            else {
+                $deployment = Resolve-LocalConvexDeployment -RepoRoot $PSScriptRoot
 
-            $session = Enter-ManagedConvexSession -RepoRoot $PSScriptRoot -Deployment $deployment -TimeoutSeconds $TimeoutSeconds
-            $leaseRegistered = $session.LeaseRegistered
-            $convex = $session.StartedServer
-            $resolvedEndpoint = $session.Endpoint
-            if ($convex) {
-                $resolvedEndpoint = Wait-ConvexReady -Server $convex -TimeoutSeconds $TimeoutSeconds
-                Write-LauncherStep "Convex functions ready ($($resolvedEndpoint.ApiUrl))." 'Green'
+                $session = Enter-ManagedConvexSession -RepoRoot $PSScriptRoot -Deployment $deployment -TimeoutSeconds $TimeoutSeconds
+                $leaseRegistered = $session.LeaseRegistered
+                $convex = $session.StartedServer
+                $resolvedEndpoint = $session.Endpoint
+                if ($convex) {
+                    $resolvedEndpoint = Wait-ConvexReady -Server $convex -TimeoutSeconds $TimeoutSeconds
+                    Write-LauncherStep "Convex functions ready ($($resolvedEndpoint.ApiUrl))." 'Green'
+                }
             }
         }
 

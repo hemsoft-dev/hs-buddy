@@ -185,15 +185,22 @@ function Invoke-Main {
 
         $resolvedEndpoint = $null
         if ($manageLocalConvex) {
-            $deployment = Resolve-LocalConvexDeployment -RepoRoot $PSScriptRoot
-            if (-not $RunSetup) {
-                Invoke-RepoSetupIfNeeded -RepoRoot $PSScriptRoot -RunSetup $false
+            $runningCheckout = Find-RunningCheckoutConvexEndpoint -RepoRoot $PSScriptRoot
+            if ($runningCheckout) {
+                $resolvedEndpoint = $runningCheckout
+                Write-LauncherStep "Using this checkout's running Convex server ($($resolvedEndpoint.ApiUrl))." 'Green'
             }
+            else {
+                $deployment = Resolve-LocalConvexDeployment -RepoRoot $PSScriptRoot
+                if (-not $RunSetup) {
+                    Invoke-RepoSetupIfNeeded -RepoRoot $PSScriptRoot -RunSetup $false
+                }
 
-            $session = Enter-ManagedConvexSession -RepoRoot $PSScriptRoot -Deployment $deployment -TimeoutSeconds $TimeoutSeconds
-            $leaseRegistered = $session.LeaseRegistered
-            $convex = $session.StartedServer
-            $resolvedEndpoint = $session.Endpoint
+                $session = Enter-ManagedConvexSession -RepoRoot $PSScriptRoot -Deployment $deployment -TimeoutSeconds $TimeoutSeconds
+                $leaseRegistered = $session.LeaseRegistered
+                $convex = $session.StartedServer
+                $resolvedEndpoint = $session.Endpoint
+            }
         }
 
         $binary = Resolve-BuddyBinary -RustDir $rustDir -UseRelease $UseRelease
