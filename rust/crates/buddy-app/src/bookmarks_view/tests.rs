@@ -1112,3 +1112,36 @@ fn the_list_renders_before_its_favicons_arrive(cx: &mut gpui_kit::TestAppContext
     visual.run_until_parked();
     assert!(visual.debug_bounds("bookmark-card-favicon-rust").is_some());
 }
+
+#[gpui_kit::test]
+fn dropdown_category_filter_updates_list_without_changing_tab_destination(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let fake = Fake::with(library());
+    let (mut visual, view) = open(cx, &fake);
+    assert_eq!(
+        view.read_with(&visual, |state, _| state.destination(view.clone()).key),
+        "bookmarks:"
+    );
+    view.update(&mut visual, |view, cx| {
+        view.filter_category(Some("News".into()), cx)
+    });
+    visual.run_until_parked();
+    assert_eq!(
+        view.read_with(&visual, |view, _| view.filter.category.clone()),
+        "News"
+    );
+    // Filtering via the dropdown does not open a new global tab destination.
+    assert_eq!(
+        view.read_with(&visual, |state, _| state.destination(view.clone()).key),
+        "bookmarks:"
+    );
+    // Explicit sidebar selection still updates the global tab destination.
+    view.update(&mut visual, |view, cx| {
+        view.select_category(Some("Dev".into()), cx)
+    });
+    assert_eq!(
+        view.read_with(&visual, |state, _| state.destination(view.clone()).key),
+        "bookmarks:Dev"
+    );
+}

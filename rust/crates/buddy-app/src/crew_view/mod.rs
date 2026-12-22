@@ -57,6 +57,7 @@ pub(super) struct Changes {
 }
 
 pub struct CrewView {
+    pub(crate) shell_navigation: bool,
     store: Option<Arc<Store>>,
     projects: Vec<Project>,
     /// By project id.
@@ -167,6 +168,7 @@ impl CrewView {
         })
         .detach();
         Self {
+            shell_navigation: false,
             store: None,
             projects: vec![],
             sessions: HashMap::new(),

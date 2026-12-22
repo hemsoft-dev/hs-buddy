@@ -155,14 +155,14 @@ def qualify(executable, output, session, version):
     repo = str(repository_path)
     try:
         launched = driver.drive("launch-dark", [
-            ("wait_text", "Start a loop"), ("capture", "dashboard-dark"),
+            ("wait_text", "AVAILABLE SCRIPTS"), ("capture", "dashboard-dark"),
             ("content", "New loop"), ("sleep", 1),
             ("input", "Repository", repo), ("input", "Prompt", "quick"), ("capture", "form-dark"),
             ("content", "Launch"), ("wait_cold_start", "RALPH STUB TOOL FOUND IN stub-tools"), ("capture", "running-dark"),
             ("sleep", 8), ("wait_text", "Completed"), ("capture", "completed-dark"),
             ("content", "All loops"), ("sleep", 2), ("capture", "recent-dark"),
         ], record=True)
-        github.check(launched / "dashboard-dark.png", "Ralph Loops", "Start a loop", "Ralph Loop", "Ralph PR", "Ralph Issues")
+        github.check(launched / "dashboard-dark.png", "Ralph Loops", "AVAILABLE SCRIPTS", "Ralph Loop", "Ralph PR", "Ralph Issues")
         github.check(launched / "form-dark.png", "Ralph Loop", "Launch", "Repository", "Provider", "Model",
             "Work agent", "Review agents", "Work iterations", "Repeat cycles", "Merge the PR when it is clean")
         # The quick loop ends about 12 s after this line appears; on a slow runner OCR can take

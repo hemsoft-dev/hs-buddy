@@ -956,3 +956,188 @@ fn advanced_options_are_offered_only_where_the_script_declares_them() {
         );
     }
 }
+
+#[gpui_kit::test]
+fn clicking_selected_sidebar_script_preserves_unsaved_launch_draft(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let (window, view) = open(cx, 1200., 820.);
+    let mut visual = VisualTestContext::from_window(window, cx);
+    attach(&view, root.path(), &mut visual);
+    visual.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.new_form(Script::Ralph, None, window, cx);
+            view.form.as_ref().unwrap().fields["repository"].update(cx, |input, cx| {
+                input.set_value("/unsaved/draft/repo", window, cx)
+            });
+        })
+    });
+    let draft_before = view.read_with(&visual, |view, cx| {
+        view.form.as_ref().unwrap().fields["repository"]
+            .read(cx)
+            .value()
+            .to_string()
+    });
+    assert_eq!(draft_before, "/unsaved/draft/repo");
+    visual.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.select_sidebar_script(Script::Ralph, window, cx);
+        })
+    });
+    let draft_after = view.read_with(&visual, |view, cx| {
+        view.form.as_ref().unwrap().fields["repository"]
+            .read(cx)
+            .value()
+            .to_string()
+    });
+    assert_eq!(draft_after, "/unsaved/draft/repo");
+    // Switching to another script opens its form while preserving the first script's draft.
+    visual.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.select_sidebar_script(Script::Pr, window, cx);
+            view.form.as_ref().unwrap().fields["repository"].update(cx, |input, cx| {
+                input.set_value("/pr/draft/repo", window, cx)
+            });
+        })
+    });
+    assert_eq!(
+        view.read_with(&visual, |view, _| view
+            .form
+            .as_ref()
+            .map(|form| form.script.clone())),
+        Some(Script::Pr)
+    );
+    // Returning to Ralph restores the original unsaved draft instead of resetting it.
+    visual.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.select_sidebar_script(Script::Ralph, window, cx);
+        })
+    });
+    let restored_ralph = view.read_with(&visual, |view, cx| {
+        view.form.as_ref().unwrap().fields["repository"]
+            .read(cx)
+            .value()
+            .to_string()
+    });
+    assert_eq!(restored_ralph, "/unsaved/draft/repo");
+    // Returning to Pr restores its unsaved draft as well.
+    visual.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.select_sidebar_script(Script::Pr, window, cx);
+        })
+    });
+    let restored_pr = view.read_with(&visual, |view, cx| {
+        view.form.as_ref().unwrap().fields["repository"]
+            .read(cx)
+            .value()
+            .to_string()
+    });
+    assert_eq!(restored_pr, "/pr/draft/repo");
+    // Returning from a run detail view back to the same script also preserves the draft.
+    visual.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.open_detail("existing-run".into(), cx);
+            assert_eq!(view.page, Page::Detail("existing-run".into()));
+            view.select_sidebar_script(Script::Pr, window, cx);
+            assert_eq!(view.page, Page::Launch);
+        })
+    });
+    let restored_after_detail = view.read_with(&visual, |view, cx| {
+        view.form.as_ref().unwrap().fields["repository"]
+            .read(cx)
+            .value()
+            .to_string()
+    });
+    assert_eq!(restored_after_detail, "/pr/draft/repo");
+    // Navigating to Dashboard and then opening a different script keeps both drafts
+    // and produces distinct tab destinations per script.
+    let pr_key = view.read_with(&visual, |view_state, cx| {
+        view_state.destination(view.clone(), cx).key
+    });
+    visual.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.open_dashboard(cx);
+            assert_eq!(view.page, Page::Dashboard);
+            view.select_sidebar_script(Script::Issues, window, cx);
+            assert_eq!(view.page, Page::Launch);
+        })
+    });
+    let issues_key = view.read_with(&visual, |view_state, cx| {
+        view_state.destination(view.clone(), cx).key
+    });
+    assert_ne!(pr_key, issues_key);
+    visual.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.select_sidebar_script(Script::Pr, window, cx);
+            assert_eq!(view.page, Page::Launch);
+        })
+    });
+    let restored_after_dashboard = view.read_with(&visual, |view, cx| {
+        view.form.as_ref().unwrap().fields["repository"]
+            .read(cx)
+            .value()
+            .to_string()
+    });
+    assert_eq!(restored_after_dashboard, "/pr/draft/repo");
+    // Restoring a Dashboard tab destination also preserves the active draft.
+    let dashboard_destination = view.update(&mut visual, |view_state, cx| {
+        view_state.open_dashboard(cx);
+        view_state.destination(view.clone(), cx)
+    });
+    visual.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.select_sidebar_script(Script::Ralph, window, cx);
+        });
+        (dashboard_destination.restore)(window, cx);
+        view.update(cx, |view, cx| {
+            assert_eq!(view.page, Page::Dashboard);
+            view.select_sidebar_script(Script::Ralph, window, cx);
+        });
+    });
+    let restored_after_tab = view.read_with(&visual, |view, cx| {
+        view.form.as_ref().unwrap().fields["repository"]
+            .read(cx)
+            .value()
+            .to_string()
+    });
+    assert_eq!(restored_after_tab, "/unsaved/draft/repo");
+    // Starting script A and switching to script B's tab before A completes clears
+    // only script A's draft while preserving script B's draft.
+    visual.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.executable = Some(root.path().join("buddy"));
+            view.operate_unlocked(
+                |_, _| Ok(Some("launched-ralph".into())),
+                "Loop started.",
+                None,
+                Some(Script::Ralph),
+                cx,
+            );
+            view.select_sidebar_script(Script::Pr, window, cx);
+        });
+    });
+    visual.run_until_parked();
+    view.read_with(&visual, |view, _| {
+        assert_eq!(view.page, Page::Detail("launched-ralph".into()));
+        assert!(
+            !view
+                .drafts
+                .iter()
+                .any(|draft| draft.script == Script::Ralph)
+        );
+        assert!(view.drafts.iter().any(|draft| draft.script == Script::Pr));
+    });
+    visual.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.select_sidebar_script(Script::Pr, window, cx);
+        });
+    });
+    let preserved_pr = view.read_with(&visual, |view, cx| {
+        view.form.as_ref().unwrap().fields["repository"]
+            .read(cx)
+            .value()
+            .to_string()
+    });
+    assert_eq!(preserved_pr, "/pr/draft/repo");
+}

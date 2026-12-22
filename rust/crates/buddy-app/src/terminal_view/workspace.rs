@@ -1,6 +1,8 @@
 //! Workspace controls and recursive layout. Process handles remain keyed by pane ID.
+use crate::shell::sidebar;
 use buddy_core::terminal_workspaces::SaveStatus;
-use gpui_kit::base::{Disableable, Selectable};
+use gpui_kit::assets::IconName;
+use gpui_kit::base::Disableable;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
@@ -131,7 +133,7 @@ impl TerminalView {
         }
     }
 
-    fn workspace_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
         let nodes = self
             .editor
             .as_ref()
@@ -139,9 +141,15 @@ impl TerminalView {
             .cloned()
             .unwrap_or_default();
         let active = self.active_node().map(|node| node["id"].clone());
-        h_flex()
-            .flex_wrap()
-            .gap_2()
+        let add = self
+            .new_project("terminal-sidebar-add", "New Project", cx)
+            .icon(IconName::Plus)
+            .ghost()
+            .compact()
+            .tooltip("New Project");
+        let tree = sidebar::tree()
+            .py(zpx(12.))
+            .gap(zpx(4.))
             .children(
                 super::organization::ordered_paths(&nodes)
                     .into_iter()
@@ -158,18 +166,24 @@ impl TerminalView {
                             .as_str()
                             .and_then(crate::theme::try_hex)
                             .unwrap_or(cx.theme().border);
-                        let button = Button::new(format!("terminal-workspace-{index}"))
-                            .label(label)
-                            .selected(active.as_ref() == Some(&node["id"]))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.remember_fields(cx);
-                                this.populate_fields = true;
-                                this.focus_grid = true;
-                                this.edit_workspace(
-                                    |document| document.select_workspace(Some(&click_id)),
-                                    cx,
-                                );
-                            }));
+                        let button = sidebar::row(
+                            format!("terminal-workspace-{index}"),
+                            IconName::Folder,
+                            &label,
+                            active.as_ref() == Some(&node["id"]),
+                            true,
+                            cx,
+                        )
+                        .tooltip(label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.remember_fields(cx);
+                            this.populate_fields = true;
+                            this.focus_grid = true;
+                            this.edit_workspace(
+                                |document| document.select_workspace(Some(&click_id)),
+                                cx,
+                            );
+                        }));
                         div()
                             .id(format!("terminal-ws-drag-{index}"))
                             .border_l_2()
@@ -186,17 +200,95 @@ impl TerminalView {
                             .child(button)
                     }),
             )
+            .child(
+                self.new_project("terminal-new-workspace", "New Project", cx)
+                    .label("+ New Project")
+                    .ghost()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .text_color(cx.theme().muted_foreground)
+                    .compact()
+                    .w_full()
+                    .h(zpx(28.)),
+            );
+        sidebar::panel_with_actions("Projects", add, cx)
+            .child(tree)
+            .children(self.idle().then(|| {
+                v_flex()
+                    .p(zpx(8.))
+                    .gap(zpx(4.))
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(self.toolbar(cx))
+                    .children(self.status.clone().map(|text| {
+                        div()
+                            .text_size(zpx(12.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(text)
+                    }))
+            }))
             .into_any_element()
+    }
+
+    // With no open project, leave the workspace free for the creation action.
+    // Recovery, save and comparison controls must always stay in the main pane.
+    fn idle(&self) -> bool {
+        self.editor
+            .as_ref()
+            .is_some_and(|editor| matches!(editor.status(), SaveStatus::Clean))
+            && self.active_node().is_none()
+            && self.remote.is_none()
+            && !self.unsupported_recovery
+            && self.error.is_none()
+            && self.close_workspace.is_none()
+            && self.pending_send.is_none()
+    }
+
+    fn new_project(
+        &self,
+        id: &'static str,
+        accessible_name: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        Button::new(id)
+            .accessibility_label(accessible_name)
+            .disabled(self.editor.is_none())
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.remember_fields(cx);
+                this.populate_fields = true;
+                this.focus_grid = true;
+                let order = this
+                    .editor
+                    .as_ref()
+                    .and_then(|e| e.document().document()["nodes"].as_array())
+                    .map_or(0.0, |nodes| super::organization::next_order(nodes, None));
+                this.edit_workspace(
+                    |d| {
+                        d.add_workspace(
+                            &uuid::Uuid::new_v4().to_string(),
+                            &uuid::Uuid::new_v4().to_string(),
+                            "Workspace",
+                            None,
+                            "",
+                            order,
+                        )
+                    },
+                    cx,
+                );
+            }))
     }
 
     fn toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut toolbar = h_flex()
             .flex_wrap()
-            .gap_2()
-            .child(self.workspace_tabs(cx))
+            .gap(zpx(6.))
             .child(
                 Button::new("terminal-folder-view")
-                    .label("Folder View")
+                    .compact()
+                    .ghost()
+                    .icon(IconName::FolderOpen)
+                    .accessibility_label("Folder View")
+                    .tooltip("Folder View")
                     .disabled(!self.visible_panes().iter().any(|(id, cwd)| {
                         Some(id) == self.selected_pane.as_ref() && !cwd.is_empty()
                     }))
@@ -212,6 +304,8 @@ impl TerminalView {
             )
             .child(
                 Button::new("terminal-properties-toggle")
+                    .ghost()
+                    .compact()
                     .label(if self.show_properties {
                         "Hide workspace details"
                     } else {
@@ -224,6 +318,8 @@ impl TerminalView {
             )
             .child(
                 Button::new("terminal-prompts-toggle")
+                    .ghost()
+                    .compact()
                     .label(if self.show_prompts {
                         "Hide prompts"
                     } else {
@@ -236,36 +332,12 @@ impl TerminalView {
                     })),
             )
             .child(
-                Button::new("terminal-new-workspace")
-                    .label("New workspace")
-                    .disabled(self.editor.is_none())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.remember_fields(cx);
-                        this.populate_fields = true;
-                        this.focus_grid = true;
-                        let order = this
-                            .editor
-                            .as_ref()
-                            .and_then(|e| e.document().document()["nodes"].as_array())
-                            .map_or(0.0, |nodes| super::organization::next_order(nodes, None));
-                        this.edit_workspace(
-                            |d| {
-                                d.add_workspace(
-                                    &uuid::Uuid::new_v4().to_string(),
-                                    &uuid::Uuid::new_v4().to_string(),
-                                    "Workspace",
-                                    None,
-                                    "",
-                                    order,
-                                )
-                            },
-                            cx,
-                        );
-                    })),
-            )
-            .child(
                 Button::new("terminal-reload")
-                    .label("Reload saved layout")
+                    .compact()
+                    .ghost()
+                    .icon(IconName::RefreshCw)
+                    .accessibility_label("Reload saved layout")
+                    .tooltip("Reload saved layout")
                     .disabled(self.loading)
                     .on_click(cx.listener(|this, _, _, cx| this.load(cx))),
             );
@@ -657,9 +729,21 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.populate(window, cx);
-        let mut header = v_flex().gap_2().p_3().child(self.toolbar(cx));
+        let idle = self.idle();
+        let mut header = v_flex()
+            .gap(zpx(6.))
+            .px(zpx(12.))
+            .py(zpx(4.))
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .children((!idle).then(|| self.toolbar(cx)));
         if let Some(status) = &self.status {
-            header = header.child(div().child(status.clone()));
+            header = header.child(
+                div()
+                    .text_size(zpx(12.))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(status.clone()),
+            );
         }
         if let Some(error) = &self.error {
             header = header.child(div().text_color(cx.theme().danger).child(error.clone()));
@@ -754,38 +838,52 @@ impl TerminalView {
                 cx,
             )
         } else {
-            div()
-                .p_4()
-                .child("Create or select a workspace to open a shell.")
+            h_flex()
+                .size_full()
+                .justify_center()
+                .child(
+                    self.new_project("terminal-empty-add", "Create Project", cx)
+                        .label("Create Project")
+                        .h(zpx(30.))
+                        .px(zpx(12.))
+                        .rounded(crate::zoom::scaled(cx, 4.))
+                        .tooltip("Create or select a workspace to open a shell."),
+                )
                 .into_any_element()
         };
         let main = v_flex()
             .flex_1()
-            .min_w_0()
+            .min_w(zpx(120.0))
+            .overflow_hidden()
             .h_full()
             .min_h_0()
-            .child(
+            .children((!idle).then(|| {
                 div()
                     .h_auto()
                     .flex_shrink_0()
-                    .max_h(zpx(300.0))
+                    .max_h(zpx(300.))
                     .overflow_y_scrollbar()
-                    .child(header),
-            )
+                    .child(header)
+            }))
             .child(self.pane_actions(cx))
             .child(div().flex_1().min_h_0().min_w_0().child(content))
-            .child(
+            .children((!idle).then(|| {
                 div()
                     .px_3()
                     .py_1()
                     .text_color(cx.theme().muted_foreground)
-                    .child(format!("{state} · Ctrl+Shift+P focuses workspace controls")),
-            );
-        let mut root = h_flex().size_full().min_h_0().child(main);
+                    .text_size(zpx(12.))
+                    .child(format!("{state} · Ctrl+Shift+P focuses workspace controls"))
+            }));
+        let mut root = h_flex().size_full().min_h_0().overflow_hidden().child(main);
         if self.show_prompts {
             root = root.child(
                 div()
                     .w(zpx(320.0))
+                    .max_w(gpui_kit::relative(0.45))
+                    .min_w_0()
+                    .flex_shrink_1()
+                    .overflow_hidden()
                     .h_full()
                     .min_h_0()
                     .border_l_1()

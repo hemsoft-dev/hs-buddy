@@ -205,7 +205,7 @@ impl TodoistView {
         body.into_any_element()
     }
 
-    pub(super) fn render_tasks(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_tasks(&self, count: &mut usize, cx: &mut Context<Self>) -> AnyElement {
         let mut body = v_flex().gap_2().flex_1().min_h_0();
         if self.pane == Pane::Projects && self.project.is_none() {
             let projects = self
@@ -340,7 +340,9 @@ impl TodoistView {
             }
         }
 
-        let matching_tasks = sections.iter().any(|section| !section.tasks.is_empty());
+        let matching_count: usize = sections.iter().map(|section| section.tasks.len()).sum();
+        let matching_tasks = matching_count > 0;
+        *count = matching_count;
         if self.pane != Pane::Projects {
             let mut controls = h_flex().flex_wrap().gap_1();
             for (index, section) in sections.iter().enumerate() {

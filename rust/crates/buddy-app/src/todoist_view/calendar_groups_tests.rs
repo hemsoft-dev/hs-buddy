@@ -342,3 +342,50 @@ fn upcoming_renders_all_seven_day_sections_with_today_tomorrow_and_empty_days(
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn collapsing_a_calendar_day_keeps_the_matching_task_count(cx: &mut gpui_kit::TestAppContext) {
+    let data = dataset("account-a", 1);
+    let (handle, view) = setup(cx, data.clone());
+    cx.update_window(handle, |_, window, cx| {
+        let mut before = 0;
+        view.update(cx, |view, cx| {
+            let _ = view.render_tasks(&mut before, cx);
+        });
+        assert_eq!(before, 3);
+
+        view.update(cx, |view, cx| {
+            view.toggle_calendar_group(&data.account, "Sun, Nov 1, 2026", cx);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("todoist-complete-today-0").is_none());
+
+        let mut after_upcoming_collapse = 0;
+        view.update(cx, |view, cx| {
+            let _ = view.render_tasks(&mut after_upcoming_collapse, cx);
+        });
+        assert_eq!(after_upcoming_collapse, 3);
+
+        view.update(cx, |view, cx| {
+            view.pane = Pane::Today;
+            cx.notify();
+        });
+        let mut today_before = 0;
+        view.update(cx, |view, cx| {
+            let _ = view.render_tasks(&mut today_before, cx);
+        });
+        assert_eq!(today_before, 2);
+
+        view.update(cx, |view, cx| {
+            view.toggle_calendar_group(&data.account, "Overdue", cx);
+            cx.notify();
+        });
+        let mut today_after = 0;
+        view.update(cx, |view, cx| {
+            let _ = view.render_tasks(&mut today_after, cx);
+        });
+        assert_eq!(today_after, 2);
+    })
+    .unwrap();
+}

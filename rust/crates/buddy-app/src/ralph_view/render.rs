@@ -16,7 +16,11 @@ use gpui_kit::{
 
 use super::form::{Form, script_name};
 use super::{Page, RalphView};
+use crate::shell::sidebar;
+use crate::theme::BuddyPalette;
 use crate::zoom::zpx;
+use gpui_kit::FontWeight;
+use gpui_kit::component::Icon;
 
 /// Log lines kept and shown in the detail view; the file keeps everything.
 const SHOWN_LINES: usize = 5000;
@@ -271,6 +275,165 @@ impl RalphView {
         self.open_launch(form, cx);
     }
 
+    pub(crate) fn set_pane_width(&mut self, width: f32) {
+        // 20px gutters, 320px minimum card width and a 10px gap.
+        self.script_columns = ((width - 30.) / 330.).max(1.) as u16;
+    }
+
+    fn scripts(&self) -> impl Iterator<Item = Script> + '_ {
+        [Script::Ralph, Script::Pr, Script::Issues]
+            .into_iter()
+            .chain(
+                self.templates
+                    .iter()
+                    .map(|t| Script::Template(t.file.clone())),
+            )
+    }
+
+    pub(super) fn select_sidebar_script(
+        &mut self,
+        script: Script,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        crate::view_activity::record(cx);
+        if self.form.as_ref().is_some_and(|form| form.script == script) {
+            self.page = Page::Launch;
+            self.error = None;
+            self.notice = None;
+            cx.notify();
+            return;
+        }
+        if let Some(index) = self.drafts.iter().position(|draft| draft.script == script) {
+            let saved = self.drafts.swap_remove(index);
+            self.open_launch(saved, cx);
+            return;
+        }
+        self.new_form(script, None, window, cx);
+    }
+
+    pub(crate) fn sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let dashboard = sidebar::row(
+            "ralph-dashboard",
+            IconName::LayoutGrid,
+            "Dashboard",
+            matches!(self.page, Page::Dashboard),
+            true,
+            cx,
+        )
+        .disabled(self.busy)
+        .on_click(cx.listener(|this, _, _, cx| {
+            crate::view_activity::record(cx);
+            this.open_dashboard(cx)
+        }));
+        let mut tree = sidebar::tree().child(dashboard);
+        let active = self.runs.iter().filter(|run| run.state.is_active()).count();
+        for (index, (label, icon, count)) in [
+            ("Core Scripts", IconName::SquareTerminal, 0),
+            ("Templates", IconName::FileText, self.templates.len()),
+            ("Runs", IconName::Activity, active),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let open = self.expanded[index];
+            let group = Button::new(("ralph-group", index))
+                .ghost()
+                .compact()
+                .w_full()
+                .h(zpx(28.))
+                .px(zpx(2.))
+                .flex_shrink_0()
+                .accessibility_label(label)
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .gap(zpx(4.))
+                        .child(
+                            Icon::new(if open {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            })
+                            .size(zpx(12.)),
+                        )
+                        .child(Icon::new(icon).size(zpx(15.)))
+                        .child(div().flex_1().text_size(zpx(13.)).child(label))
+                        .children((count > 0).then(|| {
+                            div()
+                                .rounded(zpx(9.))
+                                .px(zpx(5.))
+                                .text_size(zpx(11.))
+                                .bg(cx.theme().primary)
+                                .text_color(cx.theme().primary_foreground)
+                                .child(count.to_string())
+                        })),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.expanded[index] = !open;
+                    cx.notify()
+                }));
+            tree = tree.child(group);
+            if !open {
+                continue;
+            }
+            if index == 2 {
+                if self.runs.is_empty() {
+                    tree = tree.child(muted("No runs yet", cx).pl(zpx(24.)));
+                }
+                for (i, run) in self.runs.iter().enumerate() {
+                    let id = run.request.id.clone();
+                    tree = tree.child(
+                        sidebar::row(
+                            ("ralph-nav-run", i),
+                            IconName::Activity,
+                            &title(run, &self.templates),
+                            self.detail_id().as_ref() == Some(&id),
+                            true,
+                            cx,
+                        )
+                        .disabled(self.busy)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            crate::view_activity::record(cx);
+                            this.open_detail(id.clone(), cx)
+                        })),
+                    );
+                }
+            } else {
+                for (i, script) in self
+                    .scripts()
+                    .enumerate()
+                    .filter(|(_, s)| matches!(s, Script::Template(_)) == (index == 1))
+                {
+                    let selected = matches!(self.page, Page::Launch)
+                        && self.form.as_ref().is_some_and(|form| form.script == script);
+                    let item = sidebar::row(
+                        ("ralph-nav-script", i),
+                        if index == 0 {
+                            IconName::Play
+                        } else {
+                            IconName::FileText
+                        },
+                        &script_name(&script, &self.templates),
+                        selected,
+                        true,
+                        cx,
+                    )
+                    .h(zpx(24.))
+                    .disabled(self.busy || self.catalog.is_none())
+                    .tooltip(self.script_description(&script))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_sidebar_script(script.clone(), window, cx)
+                    }));
+                    tree = tree.child(div().pl(zpx(12.)).child(item));
+                }
+            }
+        }
+        sidebar::panel("Ralph Loops", cx)
+            .child(tree)
+            .into_any_element()
+    }
+
     fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut buttons = h_flex().flex_wrap().gap_2();
         match self.page {
@@ -278,12 +441,22 @@ impl RalphView {
                 buttons = buttons
                     .child(
                         Button::new("ralph-refresh")
-                            .label("Refresh")
+                            .compact()
+                            .h(zpx(24.))
+                            .icon(IconName::RefreshCw)
+                            .accessibility_label("Refresh")
+                            .tooltip("Refresh")
                             .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
                     )
                     .child(
                         Button::new("ralph-new")
-                            .label("New loop")
+                            .primary()
+                            .compact()
+                            .h(zpx(24.))
+                            .rounded(crate::zoom::scaled(cx, 4.))
+                            .icon(IconName::Plus)
+                            .label("New Loop")
+                            .accessibility_label("New loop")
                             .disabled(self.catalog.is_none() || self.busy)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.new_form(Script::Ralph, None, window, cx)
@@ -310,7 +483,18 @@ impl RalphView {
             .items_center()
             .gap_3()
             .debug_selector(|| "ralph-header".into())
-            .child(div().text_xl().child("Ralph Loops"))
+            .justify_between()
+            .px(zpx(20.))
+            .pt(zpx(16.))
+            .pb(zpx(12.))
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                div()
+                    .text_size(zpx(16.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Ralph Loops"),
+            )
             .child(buttons)
             .into_any_element()
     }
@@ -333,46 +517,86 @@ impl RalphView {
     }
 
     fn render_scripts(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut scripts: Vec<(Script, String, String)> = vec![
-            (Script::Ralph, BUILT_IN[0].0.into(), BUILT_IN[0].1.into()),
-            (Script::Pr, BUILT_IN[1].0.into(), BUILT_IN[1].1.into()),
-            (Script::Issues, BUILT_IN[2].0.into(), BUILT_IN[2].1.into()),
-        ];
-        scripts.extend(self.templates.iter().map(|template| {
-            (
-                Script::Template(template.file.clone()),
-                template.name.clone(),
-                format!("{}.", template.description),
-            )
-        }));
+        let palette = *BuddyPalette::global(cx);
         let mut list = v_flex()
-            .gap_2()
+            .gap(zpx(10.))
             .debug_selector(|| "ralph-scripts".into())
-            .child(div().text_lg().child("Start a loop"));
+            .child(
+                div()
+                    .text_size(zpx(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette.text_secondary)
+                    .child(format!(
+                        "AVAILABLE SCRIPTS ({})",
+                        BUILT_IN.len() + self.templates.len()
+                    )),
+            );
         if self.catalog.is_none() {
             list = list.child(muted("Loading scripts…", cx));
         }
-        for (index, (script, name, description)) in scripts.into_iter().enumerate() {
-            list = list.child(
-                h_flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        div().w(zpx(240.)).child(
-                            Button::new(("ralph-script", index))
-                                .label(name)
-                                .w_full()
-                                .disabled(self.catalog.is_none() || self.busy)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.new_form(script.clone(), None, window, cx)
-                                })),
-                        ),
-                    )
-                    .child(muted(description, cx).flex_1().min_w(zpx(200.))),
+        let mut grid = div().grid().grid_cols(self.script_columns).gap(zpx(10.));
+        for (index, script) in self.scripts().enumerate() {
+            let name = script_name(&script, &self.templates);
+            let filename = match &script {
+                Script::Template(file) => file.clone(),
+                _ => script.relative_path().trim_end_matches(".ps1").to_string(),
+            };
+            let card = v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(zpx(6.))
+                .child(
+                    h_flex()
+                        .gap(zpx(8.))
+                        .text_size(zpx(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(
+                            Icon::new(IconName::FileText)
+                                .size(zpx(16.))
+                                .text_color(cx.theme().primary),
+                        )
+                        .child(name.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(zpx(12.))
+                        .line_height(zpx(17.))
+                        .text_color(palette.text_secondary)
+                        .whitespace_normal()
+                        .child(self.script_description(&script)),
+                )
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .text_color(palette.text_muted)
+                        .child(
+                            div()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_size(zpx(11.))
+                                .truncate()
+                                .child(filename),
+                        )
+                        .child(Icon::new(IconName::Play).size(zpx(12.))),
+                );
+            grid = grid.child(
+                Button::new(("ralph-script", index))
+                    .accessibility_label(name)
+                    .w_full()
+                    .h_auto()
+                    .min_h(zpx(90.))
+                    .p(zpx(12.))
+                    .bg(cx.theme().secondary)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded(crate::zoom::scaled(cx, 6.))
+                    .child(card)
+                    .disabled(self.catalog.is_none() || self.busy)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_sidebar_script(script.clone(), window, cx)
+                    })),
             );
         }
-        list.into_any_element()
+        list.child(grid).into_any_element()
     }
 
     fn render_run_row(&self, index: usize, run: &Run, cx: &mut Context<Self>) -> AnyElement {
@@ -458,12 +682,6 @@ impl RalphView {
         }
         let (active, recent): (Vec<&Run>, Vec<&Run>) =
             self.runs.iter().partition(|run| run.state.is_active());
-        if self.runs.is_empty() {
-            body = body.child(muted(
-                "No runs yet. Choose a script above to start a loop.",
-                cx,
-            ));
-        }
         for (heading, runs, offset) in [("Active", active, 0), ("Recent", recent, 1000)] {
             if runs.is_empty() {
                 continue;
@@ -603,7 +821,7 @@ impl RalphView {
                         Button::new("ralph-close")
                             .label("Close")
                             .disabled(busy)
-                            .on_click(cx.listener(|this, _, _, cx| this.open_dashboard(cx))),
+                            .on_click(cx.listener(|this, _, _, cx| this.close_launch(cx))),
                     ),
             )
             .child(muted(self.script_description(&script), cx))
@@ -1059,11 +1277,9 @@ impl RalphView {
             .id("ralph-view")
             .size_full()
             .overflow_y_scroll()
-            .p_4()
-            .gap_3()
             .child(self.render_header(cx))
-            .child(self.render_messages(cx))
-            .child(content)
+            .child(div().px(zpx(20.)).child(self.render_messages(cx)))
+            .child(v_flex().px(zpx(20.)).py(zpx(16.)).child(content))
             .into_any_element()
     }
 }
