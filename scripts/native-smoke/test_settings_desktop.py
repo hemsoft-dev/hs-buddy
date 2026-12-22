@@ -395,6 +395,14 @@ class DraftReadVerification(unittest.TestCase):
                 patch.object(desktop, "run", side_effect=["", "draft audlo", "draft audio"]):
             desktop.verify_draft(self.capture(), "Notification audio file", "draft audio")
 
+    def test_two_column_font_draft_passes_column_sibling_to_ocr(self):
+        label = dict(left=360, save=dict(left=720, top=281, height=11))
+        with patch.object(desktop.ocr, "locate_image", return_value=label) as locate, \
+                patch.object(desktop, "run", side_effect=["", "Draft font"]):
+            desktop.verify_draft(self.capture(), "Interface font", "Draft font")
+        locate.assert_called_once_with(
+            locate.call_args.args[0], "Interface font", field=True, save_row=True, column_sibling="Monospace font")
+
 
 class LabeledInputs(unittest.TestCase):
     def test_macos_ocr_failure_recaptures_but_still_requires_the_exact_label_before_deadline(self):
@@ -1285,16 +1293,21 @@ class WindowsScrollAnchors(unittest.TestCase):
             if depth == 0:
                 break
         calls = "\n".join(
-            f"$t = Get-OwnedLabelTarget @{{ left=332; top=224; width=42; height=14 }} '{mode}' 1044 2 20; "
-            "'{0},{1}' -f $t.X, $t.Y"
-            for mode in ("field", "input", "leftfield", "rightfield", "save", "button"))
+            [
+                f"$t = Get-OwnedLabelTarget @{{ left=332; top=224; width=42; height=14 }} '{mode}' 1044 2 20; "
+                "'{0},{1}' -f $t.X, $t.Y"
+                for mode in ("field", "input", "leftfield", "rightfield", "save", "button")
+            ] + [
+                "$t = Get-OwnedLabelTarget @{ left=776; top=224; width=90; height=14 } 'leftfield' 1200 1 20; '{0},{1}' -f $t.X, $t.Y",
+                "$t = Get-OwnedLabelTarget @{ left=776; top=224; width=90; height=14 } 'rightfield' 1200 1 20; '{0},{1}' -f $t.X, $t.Y",
+            ])
         with tempfile.TemporaryDirectory(prefix="buddy-field-target-") as root:
             script = Path(root) / "target.ps1"
             script.write_text("\n".join(block) + "\n" + calls + "\n", encoding="utf-8")
             result = subprocess.run(["pwsh", "-NoProfile", "-File", str(script)], capture_output=True, text=True,
                 encoding="utf-8", timeout=60, check=True,
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
-        self.assertEqual(result.stdout.split(), ["522,278", "372,278", "261,278", "783,278", "946,278", "353,231"])
+        self.assertEqual(result.stdout.split(), ["522,278", "372,278", "510,278", "866,278", "946,278", "353,231", "564,258", "988,258"])
 
     @unittest.skipUnless(shutil.which("pwsh"), "PowerShell is required to execute the Windows action case")
     def test_visible_target_never_requires_its_scroll_anchor(self):

@@ -182,8 +182,18 @@ function Get-OwnedLabelTarget($Box, [string] $Mode, [double] $Width, [double] $S
     $y = $Box.top + $Box.height / 2
     if ($Mode -in @('input', 'field', 'leftfield', 'rightfield', 'save')) { $y = $Box.top + $Box.height + $LabelBottomOffset * $Scale; $x = $Box.left + 20 * $Scale }
     if ($Mode -eq 'field') { $x = $Width / 2 }
-    if ($Mode -eq 'leftfield') { $x = $Width / 4 }
-    if ($Mode -eq 'rightfield') { $x = 3 * $Width / 4 }
+    if ($Mode -in @('leftfield', 'rightfield')) {
+        # Derive both two-column centers from the measured OCR label so the left
+        # shell sidebar never pushes `leftfield` outside the workspace.
+        if ($Box.left -lt ($Width / 2)) {
+            $span = $Width - $Box.left
+            $x = if ($Mode -eq 'leftfield') { $Box.left + $span / 4 } else { $Box.left + 3 * $span / 4 }
+        }
+        else {
+            $colW = $Width - $Box.left
+            $x = if ($Mode -eq 'leftfield') { [Math]::Max(20 * $Scale, $Box.left - $colW / 2) } else { $Box.left + $colW / 2 }
+        }
+    }
     if ($Mode -eq 'save') { $x = $Width - 49 * $Scale }
     if ($Box.PSObject.Properties['save'] -and $null -ne $Box.save) {
         $y = $Box.save.top + $Box.save.height / 2

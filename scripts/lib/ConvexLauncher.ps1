@@ -796,12 +796,14 @@ function Resolve-LocalConvexDeployment([string] $RepoRoot) {
         throw (Get-LinkedDeploymentErrorMessage -Description "self-hosted Convex settings (CONVEX_SELF_HOSTED_URL/CONVEX_SELF_HOSTED_ADMIN_KEY) in $source" -ResetHint $hint)
     }
 
-    $effectiveDeployKey = if ($envLocalValues['CONVEX_DEPLOY_KEY']) { $envLocalValues['CONVEX_DEPLOY_KEY'] } else { $dotEnvValues['CONVEX_DEPLOY_KEY'] }
-    if ($effectiveDeployKey) {
-        $fromLocal = [bool]$envLocalValues['CONVEX_DEPLOY_KEY']
-        $source = if ($fromLocal) { '.env.local' } else { '.env' }
-        $hint = if ($fromLocal) { 'remove `.env.local` and `.convex/local/default`' } else { 'remove `CONVEX_DEPLOY_KEY` from `.env` (and any `.env.local` or `.convex/local/default`)' }
-        throw (Get-LinkedDeploymentErrorMessage -Description "a deploy-key Convex configuration (CONVEX_DEPLOY_KEY) in $source" -ResetHint $hint)
+    foreach ($deployKeyName in @('CONVEX_DEPLOY_KEY', 'CONVEX_DEPLOYMENT_TOKEN')) {
+        $effectiveDeployKey = if ($envLocalValues[$deployKeyName]) { $envLocalValues[$deployKeyName] } else { $dotEnvValues[$deployKeyName] }
+        if ($effectiveDeployKey) {
+            $fromLocal = [bool]$envLocalValues[$deployKeyName]
+            $source = if ($fromLocal) { '.env.local' } else { '.env' }
+            $hint = if ($fromLocal) { 'remove `.env.local` and `.convex/local/default`' } else { 'remove `' + $deployKeyName + '` from `.env` (and any `.env.local` or `.convex/local/default`)' }
+            throw (Get-LinkedDeploymentErrorMessage -Description "a deploy-key Convex configuration ($deployKeyName) in $source" -ResetHint $hint)
+        }
     }
 
     foreach ($urlKey in @('VITE_CONVEX_URL', 'VITE_CONVEX_SITE_URL')) {
@@ -1132,11 +1134,8 @@ function Get-VerifiedReusableEndpointFromReceipt([string] $RepoRoot, [string] $D
         $uri = [System.Uri]([string]$Receipt.apiUrl)
         $portVerified = Test-PortOwnedByProcessTree -Port $uri.Port -RootPid $serverPid
         if (-not $portVerified -and -not $IsWindows -and -not (Test-HasSocketOwnerInspectionTool)) {
-            # Unix host without lsof/ss/fuser: receipt is in the private user-owned
-            # launcher state dir, watcher PID + start time are live, its log reported
-            # readiness, and the loopback endpoint answers this repo's Convex query.
-            $portVerified = ((Get-ConvexLogText -RepoRoot $normalizedRoot) -match 'Convex functions ready') -and
-                (Test-ConvexFunctionsReady -ApiUrl ([string]$Receipt.apiUrl))
+            $portVerified = Test-PortOwnedByWatcherChildOnUnix -Port $uri.Port -RootPid $serverPid `
+                -RepoRoot $normalizedRoot -ApiUrl ([string]$Receipt.apiUrl) -ExpectedDeployment $activeDeployment
         }
         if ($portVerified) {
             $siteUrl = if (Test-LoopbackHttpUrl -Value ([string]$Receipt.siteUrl)) { [string]$Receipt.siteUrl } else { Get-LocalConvexSiteUrl -Port ($uri.Port + 1) }
@@ -1163,7 +1162,8 @@ function Get-VerifiedReusableEndpointFromReceipt([string] $RepoRoot, [string] $D
             $liveUri = [System.Uri]$resolved.ApiUrl
             $liveVerified = Test-PortOwnedByProcessTree -Port $liveUri.Port -RootPid $serverPid
             if (-not $liveVerified -and -not $IsWindows -and -not (Test-HasSocketOwnerInspectionTool)) {
-                $liveVerified = Test-ConvexFunctionsReady -ApiUrl $resolved.ApiUrl
+                $liveVerified = Test-PortOwnedByWatcherChildOnUnix -Port $liveUri.Port -RootPid $serverPid `
+                    -RepoRoot $normalizedRoot -ApiUrl $resolved.ApiUrl -ExpectedDeployment $activeDeployment
             }
             if ($liveVerified) {
                 $stopWhenIdle = $Receipt.PSObject.Properties['stopWhenIdle'] -and [bool]$Receipt.stopWhenIdle
@@ -1263,6 +1263,90 @@ function Find-ExternalCheckoutConvexEndpoint([string] $RepoRoot, [string] $Deplo
     return $null
 }
 
+function Get-ConvexInstanceName([string] $ApiUrl) {
+    if (-not (Test-LoopbackHttpUrl -Value $ApiUrl)) { return $null }
+    try {
+        $resp = Invoke-WebRequest -Method Get -Uri ($ApiUrl.TrimEnd('/') + '/instance_name') -TimeoutSec 2 -ErrorAction Stop
+        if ($resp.StatusCode -eq 200 -and $resp.Content) {
+            return ([string]$resp.Content).Trim()
+        }
+    }
+    catch {
+        Write-Verbose "Could not query Convex instance name at ${ApiUrl}: $_"
+    }
+    return $null
+}
+
+function Test-PortOwnedByWatcherChildOnUnix([int] $Port, [int] $RootPid, [string] $RepoRoot, [string] $ApiUrl, [string] $ExpectedDeployment = '') {
+    # Fallback ONLY for Unix hosts without lsof/ss/fuser: require BOTH a live
+    # `convex-local-backend` descendant of $RootPid running with this checkout's
+    # exact `--port` and `--local-storage` under `.convex/local/default` AND the
+    # live loopback listener answering `/instance_name` with that exact child's
+    # `--instance-name` plus a passing `bookmarks:listCategories` readiness query.
+    if ($Port -le 0 -or $RootPid -le 0 -or -not (Test-LoopbackHttpUrl -Value $ApiUrl)) { return $false }
+    $normalizedRoot = Get-NormalizedRepoRoot -RepoRoot $RepoRoot
+    $parentMap = Get-ProcessParentMap
+    if ($parentMap.Count -eq 0) { return $false }
+
+    $childrenByParent = @{}
+    foreach ($entry in $parentMap.GetEnumerator()) {
+        $childPid = [int]$entry.Key
+        $parentPid = [int]$entry.Value
+        if (-not $childrenByParent.ContainsKey($parentPid)) {
+            $childrenByParent[$parentPid] = [System.Collections.Generic.List[int]]::new()
+        }
+        $childrenByParent[$parentPid].Add($childPid)
+    }
+
+    $queue = [System.Collections.Generic.Queue[int]]::new()
+    $visited = [System.Collections.Generic.HashSet[int]]::new()
+    $queue.Enqueue($RootPid)
+    [void]$visited.Add($RootPid)
+
+    $expectedStorage = Get-NormalizedRepoRoot -RepoRoot (Join-Path (Get-ExpectedConvexStateDir -RepoRoot $normalizedRoot) 'convex_local_storage')
+    $matchedInstance = $null
+
+    while ($queue.Count -gt 0) {
+        $current = $queue.Dequeue()
+        if ($childrenByParent.ContainsKey($current)) {
+            foreach ($child in $childrenByParent[$current]) {
+                if (-not $visited.Add($child)) { continue }
+                $queue.Enqueue($child)
+                $cmdLine = Get-ProcessCommandLine -ProcessId $child
+                if (-not $cmdLine -or $cmdLine -notmatch 'convex-local-backend') { continue }
+                $actualPort = Get-CommandLineFlagValue -CommandLine $cmdLine -Flag '--port'
+                $parsedPort = 0
+                if (-not $actualPort -or -not [int]::TryParse($actualPort, [ref]$parsedPort) -or $parsedPort -ne $Port) { continue }
+                $actualStorage = Get-CommandLineFlagValue -CommandLine $cmdLine -Flag '--local-storage'
+                $actualInstance = Get-CommandLineFlagValue -CommandLine $cmdLine -Flag '--instance-name'
+                if (-not $actualStorage -or -not $actualInstance) { continue }
+                if (Test-RepoRootEqual -Left (Get-NormalizedRepoRoot -RepoRoot $actualStorage) -Right $expectedStorage) {
+                    $matchedInstance = $actualInstance
+                    break
+                }
+            }
+            if ($matchedInstance) { break }
+        }
+    }
+
+    if (-not $matchedInstance) { return $false }
+    $liveInstance = Get-ConvexInstanceName -ApiUrl $ApiUrl
+    if (-not $liveInstance -or $liveInstance -cne $matchedInstance) { return $false }
+    $matchedDep = if ($matchedInstance.StartsWith('anonymous-', [System.StringComparison]::Ordinal)) {
+        "anonymous:$matchedInstance"
+    }
+    elseif ($matchedInstance.StartsWith('local-', [System.StringComparison]::Ordinal)) {
+        "local:$matchedInstance"
+    }
+    else {
+        return $false
+    }
+    if (-not (Test-DeploymentMatchesCheckout -RepoRoot $normalizedRoot -ReceiptDeployment $matchedDep -RequestedDeployment $ExpectedDeployment)) {
+        return $false
+    }
+    return (Test-ConvexFunctionsReady -ApiUrl $ApiUrl)
+}
+
 function Test-ConvexFunctionsReady([string] $ApiUrl) {
     if (-not (Test-LoopbackHttpUrl -Value $ApiUrl)) { return $false }
     try {
@@ -1309,8 +1393,10 @@ function Find-RunningCheckoutConvexEndpoint([string] $RepoRoot) {
     $envLocalValues = if (Test-Path -LiteralPath $envLocalPath) { Read-EnvFileValues -Path $envLocalPath } else { @{} }
     $dotEnvValues = if (Test-Path -LiteralPath $dotEnvPath) { Read-EnvFileValues -Path $dotEnvPath } else { @{} }
 
-    $effectiveDeployKey = if ($envLocalValues['CONVEX_DEPLOY_KEY']) { $envLocalValues['CONVEX_DEPLOY_KEY'] } else { $dotEnvValues['CONVEX_DEPLOY_KEY'] }
-    if ($effectiveDeployKey) { return $null }
+    foreach ($deployKeyName in @('CONVEX_DEPLOY_KEY', 'CONVEX_DEPLOYMENT_TOKEN')) {
+        $effectiveDeployKey = if ($envLocalValues[$deployKeyName]) { $envLocalValues[$deployKeyName] } else { $dotEnvValues[$deployKeyName] }
+        if ($effectiveDeployKey) { return $null }
+    }
 
     $effectiveViteUrl = if ($envLocalValues['VITE_CONVEX_URL']) { $envLocalValues['VITE_CONVEX_URL'] } else { $dotEnvValues['VITE_CONVEX_URL'] }
     if ($effectiveViteUrl -and -not (Test-LoopbackHttpUrl -Value $effectiveViteUrl)) { return $null }
@@ -1490,58 +1576,59 @@ function Enter-ManagedConvexSession(
         while ($true) {
             $attempt = Invoke-WithConvexCheckoutLock -RepoRoot $normalizedRoot -ScriptBlock {
                 Register-ConvexClientLease -RepoRoot $normalizedRoot -ClientPid $ClientPid | Out-Null
-
-                $receipt = Read-ConvexReceipt -RepoRoot $normalizedRoot
-                $verified = Get-VerifiedReusableEndpointFromReceipt -RepoRoot $normalizedRoot -Deployment $Deployment -Receipt $receipt
-                if ($verified) {
-                    return [pscustomobject]@{
-                        Action        = 'Reuse'
-                        Endpoint      = $verified
-                        StartedServer = $null
-                    }
-                }
-
-                if ($receipt -and (Test-RepoRootEqual -Left ([string]$receipt.repoRoot) -Right $normalizedRoot)) {
-                    $receiptPid = if ($receipt.PSObject.Properties['pid'] -and $receipt.pid) { [int]$receipt.pid } else { 0 }
-                    $receiptTicks = Get-ReceiptStartTicks -Receipt $receipt
-                    $receiptReady = $receipt.PSObject.Properties['ready'] -and [bool]$receipt.ready
-                    $matchesDeployment = Test-DeploymentMatchesCheckout -RepoRoot $normalizedRoot -ReceiptDeployment ([string]$receipt.deployment) -RequestedDeployment $Deployment
-                    if ((Test-TrackedProcessAlive -ProcessId $receiptPid -StartTimeTicks $receiptTicks) -and ($matchesDeployment -or -not $receiptReady)) {
-                        # Another launcher in this checkout is currently starting this watcher.
+                try {
+                    $receipt = Read-ConvexReceipt -RepoRoot $normalizedRoot
+                    $verified = Get-VerifiedReusableEndpointFromReceipt -RepoRoot $normalizedRoot -Deployment $Deployment -Receipt $receipt
+                    if ($verified) {
                         return [pscustomobject]@{
-                            Action        = 'Wait'
-                            ServerPid     = $receiptPid
-                            Endpoint      = $null
+                            Action        = 'Reuse'
+                            Endpoint      = $verified
                             StartedServer = $null
                         }
                     }
-                }
 
-                # Reuse a healthy anonymous backend already started in this checkout
-                # (for example via `scripts/runServer.ps1` or `bun run convex:dev`),
-                # verifying function readiness outside the checkout lock before returning.
-                $external = Find-ExternalCheckoutConvexEndpoint -RepoRoot $normalizedRoot -Deployment $Deployment
-                if ($external) {
+                    if ($receipt -and (Test-RepoRootEqual -Left ([string]$receipt.repoRoot) -Right $normalizedRoot)) {
+                        $receiptPid = if ($receipt.PSObject.Properties['pid'] -and $receipt.pid) { [int]$receipt.pid } else { 0 }
+                        $receiptTicks = Get-ReceiptStartTicks -Receipt $receipt
+                        $receiptReady = $receipt.PSObject.Properties['ready'] -and [bool]$receipt.ready
+                        $matchesDeployment = Test-DeploymentMatchesCheckout -RepoRoot $normalizedRoot -ReceiptDeployment ([string]$receipt.deployment) -RequestedDeployment $Deployment
+                        if ((Test-TrackedProcessAlive -ProcessId $receiptPid -StartTimeTicks $receiptTicks) -and ($matchesDeployment -or -not $receiptReady)) {
+                            # Another launcher in this checkout is currently starting this watcher.
+                            return [pscustomobject]@{
+                                Action        = 'Wait'
+                                ServerPid     = $receiptPid
+                                Endpoint      = $null
+                                StartedServer = $null
+                            }
+                        }
+                    }
+
+                    # Reuse a healthy anonymous/local backend already started in this checkout
+                    # (for example via `scripts/runServer.ps1` or `bun run convex:dev`),
+                    # verifying function readiness outside the checkout lock before returning.
+                    $external = Find-ExternalCheckoutConvexEndpoint -RepoRoot $normalizedRoot -Deployment $Deployment
+                    if ($external) {
+                        return [pscustomobject]@{
+                            Action        = 'VerifyExternal'
+                            ServerPid     = $external.ServerPid
+                            Endpoint      = $external
+                            StartedServer = $null
+                        }
+                    }
+
+                    # No live watcher for this checkout; start one atomically while holding the lock.
+                    $server = Start-ConvexServer -RepoRoot $normalizedRoot -Deployment $Deployment -StarterPid $ClientPid
                     return [pscustomobject]@{
-                        Action        = 'VerifyExternal'
-                        ServerPid     = $external.ServerPid
-                        Endpoint      = $external
-                        StartedServer = $null
+                        Action        = 'Start'
+                        Endpoint      = $null
+                        StartedServer = $server
                     }
                 }
-
-                # No live watcher for this checkout; start one atomically while holding the lock.
-                try {
-                    $server = Start-ConvexServer -RepoRoot $normalizedRoot -Deployment $Deployment -StarterPid $ClientPid
-                }
                 catch {
+                    # Unregister immediately on any lookup or startup error so a failed
+                    # first attempt never leaves a live client lease behind.
                     Unregister-ConvexClientLease -RepoRoot $normalizedRoot -ClientPid $ClientPid
                     throw
-                }
-                return [pscustomobject]@{
-                    Action        = 'Start'
-                    Endpoint      = $null
-                    StartedServer = $server
                 }
             }
 
@@ -1619,9 +1706,9 @@ function Wait-ConvexReady($Server, [int] $TimeoutSeconds) {
             $uri = [System.Uri]$endpoint.ApiUrl
             $portOwned = Test-PortOwnedByProcessTree -Port $uri.Port -RootPid $process.Id
             if (-not $portOwned -and -not $IsWindows -and -not (Test-HasSocketOwnerInspectionTool)) {
-                # Unix host without lsof/ss/fuser: verify our spawned watcher's ready
-                # log plus a successful query against this repo's Convex functions.
-                $portOwned = Test-ConvexFunctionsReady -ApiUrl $endpoint.ApiUrl
+                $expectedDep = if ($Server -isnot [System.Diagnostics.Process] -and $Server.PSObject.Properties['Deployment']) { [string]$Server.Deployment } else { '' }
+                $portOwned = Test-PortOwnedByWatcherChildOnUnix -Port $uri.Port -RootPid $process.Id `
+                    -RepoRoot $repoRoot -ApiUrl $endpoint.ApiUrl -ExpectedDeployment $expectedDep
             }
             if ($portOwned) {
                 if ($Server -isnot [System.Diagnostics.Process] -and $Server.RepoRoot) {

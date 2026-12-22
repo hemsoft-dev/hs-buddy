@@ -846,10 +846,17 @@ class Driver:
         if kind in ("input", "field", "leftfield", "rightfield", "save"):
             y = (label["top"] + label["height"]) / scale + 20
             x = width / scale - 49 if kind == "save" else width / scale / 2
-            if kind == "leftfield":
-                x = width / scale / 4
-            elif kind == "rightfield":
-                x = width / scale * 3 / 4
+            if kind in ("leftfield", "rightfield"):
+                # Derive both two-column centers from the measured OCR label so the
+                # left shell sidebar never pushes `leftfield` outside the workspace.
+                window_w = width / scale
+                label_left = label["left"] / scale
+                if label_left < window_w / 2:
+                    span = window_w - label_left
+                    x = label_left + span / 4 if kind == "leftfield" else label_left + span * 3 / 4
+                else:
+                    col_w = window_w - label_left
+                    x = max(20.0, label_left - col_w / 2) if kind == "leftfield" else label_left + col_w / 2
             elif kind == "input":
                 # Compact fields and spaced forms have different label gaps.
                 # Only an explicit form hint may change the default target.
@@ -985,7 +992,11 @@ def verify_color(path, expected, session):
 def verify_draft(path, label, expected):
     """Verify controlled fixture drafts without altering review screenshots."""
     import struct
-    bounds = ocr.locate_image(path, label, field=True, save_row=True)
+    options = dict(field=True, save_row=True)
+    sibling = Driver.TWO_COLUMN_FIELDS.get(label)
+    if sibling is not None:
+        options["column_sibling"] = sibling
+    bounds = ocr.locate_image(path, label, **options)
     region = ocr.input_region(bounds, struct.unpack(">II", path.read_bytes()[16:24]))
     analysis = path.with_suffix(".input-ocr.png")
     run("ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", path,
