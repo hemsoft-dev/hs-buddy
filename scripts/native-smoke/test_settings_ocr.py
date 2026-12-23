@@ -451,6 +451,27 @@ class LabelGuards(unittest.TestCase):
             self.assertEqual([call.args[0] for call in native.call_args_list],
                 [image, image.with_suffix(".ocr-analysis-3x-red-inverted.png")])
 
+    def test_windows_native_ocr_caps_upscale_within_winrt_2600px_limit(self):
+        # A 1044x788 capture scaled 3x would be 3132px wide (> WinRT's 2600px limit);
+        # WinRT retries must cap at 2x (2088x1576) and scale bounds back by 2.
+        png_1044x788 = b"\x89PNG\r\n\x1a\n" + b"\x00" * 8 + (1044).to_bytes(4, "big") + (788).to_bytes(4, "big")
+        red_native_2x = [dict(text="+", left=1612, top=188, width=20, height=20, line="1"),
+            dict(text="Add", left=1656, top=188, width=50, height=20, line="1")]
+        with tempfile.TemporaryDirectory() as folder:
+            image = Path(folder) / "owned.png"
+            image.write_bytes(png_1044x788)
+            self.assertEqual(ocr.winrt_scale(image, 3), 2)
+            with patch.object(ocr.shutil, "which", return_value="tesseract"), \
+                    patch.object(ocr.sys, "platform", "win32"), \
+                    patch.object(ocr, "recognize", return_value=[]), \
+                    patch.object(ocr, "recognize_windows", side_effect=[[], red_native_2x], create=True) as native, \
+                    patch.object(ocr.subprocess, "run") as convert:
+                self.assertEqual(ocr.locate_image(image, "Add"), dict(left=828, top=94, width=25, height=10))
+            self.assertEqual([call.args[0] for call in native.call_args_list],
+                [image, image.with_suffix(".ocr-analysis-2x-red-inverted.png")])
+            self.assertIn("scale=iw*2:ih*2:flags=neighbor,format=gbrp,extractplanes=r,format=gray,negate",
+                " ".join(convert.call_args.args[0]))
+
     def test_button_label_wins_over_the_same_word_in_status_prose(self):
         words = [word("Refresh", 142, 188, "button"),
             word("Comment", 64, 282, "status"), word("posted.", 99, 282, "status"),
@@ -507,9 +528,10 @@ class LabelGuards(unittest.TestCase):
         actual = ocr.aligned_save(words, label)
         self.assertEqual(actual["top"] + actual["height"] / 2, 372)
         self.assertEqual(label["top"] + label["height"] + 20, 363)
-        # Transient OCR block/line indices must not leak into stability checks.
-        self.assertNotIn("line", actual)
-        reindexed = ocr.aligned_save([dict(save, line="21/1/1")], label)
+        # Transient OCR block/line indices and "Save"/"save" casing jitter must
+        # not leak into macOS target stability checks.
+        self.assertEqual(set(actual), {"left", "top", "width", "height"})
+        reindexed = ocr.aligned_save([dict(save, text="save", line="21/1/1")], label)
         self.assertEqual(actual, reindexed)
 
     def test_a_missing_row_cannot_fall_back_to_the_next_fields_save(self):
@@ -598,6 +620,15 @@ class LabelGuards(unittest.TestCase):
         ]
         with self.assertRaises(RuntimeError):
             ocr.find_label(words, "Accounts", navigation=True)
+        # Even when sparse 1x OCR omits lower rows like Copilot (leaving only
+        # Appearance above strip_bottom) or omits the SETTINGS panel header,
+        # the non-clickable Accounts content heading at x=331 must stay rejected.
+        sparse_stacked = [w for w in words if w["text"] != "Copilot"]
+        with self.assertRaises(RuntimeError):
+            ocr.find_label(sparse_stacked, "Accounts", navigation=True)
+        sparse_single_heading = [w for w in sparse_stacked if w["text"] != "SETTINGS"]
+        with self.assertRaises(RuntimeError):
+            ocr.find_label(sparse_single_heading, "Accounts", navigation=True)
 
     def test_sidebar_target_retries_at_3x_when_1x_ocr_misses_active_row(self):
         chrome_1x = [
@@ -619,6 +650,31 @@ class LabelGuards(unittest.TestCase):
                     patch.object(ocr.subprocess, "run") as ffmpeg:
                 target = ocr.sidebar_target(image, "Needs Review")
         self.assertEqual(ffmpeg.call_count, 1)
+        self.assertEqual((target["left"], target["top"]), (107.0, 134.0))
+
+    def test_sidebar_target_caps_windows_winrt_retry_to_2x_for_1044px_capture(self):
+        chrome_1x = [
+            word("File", 28, 10, "m"), word("Edit", 64, 10, "m"),
+            word("View", 101, 10, "m"), word("Help", 146, 10, "m"),
+            word("Dashboard", 312, 44, "t"),
+            word("Needs", 326, 96, "h"), word("Review", 376, 96, "h"),
+            word("Filters", 830, 96, "h"), word("&", 862, 96, "h"), word("navigation", 872, 96, "h"),
+        ]
+        words_2x = [
+            dict(w, left=w["left"] * 2, top=w["top"] * 2, width=w["width"] * 2, height=w["height"] * 2)
+            for w in chrome_1x + [word("Needs", 107, 134, "sb"), word("Review", 147, 134, "sb")]
+        ]
+        png_1044x788 = b"\x89PNG\r\n\x1a\n" + b"\x00" * 8 + (1044).to_bytes(4, "big") + (788).to_bytes(4, "big")
+        with tempfile.TemporaryDirectory() as directory:
+            image = Path(directory) / "capture.png"
+            image.write_bytes(png_1044x788)
+            with patch.object(ocr.sys, "platform", "win32"), \
+                    patch.object(ocr, "recognize_windows", side_effect=[chrome_1x, words_2x]) as winrt, \
+                    patch.object(ocr.subprocess, "run") as ffmpeg:
+                target = ocr.sidebar_target(image, "Needs Review")
+        self.assertEqual(ffmpeg.call_count, 1)
+        self.assertIn("scale=iw*2:ih*2:flags=neighbor", " ".join(ffmpeg.call_args.args[0]))
+        self.assertEqual(winrt.call_args_list[1].args[0], image.with_suffix(".sidebar-analysis-2x.png"))
         self.assertEqual((target["left"], target["top"]), (107.0, 134.0))
 
     def test_sidebar_label_locates_automation_runs_despite_recent_runs_button(self):
