@@ -720,10 +720,16 @@ class LabelGuards(unittest.TestCase):
         self.assertEqual(ocr.sidebar_label(words, "Jobs")["left"], 106)
         self.assertEqual(ocr.sidebar_label(words, "Schedules")["left"], 106)
         # Stacked "AUTOMATION" panel title + "Automation" folder heading must
-        # also resolve cleanly without raising AmbiguousLabel.
+        # also resolve cleanly without raising AmbiguousLabel, including when
+        # WinRT reads the tree chevron + folder icon as two single-glyph tokens.
         stacked = words + [word("AUTOMATION", 72, 60, "sb-panel-title")]
         self.assertEqual(ocr.sidebar_label(stacked, "Runs")["left"], 107)
         self.assertEqual(ocr.sidebar_label(stacked, "Jobs")["left"], 106)
+        chevron_folder = words + [
+            word("v", 66, 81, "sb-folder"),
+            word("B", 80, 76, "sb-folder"),
+        ]
+        self.assertEqual(ocr.sidebar_label(chevron_folder, "Runs")["left"], 107)
 
     def test_utf8_tesseract_output_is_independent_of_a_windows_code_page(self):
         output = ("level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"

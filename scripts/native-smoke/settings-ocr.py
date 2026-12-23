@@ -450,11 +450,13 @@ def _locate_stacked_heading(words, label):
     for line in spatial_groups(filtered):
         if "".join(normalize(word["text"]) for word in line) == wanted:
             span = line
-        elif (len(line) == 2 and len(normalize(line[0]["text"])) == 1
-                and normalize(line[1]["text"]) == wanted):
-            # Apple Vision can read the folder icon beside a tree group header
-            # as a single glyph (e.g. "D") in the same spatial group.
-            span = line[1:]
+        elif (len(line) in (2, 3)
+                and all(len(normalize(word["text"])) == 1 for word in line[:-1])
+                and normalize(line[-1]["text"]) == wanted):
+            # OCR can read the tree chevron and/or folder icon beside a tree
+            # group header as one or two single-glyph tokens (e.g. "D Settings"
+            # or "v B Automation") in the same spatial group.
+            span = line[-1:]
         else:
             continue
         left = min(word["left"] for word in span)
