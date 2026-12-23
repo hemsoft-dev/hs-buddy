@@ -1112,9 +1112,10 @@ def qualify(executable, output, session, checkout, backend, *, placement=None):
     verify_text(accounts / "copilot-no-accounts-dark.png",
         "No GitHub accounts configured. Add accounts in the Accounts settings page.")
     verify_text(accounts / "codex-owned-dark.png", "The local Codex login is already assigned to fixture-native-one")
-    # Tesseract reads the monospace "gh" in "gh auth login" as "fh" on Ubuntu;
-    # "auth login" occurs only on that step.
-    verify_text(accounts / "accounts-auth-help-dark.png", "To authenticate:", "winget install GitHub.cli",
+    # Tesseract reads the monospace "gh" in "gh auth login" as "fh" on Ubuntu and
+    # clips the leading "w" in "winget install GitHub.cli" on macOS; "install
+    # GitHub.cli" and "auth login" occur only on those steps.
+    verify_text(accounts / "accounts-auth-help-dark.png", "To authenticate:", "install GitHub.cli",
         "auth login", "gh auth status")
     appearance = driver.drive("appearance", [("nav", "Appearance"), ("content", "Light"),
         ("field", "Accent", "#8246af"), ("save", "Accent"), ("capture", "appearance-light"),

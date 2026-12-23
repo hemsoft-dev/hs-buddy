@@ -78,6 +78,14 @@ def installed_binary(executable, version):
 
 def analysis_images(path):
     yield from settings.ocr.analysis_images(path, settings.run)
+    # Light-theme white text on saturated blue active sidebar rows (#0078D4)
+    # drops out in plain grayscale negation; gamma 2.0 lifts the negated blue
+    # fill while keeping white text dark and preserving red/black content text.
+    boosted = path.with_suffix(".ocr-scale3-inverted-gamma2.png")
+    settings.run("ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", path,
+        "-vf", "scale=iw*3:ih*3:flags=neighbor,format=gray,negate,eq=gamma=2.0",
+        "-frames:v", "1", boosted)
+    yield boosted
 
 
 def browser_analysis(path):

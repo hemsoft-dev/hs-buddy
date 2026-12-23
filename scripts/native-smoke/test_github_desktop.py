@@ -173,8 +173,8 @@ class InstalledEvidence(unittest.TestCase):
                     if args[0] == 'ffmpeg':
                         return ''
                     mode = int(args[args.index('--psm') + 1])
-                    text = next(layout['text'] for layout in capture['layouts']
-                        if layout['image'] == Path(args[1]).name and layout['mode'] == mode)
+                    text = next((layout['text'] for layout in capture['layouts']
+                        if layout['image'] == Path(args[1]).name and layout['mode'] == mode), '')
                     return text.replace(missing.casefold(), '') if missing else text
                 driver = Mock()
                 driver.drive.side_effect = drive

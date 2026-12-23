@@ -78,7 +78,7 @@ class CategoryActivity(unittest.TestCase):
                 target.mkdir()
                 return target
             driver.drive.side_effect = drive
-            wave1_appearance = "settings\nappearance\ntheme\na\nlight\ncolors\nbrand\n#0e639c\nsave\nstatus bar\nstatus bar background\nstatus bar text and icons"
+            wave1_appearance = "settings\nappearance\ntheme\na\nlight\ncolors\nbrand\n#0e639c\nsave\nsecondary\nstatus bar\nbackground"
             restored_accounts = "settings\nwelcome to buddy. add your first account to get started.\ngithub enterprise slug"
             def ocr(_tool, path, *_args, **_kwargs):
                 return wave1_appearance if Path(path).name == "three-category-opens-dark.png" else restored_accounts

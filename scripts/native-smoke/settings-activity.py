@@ -39,10 +39,10 @@ def qualify(driver, backend, config, output, verify):
             ("nav", "Accounts"), ("nav", "Accounts"), ("nav", "Appearance"),
             ("capture", "three-category-opens-dark"),
         ], record=True)
-        # Light tile and Status bar labels are unique to Appearance and avoid 1x
-        # Tesseract misreading "Accent" beside its swatch or active "Dark" inside
-        # its blue-bordered tile on macOS.
-        verify(opened / "three-category-opens-dark.png", "Settings", "Light", "Status bar background", "Status bar text")
+        # Light, Secondary, and Status bar are unique to Appearance, fit inside
+        # both 788px Windows and 820px Unix viewports, and avoid 1x Tesseract
+        # misreading "Accent" beside its swatch or active "Dark" on macOS.
+        verify(opened / "three-category-opens-dark.png", "Settings", "Light", "Secondary", "Status bar")
         after = backend.query("buddyStats:get")
         require_delta(before, after, 3)
         light = json.loads(original)
