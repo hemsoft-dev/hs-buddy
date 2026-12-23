@@ -587,7 +587,7 @@ class Driver:
                 # step. Fine reveal gestures are for nearby chat feedback.
                 # An OCR miss can consume most of the wait. Reach the
                 # bounded request page's end before inspecting another frame.
-                for _ in range(2 if above_anchor else 1):
+                for _ in range(3 if above_anchor else 1):
                     self.scroll(window, 1200 if up else -1200, point, precise=False)
 
         wait_visible(window, directory, text, scroll=move)

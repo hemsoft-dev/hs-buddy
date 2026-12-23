@@ -50,6 +50,32 @@ class StatusBar(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "No native status footer"):
             desktop.verify_status_bar([word("Copilot", 560, FOOTER_TOP), word("Buddy", 640, FOOTER_TOP)])
 
+    def test_check_status_bar_falls_back_to_macos_vision_when_tesseract_misreads_sync(self):
+        complete = footer(word("Next", 260, FOOTER_TOP), word("sync", 300, FOOTER_TOP), word("14m", 340, FOOTER_TOP),
+            word("Copilot", 560, FOOTER_TOP), word("Buddy", 640, FOOTER_TOP))
+        misread = footer(word("Next", 260, FOOTER_TOP), word("syne", 300, FOOTER_TOP), word("14m", 340, FOOTER_TOP),
+            word("Copilot", 560, FOOTER_TOP), word("Buddy", 640, FOOTER_TOP))
+        with TemporaryDirectory() as temporary:
+            image = Path(temporary) / "status-bar-dark.png"
+            image.write_bytes(b"png")
+            with patch.object(desktop.sys, "platform", "darwin"), \
+                    patch.dict("os.environ", {"BUDDY_SETTINGS_OCR_HELPER": "/tmp/buddy-ocr-words"}), \
+                    patch.object(desktop, "analysis_images", return_value=[image]), \
+                    patch.object(desktop.settings.ocr, "recognize", return_value=misread), \
+                    patch.object(desktop.settings.ocr, "recognize_macos", return_value=complete) as vision:
+                desktop.check_status_bar(image)
+            vision.assert_called_once_with(image)
+            self.assertEqual(json.loads(image.with_suffix(".status-words-darwin.json").read_text()), complete)
+
+            # Ambiguity from Vision must propagate directly rather than being wrapped.
+            with patch.object(desktop.sys, "platform", "darwin"), \
+                    patch.dict("os.environ", {"BUDDY_SETTINGS_OCR_HELPER": "/tmp/buddy-ocr-words"}), \
+                    patch.object(desktop, "analysis_images", return_value=[image]), \
+                    patch.object(desktop.settings.ocr, "recognize", return_value=misread), \
+                    patch.object(desktop.settings.ocr, "recognize_macos", side_effect=desktop.settings.ocr.AmbiguousLabel("two footers")):
+                with self.assertRaises(desktop.settings.ocr.AmbiguousLabel):
+                    desktop.check_status_bar(image)
+
 
 class InstalledEvidence(unittest.TestCase):
     def test_review_fixture_uses_visible_retained_routes_when_tooltip_covers_sidebar(self):

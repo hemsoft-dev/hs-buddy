@@ -235,16 +235,21 @@ class BrowserDesktopTests(unittest.TestCase):
         driver = object.__new__(desktop.BrowserDriver)
         driver.locate = Mock(return_value=dict(left=10, top=20, width=80, height=20))
         window = Mock(window="42")
+        tab_box = dict(left=10, top=40, width=80, height=14)
+        tooltip_box = dict(left=10, top=75, width=90, height=14)
+        same_row_box = dict(left=10, top=42, width=90, height=14)
         for results, succeeds in [
-                ([desktop.settings.ocr.AmbiguousLabel("two titles"), {}], True),
-                ([{}, RuntimeError("no ellipsized tab")], False),
+                ([desktop.settings.ocr.AmbiguousLabel("two titles"), tab_box], True),
+                ([tab_box, RuntimeError("no ellipsized tab")], False),
                 ([RuntimeError("no tooltip")], False),
                 ([desktop.settings.ocr.AmbiguousLabel("two titles"),
                   desktop.settings.ocr.AmbiguousLabel("still two titles")], False),
-                # Ellipsized tab ("Buddy Pro") + untruncated tooltip ("Buddy Probe"):
-                ([{}, {}, {}, RuntimeError("tooltip gone")], True),
-                ([{}, {}, {}, {}], False),
-                ([{}, {}, {}, desktop.settings.ocr.AmbiguousLabel("duplicate tooltip")], False)]:
+                # Ellipsized tab ("Buddy Pro") + untruncated tooltip ("Buddy Probe") below tab:
+                ([tooltip_box, tab_box, tab_box, RuntimeError("tooltip gone")], True),
+                # Split tab reading on the same row must not count as a tooltip:
+                ([same_row_box, tab_box], False),
+                ([tooltip_box, tab_box, tab_box, tooltip_box], False),
+                ([tooltip_box, tab_box, tab_box, desktop.settings.ocr.AmbiguousLabel("duplicate tooltip")], False)]:
             with patch.object(desktop.settings, "run"), patch.object(desktop.time, "sleep"), \
                     patch.object(desktop.settings.ocr, "locate_image", side_effect=results):
                 if succeeds:

@@ -554,13 +554,16 @@ def find_label(words, label, navigation=False, field=False, exact_line=False, ta
                 if clock_free and any(CLOCK_TIME.search(word["text"]) for word in span):
                     continue
                 exact = start == 0 and end == len(line)
+                icon_exact = (not exact and start == 1 and end == len(line)
+                    and len(normalize(line[0]["text"])) == 1)
                 if exact_line and not exact:
                     continue
                 left = min(word["left"] for word in span)
                 top = min(word["top"] for word in span)
                 right = max(word["left"] + word["width"] for word in span)
                 bottom = max(word["top"] + word["height"] for word in span)
-                matches.append(dict(left=left, top=top, width=right-left, height=bottom-top, exact=exact))
+                matches.append(dict(left=left, top=top, width=right-left, height=bottom-top,
+                    exact=exact, icon_exact=icon_exact))
     if navigation:
         heading, stacked_heading = _locate_settings_heading(words)
         strip_bottom = heading["top"] + heading["height"] + 70
@@ -608,13 +611,19 @@ def find_label(words, label, navigation=False, field=False, exact_line=False, ta
     # A complete spatial label identifies the control more precisely than
     # the same word embedded in status/help prose. Two complete labels still
     # fail below; never resolve competing controls by their discovery order.
+    # When no bare exact label exists, an icon-prefixed control label (for
+    # example Vision reading RefreshCw + "Refresh" as ["S", "Refresh"]) still
+    # beats the same word embedded in prose, while competing icon labels fail.
     if any(match["exact"] for match in matches):
         matches = [match for match in matches if match["exact"]]
+    elif any(match["icon_exact"] for match in matches):
+        matches = [match for match in matches if match["icon_exact"]]
     if len(matches) > 1:
         raise AmbiguousLabel(f"Cannot locate '{label}' unambiguously: observed {len(matches)} visible matches")
     if not matches:
         raise RuntimeError(f"Expected exactly one visible '{label}' label, observed {len(matches)}")
     matches[0].pop("exact")
+    matches[0].pop("icon_exact")
     return matches[0]
 
 

@@ -183,7 +183,7 @@ class DesktopLimits(unittest.TestCase):
                         self.assertGreaterEqual(clock['now'], 15)
                     else:
                         driver.wait_scrolled(Mock(), Path('owned-capture'), 'Inspect synthetic request 20', 'Next requests', above_anchor=True)
-                        self.assertEqual(len(moves), 2)
+                        self.assertEqual(len(moves), 3)
                         self.assertLess(clock['now'], 15)
 
     def test_linux_scroll_batch_reaches_request_twenty_before_another_slow_ocr_pass(self):
@@ -203,7 +203,7 @@ class DesktopLimits(unittest.TestCase):
             return dict(left=340, top=520, width=180, height=14)
         with patch.object(desktop.ocr, 'locate_image', side_effect=recognize), patch.object(desktop.time, 'monotonic', side_effect=lambda: clock['now']), patch.object(desktop.time, 'sleep'):
             driver.wait_scrolled(Mock(), Path('owned-capture'), 'Inspect synthetic request 20', 'Next requests', above_anchor=True)
-        self.assertEqual(len(moves), 2)
+        self.assertEqual(len(moves), 3)
         self.assertTrue(all(args[1:] == (-1200, (547, 529)) and kwargs == dict(precise=False) for args, kwargs in moves))
 
     def test_an_already_visible_request_does_not_measure_an_offscreen_anchor_or_scroll(self):
@@ -331,7 +331,7 @@ class DesktopLimits(unittest.TestCase):
         with patch.object(desktop, "wait_visible", side_effect=lambda _w, _d, _t, *, scroll: (scroll(), scroll())):
             driver.wait_scrolled(window, directory, "Inspect synthetic request 20", "Next requests", above_anchor=True)
         driver.scroll_anchor.assert_called_once_with(window, directory, "Next requests", above=True)
-        self.assertEqual(driver.scroll.call_count, 4)
+        self.assertEqual(driver.scroll.call_count, 6)
         driver.scroll.assert_called_with(window, -1200, (536, 524), precise=False)
         with self.assertRaises(RuntimeError):
             driver.wait_scrolled(window, directory, "Missing", above_anchor=True)

@@ -218,6 +218,17 @@ def check_status_bar(path):
                 failure = error
                 continue
             return
+    if sys.platform == "darwin" and os.environ.get("BUDDY_SETTINGS_OCR_HELPER"):
+        words = settings.ocr.recognize_macos(path)
+        path.with_suffix(".status-words-darwin.json").write_text(json.dumps(words), encoding="utf-8")
+        try:
+            verify_status_bar(words)
+        except settings.ocr.AmbiguousLabel:
+            raise
+        except RuntimeError as error:
+            failure = error
+        else:
+            return
     raise RuntimeError("Screenshot does not show the status bar items in one OCR layout") from failure
 
 

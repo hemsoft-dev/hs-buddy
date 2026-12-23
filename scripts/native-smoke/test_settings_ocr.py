@@ -960,6 +960,27 @@ class LabelGuards(unittest.TestCase):
                     ocr.workspace_target(image, "Repositories")
                 self.assertEqual(native.call_count, 2)
 
+    def test_icon_prefixed_control_label_beats_prose_without_hiding_competing_controls(self):
+        # Apple Vision reads RefreshCw + "Refresh" as ["S", "Refresh"] alongside
+        # the Todoist banner "Previous tasks were retained. Refresh to load a stable list."
+        prose = [
+            word("Previous", 360, 185, "banner"), word("tasks", 415, 185, "banner"),
+            word("retained.", 460, 185, "banner"), word("Refresh", 520, 185, "banner"),
+            word("to", 570, 185, "banner"), word("load", 590, 185, "banner"),
+        ]
+        icon_button = [word("S", 881, 95, "btn"), word("Refresh", 902, 95, "btn")]
+        found = ocr.find_label(icon_button + prose, "Refresh")
+        self.assertEqual(found["left"], 902)
+        self.assertEqual(found["top"], 95)
+        # A bare exact label still takes precedence over an icon-prefixed match.
+        bare_button = [word("Refresh", 600, 95, "bare")]
+        bare_found = ocr.find_label(icon_button + bare_button + prose, "Refresh")
+        self.assertEqual(bare_found["left"], 600)
+        # Two competing icon-prefixed controls still fail as ambiguous.
+        second_icon = [word("R", 881, 140, "btn2"), word("Refresh", 902, 140, "btn2")]
+        with self.assertRaises(ocr.AmbiguousLabel):
+            ocr.find_label(icon_button + second_icon + prose, "Refresh")
+
 
 if __name__ == "__main__":
     unittest.main()

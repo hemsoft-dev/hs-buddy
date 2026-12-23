@@ -494,18 +494,21 @@ class BrowserDriver(settings.Driver):
         window.screenshot(before)
         ellipsized = False
         try:
-            settings.ocr.locate_image(before, "Buddy Probe")
+            tooltip = settings.ocr.locate_image(before, "Buddy Probe")
         except settings.ocr.AmbiguousLabel:
             pass
         except RuntimeError as missing:
             raise RuntimeError("The tab tooltip did not appear before testing page entry") from missing
         else:
             # An ellipsized tab ("Browser: Buddy Pro...") pairs with an untruncated
-            # tooltip ("Browser: Buddy Probe"), so both forms must be visible.
+            # tooltip ("Browser: Buddy Probe") below the tab row. Require both forms
+            # on distinct vertical rows so one split tab reading cannot count as both.
             try:
-                settings.ocr.locate_image(before, "Buddy Pro")
+                tab = settings.ocr.locate_image(before, "Buddy Pro")
             except RuntimeError as missing:
                 raise RuntimeError("The tab tooltip did not appear before testing page entry") from missing
+            if tooltip["top"] <= tab["top"] + tab["height"] / 2:
+                raise RuntimeError("The tab tooltip did not appear below the ellipsized tab before testing page entry")
             ellipsized = True
         window.hover("page")
         time.sleep(1)
