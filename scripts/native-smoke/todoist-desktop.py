@@ -472,9 +472,10 @@ def qualify(executable, output, session, version, backend):
                     ('wait_text', 'Synthetic today task'), ('content', 'Refresh'), ('wait_text', problem),
                     ('capture', scenario + '-retained-light'), ('resize', 900, 650),
                     ('capture', scenario + '-compact-light'),
-                    # At 900x650 on Ubuntu, the narrow sidebar ellipsizes the
-                    # button label to "Recheck saved conne...".
-                    ('content', 'Connection'), ('content', 'Recheck saved connection|Recheck saved conne'),
+                    # At 900x650, the narrow sidebar ellipsizes the button label
+                    # differently per OS font ("Recheck saved conne..." on Ubuntu,
+                    # "Recheck saved connecti..." on macOS); "Recheck saved" is unique.
+                    ('content', 'Connection'), ('content', 'Recheck saved connection|Recheck saved'),
                     ('wait_text', problem), ('capture', scenario + '-reconnect-retained-light'),
                 ])
                 github.check(phase / (scenario + '-retained-light.png'), problem, 'Synthetic today task')
