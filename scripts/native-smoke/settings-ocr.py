@@ -918,29 +918,32 @@ def locate_image(image, labels, navigation=False, field=False, save_row=False, t
                 raise
         if sys.platform in ("win32", "darwin"):
             # Native OCR can read controls that Tesseract's sparse
-            # segmentation misses. Use the untouched capture first and fall back
-            # to a negated red-plane copy for white-on-blue primary buttons,
-            # keeping Windows images within WinRT's 2,600 px limit and scaling
-            # bounds back to window pixels.
+            # segmentation misses. Use the untouched capture first and only
+            # prepare/fall back to a negated red-plane copy if the original
+            # misses, keeping Windows images within WinRT's 2,600 px limit and
+            # scaling bounds back to window pixels.
             engine = recognize_windows if sys.platform == "win32" else recognize_macos
             if sys.platform == "win32":
                 scale = winrt_scale(image, 3)
-                native_targets = []
+                attempts = []
                 if scale >= 1:
-                    native_targets.append((image, 1))
+                    attempts.append((lambda: image, 1))
                     if scale == 3:
-                        native_targets.append((red_inverted, 3))
+                        attempts.append((lambda: red_inverted, 3))
                     else:
-                        winrt_red = image.with_suffix(f".ocr-analysis-{scale}x-red-inverted.png")
-                        vf = (f"scale=iw*{scale}:ih*{scale}:flags=neighbor," if scale > 1 else "") + "format=gbrp,extractplanes=r,format=gray,negate"
-                        subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", str(image),
-                            "-vf", vf, "-frames:v", "1", str(winrt_red)],
-                            capture_output=True, check=True, timeout=30,
-                            creationflags=subprocess.CREATE_NO_WINDOW)
-                        native_targets.append((winrt_red, scale))
+                        def prepare_winrt_red(scale=scale):
+                            winrt_red = image.with_suffix(f".ocr-analysis-{scale}x-red-inverted.png")
+                            vf = (f"scale=iw*{scale}:ih*{scale}:flags=neighbor," if scale > 1 else "") + "format=gbrp,extractplanes=r,format=gray,negate"
+                            subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", str(image),
+                                "-vf", vf, "-frames:v", "1", str(winrt_red)],
+                                capture_output=True, check=True, timeout=30,
+                                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+                            return winrt_red
+                        attempts.append((prepare_winrt_red, scale))
             else:
-                native_targets = [(image, 1), (red_inverted, 3)]
-            for index, (target_image, scale) in enumerate(native_targets):
+                attempts = [(lambda: image, 1), (lambda: red_inverted, 3)]
+            for index, (get_target, scale) in enumerate(attempts):
+                target_image = get_target()
                 raw = engine(target_image)
                 target_image.with_suffix(f".ocr-{sys.platform}.json").write_text(json.dumps(raw), encoding="utf-8")
                 words = raw if scale == 1 else [dict(word, **{key: word[key] / scale for key in ("left", "top", "width", "height")}) for word in raw]
@@ -952,7 +955,7 @@ def locate_image(image, labels, navigation=False, field=False, save_row=False, t
                         label["row_control"] = aligned_control(words, label, row_control)
                     return label
                 except RuntimeError as error:
-                    if isinstance(error, AmbiguousLabel) or index == len(native_targets) - 1:
+                    if isinstance(error, AmbiguousLabel) or index == len(attempts) - 1:
                         raise
     raise RuntimeError(f"No OCR mode found the visible label {labels!r} unambiguously")
 

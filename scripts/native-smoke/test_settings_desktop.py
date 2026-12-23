@@ -1124,6 +1124,10 @@ class WindowsScrollAnchors(unittest.TestCase):
             commands = run.call_args.args[run.call_args.args.index("-Actions") + 1].split(",")
             self.assertIn("content64:" + base64.b64encode(b"Jobs").decode(), commands)
             self.assertIn("waitcontent64:" + desktop.b64("The Crew"), commands)
+            self.assertEqual(run.call_args.kwargs["timeout"], 180)
+            with patch.object(desktop, "run") as run_reveal:
+                driver.drive("reveal-budget", [("reveal_text", "Synthetic upcoming task", "Tomorrow")])
+            self.assertEqual(run_reveal.call_args.kwargs["timeout"], 300)
             for session in ("x11", "macos"):
                 driver.session = session
                 image = directory / "locator.png"

@@ -189,8 +189,10 @@ try {
     }
     $helperArguments = '-NoProfile -File "' + (Join-Path $PSScriptRoot 'windows-actions.ps1') +
         '" -Hwnd ' + $hwnd.ToInt64() + ' -Actions "' + $Actions + '" -Log "' + (Join-Path $OutDir 'actions.log') + '" -ExpectedIconPath "' + $expectedIconPath + '"'
+    $revealCount = @($Actions -split ',' | Where-Object { $_ -like 'revealtext64:*' }).Count
+    $helperTimeoutMs = [uint32](120000 + 120000 * $revealCount)
     $helper = Start-OwnedProcess (Get-Command pwsh).Source $helperArguments (Join-Path $OutDir 'helper.log')
-    if ([HiddenDesktop]::WaitForSingleObject($helper.hProcess, 120000) -ne 0) { throw 'Window actions timed out' }
+    if ([HiddenDesktop]::WaitForSingleObject($helper.hProcess, $helperTimeoutMs) -ne 0) { throw 'Window actions timed out' }
     $helperExit = [uint32]0
     if (-not [HiddenDesktop]::GetExitCodeProcess($helper.hProcess, [ref]$helperExit) -or $helperExit -ne 0) {
         throw "Window actions failed with exit $helperExit"

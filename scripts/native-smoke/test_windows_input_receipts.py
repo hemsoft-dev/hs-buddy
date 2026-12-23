@@ -158,6 +158,10 @@ try { Click-OwnedPoint 88 302 } catch { $errorMessage=$_.Exception.Message }
         self.assertIn("$minScrollSteps = if ($parts[0] -eq 'revealtext64') { 5 } else { 0 }", source)
         self.assertIn("if ($started -ge $timeoutSeconds -and $scrollSteps -ge $minScrollSteps) { throw }", source)
         self.assertIn("$scrollSteps++", source)
+        window_source = (HERE / "windows-window.ps1").read_text(encoding="utf-8")
+        self.assertIn("$revealCount = @($Actions -split ',' | Where-Object { $_ -like 'revealtext64:*' }).Count", window_source)
+        self.assertIn("$helperTimeoutMs = [uint32](120000 + 120000 * $revealCount)", window_source)
+        self.assertIn("WaitForSingleObject($helper.hProcess, $helperTimeoutMs)", window_source)
 
 
 if __name__ == "__main__":

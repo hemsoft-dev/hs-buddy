@@ -471,6 +471,17 @@ class LabelGuards(unittest.TestCase):
                 [image, image.with_suffix(".ocr-analysis-2x-red-inverted.png")])
             self.assertIn("scale=iw*2:ih*2:flags=neighbor,format=gbrp,extractplanes=r,format=gray,negate",
                 " ".join(convert.call_args.args[0]))
+            # When WinRT succeeds on the untouched 1x capture, the 2x red-plane
+            # fallback must not be generated upfront.
+            orig_native = [dict(text="Add", left=828, top=94, width=25, height=10, line="1")]
+            with patch.object(ocr.shutil, "which", return_value="tesseract"), \
+                    patch.object(ocr.sys, "platform", "win32"), \
+                    patch.object(ocr, "recognize", return_value=[]), \
+                    patch.object(ocr, "recognize_windows", side_effect=[orig_native], create=True) as native_orig, \
+                    patch.object(ocr.subprocess, "run") as convert_orig:
+                self.assertEqual(ocr.locate_image(image, "Add"), dict(left=828, top=94, width=25, height=10))
+            self.assertEqual([call.args[0] for call in native_orig.call_args_list], [image])
+            self.assertFalse(any("2x-red-inverted" in " ".join(c.args[0]) for c in convert_orig.call_args_list))
 
     def test_button_label_wins_over_the_same_word_in_status_prose(self):
         words = [word("Refresh", 142, 188, "button"),

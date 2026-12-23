@@ -367,6 +367,9 @@ class Driver:
             extra = sum(MODEL_CATALOG_TIMEOUT - 15 for action in actions if action[0] in COLD_START_WAITS)
             extra += math.ceil(sum(action[1] for action in actions if action[0] == "sleep"))
             extra += colour_blocks.WAIT_SECONDS * sum(action[0] == "wait_colour" for action in actions)
+            # Match windows-window.ps1's per-revealtext64 helper timeout extension
+            # so five slow OCR misses cannot be cut short by either layer.
+            extra += 120 * sum(action[0] == "reveal_text" for action in actions)
             run(*arguments, cwd=self.checkout, timeout=180 + extra)
         else:
             self.unix(directory, actions, concurrent, record)
