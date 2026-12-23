@@ -733,7 +733,7 @@ def aligned_save(words, label, column_sibling=None):
     nearest = min(word["top"] for word in candidates)
     candidates = [word for word in candidates if word["top"] < nearest + label["height"]]
     if len(candidates) != 1:
-        raise RuntimeError("The field's aligned Save button is ambiguous")
+        raise AmbiguousLabel("The field's aligned Save button is ambiguous")
     # Return geometry only (matching find_label/aligned_control) so transient
     # OCR block/line indices or "Save"/"save" casing jitter cannot break macOS
     # target stability checks.

@@ -82,7 +82,7 @@ class CrewDesktopTests(unittest.TestCase):
         source = Path(desktop.__file__).read_text(encoding="utf-8")
         self.assertNotIn('("wait_content", "The Crew")', source)
         self.assertIn('("wait_content", "No projects yet")', source)
-        self.assertIn('("wait_content", "Project folder")', source)
+        self.assertIn('("wait_content", "fixture-org/beta")', source)
 
 
 if __name__ == "__main__":

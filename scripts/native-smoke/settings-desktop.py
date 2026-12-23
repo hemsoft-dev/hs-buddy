@@ -368,8 +368,8 @@ class Driver:
             extra += math.ceil(sum(action[1] for action in actions if action[0] == "sleep"))
             extra += colour_blocks.WAIT_SECONDS * sum(action[0] == "wait_colour" for action in actions)
             # Match windows-window.ps1's per-revealtext64 helper timeout extension
-            # so five slow OCR misses cannot be cut short by either layer.
-            extra += 120 * sum(action[0] == "reveal_text" for action in actions)
+            # (300 s per reveal covers five full OCR ladders plus scrolls).
+            extra += 300 * sum(action[0] == "reveal_text" for action in actions)
             run(*arguments, cwd=self.checkout, timeout=180 + extra)
         else:
             self.unix(directory, actions, concurrent, record)

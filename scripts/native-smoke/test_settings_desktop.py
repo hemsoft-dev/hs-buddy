@@ -1127,7 +1127,7 @@ class WindowsScrollAnchors(unittest.TestCase):
             self.assertEqual(run.call_args.kwargs["timeout"], 180)
             with patch.object(desktop, "run") as run_reveal:
                 driver.drive("reveal-budget", [("reveal_text", "Synthetic upcoming task", "Tomorrow")])
-            self.assertEqual(run_reveal.call_args.kwargs["timeout"], 300)
+            self.assertEqual(run_reveal.call_args.kwargs["timeout"], 480)
             for session in ("x11", "macos"):
                 driver.session = session
                 image = directory / "locator.png"

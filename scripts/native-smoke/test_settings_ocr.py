@@ -482,6 +482,21 @@ class LabelGuards(unittest.TestCase):
                 self.assertEqual(ocr.locate_image(image, "Add"), dict(left=828, top=94, width=25, height=10))
             self.assertEqual([call.args[0] for call in native_orig.call_args_list], [image])
             self.assertFalse(any("2x-red-inverted" in " ".join(c.args[0]) for c in convert_orig.call_args_list))
+            # Competing Save buttons on the untouched native capture must fail
+            # immediately as AmbiguousLabel without retrying the red-plane pass.
+            ambiguous_save = [
+                dict(text="Accent", left=72, top=333, width=48, height=10, line="1"),
+                dict(text="Save", left=600, top=367, width=30, height=10, line="2"),
+                dict(text="Save", left=1134, top=367, width=30, height=10, line="2"),
+            ]
+            with patch.object(ocr.shutil, "which", return_value="tesseract"), \
+                    patch.object(ocr.sys, "platform", "win32"), \
+                    patch.object(ocr, "recognize", return_value=[]), \
+                    patch.object(ocr, "recognize_windows", side_effect=[ambiguous_save], create=True) as native_amb, \
+                    patch.object(ocr.subprocess, "run"):
+                with self.assertRaises(ocr.AmbiguousLabel):
+                    ocr.locate_image(image, "Accent", field=True, save_row=True)
+            self.assertEqual([call.args[0] for call in native_amb.call_args_list], [image])
 
     def test_button_label_wins_over_the_same_word_in_status_prose(self):
         words = [word("Refresh", 142, 188, "button"),
