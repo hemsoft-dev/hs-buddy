@@ -797,6 +797,53 @@ class InstalledEvidence(unittest.TestCase):
             self.assertEqual(crops, ['crop=iw:759:0:0:exact=1'])
             self.assertEqual(json.loads(image.with_suffix('.footer-ocr-win32.json').read_text()), winrt_footer)
 
+    def test_unix_browser_footer_falls_back_to_gamma_negation_for_dark_footer(self):
+        # Scaled 3x footer coordinates (765 * 3 = 2295, height 12 * 3 = 36) -> bottom = int((2295 - 18) / 3) = 759.
+        gamma_footer = [
+            dict(text="PRs", left=117, top=2295, width=60, height=36, line="1"),
+            dict(text="schedules", left=432, top=2295, width=180, height=36, line="1"),
+            dict(text="jobs", left=714, top=2295, width=69, height=36, line="1"),
+        ]
+        for platform in ("linux", "darwin"):
+            with self.subTest(platform=platform), TemporaryDirectory() as temporary:
+                image, crops, run, _ = self.replay_browser_footer(temporary, missing_footer=True)
+                def recognize(path, mode):
+                    return gamma_footer if path.name.endswith('.footer-gamma.png') and mode == 3 else []
+                with patch.object(desktop.sys, "platform", platform), \
+                        patch.object(desktop.settings, 'run', side_effect=run), \
+                        patch.object(desktop.settings.ocr, 'recognize', side_effect=recognize):
+                    candidates = list(desktop.browser_analysis(image))
+                self.assertEqual(crops, ['crop=iw:759:0:0:exact=1'])
+                self.assertEqual(candidates[-1].name, 'blocked-dark.browser-ocr.ocr-scale3-inverted-gamma.png')
+                self.assertEqual(json.loads(image.with_suffix('.footer-gamma.footer-ocr-3.json').read_text()), gamma_footer)
+
+    def test_unix_gamma_footer_fallback_propagates_ambiguity_and_tool_failures(self):
+        for platform in ("linux", "darwin"):
+            for error in (desktop.settings.ocr.AmbiguousLabel('competing footer'),
+                    subprocess.CalledProcessError(1, ['tesseract'])):
+                with self.subTest(platform=platform, error=type(error).__name__), \
+                        patch.object(desktop.sys, "platform", platform), \
+                        patch.object(desktop.settings.ocr, 'status_content_image', side_effect=error), \
+                        patch.object(desktop.settings, 'run') as run:
+                    with self.assertRaises(type(error)):
+                        list(desktop.browser_analysis(Path('owned.png')))
+                    run.assert_not_called()
+            with self.subTest(platform=platform, case="gamma_ambiguous"), TemporaryDirectory() as temporary:
+                image, crops, run, _ = self.replay_browser_footer(temporary, missing_footer=True)
+                calls = []
+                def recognize(path, mode):
+                    if path.name.endswith('.footer-gamma.png'):
+                        calls.append(mode)
+                        raise desktop.settings.ocr.AmbiguousLabel('competing gamma footer')
+                    return []
+                with patch.object(desktop.sys, "platform", platform), \
+                        patch.object(desktop.settings, 'run', side_effect=run), \
+                        patch.object(desktop.settings.ocr, 'recognize', side_effect=recognize):
+                    with self.assertRaises(desktop.settings.ocr.AmbiguousLabel):
+                        list(desktop.browser_analysis(image))
+                self.assertEqual(calls, [11])
+                self.assertEqual(crops, [])
+
     def refresh_fixture(self):
         return json.loads(Path(__file__).with_name('fixtures').joinpath('github-refresh-acknowledgement.json').read_text())
 

@@ -310,8 +310,9 @@ BOOKMARKS_TAB = "Bookmarks: All|All"
 # letter glued to the title, "JFixture page" (run 45737486513).
 FIXTURE_ROW = "Fixture page|JFixture page"
 # The probe's tab. Its own word "Probe" is unique in the tab row; on macOS
-# Vision read the light tab as "Buy Probe" (run 45737486513).
-PROBE_TAB = "Buddy Probe|Probe"
+# Vision read the light tab as "Buy Probe" (run 45737486513), and on Ubuntu the
+# 200px tab cap ellipsizes it to "Browser: Buddy Pro...".
+PROBE_TAB = "Buddy Probe|Buddy Pro|Probe"
 
 
 def favicon_steps(theme):
@@ -417,14 +418,14 @@ def first_pass(driver, theme):
         ("box", "Search", "Probe"), ("sleep", 1), ("content", FIXTURE_ROW),
         ("wait_text", "Visit 1"),
     ], record=True)
-    github.check(flow / f"blocked-{theme}.png", PROBE_TEXT, BLOCKED_TEXT, "Bookmarks", "Buddy Probe", browser=True)
-    github.check(flow / f"tabs-list-{theme}.png", "Fixture page", "Probe page", "Buddy Probe", browser=True)
+    github.check(flow / f"blocked-{theme}.png", PROBE_TEXT, BLOCKED_TEXT, "Bookmarks", "Buddy Pro", browser=True)
+    github.check(flow / f"tabs-list-{theme}.png", "Fixture page", "Probe page", "Buddy Pro", browser=True)
     # The page's own text and its tab title prove which page is shown. The
     # address field's dim text read in no OCR layout on Windows (run 40647223188),
     # and the 200px workspace tab cap ellipsizes "Browser: Buddy Fixture OK" to
-    # "Browser: Buddy Fixture…".
-    github.check(flow / f"page-{theme}.png", PAGE_TEXT, "Visit 1", "Buddy Fixture", browser=True)
-    github.check(flow / f"page-compact-{theme}.png", PAGE_TEXT, "Buddy Fixture", browser=True)
+    # "Browser: Buddy Fixture…" on Windows/macOS and "Browser: Buddy Fix…" on Ubuntu.
+    github.check(flow / f"page-{theme}.png", PAGE_TEXT, "Visit 1", "Buddy Fix", browser=True)
+    github.check(flow / f"page-compact-{theme}.png", PAGE_TEXT, "Buddy Fix", browser=True)
     return dict(**require_favicon_and_zoom(flow, theme), tree_favicon=require_tree_favicons(flow, theme))
 
 
@@ -450,7 +451,7 @@ def restart_pass(driver, theme, visit):
     flow = driver.drive(f"restart-{theme}", [
         ("wait_text", f"Visit {visit}"), ("capture", f"restored-{theme}"),
     ], record=False)
-    github.check(flow / f"restored-{theme}.png", PAGE_TEXT, f"Visit {visit}", "Buddy Probe", "Buddy Fixture", browser=True)
+    github.check(flow / f"restored-{theme}.png", PAGE_TEXT, f"Visit {visit}", "Buddy Pro", "Buddy Fix", browser=True)
 
 
 def light_pass(driver, visit):
@@ -472,7 +473,7 @@ def light_pass(driver, visit):
         *tree_favicon_steps("light"),
         ("workspace", PROBE_TAB), ("wait_text", BLOCKED_TEXT), ("capture", "blocked-light"),
     ], record=True)
-    github.check(flow / "page-light.png", PAGE_TEXT, f"Visit {visit}", "Buddy Fixture", browser=True)
+    github.check(flow / "page-light.png", PAGE_TEXT, f"Visit {visit}", "Buddy Fix", browser=True)
     github.check(flow / "page-compact-light.png", PAGE_TEXT, browser=True)
     github.check(flow / "blocked-light.png", PROBE_TEXT, BLOCKED_TEXT, browser=True)
     return dict(**require_favicon_and_zoom(flow, "light"), tree_favicon=require_tree_favicons(flow, "light"))
@@ -485,24 +486,45 @@ class BrowserDriver(settings.Driver):
         # Locate the tab while the pointer is on the page, then deliberately
         # show its tooltip. OCR must see both copies before we test the leave.
         image = directory / "tooltip-target.png"
-        label = self.locate(window, image, "workspace", "Buddy Probe")
+        label = self.locate(window, image, "workspace", PROBE_TAB)
         settings.run("xdotool", "mousemove", "--window", window.window,
             int(label["left"] + label["width"] / 2), int(label["top"] + label["height"] / 2))
         time.sleep(2)
         before = directory / "tooltip-on-tab-light.png"
         window.screenshot(before)
+        ellipsized = False
         try:
             settings.ocr.locate_image(before, "Buddy Probe")
         except settings.ocr.AmbiguousLabel:
             pass
+        except RuntimeError as missing:
+            raise RuntimeError("The tab tooltip did not appear before testing page entry") from missing
         else:
-            raise RuntimeError("The tab tooltip did not appear before testing page entry")
+            # An ellipsized tab ("Browser: Buddy Pro...") pairs with an untruncated
+            # tooltip ("Browser: Buddy Probe"), so both forms must be visible.
+            try:
+                settings.ocr.locate_image(before, "Buddy Pro")
+            except RuntimeError as missing:
+                raise RuntimeError("The tab tooltip did not appear before testing page entry") from missing
+            ellipsized = True
         window.hover("page")
         time.sleep(1)
         after = directory / "tooltip-over-page-light.png"
         window.screenshot(after)
-        # A stale tooltip leaves two visible titles and fails this lookup.
-        settings.ocr.locate_image(after, "Buddy Probe")
+        # A stale tooltip leaves two visible titles (or keeps the untruncated tooltip
+        # visible alongside the ellipsized tab) and fails this check.
+        if ellipsized:
+            settings.ocr.locate_image(after, "Buddy Pro")
+            try:
+                settings.ocr.locate_image(after, "Buddy Probe")
+            except settings.ocr.AmbiguousLabel:
+                raise RuntimeError("The tab tooltip remained visible after moving onto the page")
+            except RuntimeError:
+                pass
+            else:
+                raise RuntimeError("The tab tooltip remained visible after moving onto the page")
+        else:
+            settings.ocr.locate_image(after, "Buddy Probe")
 
 
 def shortcut_pass(driver):
@@ -513,13 +535,13 @@ def shortcut_pass(driver):
         ("hover", "page"), ("wait_text", PROBE_TEXT),
         ("tooltip_leave",),
         # Clicking a tab gives the browser the keyboard.
-        ("workspace", "Buddy Probe"), ("hover", "page"),
+        ("workspace", "Buddy Probe|Buddy Pro"), ("hover", "page"),
         ("shortcut", "Tab"), ("wait_text", PAGE_TEXT), ("capture", "next-tab-light"),
         ("shortcut", "shift+Tab"), ("wait_text", PROBE_TEXT),
         ("shortcut", "F4"), ("wait_text", PAGE_TEXT), ("capture", "closed-tab-light"),
     ], record=True)
-    github.check(flow / "next-tab-light.png", PAGE_TEXT, "Buddy Probe", "Buddy Fixture", browser=True)
-    github.check(flow / "closed-tab-light.png", PAGE_TEXT, "Buddy Fixture", browser=True)
+    github.check(flow / "next-tab-light.png", PAGE_TEXT, "Buddy Pro", "Buddy Fix", browser=True)
+    github.check(flow / "closed-tab-light.png", PAGE_TEXT, "Buddy Fix", browser=True)
 
 
 def saved_tabs(config):

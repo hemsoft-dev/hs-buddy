@@ -94,31 +94,50 @@ def browser_analysis(path):
     # footer permits the existing Linux contrast profile; ambiguity and tool
     # failures still stop immediately. Use the selected profile for the body.
     smooth = sys.platform == "linux"
-    winrt_dark_footer = False
+    dark_footer = False
     try:
         image = settings.ocr.status_content_image(path, settings.run, suffix=".browser-ocr.png", smooth_inverted=smooth)
     except settings.ocr.MissingStatusFooter:
-        if sys.platform != "win32":
-            raise
-        smooth = True
-        try:
-            image = settings.ocr.status_content_image(path, settings.run, suffix=".browser-ocr.png", smooth_inverted=smooth)
-        except settings.ocr.MissingStatusFooter:
-            # A bright white WebView2 page over the Wave 1 dark status bar
-            # (#9d9d9d on #181818) defeats global Tesseract binarization;
-            # Windows native OCR reads the untouched capture's footer row cleanly.
-            words = settings.ocr.recognize_windows(path)
-            path.with_suffix(".footer-ocr-win32.json").write_text(json.dumps(words), encoding="utf-8")
-            footer = settings.ocr.status_footer(words)
+        if sys.platform == "win32":
+            smooth = True
+            try:
+                image = settings.ocr.status_content_image(path, settings.run, suffix=".browser-ocr.png", smooth_inverted=smooth)
+            except settings.ocr.MissingStatusFooter:
+                # A bright white WebView2 page over the Wave 1 dark status bar
+                # (#9d9d9d on #181818) defeats global Tesseract binarization;
+                # Windows native OCR reads the untouched capture's footer row cleanly.
+                words = settings.ocr.recognize_windows(path)
+                path.with_suffix(".footer-ocr-win32.json").write_text(json.dumps(words), encoding="utf-8")
+                footer = settings.ocr.status_footer(words)
+                if not footer:
+                    raise
+                bottom = int(footer["top"] - footer["height"] / 2)
+                image = settings.ocr.crop_content_image(path, bottom, settings.run, ".browser-ocr.png")
+                dark_footer = True
+        else:
+            # A bright white web page over the Wave 1 dark status bar (#9d9d9d on #181818)
+            # can defeat default Tesseract binarization on Linux/macOS too; a 3x negated
+            # gamma=0.45 pass darkens the inverted footer labels while keeping the bar light.
+            gamma_footer = path.with_suffix(".footer-gamma.png")
+            settings.run("ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", path,
+                "-vf", "scale=iw*3:ih*3:flags=neighbor,format=gray,negate,eq=gamma=0.45",
+                "-frames:v", "1", gamma_footer)
+            footer = None
+            for mode in (11, 3, 6):
+                words = settings.ocr.recognize(gamma_footer, mode=mode)
+                gamma_footer.with_suffix(f".footer-ocr-{mode}.json").write_text(json.dumps(words), encoding="utf-8")
+                footer = settings.ocr.status_footer(words)
+                if footer:
+                    break
             if not footer:
                 raise
-            bottom = int(footer["top"] - footer["height"] / 2)
+            bottom = int((footer["top"] - footer["height"] / 2) / 3)
             image = settings.ocr.crop_content_image(path, bottom, settings.run, ".browser-ocr.png")
-            winrt_dark_footer = True
+            dark_footer = True
     yield from settings.ocr.analysis_images(image, settings.run, smooth_inverted=smooth)
-    if winrt_dark_footer:
+    if dark_footer:
         # Muted dark-theme inactive tabs (#9d9d9d on #2d2d2d) above a bright white
-        # WebView2 page wash out in plain grayscale negation; gamma 0.45 darkens
+        # web page wash out in plain grayscale negation; gamma 0.45 darkens
         # the inverted tab text while keeping the negated dark tab fill light.
         boosted = image.with_suffix(".ocr-scale3-inverted-gamma.png")
         settings.run("ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", image,

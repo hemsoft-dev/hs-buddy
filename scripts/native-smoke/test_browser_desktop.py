@@ -237,9 +237,14 @@ class BrowserDesktopTests(unittest.TestCase):
         window = Mock(window="42")
         for results, succeeds in [
                 ([desktop.settings.ocr.AmbiguousLabel("two titles"), {}], True),
-                ([{}], False),
+                ([{}, RuntimeError("no ellipsized tab")], False),
+                ([RuntimeError("no tooltip")], False),
                 ([desktop.settings.ocr.AmbiguousLabel("two titles"),
-                  desktop.settings.ocr.AmbiguousLabel("still two titles")], False)]:
+                  desktop.settings.ocr.AmbiguousLabel("still two titles")], False),
+                # Ellipsized tab ("Buddy Pro") + untruncated tooltip ("Buddy Probe"):
+                ([{}, {}, {}, RuntimeError("tooltip gone")], True),
+                ([{}, {}, {}, {}], False),
+                ([{}, {}, {}, desktop.settings.ocr.AmbiguousLabel("duplicate tooltip")], False)]:
             with patch.object(desktop.settings, "run"), patch.object(desktop.time, "sleep"), \
                     patch.object(desktop.settings.ocr, "locate_image", side_effect=results):
                 if succeeds:

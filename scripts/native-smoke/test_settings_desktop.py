@@ -1754,6 +1754,35 @@ class DiagnosticsEnvironment(unittest.TestCase):
                     with self.assertRaises(desktop.MissingVisibleText):
                         desktop.verify_cache_cleared(image)
 
+    def test_macos_hover_moves_owned_pointer_inside_input_guard(self):
+        helper = object.__new__(desktop.OwnedMacInput)
+        helper.require_focus = Mock()
+        helper.post_mouse = Mock()
+        helper.move(320.5, 45.0)
+        helper.require_focus.assert_called_once_with()
+        helper.post_mouse.assert_called_once_with(5, 320.5, 45.0)
+
+        driver = object.__new__(desktop.Driver)
+        driver.session = "macos"
+        window = Mock(process=Mock(pid=4321), apple=Mock(return_value="activate"))
+        bounds = json.dumps(dict(kCGWindowBounds=dict(X=100, Y=50, Width=1200, Height=800)))
+        for where, expected in (("title", (700.0, 65.0)), ("page", (700.0, 450.0))):
+            with self.subTest(where=where):
+                owned = Mock()
+                with patch.dict(os.environ, {"RUNNER_TEMP": "/tmp/runner"}), \
+                        patch.object(desktop, "run", side_effect=[bounds, ""]) as run_cmd, \
+                        patch.object(desktop, "mac_input_guard") as guard, \
+                        patch.object(desktop, "OwnedMacInput", return_value=owned), \
+                        patch.object(desktop.time, "sleep"):
+                    driver.hover_macos(window, where)
+                owned.move.assert_called_once_with(*expected)
+                guard.assert_called_once_with(window)
+                self.assertEqual(run_cmd.call_count, 2)
+        with patch.dict(os.environ, {"RUNNER_TEMP": "/tmp/runner"}), \
+                patch.object(desktop, "run", return_value=bounds):
+            with self.assertRaisesRegex(RuntimeError, "Unknown pointer rest: sidebar"):
+                driver.hover_macos(window, "sidebar")
+
 
 if __name__ == "__main__":
     unittest.main()

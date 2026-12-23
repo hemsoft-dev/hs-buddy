@@ -448,7 +448,10 @@ class Driver:
                             colour_blocks.wait_for(window.screenshot, directory / "colour-locator.png",
                                 colour_name(values[0]), int(values[1]), blocks=colour_blocks_wanted(values))
                         elif kind == "hover":
-                            window.hover(*values)
+                            if self.session == "macos":
+                                self.hover_macos(window, *values)
+                            else:
+                                window.hover(*values)
                         elif kind in ("wait_text", "wait_content", "wait_scroll_text", "wait_scroll_above", "wait_scroll_up", *COLD_START_WAITS):
                             if kind in ("wait_scroll_text", "wait_scroll_above", "wait_scroll_up"):
                                 self.wait_scrolled(window, directory, values[0], values[1] if len(values) > 1 else None,
@@ -620,6 +623,22 @@ class Driver:
         else:
             raise RuntimeError("This session has no owned drag input")
         time.sleep(0.7)
+
+    def hover_macos(self, window, where="page"):
+        """Move the macOS pointer onto the owned title bar or page middle."""
+        metadata = json.loads(run(Path(os.environ["RUNNER_TEMP"]) / "buddy-window-info", window.process.pid))
+        bounds = metadata["kCGWindowBounds"]
+        x = bounds["Width"] / 2
+        if where == "title":
+            y = 15
+        elif where == "page":
+            y = bounds["Height"] / 2
+        else:
+            raise RuntimeError(f"Unknown pointer rest: {where}")
+        run("osascript", "-e", window.apple("set frontmost to true"))
+        with mac_input_guard(window):
+            OwnedMacInput(window.process).move(bounds["X"] + x, bounds["Y"] + y)
+        time.sleep(0.3)
 
     def scroll(self, window, delta, point=None, *, precise=None):
         if self.session == "x11":

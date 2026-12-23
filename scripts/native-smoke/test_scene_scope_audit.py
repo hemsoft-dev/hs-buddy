@@ -35,9 +35,9 @@ class SceneChromeScopes(unittest.TestCase):
         words = ocr.workspace_words(fixture['windowsWords'])
         targets = {label for scene, _, kind, label in actions()
             if scene == 'browser-desktop.py' and kind == 'workspace'}
-        self.assertEqual(targets, {'Bookmarks: All', 'Buddy Probe'})
+        self.assertEqual(targets, {'Bookmarks: All', 'Buddy Probe|Buddy Pro'})
         for label in targets:
-            self.assertEqual(ocr.find_label(words, label)['top'], 45)
+            self.assertEqual(ocr.locate_label(words, label)['top'], 45)
         for label in ('File', 'PROBE PAGE', 'jobs'):
             with self.assertRaises(RuntimeError):
                 ocr.find_label(words, label)
@@ -65,7 +65,7 @@ class SceneChromeScopes(unittest.TestCase):
         for scene, line, kind, label in actions():
             if scene != 'browser-desktop.py' or kind not in ('click', 'content', 'workspace'):
                 continue
-            expected = 'workspace' if label in ('Bookmarks: All', 'Buddy Probe') else 'content'
+            expected = 'workspace' if label in ('Bookmarks: All', 'Buddy Probe|Buddy Pro') else 'content'
             self.assertEqual(kind, expected, f'{scene}:{line} {label!r} has the wrong region')
 
     def test_plain_clicks_are_only_intentional_chrome_or_tempo_boundary_scoped(self):

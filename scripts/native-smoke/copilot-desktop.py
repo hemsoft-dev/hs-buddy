@@ -384,10 +384,10 @@ REVIEW_PROMPT_MARKERS = ('Please do a thorough PR review', 'Reset to default', '
 
 
 def review_pull_request(driver):
-    # Clicking "Inspect saved result" on X11 can leave the pointer directly over
-    # the opened result's "Open PR on GitHub" button, whose hover tooltip covers
-    # the "Freshness has not been checked" notice while wait_text polls.
-    clear_hover = [('hover', 'title')] if getattr(driver, 'session', None) == 'x11' else []
+    # Clicking "Inspect saved result" on X11 or macOS can leave the pointer
+    # directly over the opened result's "Open PR on GitHub" button, whose hover
+    # tooltip covers the "Freshness has not been checked" notice while wait_text polls.
+    clear_hover = [('hover', 'title')] if getattr(driver, 'session', None) in ('x11', 'macos') else []
     review = driver.drive('review-dark', [
         ('content', '#7 Second private navigation review'), ('content', 'Review with Buddy assistant'),
         ('wait_text', 'Reviewing fixture-org/native-demo'),

@@ -99,7 +99,7 @@ class ReviewPublication(unittest.TestCase):
                 self.actions.extend(actions)
                 return Path('synthetic-recording')
 
-        for session, expects_hover in (('x11', True), ('windows', False), ('macos', False)):
+        for session, expects_hover in (('x11', True), ('macos', True), ('windows', False)):
             with self.subTest(session=session):
                 driver = RecordingDriver(session)
                 with patch.object(copilot.github, 'check'), patch.object(copilot.github, 'check_column'):
