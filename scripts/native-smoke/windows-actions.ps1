@@ -308,7 +308,19 @@ try {
                     } catch {
                         if ($started -ge $timeoutSeconds -and $scrollSteps -ge $minScrollSteps) { throw }
                         if ($parts[0] -in 'waitscrolltext64', 'waitscrollend64', 'waituptext64', 'revealtext64') {
-                            if ($hasAnchor -and $null -eq $scrollPoint) { $scrollPoint = Find-OwnedLabelPoint $parts[2] 'button' }
+                            if ($hasAnchor -and $null -eq $scrollPoint) {
+                                try {
+                                    $scrollPoint = Find-OwnedLabelPoint $parts[2] 'button'
+                                } catch {
+                                    # If a sparse probe missed an already-visible target whose
+                                    # scroll anchor is offscreen, verify with full OCR before failing.
+                                    if ($sparseProbe) {
+                                        Find-OwnedLabelPoint $parts[1] $mode | Out-Null
+                                        break
+                                    }
+                                    throw
+                                }
+                            }
                             # A bounded page's end matches the Unix above-anchor
                             # wait: an OCR miss can consume most of the wait, so
                             # take two coarse steps before inspecting another frame.

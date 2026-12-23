@@ -719,6 +719,11 @@ class LabelGuards(unittest.TestCase):
         self.assertEqual(ocr.sidebar_label(words, "Runs")["left"], 107)
         self.assertEqual(ocr.sidebar_label(words, "Jobs")["left"], 106)
         self.assertEqual(ocr.sidebar_label(words, "Schedules")["left"], 106)
+        # Stacked "AUTOMATION" panel title + "Automation" folder heading must
+        # also resolve cleanly without raising AmbiguousLabel.
+        stacked = words + [word("AUTOMATION", 72, 60, "sb-panel-title")]
+        self.assertEqual(ocr.sidebar_label(stacked, "Runs")["left"], 107)
+        self.assertEqual(ocr.sidebar_label(stacked, "Jobs")["left"], 106)
 
     def test_utf8_tesseract_output_is_independent_of_a_windows_code_page(self):
         output = ("level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"

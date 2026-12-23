@@ -340,12 +340,13 @@ def sidebar_label(words, labels, *, workspace_bottom=None):
             raise
         except RuntimeError:
             # Automation sidebar items ("Jobs", "Schedules", "Runs") sit stacked
-            # directly below the top-row "Automation" folder heading, keeping
-            # them separate from content controls like "Recent runs" and
+            # directly below the top-row "Automation" folder heading (accepting
+            # the stacked "AUTOMATION" panel title + "Automation" group pair),
+            # keeping them separate from content controls like "Recent runs" and
             # "Upcoming Scheduled Jobs" (and ignoring "AUTOMATION" inside job commands).
             top_edge = min(word["top"] for word in words) if words else 0
             top_words = [word for word in words if word["top"] <= top_edge + 64]
-            heading = find_label(top_words, "Automation")
+            heading, _ = _locate_stacked_heading(top_words, "Automation")
             column_limit = max(80, 6 * heading["height"])
             sidebar_bottom = heading["top"] + heading["height"] + max(300, 25 * heading["height"])
             scoped = [
@@ -439,17 +440,20 @@ def spatial_groups(words):
     return groups
 
 
-def _locate_settings_heading(words):
-    """Locate the Settings heading and whether it came from a stacked sidebar pair."""
+def _locate_stacked_heading(words, label):
+    """Locate a sidebar heading, accepting a stacked panel title + group header
+    pair (and a single-glyph Apple Vision folder icon prefix) while rejecting
+    unrelated duplicate headings elsewhere in the window."""
+    wanted = normalize(label)
     filtered = [word for word in words if normalize(word["text"])]
     heading_matches = []
     for line in spatial_groups(filtered):
-        if "".join(normalize(word["text"]) for word in line) == "settings":
+        if "".join(normalize(word["text"]) for word in line) == wanted:
             span = line
         elif (len(line) == 2 and len(normalize(line[0]["text"])) == 1
-                and normalize(line[1]["text"]) == "settings"):
-            # Apple Vision can read the folder icon beside the "Settings" tree
-            # group header as a single glyph (e.g. "D") in the same spatial group.
+                and normalize(line[1]["text"]) == wanted):
+            # Apple Vision can read the folder icon beside a tree group header
+            # as a single glyph (e.g. "D") in the same spatial group.
             span = line[1:]
         else:
             continue
@@ -467,10 +471,14 @@ def _locate_settings_heading(words):
         scale_limit = max(80, 6 * max(top_heading["height"], lower_heading["height"]))
         if abs(lower_heading["left"] - top_heading["left"]) <= scale_limit and 0 < vertical_gap <= scale_limit:
             return lower_heading, True
-        raise AmbiguousLabel(f"Cannot locate 'Settings' unambiguously: observed {len(heading_matches)} visible matches")
+        raise AmbiguousLabel(f"Cannot locate '{label}' unambiguously: observed {len(heading_matches)} visible matches")
     if len(heading_matches) > 2:
-        raise AmbiguousLabel(f"Cannot locate 'Settings' unambiguously: observed {len(heading_matches)} visible matches")
-    raise RuntimeError("Expected exactly one visible 'Settings' label, observed 0")
+        raise AmbiguousLabel(f"Cannot locate '{label}' unambiguously: observed {len(heading_matches)} visible matches")
+    raise RuntimeError(f"Expected exactly one visible '{label}' label, observed 0")
+
+
+def _locate_settings_heading(words):
+    return _locate_stacked_heading(words, "Settings")
 
 
 def find_settings_heading(words):
