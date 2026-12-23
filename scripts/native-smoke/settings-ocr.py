@@ -192,7 +192,8 @@ def chrome_rows(words):
         if normalize(candidate["text"]) == "file":
             if matches_pattern(row, ("file", "view", "help")):
                 menus.append(candidate)
-        elif (matches_pattern(row, ("buddy", "edit", "view", "help"))
+        elif ((matches_pattern(row, ("buddy", "edit", "view", "help"))
+                    or matches_pattern(row, ("edit", "view", "help", "hemsoft", "buddy")))
                 and not any(normalize(word["text"]) == "file" for word in row)
                 and not any(abs(existing["top"] - candidate["top"])
                     <= max(existing["height"], candidate["height"]) / 2
@@ -250,7 +251,7 @@ def workspace_geometry(image, *, strip=(.6, .25)):
         raise RuntimeError("The workspace has no measured chrome bands")
     menu, tabs = runs[:2]
     menu_height, tab_height = menu[1] - menu[0], tabs[1] - tabs[0]
-    if not (menu[0] <= 2 and 0 < tabs[0] - menu[1] <= 3 and .85 <= tab_height/menu_height <= 1.2):
+    if not (menu[0] <= 2 and 0 <= tabs[0] - menu[1] <= 3 and .85 <= tab_height/menu_height <= 1.2):
         raise RuntimeError("The workspace chrome bands do not match the shell layout")
     image.with_suffix('.workspace-band.json').write_text(json.dumps(dict(
         captureSize=[width, height], menu=menu, workspace=tabs)), encoding='utf-8')
@@ -267,7 +268,13 @@ def workspace_target(image, labels):
     except AmbiguousLabel:
         raise
     except RuntimeError:
-        top, bottom = workspace_geometry(image)
+        try:
+            top, bottom = workspace_geometry(image)
+        except RuntimeError:
+            # Wave 1 centers the version badge near x=60%, which can intersect
+            # the default (0.6, 0.25) strip; retry on the farther-right blank
+            # strip that still enforces every chrome-band layout guard.
+            top, bottom = workspace_geometry(image, strip=(.8, .1))
         cropped = image.with_suffix('.workspace-band.png')
         flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 

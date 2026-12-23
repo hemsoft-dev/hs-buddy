@@ -132,7 +132,10 @@ def tab_row_words(capture):
     except ocr.AmbiguousLabel:
         raise
     except RuntimeError:
-        top, bottom = ocr.workspace_geometry(capture)
+        try:
+            top, bottom = ocr.workspace_geometry(capture)
+        except RuntimeError:
+            top, bottom = ocr.workspace_geometry(capture, strip=(.8, .1))
         return [word for word in words if top <= word["top"] + word["height"] / 2 < bottom]
 
 
@@ -154,7 +157,10 @@ def tab_band_words(capture):
     Escape returned focus to that tab. The band alone reads it cleanly.
     """
     ocr = settings.ocr
-    top, bottom = ocr.workspace_geometry(capture)
+    try:
+        top, bottom = ocr.workspace_geometry(capture)
+    except RuntimeError:
+        top, bottom = ocr.workspace_geometry(capture, strip=(.8, .1))
     band = crop_band(capture, top, bottom)
     words = ocr.recognize_windows(band) if sys.platform == "win32" else ocr.recognize(band, 11)
     band.with_suffix(".ocr.json").write_text(json.dumps(words), encoding="utf-8")

@@ -895,6 +895,14 @@ class LabelGuards(unittest.TestCase):
             word("#8", 662, 369, "pr"), word("Paginated", 687, 368, "pr")]
         self.assertEqual(ocr.chrome_rows(words), (23, 56))
         self.assertEqual(ocr.find_label(words, "#8 Paginated", content=True)["top"], 368)
+        # Wave 1 centered title ("HemSoft Developments BUDDY") sits right of Edit/View/Help.
+        wave1_misread = [
+            word("ile", 95, 13, "menu"), word("Edit", 126, 10, "menu"),
+            word("View", 165, 10, "menu"), word("Help", 212, 10, "menu"),
+            word("HemSoft", 455, 10, "menu"), word("BUDDY", 631, 11, "menu"),
+            word("Dashboard", 347, 44, "tab"),
+        ]
+        self.assertEqual(ocr.chrome_rows(wave1_misread), (23, 56))
         # All four menu labels together stay one unique menu row, never two.
         full = [word("Buddy", 45, 11, "menu"), word("File", 90, 11, "menu"),
             word("Edit", 125, 11, "menu"), word("View", 160, 11, "menu"),
