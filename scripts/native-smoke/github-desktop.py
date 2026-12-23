@@ -86,6 +86,7 @@ def browser_analysis(path):
     # footer permits the existing Linux contrast profile; ambiguity and tool
     # failures still stop immediately. Use the selected profile for the body.
     smooth = sys.platform == "linux"
+    winrt_dark_footer = False
     try:
         image = settings.ocr.status_content_image(path, settings.run, suffix=".browser-ocr.png", smooth_inverted=smooth)
     except settings.ocr.MissingStatusFooter:
@@ -105,8 +106,9 @@ def browser_analysis(path):
                 raise
             bottom = int(footer["top"] - footer["height"] / 2)
             image = settings.ocr.crop_content_image(path, bottom, settings.run, ".browser-ocr.png")
+            winrt_dark_footer = True
     yield from settings.ocr.analysis_images(image, settings.run, smooth_inverted=smooth)
-    if sys.platform == "win32":
+    if winrt_dark_footer:
         # Muted dark-theme inactive tabs (#9d9d9d on #2d2d2d) above a bright white
         # WebView2 page wash out in plain grayscale negation; gamma 0.45 darkens
         # the inverted tab text while keeping the negated dark tab fill light.
