@@ -694,7 +694,8 @@ class InstalledEvidence(unittest.TestCase):
                     words = evidence['layouts'].get(path.with_suffix(f'.footer-ocr-{mode}.json').name, [])
                     return [word for word in words if not desktop.settings.ocr.normalize(word['text']).endswith('jobs')] if missing else words
                 with patch.object(desktop.settings, 'run', side_effect=run), \
-                        patch.object(desktop.settings.ocr, 'recognize', side_effect=recognize):
+                        patch.object(desktop.settings.ocr, 'recognize', side_effect=recognize), \
+                        patch.object(desktop.settings.ocr, 'recognize_windows', return_value=[]):
                     if missing:
                         with self.assertRaisesRegex(RuntimeError, 'no unique native status footer'):
                             list(desktop.browser_analysis(image))
@@ -769,13 +770,32 @@ class InstalledEvidence(unittest.TestCase):
     def test_browser_scope_requires_a_visible_footer_and_propagates_ambiguity(self):
         with TemporaryDirectory() as temporary:
             image, _, run, recognize = self.replay_browser_footer(temporary, missing_footer=True)
-            with patch.object(desktop.settings, 'run', side_effect=run), patch.object(desktop.settings.ocr, 'recognize', side_effect=recognize):
+            with patch.object(desktop.settings, 'run', side_effect=run), \
+                    patch.object(desktop.settings.ocr, 'recognize', side_effect=recognize), \
+                    patch.object(desktop.settings.ocr, 'recognize_windows', return_value=[]):
                 with self.assertRaisesRegex(RuntimeError, 'no unique native status footer'):
                     desktop.check(image, 'PROBE PAGE', browser=True)
             with patch.object(desktop.settings.ocr, 'recognize', side_effect=desktop.settings.ocr.AmbiguousLabel('competing footer')) as recognize:
                 with self.assertRaises(desktop.settings.ocr.AmbiguousLabel):
                     desktop.check(image, 'PROBE PAGE', browser=True)
                 self.assertEqual(recognize.call_count, 1)
+
+    @patch.object(desktop.sys, "platform", "win32")
+    def test_windows_browser_footer_falls_back_to_winrt_when_tesseract_misses_dark_footer(self):
+        winrt_footer = [
+            dict(text="PRs", left=39, top=765, width=20, height=12, line="1"),
+            dict(text="schedules", left=144, top=765, width=60, height=12, line="1"),
+            dict(text="jobs", left=238, top=765, width=23, height=12, line="1"),
+        ]
+        with TemporaryDirectory() as temporary:
+            image, crops, run, recognize = self.replay_browser_footer(temporary, missing_footer=True)
+            with patch.object(desktop.settings, 'run', side_effect=run), \
+                    patch.object(desktop.settings.ocr, 'recognize', side_effect=recognize), \
+                    patch.object(desktop.settings.ocr, 'recognize_windows', return_value=winrt_footer) as native:
+                list(desktop.browser_analysis(image))
+            native.assert_called_once_with(image)
+            self.assertEqual(crops, ['crop=iw:759:0:0:exact=1'])
+            self.assertEqual(json.loads(image.with_suffix('.footer-ocr-win32.json').read_text()), winrt_footer)
 
     def refresh_fixture(self):
         return json.loads(Path(__file__).with_name('fixtures').joinpath('github-refresh-acknowledgement.json').read_text())

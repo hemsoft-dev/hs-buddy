@@ -92,8 +92,29 @@ def browser_analysis(path):
         if sys.platform != "win32":
             raise
         smooth = True
-        image = settings.ocr.status_content_image(path, settings.run, suffix=".browser-ocr.png", smooth_inverted=smooth)
+        try:
+            image = settings.ocr.status_content_image(path, settings.run, suffix=".browser-ocr.png", smooth_inverted=smooth)
+        except settings.ocr.MissingStatusFooter:
+            # A bright white WebView2 page over the Wave 1 dark status bar
+            # (#9d9d9d on #181818) defeats global Tesseract binarization;
+            # Windows native OCR reads the untouched capture's footer row cleanly.
+            words = settings.ocr.recognize_windows(path)
+            path.with_suffix(".footer-ocr-win32.json").write_text(json.dumps(words), encoding="utf-8")
+            footer = settings.ocr.status_footer(words)
+            if not footer:
+                raise
+            bottom = int(footer["top"] - footer["height"] / 2)
+            image = settings.ocr.crop_content_image(path, bottom, settings.run, ".browser-ocr.png")
     yield from settings.ocr.analysis_images(image, settings.run, smooth_inverted=smooth)
+    if sys.platform == "win32":
+        # Muted dark-theme inactive tabs (#9d9d9d on #2d2d2d) above a bright white
+        # WebView2 page wash out in plain grayscale negation; gamma 0.45 darkens
+        # the inverted tab text while keeping the negated dark tab fill light.
+        boosted = image.with_suffix(".ocr-scale3-inverted-gamma.png")
+        settings.run("ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", image,
+            "-vf", "scale=iw*3:ih*3:flags=neighbor,format=gray,negate,eq=gamma=0.45",
+            "-frames:v", "1", boosted)
+        yield boosted
 
 
 def has_marker(text, marker):
