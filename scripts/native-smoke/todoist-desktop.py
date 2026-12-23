@@ -415,9 +415,11 @@ def qualify(executable, output, session, version, backend):
                 ('content', 'Edit'), ('input', 'Task name', 'Synthetic undated task revised', {'labelBottomOffset': 32}),
                 ('key', 'Return'),
                 ('wait_text', 'Todoist confirmed the change'), ('capture', 'edited-light'),
-                ('content', 'Complete'), ('wait_text', 'Todoist confirmed the change'), ('capture', 'completed-light'),
+                # Scope Complete below the task's label row so the "Synthetic Complete Only"
+                # project pill at the top of Projects cannot collide with it.
+                ('between', 'Complete', 'Labels: synthetic'), ('wait_text', 'Todoist confirmed the change'), ('capture', 'completed-light'),
                 ('input', 'Filter tasks', 'Synthetic recurring task', {'labelBottomOffset': 32}), ('wait_text', 'Synthetic recurring task'),
-                ('content', 'Complete'), ('wait_text', 'Todoist confirmed the change'),
+                ('between', 'Complete', 'Labels: synthetic'), ('wait_text', 'Todoist confirmed the change'),
                 ('capture', 'recurring-completed-light'),
                 ('content', 'Delete'),
                 ('wait_scroll_text', 'Confirm deletion', 'Labels: synthetic'),
@@ -436,7 +438,7 @@ def qualify(executable, output, session, version, backend):
             permissions = driver.drive('project-permissions-light', [
                 ('wait_text', 'Synthetic today task'), ('content', 'Projects'), ('content', 'Synthetic Complete Only'),
                 ('wait_text', 'This project permits completing tasks only'), ('capture', 'complete-only-light'),
-                ('content', 'Complete'), ('sleep', 1), ('capture', 'complete-in-flight-light'),
+                ('between', 'Complete', 'Labels: synthetic'), ('sleep', 1), ('capture', 'complete-in-flight-light'),
                 ('wait_text', 'Todoist confirmed the change'),
                 ('wait_text', 'No tasks in this view'), ('capture', 'complete-only-completed-light'),
                 ('content', 'Synthetic Read Only'), ('wait_text', 'Tasks are read-only'),

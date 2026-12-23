@@ -322,8 +322,8 @@ try {
                                 }
                             }
                             # A bounded page's end matches the Unix above-anchor
-                            # wait: an OCR miss can consume most of the wait, so
-                            # take two coarse steps before inspecting another frame.
+                            # An OCR miss can consume most of the wait, so Windows
+                            # takes two coarse steps per miss (Unix takes three).
                             $steps = if ($parts[0] -eq 'waitscrollend64') { 2 } else { 1 }
                             for ($step = 0; $step -lt $steps; $step++) { Scroll-OwnedWindow $scrollDelta $scrollPoint }
                             $scrollSteps++

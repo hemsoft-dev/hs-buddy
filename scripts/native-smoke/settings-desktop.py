@@ -336,7 +336,7 @@ class Driver:
                 elif kind in ("wait_text", "wait_content", "wait_scroll_text", "wait_scroll_above", "wait_scroll_up"):
                     encoded = values[:2] if kind in ("wait_scroll_text", "wait_scroll_up") else values[:1]
                     # Windows aims above-anchor waits at the window middle,
-                    # stepping twice per miss like the Unix driver.
+                    # stepping twice per miss on Windows (Unix steps three times).
                     command = ("waitcontent64:" if kind == "wait_content" else "waittext64:" if kind == "wait_text"
                         else "waituptext64:" if kind == "wait_scroll_up" else "waitscrollend64:" if kind == "wait_scroll_above"
                         else "waitscrolltext64:")
