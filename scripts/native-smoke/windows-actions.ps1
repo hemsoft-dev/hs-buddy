@@ -123,12 +123,13 @@ function Write-OwnedText([string] $Encoded) {
     }
     Start-Sleep -Milliseconds 400
 }
-function Find-OwnedLabelPoint([string] $Encoded, [string] $Mode, [int] $LabelBottomOffset = 20, [string[]] $BetweenLabels = @()) {
+function Find-OwnedLabelPoint([string] $Encoded, [string] $Mode, [int] $LabelBottomOffset = 20, [string[]] $BetweenLabels = @(), [switch] $SparseOnly) {
     if ($LabelBottomOffset -lt 20 -or $LabelBottomOffset -gt 40) { throw 'Owned input offset is outside its bounded range' }
     $image = Join-Path ([IO.Path]::GetDirectoryName($Log)) 'settings-locator.png'
     Save-OwnedImage $image
     $label = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Encoded))
     $arguments = @((Join-Path $PSScriptRoot 'settings-ocr.py'), '--image', $image, '--label', $label)
+    if ($SparseOnly) { $arguments += '--sparse-only' }
     if ($Mode -eq 'navigation') { $arguments += '--navigation' }
     if ($Mode -in @('content', 'navigation')) { $arguments += '--content' }
     if ($Mode -eq 'workspace') { $arguments += '--workspace' }
@@ -297,7 +298,12 @@ try {
                     $started = $timer.Elapsed.TotalSeconds
                     try {
                         $mode = if ($parts[0] -eq 'waitcontent64') { 'content' } else { 'button' }
-                        Find-OwnedLabelPoint $parts[1] $mode | Out-Null
+                        # Intermediate reveal probes before minScrollSteps use a single
+                        # sparse OCR pass (<=30s) so five offscreen probes cannot exhaust
+                        # the helper timeout before the fifth scroll; full OCR runs once
+                        # the minimum scrolls complete.
+                        $sparseProbe = ($parts[0] -eq 'revealtext64') -and ($scrollSteps -lt $minScrollSteps)
+                        Find-OwnedLabelPoint $parts[1] $mode -SparseOnly:$sparseProbe | Out-Null
                         break
                     } catch {
                         if ($started -ge $timeoutSeconds -and $scrollSteps -ge $minScrollSteps) { throw }

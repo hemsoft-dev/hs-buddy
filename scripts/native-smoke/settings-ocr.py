@@ -973,8 +973,9 @@ def main():
     parser.add_argument("--sidebar", action="store_true")
     parser.add_argument("--save-row", action="store_true")
     parser.add_argument("--column-sibling")
+    parser.add_argument("--sparse-only", action="store_true")
     args = parser.parse_args()
-    print(json.dumps(locate_image(args.image, args.label, args.navigation, args.field, save_row=args.save_row, tab=args.tab, content=args.content, between=args.between_labels, workspace=args.workspace, sidebar=args.sidebar, column_sibling=args.column_sibling)))
+    print(json.dumps(locate_image(args.image, args.label, args.navigation, args.field, save_row=args.save_row, tab=args.tab, content=args.content, between=args.between_labels, workspace=args.workspace, sidebar=args.sidebar, sparse_only=args.sparse_only, column_sibling=args.column_sibling)))
 
 
 if __name__ == "__main__":
