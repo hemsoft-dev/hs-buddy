@@ -428,6 +428,7 @@ class BrowserDesktopTests(unittest.TestCase):
                 # The category is chosen in the tree, between the toolbar and the
                 # search label, where no card's "Fixture" category is; then the
                 # drive waits, bounded, for the row's favicon beside the card's.
+                self.assertEqual(actions[start + 1], ("wait_content", "Fixture page"))
                 self.assertEqual(actions[start + 2], ("between", "Fixture", "Refresh", "Search"))
                 self.assertEqual(actions[start + 3], ("wait_colour", "magenta", desktop.TREE_FAVICON_MIN_PIXELS, 2))
                 self.assertEqual(actions[start + 4], ("capture", f"bookmark-tree-favicons-{theme}"))

@@ -507,6 +507,10 @@ class LabelGuards(unittest.TestCase):
         actual = ocr.aligned_save(words, label)
         self.assertEqual(actual["top"] + actual["height"] / 2, 372)
         self.assertEqual(label["top"] + label["height"] + 20, 363)
+        # Transient OCR block/line indices must not leak into stability checks.
+        self.assertNotIn("line", actual)
+        reindexed = ocr.aligned_save([dict(save, line="21/1/1")], label)
+        self.assertEqual(actual, reindexed)
 
     def test_a_missing_row_cannot_fall_back_to_the_next_fields_save(self):
         with self.assertRaisesRegex(RuntimeError, "not visible"):

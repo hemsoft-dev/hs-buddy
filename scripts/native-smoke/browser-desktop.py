@@ -318,7 +318,7 @@ def favicon_steps(theme):
     """The bookmark list, then its favicon: it arrives after the list, so its
     colour is waited for before the capture."""
     return [
-        ("workspace", BOOKMARKS_TAB), ("wait_text", "Fixture page"),
+        ("workspace", BOOKMARKS_TAB), ("wait_content", "Fixture page"),
         ("wait_colour", "magenta", FAVICON_MIN_PIXELS), ("capture", f"bookmark-favicons-{theme}"),
     ]
 
@@ -340,7 +340,9 @@ def tree_favicon_steps(theme):
     It opens the "Bookmarks: Fixture" tab, counted like an Electron
     `openTab('bookmarks-category:Fixture')`."""
     return [
-        ("workspace", BOOKMARKS_TAB), ("wait_text", "Fixture page"),
+        # Reopening the bookmark renames the browser tab to "Browser: Fixture page",
+        # so wait_content scopes the check below the tab strip to the card itself.
+        ("workspace", BOOKMARKS_TAB), ("wait_content", "Fixture page"),
         ("between", "Fixture", "Refresh", "Search"),
         ("wait_colour", "magenta", TREE_FAVICON_MIN_PIXELS, 2), ("capture", f"bookmark-tree-favicons-{theme}"),
     ]

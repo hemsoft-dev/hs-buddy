@@ -698,7 +698,10 @@ def aligned_save(words, label, column_sibling=None):
     candidates = [word for word in candidates if word["top"] < nearest + label["height"]]
     if len(candidates) != 1:
         raise RuntimeError("The field's aligned Save button is ambiguous")
-    return candidates[0]
+    # Drop transient OCR block/line indices (e.g. Tesseract "48/1/1" vs "49/1/1")
+    # so a blinking caret elsewhere on screen cannot break macOS target stability.
+    button = candidates[0]
+    return {key: button[key] for key in ("text", "left", "top", "width", "height") if key in button}
 
 
 def aligned_control(words, label, text):
