@@ -136,6 +136,26 @@ export function planPreCommitValidation(
   return steps
 }
 
+function gitLocalEnvVarNames(): string[] {
+  try {
+    return execFileSync('git', ['rev-parse', '--local-env-vars'], { encoding: 'utf8' })
+      .split(/\r?\n/)
+      .map(name => name.trim())
+      .filter(Boolean)
+  } catch (_: unknown) {
+    return ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY']
+  }
+}
+
+export function cleanChildEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  localVars: string[] = gitLocalEnvVarNames()
+): NodeJS.ProcessEnv {
+  const env = { ...baseEnv }
+  for (const name of localVars) delete env[name]
+  return env
+}
+
 function stagedPaths(diffFilter: string): string[] {
   const raw = execFileSync(
     'git',
@@ -155,11 +175,13 @@ if (import.meta.main) {
     console.log('Pre-commit validation: no TS/JS, Rust, or Python smoke files staged; skipping.')
     process.exit(0)
   }
+  const childEnv = cleanChildEnv()
   for (const step of steps) {
     console.log(`Pre-commit validation: running ${step.label}...`)
     const result = spawnSync(step.command, step.args, {
       stdio: 'inherit',
       cwd: step.cwd ? join(process.cwd(), step.cwd) : process.cwd(),
+      env: childEnv,
     })
     if (result.error) throw result.error
     if (result.status !== 0) process.exit(result.status ?? 1)

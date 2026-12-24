@@ -92,6 +92,7 @@ jobs:
           HAS_UPDATES: ${{ needs.measure.outputs.has_updates }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
+          set -euo pipefail
           title="[coverage] Raise Vitest coverage thresholds to current floor"
           existing="$(gh issue list --repo "$REPOSITORY" --state open --search "in:title \"$title\"" --json number,title | jq -r --arg title "$title" 'map(select(.title == $title))[0].number // empty')"
           if [ "$HAS_UPDATES" != "true" ]; then

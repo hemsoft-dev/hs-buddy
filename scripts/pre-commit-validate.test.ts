@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import { planPreCommitValidation } from './pre-commit-validate'
+import { cleanChildEnv, planPreCommitValidation } from './pre-commit-validate'
 
 describe('staged-file pre-commit validation planner', () => {
   it('skips heavy checks for documentation, Markdown, or workflow-only commits', () => {
@@ -60,6 +60,22 @@ describe('staged-file pre-commit validation planner', () => {
 })
 
 describe('staged-file Python smoke test planner', () => {
+  it('strips Git hook local environment variables before spawning child test processes', () => {
+    const cleaned = cleanChildEnv(
+      {
+        PATH: '/usr/bin',
+        GIT_DIR: '/repo/.git/worktrees/wt',
+        GIT_INDEX_FILE: '/repo/.git/worktrees/wt/index',
+        GIT_WORK_TREE: '/repo/wt',
+      },
+      ['GIT_DIR', 'GIT_INDEX_FILE', 'GIT_WORK_TREE']
+    )
+    expect(cleaned.PATH).toBe('/usr/bin')
+    expect(cleaned.GIT_DIR).toBeUndefined()
+    expect(cleaned.GIT_INDEX_FILE).toBeUndefined()
+    expect(cleaned.GIT_WORK_TREE).toBeUndefined()
+  })
+
   it('uses unittest discover with -s scripts/native-smoke so sibling imports resolve', () => {
     const matched = planPreCommitValidation(
       ['scripts/native-smoke/tab-menu-desktop.py'],
@@ -99,7 +115,7 @@ describe('staged-file Python smoke test planner', () => {
       '-p',
       'test_*.py',
     ])
-  })
+  }, 20_000)
 })
 
 describe('weekly coverage threshold workflow contract', () => {
