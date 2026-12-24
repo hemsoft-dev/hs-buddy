@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import { readdirSync, readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 
@@ -165,6 +166,19 @@ it('keeps rust.yml post-merge and dispatch-only with non-qualifying diagnostic r
   for (const field of ['run_performance:', 'target_os:', 'scenes:', 'package_run_id:']) {
     expect(dispatch).toContain(field)
   }
+  expect(native).toContain('${extra[@]+"${extra[@]}"}')
+})
+
+it('parses every handwritten workflow as valid YAML with no unquoted ! conditions', () => {
+  const files = readdirSync('.github/workflows')
+    .filter(f => f.endsWith('.yml') && !f.endsWith('.lock.yml'))
+    .map(f => `.github/workflows/${f}`)
+  for (const path of files) {
+    const text = readFileSync(path, 'utf8').replaceAll('\r\n', '\n')
+    expect(text, `${path} contains unquoted YAML ! tag in if:`).not.toMatch(/^\s+if:\s*!/m)
+  }
+  const check = `for (const p of process.argv.slice(1)) { const d = Bun.YAML.parse(await Bun.file(p).text()); if (!d?.jobs || typeof d.jobs !== 'object') throw new Error(p); }`
+  execFileSync('bun', ['-e', check, ...files], { encoding: 'utf8' })
 })
 
 it('gates PR Rust and smoke-guard checks through rust-check in ci-complete', () => {

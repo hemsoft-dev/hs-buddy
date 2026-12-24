@@ -163,12 +163,12 @@ packaging, installed UI qualification, and paired performance comparisons in
 subset of scenes (`-f target_os=ubuntu-24.04 -f scenes=tab-menu`) or reuse an
 existing built package without recompiling Rust (`-f package_run_id=<run-id>`).
 Diagnostic runs upload `buddy-diagnostic-*` artifacts only and are never
-release-qualifying. All hosted scenes are declared in
-`scripts/native-smoke/scenes.json` and executed by
-`scripts/native-smoke/scene-runner.py`, which bounds per-scene timeouts across
-Windows, Linux, and macOS, continues after assertion failures to surface every
-failing scene in one summary table, and fails closed if any expected scene
-fails or lacks a receipt. It builds and
+release-qualifying. All hosted scenes are declared in `scripts/native-smoke/scenes.json` and
+executed through `scripts/native-smoke/scene-runner.py` (including Linux
+clean-container `desktop-x11` and `desktop-wayland` sessions), which bounds
+per-scene timeouts across Windows, Linux, and macOS, continues after assertion
+failures to surface every failing scene in one summary table, and fails closed
+if any expected scene fails or lacks a receipt. It builds and
 installs an NSIS package, Intel
 and ARM DMGs, and a DEB. Linux installs the DEB into a fresh Ubuntu 24.04
 container and checks ELF runtime libraries before installing any test tools.

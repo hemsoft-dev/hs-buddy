@@ -182,8 +182,13 @@ class SceneManifestAndSuite(unittest.TestCase):
         )
         self.assertNotIn("BUDDY_SETTINGS_FIXTURE", env)
         self.assertIn("--output", cmd)
-        self.assertEqual(cmd[cmd.index("--output") + 1], str(Path("/out")))
+        self.assertEqual(cmd[cmd.index("--output") + 1], str(Path("/out") / "desktop"))
         self.assertEqual(timeout, 1200.0)
+        # Every scene on every platform must use a dedicated fresh subdirectory.
+        for entry in manifest["scenes"]:
+            for plat in entry["platforms"]:
+                resolved = runner.resolve_output_dir(entry, plat, Path("/out"))
+                self.assertNotEqual(resolved, Path("/out"), f"{entry['name']} on {plat}")
 
         cmd_tempo, env_tempo, timeout_tempo = runner.build_scene_invocation(
             by_name["tempo"],
@@ -272,6 +277,24 @@ class SceneManifestAndSuite(unittest.TestCase):
             missing_eval = runner.evaluate_receipts(["settings", "unrecorded"], out / "scene-timings.jsonl")
             self.assertFalse(missing_eval["allPassed"])
             self.assertEqual(missing_eval["missingCount"], 1)
+
+            # Extra expected receipts (such as Linux container desktop-x11/desktop-wayland)
+            # are included in the unified summary and fail closed if missing or failed.
+            extra_code = runner.run_suite(
+                manifest_path=self.MANIFEST,
+                target_platform="linux",
+                executable="/usr/bin/buddy-native",
+                output_root=root / "linux-out",
+                version="1.0.0",
+                source_sha="deadbeef",
+                requested_raw="settings",
+                extra_expected_raw="desktop-x11,desktop-wayland",
+                runner=fake_runner,
+                step_summary_path=root / "linux-summary.md",
+            )
+            self.assertEqual(extra_code, 1)
+            linux_summary = json.loads((root / "linux-out" / "scene-summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(linux_summary["missingCount"], 2)
 
 
 if __name__ == "__main__":

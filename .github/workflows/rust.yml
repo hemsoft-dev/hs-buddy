@@ -123,7 +123,7 @@ jobs:
             python scripts/native-smoke/scene-runner.py \
               --manifest scripts/native-smoke/scenes.json \
               --platform "$platform" \
-              "${extra[@]}" \
+              ${extra[@]+"${extra[@]}"} \
               --validate-scenes \
               --scenes "$INPUT_SCENES"
           fi
@@ -144,7 +144,7 @@ jobs:
       # the cache does not grow. Pull requests can restore what main saved.
       - name: Prepare cached apt downloads
         id: apt-image
-        if: runner.os == 'Linux' && !(github.event_name == 'workflow_dispatch' && inputs.package_run_id != '')
+        if: runner.os == 'Linux' && (github.event_name != 'workflow_dispatch' || inputs.package_run_id == '')
         shell: bash
         run: |
           sudo chown "$USER" /var/cache/apt/archives
@@ -152,7 +152,7 @@ jobs:
 
       - name: Restore cached apt downloads
         id: apt-cache
-        if: runner.os == 'Linux' && !(github.event_name == 'workflow_dispatch' && inputs.package_run_id != '')
+        if: runner.os == 'Linux' && (github.event_name != 'workflow_dispatch' || inputs.package_run_id == '')
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v4
         with:
           path: /var/cache/apt/archives/*.deb
@@ -164,7 +164,7 @@ jobs:
       # scripts/lib/bounded-apt.sh limits each attempt, so a slow mirror fails
       # here with a message rather than at the job limit.
       - name: Install Linux build dependencies
-        if: runner.os == 'Linux' && !(github.event_name == 'workflow_dispatch' && inputs.package_run_id != '')
+        if: runner.os == 'Linux' && (github.event_name != 'workflow_dispatch' || inputs.package_run_id == '')
         working-directory: .
         timeout-minutes: 45
         run: |
@@ -178,7 +178,7 @@ jobs:
             libwebkit2gtk-4.1-dev libgtk-3-dev
 
       - name: Drop superseded apt downloads
-        if: runner.os == 'Linux' && !(github.event_name == 'workflow_dispatch' && inputs.package_run_id != '') && steps.apt-cache.outputs.cache-hit != 'true'
+        if: runner.os == 'Linux' && (github.event_name != 'workflow_dispatch' || inputs.package_run_id == '') && steps.apt-cache.outputs.cache-hit != 'true'
         shell: bash
         run: sudo apt-get autoclean -q
 
@@ -281,14 +281,14 @@ jobs:
           node-version: 24.12.0
 
       - name: Install Rust toolchain
-        if: !(github.event_name == 'workflow_dispatch' && inputs.package_run_id != '')
+        if: github.event_name != 'workflow_dispatch' || inputs.package_run_id == ''
         uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable, 2026-10-07
         with:
           toolchain: stable
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: !(github.event_name == 'workflow_dispatch' && inputs.package_run_id != '')
+        if: github.event_name != 'workflow_dispatch' || inputs.package_run_id == ''
         with:
           shared-key: rust-workspace-${{ matrix.os }}
           workspaces: rust
@@ -298,23 +298,23 @@ jobs:
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
       - name: Format
-        if: !(github.event_name == 'workflow_dispatch' && inputs.package_run_id != '')
+        if: github.event_name != 'workflow_dispatch' || inputs.package_run_id == ''
         run: cargo fmt --all --check
 
       - name: Clippy
-        if: !(github.event_name == 'workflow_dispatch' && inputs.package_run_id != '')
+        if: github.event_name != 'workflow_dispatch' || inputs.package_run_id == ''
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Test
-        if: !(github.event_name == 'workflow_dispatch' && inputs.package_run_id != '')
+        if: github.event_name != 'workflow_dispatch' || inputs.package_run_id == ''
         run: cargo test --workspace
 
       - name: Build headless terminal transport probes
-        if: !(github.event_name == 'workflow_dispatch' && inputs.package_run_id != '')
+        if: github.event_name != 'workflow_dispatch' || inputs.package_run_id == ''
         run: cargo build --locked -p buddy-core --example terminal-host --example terminal-smoke
 
       - name: Qualify PTY input, output, resize, interrupt, and process cleanup
-        if: !(github.event_name == 'workflow_dispatch' && inputs.package_run_id != '')
+        if: github.event_name != 'workflow_dispatch' || inputs.package_run_id == ''
         working-directory: .
         timeout-minutes: 5
         run: python scripts/native-smoke/terminal-transport.py --expected-source ${{ github.sha }}
@@ -326,7 +326,7 @@ jobs:
         run: bun install --frozen-lockfile
 
       - name: Qualify Electron config rollback
-        if: !(github.event_name == 'workflow_dispatch' && inputs.package_run_id != '')
+        if: github.event_name != 'workflow_dispatch' || inputs.package_run_id == ''
         shell: bash
         run: |
           cargo build --locked --workspace --example config-migration-probe
@@ -335,11 +335,11 @@ jobs:
           bun crates/buddy-core/tests/electron-rollback.ts "$probe"
 
       - name: Build the credential interop probe
-        if: !(github.event_name == 'workflow_dispatch' && inputs.package_run_id != '')
+        if: github.event_name != 'workflow_dispatch' || inputs.package_run_id == ''
         run: cargo build -p buddy-core --example pollen-credential-probe
 
       - name: Qualify credential sharing on Windows and macOS
-        if: runner.os != 'Linux' && !(github.event_name == 'workflow_dispatch' && inputs.package_run_id != '')
+        if: runner.os != 'Linux' && (github.event_name != 'workflow_dispatch' || inputs.package_run_id == '')
         working-directory: .
         env:
           BUDDY_CREDENTIAL_FIXTURE: '1'
@@ -347,7 +347,7 @@ jobs:
         run: bun scripts/native-smoke/credential-interop.ts
 
       - name: Qualify persistent Secret Service credential sharing
-        if: runner.os == 'Linux' && !(github.event_name == 'workflow_dispatch' && inputs.package_run_id != '')
+        if: runner.os == 'Linux' && (github.event_name != 'workflow_dispatch' || inputs.package_run_id == '')
         working-directory: .
         env:
           BUDDY_CREDENTIAL_FIXTURE: '1'
@@ -385,7 +385,7 @@ jobs:
       # Advisory, license and source gate for the Rust dependency graph
       # (policy in rust/deny.toml). Once per run is enough.
       - name: Dependency audit (cargo-deny)
-        if: runner.os == 'Linux' && !(github.event_name == 'workflow_dispatch' && inputs.package_run_id != '')
+        if: runner.os == 'Linux' && (github.event_name != 'workflow_dispatch' || inputs.package_run_id == '')
         uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           manifest-path: rust/Cargo.toml
@@ -393,7 +393,7 @@ jobs:
           rust-version: stable
 
       - name: Install pinned native packager
-        if: !(github.event_name == 'workflow_dispatch' && inputs.package_run_id != '')
+        if: github.event_name != 'workflow_dispatch' || inputs.package_run_id == ''
         shell: bash
         run: |
           version="$(node -p "require('./desktop-package.json').packagerVersion")"
@@ -402,12 +402,12 @@ jobs:
       # Spotlight indexing of the freshly mounted DMG volume kept it busy, and
       # create-dmg's three detach attempts failed with "Resource busy".
       - name: Stop Spotlight indexing for DMG packaging
-        if: runner.os == 'macOS' && !(github.event_name == 'workflow_dispatch' && inputs.package_run_id != '')
+        if: runner.os == 'macOS' && (github.event_name != 'workflow_dispatch' || inputs.package_run_id == '')
         working-directory: .
         run: sudo mdutil -a -i off
 
       - name: Build native release package
-        if: !(github.event_name == 'workflow_dispatch' && inputs.package_run_id != '')
+        if: github.event_name != 'workflow_dispatch' || inputs.package_run_id == ''
         id: package
         working-directory: .
         run: node scripts/package-native.mjs
@@ -461,7 +461,7 @@ jobs:
           PY
 
       - name: Upload native measurement binary
-        if: !(github.event_name == 'workflow_dispatch' && (inputs.scenes != '' || inputs.package_run_id != ''))
+        if: github.event_name != 'workflow_dispatch' || (inputs.scenes == '' && inputs.package_run_id == '')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: buddy-performance-binary-${{ matrix.os }}
@@ -471,7 +471,7 @@ jobs:
           if-no-files-found: error
 
       - name: Qualify Windows Electron upgrade and rollback
-        if: runner.os == 'Windows' && !(github.event_name == 'workflow_dispatch' && (inputs.scenes != '' || inputs.package_run_id != ''))
+        if: runner.os == 'Windows' && (github.event_name != 'workflow_dispatch' || (inputs.scenes == '' && inputs.package_run_id == ''))
         timeout-minutes: 25
         working-directory: .
         shell: pwsh
@@ -526,7 +526,7 @@ jobs:
         run: bash scripts/native-smoke/install-unix.sh "$PACKAGE_DIRECTORY" "$RUNNER_TEMP/native-evidence"
 
       - name: Qualify Ubuntu installed runtime upgrade and rollback
-        if: runner.os == 'Linux' && !(github.event_name == 'workflow_dispatch' && (inputs.scenes != '' || inputs.package_run_id != ''))
+        if: runner.os == 'Linux' && (github.event_name != 'workflow_dispatch' || (inputs.scenes == '' && inputs.package_run_id == ''))
         timeout-minutes: 25
         working-directory: .
         shell: bash
@@ -545,7 +545,7 @@ jobs:
         run: python scripts/native-smoke/prepare-evidence.py "$RUNNER_TEMP/native-evidence" "$RUNNER_TEMP/native-upload"
 
       - name: Upload native packages and qualification evidence
-        if: always() && !(github.event_name == 'workflow_dispatch' && (inputs.scenes != '' || inputs.package_run_id != ''))
+        if: always() && (github.event_name != 'workflow_dispatch' || (inputs.scenes == '' && inputs.package_run_id == ''))
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: buddy-native-${{ matrix.os }}

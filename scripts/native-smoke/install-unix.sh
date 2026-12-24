@@ -27,7 +27,10 @@ if [[ "$(uname -s)" == Linux && "${BUDDY_NATIVE_RUNTIME_CONTAINER:-}" != 1 ]]; t
   host_scenes="$(python3 -c 'import json,sys; print(",".join(json.loads(sys.argv[1])["hostScenes"]))' "$linux_plan")"
   source_directory="$(cd "$script_directory/../.." && pwd)"
   mkdir -p "$output"
+  container_rc=0
+  extra_expected=''
   if [[ "$run_container_desktop" == 1 ]]; then
+    extra_expected='desktop-x11,desktop-wayland'
     # Build libraries must not hide missing runtime dependencies. Only this
     # evidence directory is writable from the fresh Ubuntu runtime container.
     docker pull ubuntu:24.04
@@ -38,15 +41,20 @@ if [[ "$(uname -s)" == Linux && "${BUDDY_NATIVE_RUNTIME_CONTAINER:-}" != 1 ]]; t
       --mount "type=bind,source=$output,target=/evidence" \
       --env GITHUB_ACTIONS=true \
       --env "BUDDY_EVIDENCE_OWNER=$(stat -c '%u:%g' "$output")" \
-      ubuntu:24.04 bash /source/scripts/native-smoke/linux-runtime.sh
+      ubuntu:24.04 bash /source/scripts/native-smoke/linux-runtime.sh || container_rc=$?
   fi
+  host_rc=0
   if [[ -n "$host_scenes" ]]; then
     # The clean runtime container above proves dependency closure independently.
     # This additional installed host copy exercises the same binary with the
     # anonymous backend and the existing Electron file-store implementation.
     source "$script_directory/linux-desktop-tools.sh"
+    buddy_apt sudo update
     buddy_apt sudo install -y --no-install-recommends "$package_directory/"*.deb
     buddy_install_linux_desktop_tools sudo
+    # Ensure Secret Service tools are present even on package_run_id reuse runs
+    # that skip Linux build-dependency installation.
+    buddy_apt sudo install -y --no-install-recommends gnome-keyring libglib2.0-bin
     installed_bin="$(command -v buddy-native)"
     installed_sha="$(sha256sum "$installed_bin" | awk '{print $1}')"
     test "$installed_sha" = "$binary_sha"
@@ -72,14 +80,24 @@ if [[ "$(uname -s)" == Linux && "${BUDDY_NATIVE_RUNTIME_CONTAINER:-}" != 1 ]]; t
       python3 "$1/scene-runner.py" \
         --manifest "$1/scenes.json" \
         --platform linux \
+        --arch "$(uname -m)" \
         --executable "$(command -v buddy-native)" \
         --output "$2" \
         --version "$3" \
         --source-sha "$4" \
-        --scenes "$5"
-    ' bash "$script_directory" "$output" "$version" "$source_sha" "$host_scenes"
+        --scenes "$5" \
+        --extra-expected "$6"
+    ' bash "$script_directory" "$output" "$version" "$source_sha" "$host_scenes" "$extra_expected" || host_rc=$?
+  elif [[ "$run_container_desktop" == 1 ]]; then
+    python3 "$script_directory/scene-runner.py" \
+      --summarize \
+      --platform linux \
+      --arch "$(uname -m)" \
+      --output "$output" \
+      --expected "$extra_expected" || host_rc=$?
   fi
-  exit
+  if [[ "$container_rc" != 0 ]]; then exit "$container_rc"; fi
+  exit "$host_rc"
 fi
 
 if [[ "$(uname -s)" == Darwin ]]; then
@@ -145,14 +163,18 @@ else
   grep -q '^StartupWMClass=buddy-native$' /usr/share/applications/buddy-native.desktop
   test -s /usr/share/icons/hicolor/512x512/apps/buddy-native.png
   executable="$(command -v buddy-native)"
-  # Independent X11 and Wayland desktops. DISPLAY is removed from Wayland's app.
+  desktop_timeout="$(python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); print(next(s["timeoutSeconds"] for s in m["scenes"] if s["name"]=="desktop"))' "$script_directory/scenes.json")"
+  # Independent X11 and Wayland desktops bounded by scene-runner.py.
+  # DISPLAY is removed from Wayland's app. Continue from X11 to Wayland on failure.
+  x11_rc=0
   xvfb-run -a -s '-screen 0 1600x1000x24' bash -c '
     set -euo pipefail
     openbox >"$RUNNER_TEMP/buddy-openbox.log" 2>&1 &
     wm=$!
     trap "kill $wm" EXIT
-    python3 "$1/desktop.py" --executable "$2" --output "$3/x11" --version "$4" --session x11
-  ' bash "$script_directory" "$executable" "$output" "$version"
+    python3 "$1/scene-runner.py" --name desktop-x11 --timeout "$5" --receipts "$3/scene-timings.jsonl" -- \
+      python3 "$1/desktop.py" --executable "$2" --output "$3/x11" --version "$4" --session x11
+  ' bash "$script_directory" "$executable" "$output" "$version" "$desktop_timeout" || x11_rc=$?
   export XDG_RUNTIME_DIR
   XDG_RUNTIME_DIR="$(mktemp -d "$RUNNER_TEMP/buddy-wayland-XXXXXX")"
   chmod 700 "$XDG_RUNTIME_DIR"
@@ -173,5 +195,9 @@ CONF
   WAYLAND_DISPLAY="$(find "$XDG_RUNTIME_DIR" -maxdepth 1 -name 'wayland-*' -type s -printf '%f\n' -quit)"
   export SWAYSOCK WAYLAND_DISPLAY
   test -n "$SWAYSOCK" && test -n "$WAYLAND_DISPLAY"
-  python3 "$script_directory/desktop.py" --executable "$executable" --output "$output/wayland" --version "$version" --session wayland
+  wayland_rc=0
+  python3 "$script_directory/scene-runner.py" --name desktop-wayland --timeout "$desktop_timeout" --receipts "$output/scene-timings.jsonl" -- \
+    python3 "$script_directory/desktop.py" --executable "$executable" --output "$output/wayland" --version "$version" --session wayland || wayland_rc=$?
+  if [[ "$x11_rc" != 0 ]]; then exit "$x11_rc"; fi
+  exit "$wayland_rc"
 fi

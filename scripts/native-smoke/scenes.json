@@ -7,7 +7,7 @@
       "script": "desktop.py",
       "platforms": ["windows", "macos"],
       "containerPlatforms": ["linux"],
-      "outputSubdir": { "windows": "", "macos": "macos" },
+      "outputSubdir": { "windows": "desktop", "macos": "macos" },
       "needsSettingsFixture": false,
       "needsVersion": true,
       "needsSourceSha": false,

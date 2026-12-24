@@ -104,6 +104,13 @@ def load_manifest(path):
         seen.add(name)
         if not entry.get("script") or entry.get("timeoutSeconds", 0) <= 0:
             raise ValueError(f"Invalid script or timeout for scene {name!r}")
+        subdir = entry.get("outputSubdir", name)
+        if isinstance(subdir, dict):
+            for plat in entry.get("platforms", []):
+                if not subdir.get(plat):
+                    raise ValueError(f"Scene {name!r} requires a non-empty outputSubdir for {plat!r}")
+        elif not subdir:
+            raise ValueError(f"Scene {name!r} requires a non-empty outputSubdir")
     return manifest
 
 
@@ -284,6 +291,23 @@ def format_markdown_summary(summary, target_platform, arch):
     return "\n".join(lines)
 
 
+def write_suite_summary(expected_names, receipts_path, summary_file, target_platform, arch, step_summary_path=None):
+    summary = evaluate_receipts(expected_names, Path(receipts_path))
+    summary["platform"] = target_platform
+    summary["arch"] = arch
+    summary_file = Path(summary_file)
+    summary_file.parent.mkdir(parents=True, exist_ok=True)
+    summary_file.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+
+    markdown = format_markdown_summary(summary, target_platform, arch)
+    print(markdown, flush=True)
+    target_step_summary = step_summary_path or os.environ.get("GITHUB_STEP_SUMMARY")
+    if target_step_summary:
+        with Path(target_step_summary).open("a", encoding="utf-8") as stream:
+            stream.write(markdown + "\n")
+    return summary
+
+
 def run_suite(
     manifest_path,
     target_platform,
@@ -294,6 +318,7 @@ def run_suite(
     package_directory=None,
     arch=None,
     requested_raw=None,
+    extra_expected_raw=None,
     receipts_path=None,
     summary_path=None,
     runner=run_scene,
@@ -327,20 +352,16 @@ def run_suite(
         # Continue across scene failures so one run surfaces every broken scene.
         runner(entry["name"], command, timeout, receipts, env=env)
 
-    expected_names = [entry["name"] for entry in selected]
-    summary = evaluate_receipts(expected_names, receipts)
-    summary["platform"] = target_platform
-    summary["arch"] = resolved_arch
-    summary_file.parent.mkdir(parents=True, exist_ok=True)
-    summary_file.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-
-    markdown = format_markdown_summary(summary, target_platform, resolved_arch)
-    print(markdown, flush=True)
-    target_step_summary = step_summary_path or os.environ.get("GITHUB_STEP_SUMMARY")
-    if target_step_summary:
-        with Path(target_step_summary).open("a", encoding="utf-8") as stream:
-            stream.write(markdown + "\n")
-
+    extra_expected = parse_requested_scenes(extra_expected_raw) or []
+    expected_names = [*extra_expected, *[entry["name"] for entry in selected]]
+    summary = write_suite_summary(
+        expected_names,
+        receipts,
+        summary_file,
+        target_platform,
+        resolved_arch,
+        step_summary_path=step_summary_path,
+    )
     return 0 if summary["allPassed"] else 1
 
 
@@ -350,8 +371,11 @@ def main():
     parser.add_argument("--platform", choices=SUPPORTED_PLATFORMS)
     parser.add_argument("--validate-scenes", action="store_true")
     parser.add_argument("--plan-linux", action="store_true")
+    parser.add_argument("--summarize", action="store_true")
     parser.add_argument("--include-container-desktop", action="store_true")
     parser.add_argument("--scenes", default="")
+    parser.add_argument("--extra-expected", default="")
+    parser.add_argument("--expected", default="")
     parser.add_argument("--executable")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--version")
@@ -364,6 +388,23 @@ def main():
     parser.add_argument("--receipts", type=Path)
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
+
+    if args.summarize:
+        if not args.platform or not args.output:
+            parser.error("--summarize requires --platform and --output")
+        expected = parse_requested_scenes(args.expected)
+        if not expected:
+            parser.error("--summarize requires non-empty --expected")
+        receipts = args.receipts or (args.output / "scene-timings.jsonl")
+        summary_file = args.summary_json or (args.output / "scene-summary.json")
+        summary = write_suite_summary(
+            expected,
+            receipts,
+            summary_file,
+            args.platform,
+            args.arch or py_platform.machine(),
+        )
+        raise SystemExit(0 if summary["allPassed"] else 1)
 
     if args.manifest:
         manifest = load_manifest(args.manifest)
@@ -399,6 +440,7 @@ def main():
             package_directory=args.package_directory,
             arch=args.arch,
             requested_raw=args.scenes,
+            extra_expected_raw=args.extra_expected,
             receipts_path=args.receipts,
             summary_path=args.summary_json,
         )
