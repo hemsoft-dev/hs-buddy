@@ -1,0 +1,83 @@
+name: Weekly Coverage Thresholds
+
+on:
+  schedule:
+    - cron: '41 8 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: weekly-coverage-thresholds
+  cancel-in-progress: false
+
+jobs:
+  update-thresholds:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: main
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.12.0
+
+      - name: Setup Bun
+        uses: ./.github/actions/setup-bun
+
+      - name: Cache Bun dependencies
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-${{ runner.arch }}-bun-v2-${{ hashFiles('bun.lock', '.github/actions/setup-bun/action.yml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-bun-v2-
+
+      - name: Install dependencies
+        timeout-minutes: 10
+        env:
+          HUSKY: '0'
+        run: bun install --frozen-lockfile
+
+      - name: Collect renderer and Electron coverage and raise thresholds
+        run: |
+          bun run test:coverage
+          bun run coverage:ratchet
+          bun run test:electron:coverage
+          bun run coverage:ratchet:electron
+
+      - name: Open or update threshold bump PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HUSKY: '0'
+        run: |
+          if git diff --quiet vitest.config.ts vitest.electron.config.ts; then
+            echo "Coverage thresholds already match current floor."
+            exit 0
+          fi
+          branch="chore/weekly-coverage-thresholds"
+          git fetch origin "$branch" 2>/dev/null || true
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$branch"
+          git add vitest.config.ts vitest.electron.config.ts
+          git commit -m "chore(test): raise coverage thresholds to current floor"
+          git push --force-with-lease origin "$branch"
+          existing="$(gh pr list --head "$branch" --state open --json number --jq '.[0].number // empty')"
+          if [ -z "$existing" ]; then
+            gh pr create \
+              --base main \
+              --head "$branch" \
+              --title "chore(test): raise coverage thresholds to current floor" \
+              --body "Automated weekly coverage threshold update generated from main coverage measurements."
+          else
+            echo "Updated existing PR #$existing"
+          fi

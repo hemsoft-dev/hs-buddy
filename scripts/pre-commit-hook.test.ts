@@ -129,7 +129,7 @@ describe('pre-commit hook ordering', () => {
     const worktreeBefore = readFileSync(fixture.source, 'utf8')
     const indexBefore = git(fixture.root, 'diff', '--cached', '--binary')
 
-    const result = runHook(fixture, 'run test:coverage')
+    const result = runHook(fixture, 'scripts/pre-commit-validate.ts')
 
     expect(result.status).toBe(17)
     expect(readFileSync(fixture.log, 'utf8')).not.toContain('npx lint-staged')
@@ -145,17 +145,15 @@ describe('pre-commit hook ordering', () => {
     expect(result.status, result.stderr).toBe(0)
     expect(readFileSync(fixture.log, 'utf8').split(/\r?\n/)).toEqual([
       expect.stringContaining('pwsh '),
-      'bun run test:coverage',
-      'bun run typecheck',
+      'bun scripts/pre-commit-validate.ts',
       'npx lint-staged',
-      'bun run coverage:ratchet',
       '',
     ])
     expect(readFileSync(fixture.source, 'utf8')).toBe('const value = 1\n')
     expect(git(fixture.root, 'show', ':src.ts')).toBe('const value = 1\n')
   }, 35_000)
 
-  it('never changes the package version or the changelog', () => {
+  it('never changes the package version, changelog, or vitest.config.ts', () => {
     const fixture = createFixture()
     const packageBefore = readFileSync(fixture.packageJson, 'utf8')
 
@@ -165,6 +163,10 @@ describe('pre-commit hook ordering', () => {
     expect(readFileSync(fixture.packageJson, 'utf8')).toBe(packageBefore)
     expect(git(fixture.root, 'show', ':package.json')).toBe(packageBefore)
     const commands = hook.split('\n').filter(line => !line.trimStart().startsWith('#'))
-    expect(commands.filter(line => /bump-revision|CHANGELOG|package\.json/.test(line))).toEqual([])
+    expect(
+      commands.filter(line =>
+        /bump-revision|CHANGELOG|package\.json|vitest\.config\.ts|coverage:ratchet/.test(line)
+      )
+    ).toEqual([])
   }, 35_000)
 })

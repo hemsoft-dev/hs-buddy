@@ -3,11 +3,14 @@
 # Guarantees:
 # - Phase 1 (validation) failures leave the index and worktree untouched by
 #   this hook.
-# - Phase 2 starts with formatting. lint-staged restores its own changes if a
-#   formatting task fails. Once formatting has succeeded, a later phase-2
-#   failure aborts the commit but may leave reformatted staged files and
-#   generated files in place; recover with
-#   `git restore --staged --worktree .` if unwanted.
+# - Validation is scoped to staged files (Markdown gate always, vitest related
+#   and typecheck for staged TS/JS/config, cargo fmt check for staged Rust,
+#   matching unit tests for staged Python smoke scripts). Full coverage
+#   thresholds are enforced in CI and raised weekly via
+#   .github/workflows/coverage-thresholds.yml rather than modifying
+#   vitest.config.ts on every local commit.
+# - Phase 2 runs lint-staged formatting and linting. lint-staged restores its
+#   own changes if a formatting task fails.
 # - Commits never change the package version or CHANGELOG.md, so concurrent
 #   pull requests do not conflict on them. Releases bump the version on
 #   purpose (`bun run bump`); see docs/CI-FEEDBACK.md.
@@ -27,22 +30,11 @@ else
 fi
 # copilot-hooks:end markdown gate
 
-# Block commits when tests fail or coverage drops below threshold
-bun run test:coverage
-
-# Block commits when the repo has TypeScript errors
-bun run typecheck
+# Run fast staged-file validation (related tests, typecheck, rustfmt, smoke tests)
+bun scripts/pre-commit-validate.ts
 
 # --- PHASE 2: File modifications (only reached if ALL validation passed) ---
 
 # Format and lint staged files. lint-staged restores its own changes if one of
-# these tasks fails, and it is intentionally deferred until tests and
-# typechecking have passed.
+# these tasks fails, and it is intentionally deferred until validation passes.
 npx lint-staged
-
-# Ratchet coverage thresholds up (never down)
-bun run coverage:ratchet
-
-# Stage all auto-generated files so they're included in this commit
-# (git add in pre-commit IS included in the commit — verified)
-git add vitest.config.ts

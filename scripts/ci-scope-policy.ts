@@ -19,11 +19,11 @@ interface ScopeDecision {
 }
 
 const NON_ELECTRON_PACKAGE_PATTERNS: RegExp[] = [
-  /^(docs|e2e|rust|scripts\/native-smoke|\.agents)\//,
+  /^(docs|e2e|rust|scripts\/native-smoke|\.agents|\.husky)\//,
   /^(README|CHANGELOG|CONTRIBUTING|AGENTS)\.md$/,
   /^playwright\.config\.ts$/,
   /^Package\.swift$/,
-  /^\.github\/workflows\/(rust|release-windows-gpui|dependabot-lockfile|security)\.yml$/,
+  /^\.github\/workflows\/(rust|release-windows-gpui|dependabot-lockfile|security|codeql|coverage-thresholds)\.yml$/,
   /^scripts\/.*\.(test|spec)\.[jt]sx?$/,
   /^(src|electron|convex|shared)\/.*\.(test|spec)\.[jt]sx?$/,
 ]
