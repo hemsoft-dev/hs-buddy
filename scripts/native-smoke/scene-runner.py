@@ -75,7 +75,10 @@ def run_scene(name, command, timeout, receipts, env=None):
     if os.name == "posix":
         popen_kwargs["start_new_session"] = True
     elif os.name == "nt":
-        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        # Do not isolate Windows into a new process group: that disables Ctrl+C
+        # for inherited descendants and breaks the terminal interrupt scene.
+        # taskkill /PID <pid> /T /F terminates owned descendants by PID tree.
+        pass
     else:
         raise ValueError(f"Unsupported operating system: {os.name}")
 
@@ -349,8 +352,10 @@ def run_suite(
             arch=resolved_arch,
             intel_multiplier=intel_multiplier,
         )
-        # Continue across scene failures so one run surfaces every broken scene.
-        runner(entry["name"], command, timeout, receipts, env=env)
+        # Continue across scene failures so one run surfaces every broken scene,
+        # but stop launching additional scenes if interrupted (exit code 130).
+        if runner(entry["name"], command, timeout, receipts, env=env) == 130:
+            break
 
     extra_expected = parse_requested_scenes(extra_expected_raw) or []
     expected_names = [*extra_expected, *[entry["name"] for entry in selected]]

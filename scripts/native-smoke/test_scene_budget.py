@@ -296,6 +296,35 @@ class SceneManifestAndSuite(unittest.TestCase):
             linux_summary = json.loads((root / "linux-out" / "scene-summary.json").read_text(encoding="utf-8"))
             self.assertEqual(linux_summary["missingCount"], 2)
 
+            # Interrupt (130) stops launching further scenes while still writing summary.
+            interrupted_seen = []
+
+            def interrupt_runner(name, command, timeout, receipts, env=None):
+                interrupted_seen.append(name)
+                receipts.parent.mkdir(parents=True, exist_ok=True)
+                with receipts.open("a", encoding="utf-8") as stream:
+                    stream.write(json.dumps({"scene": name, "state": "interrupted", "elapsedSeconds": 0.5}) + "\n")
+                return 130
+
+            interrupt_code = runner.run_suite(
+                manifest_path=self.MANIFEST,
+                target_platform="windows",
+                executable="Buddy.exe",
+                output_root=root / "interrupt-out",
+                version="1.0.0",
+                source_sha="deadbeef",
+                requested_raw="settings,github,tab-menu",
+                runner=interrupt_runner,
+                step_summary_path=root / "interrupt-summary.md",
+            )
+            self.assertEqual(interrupt_code, 1)
+            self.assertEqual(interrupted_seen, ["settings"])
+            interrupt_summary = json.loads((root / "interrupt-out" / "scene-summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(interrupt_summary["failedCount"], 1)
+            self.assertEqual(interrupt_summary["missingCount"], 2)
+            # Ensure Windows scenes do not disable Ctrl+C via CREATE_NEW_PROCESS_GROUP.
+            self.assertNotIn("CREATE_NEW_PROCESS_GROUP", Path(runner.__file__).read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()
