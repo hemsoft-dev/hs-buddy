@@ -981,6 +981,29 @@ class LabelGuards(unittest.TestCase):
         with self.assertRaises(ocr.AmbiguousLabel):
             ocr.find_label(icon_button + second_icon + prose, "Refresh")
 
+    def test_field_anchor_accepts_single_glyph_icon_prefix_but_rejects_word_prefix(self):
+        # Vision reads RefreshCw + "Refresh" as ["C", "Refresh"] in Bookmarks light theme,
+        # which bounds ("between", "Fixture", "Refresh", "Search").
+        words = [
+            word("C", 1008, 90, "refresh"), word("Refresh", 1025, 90, "refresh"),
+            word("D", 64, 105, "tree"), word("Fixture", 82, 105, "tree"),
+            word("Search", 359, 146, "search"),
+            word("G", 395, 289, "card"), word("Fixture", 412, 289, "card"),
+        ]
+        found = ocr.find_label(words, "Fixture", between=("Refresh", "Search"))
+        self.assertEqual((found["left"], found["top"]), (82, 105))
+        # Multi-character word prefixes must still never satisfy field=True.
+        with self.assertRaises(RuntimeError):
+            ocr.find_label([word("Premium", 100, 90, "row"), word("Model", 145, 90, "row"),
+                word("ID", 190, 90, "row")], "Model ID", field=True)
+        # Trailing prose in the same spatial group after a single-glyph prefix must not satisfy field=True.
+        with self.assertRaises(RuntimeError):
+            ocr.find_label([word("A", 100, 90, "row"), word("Refresh", 145, 90, "row"),
+                word("hint", 190, 90, "row")], "Refresh", field=True)
+        # A bare start-of-group field match still wins over an icon-prefixed match.
+        bare = [word("Refresh", 300, 90, "bare"), word("now", 360, 90, "bare")]
+        self.assertEqual(ocr.find_label(words + bare, "Refresh", field=True)["left"], 300)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -546,7 +546,11 @@ def find_label(words, label, navigation=False, field=False, exact_line=False, ta
         # A field label starts its spatial group. OCR may combine the sidebar
         # and both account columns into one line. A missing Model ID must still
         # never fall back to the adjacent words in Premium model ID.
-        for start in ([0] if field else range(len(line))):
+        # Allow a single-glyph OCR'd icon prefix (for example Vision reading
+        # RefreshCw + "Refresh" as ["C", "Refresh"]) as a lower-priority
+        # icon_exact match when no bare start-of-group match exists.
+        starts = ([0, 1] if len(line) > 1 and len(normalize(line[0]["text"])) == 1 else [0]) if field else range(len(line))
+        for start in starts:
             for end in range(start + 1, len(line) + 1):
                 span = line[start:end]
                 if "".join(normalize(word["text"]) for word in span) != wanted:
@@ -556,6 +560,8 @@ def find_label(words, label, navigation=False, field=False, exact_line=False, ta
                 exact = start == 0 and end == len(line)
                 icon_exact = (not exact and start == 1 and end == len(line)
                     and len(normalize(line[0]["text"])) == 1)
+                if field and start == 1 and not icon_exact:
+                    continue
                 if exact_line and not exact:
                     continue
                 left = min(word["left"] for word in span)
@@ -563,7 +569,7 @@ def find_label(words, label, navigation=False, field=False, exact_line=False, ta
                 right = max(word["left"] + word["width"] for word in span)
                 bottom = max(word["top"] + word["height"] for word in span)
                 matches.append(dict(left=left, top=top, width=right-left, height=bottom-top,
-                    exact=exact, icon_exact=icon_exact))
+                    exact=exact, icon_exact=icon_exact, bare_start=start == 0))
     if navigation:
         heading, stacked_heading = _locate_settings_heading(words)
         strip_bottom = heading["top"] + heading["height"] + 70
@@ -614,6 +620,8 @@ def find_label(words, label, navigation=False, field=False, exact_line=False, ta
     # When no bare exact label exists, an icon-prefixed control label (for
     # example Vision reading RefreshCw + "Refresh" as ["S", "Refresh"]) still
     # beats the same word embedded in prose, while competing icon labels fail.
+    if field and any(match["bare_start"] for match in matches):
+        matches = [match for match in matches if match["bare_start"]]
     if any(match["exact"] for match in matches):
         matches = [match for match in matches if match["exact"]]
     elif any(match["icon_exact"] for match in matches):
@@ -624,6 +632,7 @@ def find_label(words, label, navigation=False, field=False, exact_line=False, ta
         raise RuntimeError(f"Expected exactly one visible '{label}' label, observed {len(matches)}")
     matches[0].pop("exact")
     matches[0].pop("icon_exact")
+    matches[0].pop("bare_start")
     return matches[0]
 
 
