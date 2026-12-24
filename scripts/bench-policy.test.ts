@@ -192,6 +192,9 @@ describe('benchmark runtime and harness classification', () => {
       expect(benchmarkPolicy([], pkg, pkg, event).mode).toBe('enforce')
     }
   )
+  it('enforces benchmarks on full-qual PRs even for documentation-only diffs', () => {
+    expect(benchmarkPolicy(['docs/guide.md'], pkg, pkg, 'pull_request', true).mode).toBe('enforce')
+  })
 })
 
 describe('benchmark baseline resolution', () => {

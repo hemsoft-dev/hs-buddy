@@ -2,6 +2,11 @@ name: Benchmarks
 
 on:
   workflow_call:
+    inputs:
+      full_qual:
+        description: Force benchmark comparison even on non-runtime PR diffs
+        type: boolean
+        default: false
   workflow_dispatch:
 
 permissions:
@@ -51,6 +56,7 @@ jobs:
         id: policy
         env:
           BENCH_BASELINE_SHA: ${{ steps.main-baseline.outputs.sha }}
+          BENCH_FULL_QUAL: ${{ inputs.full_qual == true }}
         run: bun scripts/bench-policy.ts
 
       - name: Cache Bun dependencies

@@ -44,19 +44,83 @@ describe('CI qualification gates', () => {
     })
     expect(result.status, result.stderr).toBe(expected)
   })
-  it.each(['Check fast feedback jobs', 'Check final qualification'])(
-    '%s rejects failure, cancellation, and unexpected skips',
-    name => {
-      for (const state of ['failure', 'cancelled', 'skipped']) {
-        expect(
-          runGate(name, {
-            RESULTS: JSON.stringify({ a: { result: 'success' }, b: { result: state } }),
-          }).status
-        ).toBe(1)
-      }
-      expect(runGate(name, { RESULTS: JSON.stringify({ a: { result: 'success' } }) }).status).toBe(
-        0
-      )
+  it('Check fast feedback jobs rejects failure, cancellation, and unexpected skips', () => {
+    for (const state of ['failure', 'cancelled', 'skipped']) {
+      expect(
+        runGate('Check fast feedback jobs', {
+          RESULTS: JSON.stringify({ a: { result: 'success' }, b: { result: state } }),
+        }).status
+      ).toBe(1)
     }
-  )
+    expect(
+      runGate('Check fast feedback jobs', {
+        RESULTS: JSON.stringify({ a: { result: 'success' } }),
+      }).status
+    ).toBe(0)
+  })
+})
+
+describe('CI final qualification scope gate', () => {
+  const fullPolicy = JSON.stringify({
+    benchmarks: 'run',
+    'test-electron-memory': 'run',
+    'package-smoke': 'run',
+    'package-smoke-macos': 'run',
+  })
+  const prPolicy = JSON.stringify({
+    benchmarks: 'skip',
+    'test-electron-memory': 'skip',
+    'package-smoke': 'run',
+    'package-smoke-macos': 'skip',
+  })
+
+  it('rejects failure, cancellation, and any skip on full tier', () => {
+    for (const state of ['failure', 'cancelled', 'skipped']) {
+      expect(
+        runGate('Check final qualification', {
+          SCOPE_RESULT: 'success',
+          SCOPE_POLICY: fullPolicy,
+          RESULTS: JSON.stringify({ scope: { result: 'success' }, benchmarks: { result: state } }),
+        }).status
+      ).toBe(1)
+    }
+  })
+
+  it('allows only scope-approved skips on PR tier and fails closed on missing or failed scope', () => {
+    expect(
+      runGate('Check final qualification', {
+        SCOPE_RESULT: 'success',
+        SCOPE_POLICY: prPolicy,
+        RESULTS: JSON.stringify({
+          scope: { result: 'success' },
+          'ci-feedback': { result: 'success' },
+          benchmarks: { result: 'skipped' },
+          'test-electron-memory': { result: 'skipped' },
+          'package-smoke': { result: 'success' },
+          'package-smoke-macos': { result: 'skipped' },
+        }),
+      }).status
+    ).toBe(0)
+    for (const job of ['ci-feedback', 'package-smoke']) {
+      expect(
+        runGate('Check final qualification', {
+          SCOPE_RESULT: 'success',
+          SCOPE_POLICY: prPolicy,
+          RESULTS: JSON.stringify({ scope: { result: 'success' }, [job]: { result: 'skipped' } }),
+        }).status
+      ).toBe(1)
+    }
+    for (const bad of [
+      { SCOPE_RESULT: 'failure', SCOPE_POLICY: prPolicy },
+      { SCOPE_RESULT: 'success', SCOPE_POLICY: '' },
+      { SCOPE_RESULT: 'success', SCOPE_POLICY: '[]' },
+    ]) {
+      expect(
+        runGate('Check final qualification', {
+          ...bad,
+          RESULTS: JSON.stringify({ scope: { result: 'success' } }),
+        }).status
+      ).toBe(1)
+    }
+  })
 })

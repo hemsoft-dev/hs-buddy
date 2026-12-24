@@ -1,34 +1,40 @@
-# CI feedback and memory qualification
+# CI feedback and tiered qualification
 
-CI exposes two aggregate checks. Use `ci-feedback` while implementing changes and
-addressing review comments. It covers lint, type checks, unit, mutation, Electron,
-IPC, Convex, browser E2E, and build checks. Start reviews and fix actionable feedback
-as it arrives, without waiting for memory qualification. The required `ci-complete`
-check also requires `test-electron-memory` and remains the final merge gate.
+CI exposes two aggregate checks, `ci-feedback` and `ci-complete`, backed by a
+fail-closed `scope` classifier (`scripts/ci-scope-policy.ts`).
 
-Keep a PR draft while working through review corrections. For changes that can
-affect runtime memory, the expensive samples are deferred in drafts. The memory
-check and `ci-complete` deliberately fail with a deferred-qualification explanation;
-this is not a product regression. A green `ci-feedback` is the review signal.
-Mark the PR ready after feedback is resolved. The `ready_for_review` event starts
-full qualification. Every subsequent push to a ready PR requalifies its new
-revision. Returning a PR to draft cancels obsolete work and defers qualification.
-A draft result never establishes permission to merge the same SHA after promotion.
-
-Contributors and ordinary PR automation
-use `ci-feedback` during review and wait for required checks on the final candidate
-before declaring it ready to merge. Draft deferral is not a defect to bypass.
+- **Regular pull requests** run fast qualification: lint, typecheck, unit tests
+  with coverage, mutation, Electron, IPC, Convex, browser E2E, Electron E2E,
+  build, CRAP, Lighthouse, and React Doctor, plus Linux and Windows
+  `package-smoke` when Electron packaging or runtime inputs change. Heavy
+  benchmarks, three-sample Windows Electron memory collection, and macOS
+  `package-smoke` defer to `main`, nightly scheduled runs, manual dispatches,
+  merge groups, or PRs carrying the `full-qual` label.
+- **Triggering `full-qual` on an open PR:** `ci.yml` intentionally omits the
+  `labeled` PR event so unrelated labels such as `model:*` never cancel or
+  restart in-progress checks. Adding `full-qual` to an already-open PR takes
+  effect on the next push, a workflow re-run (because `scope` fetches live PR
+  labels), or `gh workflow run ci.yml --ref <branch>`.
+- **Strict final gate:** `ci-complete` verifies that `scope` succeeded and
+  accepts a `skipped` result only for jobs that `scope` explicitly marked
+  `skip` on a regular PR. On `main` pushes, nightly runs, manual dispatches,
+  merge groups, and `full-qual` PRs, zero skips are permitted across
+  `benchmarks`, `test-electron-memory`, `package-smoke`, and
+  `package-smoke-macos`.
+- **Draft PRs with `full-qual`:** When memory qualification runs on a draft PR,
+  `ci-memory-policy.ts` still defers sampling until ready for review; mark the
+  PR ready to complete memory qualification before merge.
 
 ## Change selection
 
-Only pull requests can skip memory qualification. The allowlist contains `docs/`,
-`e2e/`, `playwright.config.ts`, root README, CHANGELOG, CONTRIBUTING, and a
-`package.json` change that alters only `version`. Dependency, script, lockfile,
-production-code, packaging, workflow, and unknown changes run the full check.
-The classifier compares the complete PR diff from its merge base, includes both
-sides of renames, and fails on missing comparison data. A failed classifier,
-failed sample, cancellation, or unexpected skip cannot pass the final gate.
-Expand this allowlist only after proving a path cannot affect packaged output.
+Only regular pull requests can defer heavy jobs or skip `package-smoke` and
+memory qualification. Both classifiers compare the complete PR diff from its
+merge base with `--no-renames` so moving a runtime file into a skipped folder
+still includes the original path, and both fail closed to `run` on unknown
+paths or empty diffs. Non-Electron paths such as `docs/`, `e2e/`, `rust/`,
+`scripts/native-smoke/`, `Package.swift`, `playwright.config.ts`, root
+Markdown docs, and version-only `package.json` bumps skip Electron packaging
+and memory runs on regular PRs.
 
 ## Parallel memory samples
 
