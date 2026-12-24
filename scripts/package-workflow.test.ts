@@ -67,7 +67,17 @@ it('bounds the optional package-smoke dependency cache restore', () => {
   const packageJob = workflow.split('  package-smoke:')[1]?.split(/\n {2}[\w-]+:/, 1)[0]
 
   expect(packageJob).toMatch(
-    /- name: Cache Bun dependencies\n\s+timeout-minutes: 5\n\s+continue-on-error: true\n\s+uses: actions\/cache@/
+    /- name: Cache Bun dependencies\n\s+id: bun-cache\n\s+timeout-minutes: 5\n\s+continue-on-error: true\n\s+uses: actions\/cache\/restore@/
+  )
+})
+
+it('preserves in-progress main CI runs and shares Bun caches per OS without PR cache writes', () => {
+  expect(workflow).toContain("  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n")
+  expect(workflow).not.toContain('${{ github.job }}-bun-native-')
+  expect(workflow).not.toMatch(/uses: actions\/cache@/)
+  const native = readFileSync('.github/workflows/rust.yml', 'utf8').replaceAll('\r\n', '\n')
+  expect(native).toContain(
+    "save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}"
   )
 })
 

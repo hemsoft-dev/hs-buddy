@@ -320,6 +320,28 @@ def check_commands(flow):
     require_tab_row(flow / "single-tab-dark.png", (MY_PRS,), absent=(DASHBOARD, REPOSITORIES_TAB))
 
 
+def suppress_daily_snapshot_cron(backend):
+    """Pre-seed today's copilot-usage-snapshot run as running before baseline.
+
+    convex/crons.ts fires scheduleScanner:markSnapshotsDue daily at 06:00 UTC.
+    Once fixture GitHub accounts exist, a run crossing 06:00 UTC creates a
+    pending snapshot run and increments runsTriggered by 1. Seeding a running
+    snapshot run before creating accounts and reading the baseline keeps
+    markSnapshotsDue a no-op without giving workers a pending run to claim.
+    """
+    job_id = github.mutate(backend, "jobs:create", dict(
+        name="copilot-usage-snapshot",
+        description="Suppress daily 06:00 UTC snapshot cron during tab-menu fixture",
+        workerType="exec",
+        config=dict(command="__copilot_snapshot__", timeout=3_600_000),
+    ))
+    run_id = github.mutate(backend, "runs:create", dict(
+        jobId=job_id,
+        triggeredBy="schedule",
+    ))
+    github.mutate(backend, "runs:markRunning", dict(id=run_id))
+
+
 def qualify(executable, output, session, version, backend, api):
     binary = github.installed_binary(executable, version)
     config = fixture(output, "dark")
@@ -331,6 +353,7 @@ def qualify(executable, output, session, version, backend, api):
         value["ui"]["dashboardCards"]["workspace-pulse"] = True
     terminal.write_config(config, configure)
     (output / "github-fixture.allow").write_text("hs-buddy native GitHub qualification v1")
+    suppress_daily_snapshot_cron(backend)
     for user in ACCOUNTS:
         github.mutate(backend, "githubAccounts:create", dict(username=user, org="fixture-org"))
     driver = settings.Driver(executable, output, session, backend, CHECKOUT)

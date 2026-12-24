@@ -6,6 +6,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   benchmarks:
@@ -26,16 +27,40 @@ jobs:
       - name: Setup Bun
         uses: ./.github/actions/setup-bun
 
+      - name: Resolve last qualified main baseline
+        id: main-baseline
+        if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          head_sha="$(git rev-parse HEAD)"
+          base_sha=""
+          if shas="$(gh api "repos/$REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=20" --jq '.workflow_runs[].head_sha' 2>/dev/null)"; then
+            while IFS= read -r candidate; do
+              if [[ "$candidate" =~ ^[0-9a-f]{40}$ && "$candidate" != "$head_sha" ]] && git merge-base --is-ancestor "$candidate" "$head_sha" 2>/dev/null; then
+                base_sha="$candidate"
+                break
+              fi
+            done <<< "$shas"
+          fi
+          echo "sha=$base_sha" >> "$GITHUB_OUTPUT"
+
       - name: Classify benchmark impact
         id: policy
+        env:
+          BENCH_BASELINE_SHA: ${{ steps.main-baseline.outputs.sha }}
         run: bun scripts/bench-policy.ts
 
       - name: Cache Bun dependencies
         if: steps.policy.outputs.mode != 'skip'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v4
         with:
           path: ~/.bun/install/cache
-          key: ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-bun-native-${{ hashFiles('bun.lock', '.github/actions/setup-bun/action.yml', '.github/workflows/ci.yml', '.github/workflows/benchmarks.yml') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-bun-v2-${{ hashFiles('bun.lock', '.github/actions/setup-bun/action.yml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-bun-v2-
 
       - name: Install candidate dependencies
         if: steps.policy.outputs.mode != 'skip'

@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { benchmarkPolicy } from './bench-policy'
+import { benchmarkPolicy, resolveBaselineSha } from './bench-policy'
 
 const pkg = {
   version: '1.0.0',
@@ -18,31 +18,36 @@ const fixtureEnv = Object.fromEntries(
   Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_'))
 )
 
+function createGitFixtureRepo(prefix: string) {
+  const directory = mkdtempSync(join(tmpdir(), prefix))
+  const git = (...args: string[]) =>
+    execFileSync('git', args, { cwd: directory, encoding: 'utf8', env: fixtureEnv }).trim()
+  const commit = (message = 'fixture') => {
+    git('add', '.')
+    git(
+      '-c',
+      'user.name=Benchmark Test',
+      '-c',
+      'user.email=benchmark@example.test',
+      'commit',
+      '-qm',
+      message
+    )
+    return git('rev-parse', 'HEAD')
+  }
+  git('init', '-q')
+  git('config', 'core.autocrlf', 'false')
+  return { directory, commit }
+}
+
 describe('benchmark policy CLI', () => {
   it.each(['documentation', 'initial history'])(
     'handles %s through the real Git/event CLI',
     kind => {
-      const directory = mkdtempSync(join(tmpdir(), 'bench-policy-test-'))
-      const git = (...args: string[]) =>
-        execFileSync('git', args, { cwd: directory, encoding: 'utf8', env: fixtureEnv }).trim()
-      const commit = () => {
-        git('add', '.')
-        git(
-          '-c',
-          'user.name=Benchmark Test',
-          '-c',
-          'user.email=benchmark@example.test',
-          'commit',
-          '-qm',
-          'fixture'
-        )
-      }
+      const { directory, commit } = createGitFixtureRepo('bench-policy-test-')
       try {
-        git('init', '-q')
-        git('config', 'core.autocrlf', 'false')
         writeFileSync(join(directory, 'package.json'), JSON.stringify(pkg))
-        commit()
-        const base = git('rev-parse', 'HEAD')
+        const base = commit()
         if (kind === 'documentation') {
           writeFileSync(join(directory, 'README.md'), 'Documentation only\n')
           writeFileSync(
@@ -81,6 +86,47 @@ describe('benchmark policy CLI', () => {
       }
     }
   )
+})
+
+describe('benchmark baseline CLI', () => {
+  it('uses BENCH_BASELINE_SHA when it is an ancestor of HEAD on main push runs', () => {
+    const { directory, commit } = createGitFixtureRepo('bench-policy-ancestor-')
+    try {
+      writeFileSync(join(directory, 'package.json'), JSON.stringify(pkg))
+      const greenBase = commit('green-base')
+      writeFileSync(join(directory, 'README.md'), 'intermediate commit\n')
+      const skipped = commit('skipped-commit')
+      writeFileSync(join(directory, 'README.md'), 'latest commit\n')
+      commit('head-commit')
+
+      const eventPath = join(directory, 'event.json')
+      writeFileSync(eventPath, JSON.stringify({ before: skipped }))
+      const runCli = (envBaselineSha: string) =>
+        spawnSync('bun', [resolve('scripts/bench-policy.ts')], {
+          cwd: directory,
+          encoding: 'utf8',
+          env: {
+            ...fixtureEnv,
+            GITHUB_EVENT_NAME: 'push',
+            GITHUB_EVENT_PATH: eventPath,
+            GITHUB_OUTPUT: join(directory, 'output.txt'),
+            GITHUB_STEP_SUMMARY: join(directory, 'summary.md'),
+            BENCH_BASELINE_SHA: envBaselineSha,
+          },
+        })
+
+      expect(runCli(greenBase).status).toBe(0)
+      expect(JSON.parse(readFileSync(join(directory, 'bench-policy.json'), 'utf8')).base).toBe(
+        greenBase
+      )
+      expect(runCli('f'.repeat(40)).status).toBe(0)
+      expect(JSON.parse(readFileSync(join(directory, 'bench-policy.json'), 'utf8')).base).toBe(
+        skipped
+      )
+    } finally {
+      rmSync(directory, { recursive: true })
+    }
+  })
 })
 
 describe('benchmark runtime and harness classification', () => {
@@ -146,4 +192,82 @@ describe('benchmark runtime and harness classification', () => {
       expect(benchmarkPolicy([], pkg, pkg, event).mode).toBe('enforce')
     }
   )
+})
+
+describe('benchmark baseline resolution', () => {
+  const head = 'a'.repeat(40)
+  const parent = 'b'.repeat(40)
+  const lastGreen = 'c'.repeat(40)
+  const eventBefore = 'd'.repeat(40)
+
+  it('prefers the last qualified green main SHA on push and schedule runs', () => {
+    for (const eventName of ['push', 'schedule', 'workflow_dispatch']) {
+      expect(
+        resolveBaselineSha({
+          eventName,
+          event: { before: eventBefore },
+          envBaselineSha: lastGreen,
+          headSha: head,
+          parentSha: parent,
+          isAncestorFn: (ancestor, descendant) => ancestor === lastGreen && descendant === head,
+        })
+      ).toBe(lastGreen)
+    }
+  })
+
+  it('falls back to event.before or parent when env baseline is absent, equal to HEAD, or not an ancestor', () => {
+    expect(
+      resolveBaselineSha({
+        eventName: 'push',
+        event: { before: eventBefore },
+        envBaselineSha: head,
+        headSha: head,
+        parentSha: parent,
+        isAncestorFn: () => true,
+      })
+    ).toBe(eventBefore)
+    expect(
+      resolveBaselineSha({
+        eventName: 'push',
+        event: { before: eventBefore },
+        envBaselineSha: lastGreen,
+        headSha: head,
+        parentSha: parent,
+        isAncestorFn: () => false,
+      })
+    ).toBe(eventBefore)
+    expect(
+      resolveBaselineSha({
+        eventName: 'schedule',
+        event: {},
+        envBaselineSha: '',
+        headSha: head,
+        parentSha: parent,
+        isAncestorFn: () => true,
+      })
+    ).toBe(parent)
+  })
+
+  it('always uses the PR or merge-group base SHA instead of envBaselineSha', () => {
+    expect(
+      resolveBaselineSha({
+        eventName: 'pull_request',
+        event: { pull_request: { base: { sha: eventBefore } } },
+        envBaselineSha: lastGreen,
+        headSha: head,
+        parentSha: parent,
+        isAncestorFn: () => true,
+      })
+    ).toBe(eventBefore)
+    expect(
+      resolveBaselineSha({
+        eventName: 'merge_group',
+        event: { merge_group: { base_sha: eventBefore } },
+        envBaselineSha: lastGreen,
+        headSha: head,
+        parentSha: parent,
+        isAncestorFn: () => true,
+      })
+    ).toBe(eventBefore)
+  })
 })
