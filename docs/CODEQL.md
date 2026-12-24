@@ -1,23 +1,32 @@
 # CodeQL scanning
 
-GitHub CodeQL default setup analyzes this repository's GitHub Actions and
-JavaScript/TypeScript. GitHub owns the generated workflow, so there is no
-checked-in CodeQL workflow to update or pin.
+GitHub CodeQL advanced setup analyzes this repository through
+`.github/workflows/codeql.yml` and `scripts/codeql-scope.ts`.
 
 ## Configuration
 
 The repository uses:
 
-- default setup in the `configured` state;
-- the GitHub Actions and JavaScript/TypeScript languages;
-- the extended query suite;
-- a standard GitHub-hosted runner; and
-- GitHub's pull-request, default-branch, and weekly scan schedule.
+- advanced setup (`.github/workflows/codeql.yml`), with default setup disabled;
+- `github/codeql-action` pinned to commit SHAs;
+- `build-mode: none` for `actions`, `javascript-typescript`, `python`, and `rust`,
+  and `build-mode: autobuild` on `macos-15` for `swift` test helpers; and
+- pull-request, `main` push, merge-group, manual dispatch, and weekly Monday
+  scheduled triggers (with no workflow-level `paths:` filters so merge
+  protection always receives results).
 
-Default setup scans tracked Actions workflows and JavaScript/TypeScript. The main source is
-under `src/`, `electron/`, `convex/`, `shared/`, `scripts/`, `e2e/`, and `perf/`,
-but root configuration and generator files plus helpers under `testing/` are
-also in scope. No repository-owned path or query is excluded. CodeQL omits
+### Language scoping
+
+| Event | Languages scanned |
+| --- | --- |
+| Regular PR | `actions`, `javascript-typescript`, `python`, plus `rust` when `rust/**` changes (or on empty diff), plus `swift` when `Package.swift` or `*.swift` changes |
+| `main` push or merge group | `actions`, `javascript-typescript`, `python`, `rust`, plus `swift` when Swift files change |
+| Weekly schedule or manual dispatch | All five languages including `swift` |
+
+The repository's only Swift files are macOS smoke-test helpers under
+`scripts/native-smoke/` and `Package.swift`, so scanning Swift on Swift edits
+and weekly schedules avoids adding a 15-minute macOS build to unrelated pull
+requests. No repository-owned path or query is excluded. CodeQL omits
 dependency directories such as `node_modules/` by default. Untracked build,
 coverage, Aspire SDK, release, and test-result output is absent from the Git
 checkout and therefore absent from analysis.
@@ -96,6 +105,7 @@ gh api repos/hemsoft-dev/hs-buddy/rulesets/15947577 \
   --jq '.rules[] | select(.type == "code_scanning")'
 ```
 
-Expect configured Actions and JavaScript/TypeScript default setup, a successful current
-default-branch analysis, an alert array, and a CodeQL rule whose security alert
-threshold is `high_or_higher`.
+Expect default setup in the `not-configured` state (advanced setup active via
+`.github/workflows/codeql.yml`), successful current default-branch analyses,
+an alert array, and a CodeQL rule whose security alert threshold is
+`high_or_higher`.
