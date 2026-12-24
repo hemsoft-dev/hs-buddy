@@ -38,17 +38,44 @@ jobs:
           persist-credentials: false
       - name: Setup Bun
         uses: ./.github/actions/setup-bun
+      - name: Fetch live PR labels
+        id: live-labels
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          delim="LABELS_EOF_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}_$$"
+          if labels="$(gh api "repos/$REPOSITORY/issues/$PR_NUMBER/labels" --jq '.[].name' 2>/dev/null)"; then
+            echo "fetched=true" >> "$GITHUB_OUTPUT"
+            {
+              echo "labels<<$delim"
+              echo "$labels"
+              echo "$delim"
+            } >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Failed to read live PR labels; falling back to event payload labels."
+            echo "fetched=false" >> "$GITHUB_OUTPUT"
+          fi
       - name: Classify CI scope tier
         id: scope
+        env:
+          LIVE_PR_LABELS: ${{ steps.live-labels.outputs.labels }}
+          LIVE_PR_LABELS_FETCHED: ${{ steps.live-labels.outputs.fetched }}
         run: bun scripts/ci-scope-policy.ts
 
   benchmarks:
     needs: scope
     if: needs.scope.outputs.benchmarks == 'run'
     uses: ./.github/workflows/benchmarks.yml
+    with:
+      full_qual: ${{ needs.scope.outputs.tier == 'full' }}
 
   memory-policy:
     runs-on: ubuntu-latest
+    needs: scope
     outputs:
       mode: ${{ steps.policy.outputs.mode }}
     steps:
@@ -61,6 +88,8 @@ jobs:
         uses: ./.github/actions/setup-bun
       - name: Classify memory impact
         id: policy
+        env:
+          CI_FULL_QUAL: ${{ needs.scope.outputs.tier == 'full' }}
         run: bun scripts/ci-memory-policy.ts
 
   lint:
@@ -803,7 +832,7 @@ jobs:
           retention-days: 7
 
   package-smoke-macos:
-    name: Package smoke (${{ matrix.name }})
+    name: Package smoke (${{ matrix.name || 'macOS' }})
     needs: [scope, typecheck]
     if: needs.scope.outputs.package_smoke_macos == 'run'
     timeout-minutes: 50

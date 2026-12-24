@@ -10,10 +10,17 @@ fail-closed `scope` classifier (`scripts/ci-scope-policy.ts`).
   benchmarks, three-sample Windows Electron memory collection, and macOS
   `package-smoke` defer to `main`, nightly scheduled runs, manual dispatches,
   merge groups, or PRs carrying the `full-qual` label.
+- **Triggering `full-qual` on an open PR:** `ci.yml` intentionally omits the
+  `labeled` PR event so unrelated labels such as `model:*` never cancel or
+  restart in-progress checks. Adding `full-qual` to an already-open PR takes
+  effect on the next push, a workflow re-run (because `scope` fetches live PR
+  labels), or `gh workflow run ci.yml --ref <branch>`.
 - **Strict final gate:** `ci-complete` verifies that `scope` succeeded and
   accepts a `skipped` result only for jobs that `scope` explicitly marked
   `skip` on a regular PR. On `main` pushes, nightly runs, manual dispatches,
-  merge groups, and `full-qual` PRs, zero skips are permitted.
+  merge groups, and `full-qual` PRs, zero skips are permitted across
+  `benchmarks`, `test-electron-memory`, `package-smoke`, and
+  `package-smoke-macos`.
 - **Draft PRs with `full-qual`:** When memory qualification runs on a draft PR,
   `ci-memory-policy.ts` still defers sampling until ready for review; mark the
   PR ready to complete memory qualification before merge.

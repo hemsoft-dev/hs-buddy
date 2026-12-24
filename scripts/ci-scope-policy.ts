@@ -19,7 +19,7 @@ interface ScopeDecision {
 }
 
 const NON_ELECTRON_PACKAGE_PATTERNS: RegExp[] = [
-  /^(docs|e2e|rust|scripts\/native-smoke|perf|\.agents)\//,
+  /^(docs|e2e|rust|scripts\/native-smoke|\.agents)\//,
   /^(README|CHANGELOG|CONTRIBUTING|AGENTS)\.md$/,
   /^playwright\.config\.ts$/,
   /^Package\.swift$/,
@@ -125,9 +125,16 @@ if (import.meta.main) {
   }
   const pr = event.pull_request
   if (eventName === 'pull_request' && !pr) throw new Error('Missing pull request context')
-  const labels = (pr?.labels ?? [])
+  const eventLabels = (pr?.labels ?? [])
     .map(label => label.name)
     .filter((name): name is string => Boolean(name))
+  const labels =
+    process.env.LIVE_PR_LABELS_FETCHED === 'true'
+      ? (process.env.LIVE_PR_LABELS ?? '')
+          .split(/\r?\n/)
+          .map(name => name.trim())
+          .filter(Boolean)
+      : eventLabels
   const changes = pr ? readChanges(pr.base.sha, pr.head.sha) : []
   const decision = scopePolicy(eventName, labels, changes)
   const policyJson = JSON.stringify(scopePolicyMap(decision))

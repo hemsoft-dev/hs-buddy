@@ -69,6 +69,7 @@ describe('CI scope PR-tier selection', () => {
     'electron/main.ts',
     'electron-builder.json5',
     'vite.config.ts',
+    'perf/startup-timing.ts',
     'bun.lock',
     '.github/workflows/ci.yml',
     'scripts/package-smoke.ts',
@@ -153,6 +154,23 @@ describe('CI scope CLI', () => {
       expect(output).toContain('benchmarks=skip')
       expect(output).toContain('package_smoke=skip')
       expect(output).toContain('policy_json={')
+
+      const liveOutputPath = join(directory, 'output-live.txt')
+      const liveResult = spawnSync('bun', [resolve('scripts/ci-scope-policy.ts')], {
+        cwd: directory,
+        encoding: 'utf8',
+        env: {
+          ...fixtureEnv,
+          GITHUB_EVENT_NAME: 'pull_request',
+          GITHUB_EVENT_PATH: eventPath,
+          GITHUB_OUTPUT: liveOutputPath,
+          GITHUB_STEP_SUMMARY: summaryPath,
+          LIVE_PR_LABELS_FETCHED: 'true',
+          LIVE_PR_LABELS: 'full-qual\n',
+        },
+      })
+      expect(liveResult.status, liveResult.stderr).toBe(0)
+      expect(readFileSync(liveOutputPath, 'utf8')).toContain('tier=full')
     } finally {
       rmSync(directory, { recursive: true })
     }

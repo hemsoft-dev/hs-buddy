@@ -26,12 +26,17 @@ function cannotAffectMemory(change: Change): boolean {
   )
 }
 
-export function memoryPolicy(event: string, draft: boolean, changes: Change[]) {
+export function memoryPolicy(event: string, draft: boolean, changes: Change[], fullQual = false) {
   if (event !== 'pull_request') {
     return {
       mode: 'run',
       reason: 'Full qualification for main, schedule, dispatch, or merge group.',
     }
+  }
+  if (fullQual) {
+    return draft
+      ? { mode: 'defer', reason: 'Draft full-qual PR: mark ready to qualify memory before merge.' }
+      : { mode: 'run', reason: 'PR carries full-qual label; running full memory qualification.' }
   }
   const relevant = changes.filter(change => !cannotAffectMemory(change))
   if (changes.length > 0 && relevant.length === 0) {
@@ -74,7 +79,8 @@ if (import.meta.main) {
   const pr = event.pull_request
   if (eventName === 'pull_request' && !pr) throw new Error('Missing pull request context')
   const changes = pr ? readChanges(pr.base.sha, pr.head.sha) : []
-  const policy = memoryPolicy(eventName, pr?.draft === true, changes)
+  const fullQual = process.env.CI_FULL_QUAL === 'true'
+  const policy = memoryPolicy(eventName, pr?.draft === true, changes, fullQual)
   appendFileSync(process.env.GITHUB_OUTPUT!, `mode=${policy.mode}\n`)
   appendFileSync(process.env.GITHUB_STEP_SUMMARY!, `## Memory qualification\n\n${policy.reason}\n`)
   console.log(policy.reason)

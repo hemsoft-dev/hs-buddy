@@ -58,7 +58,8 @@ export function benchmarkPolicy(
   files: string[],
   before: Package,
   after: Package,
-  event: string
+  event: string,
+  fullQual = false
 ): BenchmarkPolicy {
   const reasons = advisoryReasons(files, before, after)
   if (reasons.length) return { mode: 'advisory', reasons }
@@ -73,7 +74,7 @@ export function benchmarkPolicy(
         !/(?:\.(test|spec)\.[jt]sx?$|\.md$)/.test(file) &&
         !/^src\/test\//.test(file))
   )
-  if (dependenciesChanged || runtimeChanged || event !== 'pull_request')
+  if (dependenciesChanged || runtimeChanged || fullQual || event !== 'pull_request')
     return { mode: 'enforce', reasons: ['Compare base and candidate on the same runner'] }
   return { mode: 'skip', reasons: ['No benchmarked runtime, dependency, or harness changes'] }
 }
@@ -161,7 +162,8 @@ if (import.meta.main) {
     files,
     JSON.parse(git('show', `${base}:package.json`)),
     JSON.parse(readFileSync('package.json', 'utf8')),
-    eventName
+    eventName,
+    process.env.BENCH_FULL_QUAL === 'true'
   )
   if (base === headSha) {
     policy.mode = 'advisory'

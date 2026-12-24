@@ -2,11 +2,14 @@
 
 CI calls `.github/workflows/benchmarks.yml` on `main` pushes, merge groups,
 scheduled runs, manual dispatches, and pull requests carrying the `full-qual`
-label. Regular pull requests defer `benchmarks` through `scripts/ci-scope-policy.ts`,
-and `ci-complete` accepts `skipped` only when `scope` explicitly deferred it.
-On `main` pushes and scheduled runs, `.github/workflows/benchmarks.yml` resolves
-the most recent successful `main` push CI run SHA (`BENCH_BASELINE_SHA`) so
-intermediate commits never hide a regression.
+label (applied on PR creation, next push, workflow re-run, or manual
+`gh workflow run ci.yml --ref <branch>`). Regular pull requests defer
+`benchmarks` through `scripts/ci-scope-policy.ts`, and `ci-complete` accepts
+`skipped` only when `scope` explicitly deferred it. On `main` pushes and
+scheduled runs, `.github/workflows/benchmarks.yml` resolves the most recent
+successful `main` push CI run SHA (`BENCH_BASELINE_SHA`) so skipped
+intermediate commits are included in the compared diff, except when a harness
+or toolchain change in that diff forces advisory mode.
 
 ## Scope and advisory decisions
 

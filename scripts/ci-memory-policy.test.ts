@@ -70,6 +70,10 @@ describe('memory qualification selection', () => {
     }
     expect(memoryPolicy('pull_request', false, [{ path: 'package.json' }]).mode).toBe('run')
   })
+  it('forces memory qualification on full-qual PRs even for allowlisted paths while preserving draft deferral', () => {
+    expect(memoryPolicy('pull_request', false, changes(['docs/guide.md']), true).mode).toBe('run')
+    expect(memoryPolicy('pull_request', true, changes(['docs/guide.md']), true).mode).toBe('defer')
+  })
   it('fails rather than silently skipping malformed package metadata', () => {
     expect(() =>
       memoryPolicy('pull_request', false, [{ path: 'package.json', before: '{', after: '{}' }])
