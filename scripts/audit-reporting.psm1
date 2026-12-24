@@ -182,6 +182,7 @@ function Get-AuditCIScope {
         'test-electron-memory' = 'Requires hosted classification and qualified packaged-memory samples'
         'package-smoke' = 'Requires Windows and Linux installer execution on hosted runners'
         'package-smoke-macos' = 'Requires macOS Intel and Apple silicon DMG qualification on hosted runners'
+        'rust-check' = 'Hosted Rust source and native smoke-guard reusable workflow gated via ci-complete'
         'lighthouse' = 'Requires Chrome and separate E2E-mode build; run bun run lhci separately'
         'ci-feedback' = 'Hosted fast-feedback aggregate; local subset does not satisfy this check'
         'ci-complete' = 'Hosted final qualification aggregate; local baseline is not complete CI qualification'

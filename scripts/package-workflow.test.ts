@@ -137,45 +137,45 @@ it('runs every installed macOS scene on every full Rust run', () => {
   expect(windows).toContain("'tab-menu-desktop.py'")
 })
 
-it('keeps pull requests fast and qualifies installed packages after merge', () => {
+it('keeps rust.yml post-merge and dispatch-only without bun.lock churn', () => {
   // Four-OS packaging, installed UI and performance qualification held each
-  // native PR for hours on scarce macOS runners. Pull requests now run the
-  // Ubuntu and Windows source checks; main and dispatched runs stay complete.
+  // native PR for hours on scarce macOS runners. rust.yml now owns full
+  // four-OS post-merge and manual dispatch qualification without bun.lock churn.
   const native = readFileSync('.github/workflows/rust.yml', 'utf8').replaceAll('\r\n', '\n')
-  const pr = "github.event_name != 'pull_request'"
-  expect(native).toContain("  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n")
+  expect(native).not.toMatch(/\n {2}pull_request:\n/)
+  expect(native).not.toContain("- 'bun.lock'")
+  expect(native).toContain('  cancel-in-progress: false\n')
+  expect(native).toContain('shared-key: rust-workspace-${{ matrix.os }}')
   expect(native).toContain(
-    `'["ubuntu-24.04", "windows-2025"]' || (github.event_name == 'workflow_dispatch' && inputs.target_os == 'windows-2025') && '["windows-2025"]' || '["ubuntu-24.04", "windows-2025", "macos-15-intel", "macos-15"]'`
+    `(github.event_name == 'workflow_dispatch' && inputs.target_os == 'windows-2025') && '["windows-2025"]' || '["ubuntu-24.04", "windows-2025", "macos-15-intel", "macos-15"]'`
   )
-  const step = (name: string) =>
-    native.split(`- name: ${name}\n`)[1]?.split('\n      - ', 1)[0] ?? ''
-  for (const name of [
-    'Install pinned native packager',
-    'Build native release package',
-    'Upload native measurement binary',
-    'Qualify Windows Electron upgrade and rollback',
-    'Install and qualify Windows package',
-    'Install and qualify Unix package',
-    'Qualify Ubuntu installed runtime upgrade and rollback',
-    'Stage native evidence without fixture symlinks',
-    'Upload native packages and qualification evidence',
-  ]) {
-    expect(step(name), name).toContain(pr)
-  }
-  for (const name of ['Format', 'Clippy', 'Test', 'Package and visual failure guards']) {
-    expect(step(name), name).not.toContain(pr)
-  }
   const performance = native.split('\n  matching-fixture-performance:\n')[1] ?? ''
   expect(performance).toContain(
-    `if: \${{ !cancelled() && ${pr} && (github.event_name != 'workflow_dispatch' || inputs.run_performance != false) }}`
+    `if: \${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.run_performance != false) }}`
   )
-  // Pushes to main always run paired benchmarks; workflow_dispatch defaults them on
-  // while allowing non-performance PR dispatches to pass -f run_performance=false.
   const dispatch =
     native.split('\n  workflow_dispatch:\n')[1]?.split('\npermissions:\n', 1)[0] ?? ''
   expect(dispatch).toContain('run_performance:')
   expect(dispatch).toContain('type: boolean')
   expect(dispatch).toContain('default: true')
+})
+
+it('gates PR Rust and smoke-guard checks through rust-check in ci-complete', () => {
+  const rustCheck = readFileSync('.github/workflows/rust-check.yml', 'utf8').replaceAll(
+    '\r\n',
+    '\n'
+  )
+  expect(rustCheck).toContain('workflow_call:')
+  expect(rustCheck).toContain('shared-key: rust-workspace-${{ matrix.os }}')
+  expect(rustCheck).toContain('cargo fmt --all --check')
+  expect(rustCheck).toContain('cargo clippy --workspace --all-targets -- -D warnings')
+  expect(rustCheck).toContain('cargo test --workspace')
+  expect(rustCheck).toContain('node --test scripts/package-native.test.mjs')
+  expect(rustCheck).toContain("python -m unittest discover -s scripts/native-smoke -p 'test_*.py'")
+  expect(rustCheck).not.toContain('choco install')
+  expect(rustCheck).not.toContain('bun install')
+  const ciComplete = workflow.split('  ci-complete:')[1]?.split(/\n {2}[\w-]+:/, 1)[0]
+  expect(parseNeeds(ciComplete)).toContain('rust-check')
 })
 
 it('gives native jobs measured headroom with a bounded hang limit', () => {
@@ -325,6 +325,12 @@ describe('desktop package qualification workflow', () => {
   })
 })
 
+const aptWorkflows = [
+  '.github/workflows/ci.yml',
+  '.github/workflows/rust.yml',
+  '.github/workflows/rust-check.yml',
+]
+
 describe('bounded apt installs', () => {
   const helperPath = 'scripts/lib/bounded-apt.sh'
   const read = (path: string) => readFileSync(path, 'utf8').replaceAll('\r\n', '\n')
@@ -370,12 +376,12 @@ describe('bounded apt installs', () => {
   })
 
   it('limits every workflow step that installs packages', () => {
-    const steps = ['.github/workflows/ci.yml', '.github/workflows/rust.yml'].flatMap(path =>
+    const steps = aptWorkflows.flatMap(path =>
       read(path)
         .split(/\n\s+- (?=name:|uses:)/)
         .filter(step => step.includes('buddy_apt'))
     )
-    expect(steps).toHaveLength(5)
+    expect(steps).toHaveLength(6)
     for (const step of steps) {
       expect(step).toMatch(/\n\s+timeout-minutes: \d+\n/)
       expect(step).toContain('source scripts/lib/bounded-apt.sh')
@@ -393,7 +399,7 @@ describe('bounded apt installs', () => {
       }, 0)
     }
     let checked = 0
-    for (const path of ['.github/workflows/ci.yml', '.github/workflows/rust.yml']) {
+    for (const path of aptWorkflows) {
       for (const job of read(path).split(/\n {2}(?=[\w-]+:\n)/)) {
         const jobLimit = job.match(/\n {4}timeout-minutes: (\d+)\n/)
         for (const step of job
@@ -406,7 +412,7 @@ describe('bounded apt installs', () => {
         }
       }
     }
-    expect(checked).toBe(5)
+    expect(checked).toBe(6)
   })
 })
 
