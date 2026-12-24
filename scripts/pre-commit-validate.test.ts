@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { planPreCommitValidation } from './pre-commit-validate'
@@ -8,12 +9,35 @@ describe('staged-file pre-commit validation planner', () => {
     expect(planPreCommitValidation(files, files)).toEqual([])
   })
 
-  it('runs vitest related and typecheck when TypeScript or JavaScript files are staged', () => {
-    const files = ['src/utils/dateUtils.ts', 'docs/README.md']
-    const steps = planPreCommitValidation(files, files)
-    expect(steps.map(step => [step.command, ...step.args])).toEqual([
+  it('routes renderer, Electron, and Convex staged files to their matching Vitest configs plus typecheck', () => {
+    const renderer = planPreCommitValidation(['src/utils/dateUtils.ts'], ['src/utils/dateUtils.ts'])
+    expect(renderer.map(step => [step.command, ...step.args])).toEqual([
       ['bun', 'x', 'vitest', 'related', '--run', '--passWithNoTests', 'src/utils/dateUtils.ts'],
       ['bun', 'run', 'typecheck'],
+    ])
+
+    const electron = planPreCommitValidation(['electron/main.ts'], ['electron/main.ts'])
+    expect(electron[0]?.args).toEqual([
+      'x',
+      'vitest',
+      'related',
+      '--config',
+      'vitest.electron.config.ts',
+      '--run',
+      '--passWithNoTests',
+      'electron/main.ts',
+    ])
+
+    const convex = planPreCommitValidation(['convex/runs.ts'], ['convex/runs.ts'])
+    expect(convex[0]?.args).toEqual([
+      'x',
+      'vitest',
+      'related',
+      '--config',
+      'vitest.convex.config.ts',
+      '--run',
+      '--passWithNoTests',
+      'convex/runs.ts',
     ])
   })
 
@@ -26,15 +50,17 @@ describe('staged-file pre-commit validation planner', () => {
     ])
   })
 
-  it('runs cargo fmt check when Rust files are staged', () => {
+  it('runs cargo fmt check inside rust/ so rust-toolchain.toml applies', () => {
     const files = ['rust/crates/buddy-app/src/main.rs']
     const steps = planPreCommitValidation(files, files)
-    expect(steps.map(step => [step.command, ...step.args])).toEqual([
-      ['cargo', 'fmt', '--manifest-path', 'rust/Cargo.toml', '--all', '--check'],
+    expect(steps).toEqual([
+      { label: 'rustfmt check', command: 'cargo', args: ['fmt', '--all', '--check'], cwd: 'rust' },
     ])
   })
+})
 
-  it('runs matching Python smoke unit tests or falls back to discovery', () => {
+describe('staged-file Python smoke test planner', () => {
+  it('uses unittest discover with -s scripts/native-smoke so sibling imports resolve', () => {
     const matched = planPreCommitValidation(
       ['scripts/native-smoke/tab-menu-desktop.py'],
       ['scripts/native-smoke/tab-menu-desktop.py'],
@@ -43,8 +69,21 @@ describe('staged-file pre-commit validation planner', () => {
     expect(matched[0]?.args).toEqual([
       '-m',
       'unittest',
-      'scripts/native-smoke/test_tab_menu_desktop.py',
+      'discover',
+      '-s',
+      'scripts/native-smoke',
+      '-p',
+      'test_tab_menu_desktop.py',
     ])
+
+    const pythonProbe = spawnSync(matched[0].command, ['--version'], { encoding: 'utf8' })
+    if (pythonProbe.status === 0) {
+      const run = spawnSync(matched[0].command, matched[0].args, {
+        encoding: 'utf8',
+        timeout: 15_000,
+      })
+      expect(run.status, run.stderr).toBe(0)
+    }
 
     const fallback = planPreCommitValidation(
       ['scripts/native-smoke/shared-helper.py'],
@@ -64,18 +103,22 @@ describe('staged-file pre-commit validation planner', () => {
 })
 
 describe('weekly coverage threshold workflow contract', () => {
-  it('runs coverage threshold updates on schedule and opens a PR instead of mutating local commits', () => {
+  it('separates read-only coverage measurement from issue reporting without requiring PR creation permissions', () => {
     const workflow = readFileSync('.github/workflows/coverage-thresholds.yml', 'utf8').replaceAll(
       '\r\n',
       '\n'
     )
-    expect(workflow).toContain('schedule:')
-    expect(workflow).toContain('workflow_dispatch:')
-    expect(workflow).toContain('bun run test:coverage')
-    expect(workflow).toContain('bun run coverage:ratchet')
-    expect(workflow).toContain('bun run test:electron:coverage')
-    expect(workflow).toContain('bun run coverage:ratchet:electron')
-    expect(workflow).toContain('pull-requests: write')
-    expect(workflow).toContain('chore/weekly-coverage-thresholds')
+    const measureBlock = workflow.split('\n  measure:\n')[1]?.split('\n  report:\n')[0] ?? ''
+    const reportBlock = workflow.split('\n  report:\n')[1] ?? ''
+    expect(measureBlock).toContain('persist-credentials: false')
+    expect(measureBlock).not.toContain('contents: write')
+    expect(measureBlock).not.toContain('issues: write')
+    expect(measureBlock).toContain('bun run test:coverage')
+    expect(measureBlock).toContain('bun run coverage:ratchet')
+    expect(measureBlock).toContain('bun run test:electron:coverage')
+    expect(measureBlock).toContain('bun run coverage:ratchet:electron')
+    expect(reportBlock).toContain('issues: write')
+    expect(reportBlock).not.toContain('bun install')
+    expect(reportBlock).not.toContain('gh pr create')
   })
 })

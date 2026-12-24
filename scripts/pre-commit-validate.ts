@@ -6,6 +6,7 @@ interface ValidationStep {
   label: string
   command: string
   args: string[]
+  cwd?: string
 }
 
 const TS_JS_FILE = /\.(?:[cm]?[jt]sx?)$/
@@ -14,7 +15,7 @@ const TYPECHECK_CONFIG =
 const RUST_FILE = /^rust\//
 const PYTHON_SMOKE_FILE = /^scripts\/native-smoke\/.*\.py$/
 
-function matchingPythonSmokeTests(
+function matchingPythonSmokePatterns(
   files: string[],
   fileExists: (path: string) => boolean
 ): string[] {
@@ -22,12 +23,12 @@ function matchingPythonSmokeTests(
   for (const file of files) {
     const name = basename(file)
     if (name.startsWith('test_')) {
-      if (fileExists(file)) matched.add(file)
+      if (fileExists(file)) matched.add(name)
       continue
     }
-    const candidate = `scripts/native-smoke/test_${name.replaceAll('-', '_')}`
-    if (fileExists(candidate)) {
-      matched.add(candidate)
+    const pattern = `test_${name.replaceAll('-', '_')}`
+    if (fileExists(`scripts/native-smoke/${pattern}`)) {
+      matched.add(pattern)
     } else {
       return []
     }
@@ -35,25 +36,76 @@ function matchingPythonSmokeTests(
   return [...matched]
 }
 
-function planPythonSmokeStep(
+function planVitestSteps(existingTsJs: string[]): ValidationStep[] {
+  const steps: ValidationStep[] = []
+  const renderer = existingTsJs.filter(file => !/^(?:electron|convex|e2e)\//.test(file))
+  const electron = existingTsJs.filter(file => /^(?:electron|shared)\//.test(file))
+  const convex = existingTsJs.filter(file => /^(?:convex|shared)\//.test(file))
+
+  if (renderer.length > 0) {
+    steps.push({
+      label: 'related renderer/script unit tests',
+      command: 'bun',
+      args: ['x', 'vitest', 'related', '--run', '--passWithNoTests', ...renderer],
+    })
+  }
+  if (electron.length > 0) {
+    steps.push({
+      label: 'related Electron unit tests',
+      command: 'bun',
+      args: [
+        'x',
+        'vitest',
+        'related',
+        '--config',
+        'vitest.electron.config.ts',
+        '--run',
+        '--passWithNoTests',
+        ...electron,
+      ],
+    })
+  }
+  if (convex.length > 0) {
+    steps.push({
+      label: 'related Convex unit tests',
+      command: 'bun',
+      args: [
+        'x',
+        'vitest',
+        'related',
+        '--config',
+        'vitest.convex.config.ts',
+        '--run',
+        '--passWithNoTests',
+        ...convex,
+      ],
+    })
+  }
+  return steps
+}
+
+function planPythonSmokeSteps(
   stagedFiles: string[],
   fileExists: (path: string) => boolean
-): ValidationStep | null {
+): ValidationStep[] {
   const pySmoke = stagedFiles.filter(file => PYTHON_SMOKE_FILE.test(file))
-  if (pySmoke.length === 0) return null
+  if (pySmoke.length === 0) return []
   const pythonCmd = process.platform === 'win32' ? 'python' : 'python3'
-  const matchedTests = matchingPythonSmokeTests(pySmoke, fileExists)
-  return matchedTests.length > 0
-    ? {
-        label: 'matching native-smoke Python tests',
-        command: pythonCmd,
-        args: ['-m', 'unittest', ...matchedTests],
-      }
-    : {
+  const patterns = matchingPythonSmokePatterns(pySmoke, fileExists)
+  if (patterns.length === 0) {
+    return [
+      {
         label: 'native-smoke Python test suite',
         command: pythonCmd,
         args: ['-m', 'unittest', 'discover', '-s', 'scripts/native-smoke', '-p', 'test_*.py'],
-      }
+      },
+    ]
+  }
+  return patterns.map(pattern => ({
+    label: `native-smoke Python tests (${pattern})`,
+    command: pythonCmd,
+    args: ['-m', 'unittest', 'discover', '-s', 'scripts/native-smoke', '-p', pattern],
+  }))
 }
 
 export function planPreCommitValidation(
@@ -62,21 +114,13 @@ export function planPreCommitValidation(
   fileExists: (path: string) => boolean = existsSync
 ): ValidationStep[] {
   if (stagedFiles.length === 0) return []
-  const steps: ValidationStep[] = []
   const existingSet = new Set(existingStagedFiles)
-
   const tsJsStaged = stagedFiles.filter(file => TS_JS_FILE.test(file))
   const existingTsJs = tsJsStaged.filter(file => existingSet.has(file))
   const needsTypecheck =
     tsJsStaged.length > 0 || stagedFiles.some(file => TYPECHECK_CONFIG.test(file))
 
-  if (existingTsJs.length > 0) {
-    steps.push({
-      label: 'related unit tests',
-      command: 'bun',
-      args: ['x', 'vitest', 'related', '--run', '--passWithNoTests', ...existingTsJs],
-    })
-  }
+  const steps = planVitestSteps(existingTsJs)
   if (needsTypecheck) {
     steps.push({ label: 'typecheck', command: 'bun', args: ['run', 'typecheck'] })
   }
@@ -84,11 +128,11 @@ export function planPreCommitValidation(
     steps.push({
       label: 'rustfmt check',
       command: 'cargo',
-      args: ['fmt', '--manifest-path', 'rust/Cargo.toml', '--all', '--check'],
+      args: ['fmt', '--all', '--check'],
+      cwd: 'rust',
     })
   }
-  const pyStep = planPythonSmokeStep(stagedFiles, fileExists)
-  if (pyStep) steps.push(pyStep)
+  steps.push(...planPythonSmokeSteps(stagedFiles, fileExists))
   return steps
 }
 
@@ -96,9 +140,7 @@ function stagedPaths(diffFilter: string): string[] {
   const raw = execFileSync(
     'git',
     ['diff', '--cached', '--name-only', '-z', `--diff-filter=${diffFilter}`],
-    {
-      encoding: 'utf8',
-    }
+    { encoding: 'utf8' }
   )
   return raw.split('\0').filter(Boolean)
 }
@@ -115,7 +157,10 @@ if (import.meta.main) {
   }
   for (const step of steps) {
     console.log(`Pre-commit validation: running ${step.label}...`)
-    const result = spawnSync(step.command, step.args, { stdio: 'inherit' })
+    const result = spawnSync(step.command, step.args, {
+      stdio: 'inherit',
+      cwd: step.cwd ? join(process.cwd(), step.cwd) : process.cwd(),
+    })
     if (result.error) throw result.error
     if (result.status !== 0) process.exit(result.status ?? 1)
   }

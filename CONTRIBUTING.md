@@ -165,11 +165,13 @@ docs/contributing-guide
 
 ### Pre-commit Hooks
 
-Husky runs automatically on commit:
+Husky runs automatically in two phases (validate first, format last):
 
-1. **lint-staged** — Prettier + ESLint on staged files
-2. **Full renderer test suite with coverage** — must maintain the configured ratchet
-3. **Typecheck** — all four tsconfig projects
+1. **Markdown gate** — blocks commits on `markdownlint` errors in staged `.md` files
+2. **Staged-file validation (`scripts/pre-commit-validate.ts`)** — runs `vitest related` on the matching config (renderer/scripts, Electron, Convex) and `bun run typecheck` for staged TS/JS/config files, `cargo fmt --all --check` in `rust/` for staged Rust files, and matching `python -m unittest discover -s scripts/native-smoke` tests for staged native-smoke Python files
+3. **lint-staged** — Prettier + ESLint on staged files (only after validation passes)
+
+Full coverage thresholds (`99/99/100/100`) are enforced in CI on every PR, and `.github/workflows/coverage-thresholds.yml` checks weekly on `main` whether thresholds can be raised rather than modifying `vitest.config.ts` on every local commit.
 
 > **Tip**: Use `--no-verify` only if you've already validated locally.
 

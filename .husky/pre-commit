@@ -6,7 +6,7 @@
 # - Validation is scoped to staged files (Markdown gate always, vitest related
 #   and typecheck for staged TS/JS/config, cargo fmt check for staged Rust,
 #   matching unit tests for staged Python smoke scripts). Full coverage
-#   thresholds are enforced in CI and raised weekly via
+#   thresholds are enforced in CI and tracked weekly via
 #   .github/workflows/coverage-thresholds.yml rather than modifying
 #   vitest.config.ts on every local commit.
 # - Phase 2 runs lint-staged formatting and linting. lint-staged restores its
