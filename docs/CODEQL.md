@@ -11,27 +11,28 @@ The repository uses:
 - `github/codeql-action` pinned to commit SHAs, with `security-events: write`
   restricted to the `analyze` job (`scope` is read-only);
 - the `security-extended` query suite;
-- `build-mode: none` for `actions`, `javascript-typescript`, `python`, and `rust`,
-  and `build-mode: autobuild` on `macos-15` for `swift` test helpers; and
+- `build-mode: none` on `ubuntu-latest` for `actions`, `javascript-typescript`,
+  `python`, and `rust`; and
 - pull-request, `main` push, merge-group, manual dispatch, and weekly Monday
   scheduled triggers (with no workflow-level `paths:` filters so merge
   protection always receives results).
 
-### Language scoping
+### Language matrix
 
-| Event | Languages scanned |
-| --- | --- |
-| Regular PR | `actions`, `javascript-typescript`, `python`, plus `rust` when `rust/**` changes (or on empty diff), plus `swift` when `Package.swift` or `*.swift` changes |
-| `main` push or merge group | `actions`, `javascript-typescript`, `python`, `rust`, plus `swift` when Swift files change |
-| Weekly schedule or manual dispatch | All five languages including `swift` |
+Every event scans the same four production-relevant languages: `actions`,
+`javascript-typescript`, `python`, and `rust`.
 
-The repository's only Swift files are macOS smoke-test helpers under
-`scripts/native-smoke/` and `Package.swift`, so scanning Swift on Swift edits
-and weekly schedules avoids adding a 15-minute macOS build to unrelated pull
-requests. No repository-owned path or query is excluded. CodeQL omits
-dependency directories such as `node_modules/` by default. Untracked build,
-coverage, Aspire SDK, release, and test-result output is absent from the Git
-checkout and therefore absent from analysis.
+GitHub's `code_scanning` ruleset requires every CodeQL configuration present on
+`refs/heads/main` to report on pull requests as well, so omitting `rust` on
+non-Rust PRs (or uploading `swift` only on weekly schedules) causes GitHub to
+block pull requests with a `configuration not found` warning. The repository's
+only Swift files are two non-shipping macOS smoke-test helpers under
+`scripts/native-smoke/` and `Package.swift`, so Swift is excluded from CodeQL
+rather than adding a 15-minute macOS build to every PR. No other repository-owned
+path or query is excluded. CodeQL omits dependency directories such as
+`node_modules/` by default. Untracked build, coverage, Aspire SDK, release, and
+test-result output is absent from the Git checkout and therefore absent from
+analysis.
 
 Do not add a path exclusion merely to remove an alert. Exclude a path only when
 the repository does not own it or another tracked source deterministically
