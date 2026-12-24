@@ -82,17 +82,77 @@ function git(...args: string[]): string {
   return execFileSync('git', args, { encoding: 'utf8' }).trim()
 }
 
+const HEX_SHA_PATTERN = /^[0-9a-f]{40}$/
+
+function isAncestor(ancestor: string, descendant: string): boolean {
+  try {
+    execFileSync('git', ['merge-base', '--is-ancestor', ancestor, descendant], {
+      stdio: 'ignore',
+    })
+    return true
+  } catch (_: unknown) {
+    return false
+  }
+}
+
+function validEnvBaseline(
+  envBaselineSha: string | undefined,
+  headSha: string,
+  ancestorCheck: (ancestor: string, descendant: string) => boolean
+): string | undefined {
+  const candidate = envBaselineSha?.trim()
+  if (!candidate || !HEX_SHA_PATTERN.test(candidate) || candidate === headSha) return undefined
+  return ancestorCheck(candidate, headSha) ? candidate : undefined
+}
+
+function validEventBefore(before: string | undefined): string | undefined {
+  if (!before || !HEX_SHA_PATTERN.test(before) || /^0+$/.test(before)) return undefined
+  return before
+}
+
+function resolveEventBase(
+  eventName: string,
+  event: { pull_request?: { base?: { sha?: string } }; merge_group?: { base_sha?: string } }
+): string | undefined {
+  if (eventName === 'pull_request') {
+    const prBase = event.pull_request?.base?.sha
+    if (!prBase) throw new Error('Missing pull request baseline context')
+    return prBase
+  }
+  return eventName === 'merge_group' ? event.merge_group?.base_sha : undefined
+}
+
+export function resolveBaselineSha(options: {
+  eventName: string
+  event: {
+    pull_request?: { base?: { sha?: string } }
+    merge_group?: { base_sha?: string }
+    before?: string
+  }
+  envBaselineSha?: string
+  headSha: string
+  parentSha?: string
+  isAncestorFn?: (ancestor: string, descendant: string) => boolean
+}): string {
+  const { eventName, event, envBaselineSha, headSha, parentSha } = options
+  const eventBase = resolveEventBase(eventName, event)
+  if (eventBase) return eventBase
+  const envBase = validEnvBaseline(envBaselineSha, headSha, options.isAncestorFn ?? isAncestor)
+  return envBase ?? validEventBefore(event.before) ?? parentSha ?? headSha
+}
+
 if (import.meta.main) {
   const event = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH!, 'utf8'))
-  if (process.env.GITHUB_EVENT_NAME === 'pull_request' && !event.pull_request?.base?.sha) {
-    throw new Error('Missing pull request baseline context')
-  }
-  const base =
-    event.pull_request?.base?.sha ??
-    event.merge_group?.base_sha ??
-    (event.before && !/^0+$/.test(event.before)
-      ? event.before
-      : (git('rev-list', '--parents', '-n', '1', 'HEAD').split(' ')[1] ?? git('rev-parse', 'HEAD')))
+  const eventName = process.env.GITHUB_EVENT_NAME ?? ''
+  const headSha = git('rev-parse', 'HEAD')
+  const parentSha = git('rev-list', '--parents', '-n', '1', 'HEAD').split(' ')[1]
+  const base = resolveBaselineSha({
+    eventName,
+    event,
+    envBaselineSha: process.env.BENCH_BASELINE_SHA,
+    headSha,
+    parentSha,
+  })
   if (!/^[0-9a-f]{40}$/.test(base)) throw new Error('Invalid benchmark baseline SHA')
   const files = git('diff', '--no-renames', '--name-only', '-z', base, 'HEAD')
     .split('\0')
@@ -101,17 +161,17 @@ if (import.meta.main) {
     files,
     JSON.parse(git('show', `${base}:package.json`)),
     JSON.parse(readFileSync('package.json', 'utf8')),
-    process.env.GITHUB_EVENT_NAME ?? ''
+    eventName
   )
-  if (base === git('rev-parse', 'HEAD')) {
+  if (base === headSha) {
     policy.mode = 'advisory'
     policy.reasons = ['No earlier revision; initial trend measurements only']
   }
   writeFileSync(
     'bench-policy.json',
-    JSON.stringify({ ...policy, base, candidate: git('rev-parse', 'HEAD') }, null, 2) + '\n'
+    JSON.stringify({ ...policy, base, candidate: headSha }, null, 2) + '\n'
   )
-  const summary = `## Benchmark gate: ${policy.mode}\n\n${policy.reasons.map(reason => `- ${reason}`).join('\n')}\n\nBase: ${base}\n\nCandidate: ${git('rev-parse', 'HEAD')}\n`
+  const summary = `## Benchmark gate: ${policy.mode}\n\n${policy.reasons.map(reason => `- ${reason}`).join('\n')}\n\nBase: ${base}\n\nCandidate: ${headSha}\n`
   console.log(summary)
   appendFileSync(process.env.GITHUB_STEP_SUMMARY!, summary)
   appendFileSync(process.env.GITHUB_OUTPUT!, `mode=${policy.mode}\nbase=${base}\n`)

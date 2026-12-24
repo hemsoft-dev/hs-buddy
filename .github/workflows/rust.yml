@@ -151,7 +151,7 @@ jobs:
         run: sudo apt-get autoclean -q
 
       - name: Save cached apt downloads
-        if: runner.os == 'Linux' && steps.apt-cache.outputs.cache-hit != 'true'
+        if: runner.os == 'Linux' && steps.apt-cache.outputs.cache-hit != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v4
         with:
           path: /var/cache/apt/archives/*.deb
@@ -260,6 +260,7 @@ jobs:
           # Preserve compiled dependencies when an installed UI assertion fails.
           # Cargo fingerprints and every qualification gate still run next time.
           cache-on-failure: true
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
       - name: Format
         run: cargo fmt --all --check
@@ -543,7 +544,7 @@ jobs:
         run: sudo apt-get autoclean -q
 
       - name: Save cached apt downloads
-        if: runner.os == 'Linux' && steps.apt-cache.outputs.cache-hit != 'true'
+        if: runner.os == 'Linux' && steps.apt-cache.outputs.cache-hit != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v4
         with:
           path: /var/cache/apt/archives/*.deb

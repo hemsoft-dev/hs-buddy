@@ -32,6 +32,9 @@ describe('Benchmarks workflow', () => {
     expect(dependencies).toContain('benchmarks')
   })
   it('classifies every PR before optional expensive steps and records skip evidence', () => {
+    expect(workflow).toContain('actions: read')
+    expect(workflow).toContain('Resolve last qualified main baseline')
+    expect(workflow).toContain('BENCH_BASELINE_SHA: ${{ steps.main-baseline.outputs.sha }}')
     expect(workflow).toContain('run: bun scripts/bench-policy.ts')
     expect(workflow).toContain("if: steps.policy.outputs.mode != 'skip'")
     expect(workflow).toContain('bench-policy.json')

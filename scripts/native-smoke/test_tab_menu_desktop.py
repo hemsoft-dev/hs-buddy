@@ -516,10 +516,17 @@ class NoBackendChange(unittest.TestCase):
                 (self.profile / "config.json").write_text(json.dumps(config), encoding="utf-8")
                 return self.profile / name
 
+        def mutate(_backend, path, arguments):
+            if path == "jobs:create":
+                return "job-snapshot-1"
+            if path == "runs:create":
+                return "run-snapshot-1"
+            return None
+
         backend = Backend(snapshots)
         with tempfile.TemporaryDirectory(prefix="buddy-tab-menu-scene-") as root, \
                 patch.object(scene.settings, "Driver", Driver), patch.object(scene.github, "check"), \
-                patch.object(scene, "require_tab_row"), patch.object(scene.github, "mutate") as mutate, \
+                patch.object(scene, "require_tab_row"), patch.object(scene.github, "mutate", side_effect=mutate) as mutate, \
                 patch.object(scene.github, "installed_binary", return_value=dict(versionOutput="Buddy Native 1.2.3",
                     binarySha256="a" * 64)):
             output = Path(root) / "tab-menu"
@@ -544,8 +551,17 @@ class NoBackendChange(unittest.TestCase):
             self.assertEqual(drive["panes"], list(scene.PANE_SIZES))
             self.assertEqual((drive["section"], drive["marker"]), ("github", "hs-buddy native GitHub qualification v1"))
             self.assertEqual([account["username"] for account in drive["accounts"]], list(scene.ACCOUNTS))
-        self.assertEqual([mutation.args[1:] for mutation in self.mutations],
-            [("githubAccounts:create", dict(username=user, org="fixture-org")) for user in scene.ACCOUNTS])
+        self.assertEqual([mutation.args[1:] for mutation in self.mutations], [
+            ("jobs:create", dict(
+                name="copilot-usage-snapshot",
+                description="Suppress daily 06:00 UTC snapshot cron during tab-menu fixture",
+                workerType="exec",
+                config=dict(command="__copilot_snapshot__", timeout=3_600_000),
+            )),
+            ("runs:create", dict(jobId="job-snapshot-1", triggeredBy="schedule")),
+            ("runs:markRunning", dict(id="run-snapshot-1")),
+            *[("githubAccounts:create", dict(username=user, org="fixture-org")) for user in scene.ACCOUNTS],
+        ])
         receipt = receipts["qualification.json"]
         self.assertEqual((receipt["result"], receipt["session"], receipt["version"]), ("passed", "x11", "1.2.3"))
         self.assertEqual(receipt["binarySha256"], "a" * 64)
