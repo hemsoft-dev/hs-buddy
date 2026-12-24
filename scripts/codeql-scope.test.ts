@@ -71,19 +71,45 @@ describe('CodeQL language selection', () => {
   })
 })
 
+function runScopeCli(directory: string, eventName: string, payload: unknown) {
+  const eventPath = join(directory, `${eventName}-event.json`)
+  const outputPath = join(directory, `${eventName}-output.txt`)
+  writeFileSync(eventPath, JSON.stringify(payload))
+  const result = spawnSync('bun', [resolve('scripts/codeql-scope.ts')], {
+    cwd: directory,
+    encoding: 'utf8',
+    env: {
+      ...fixtureEnv,
+      GITHUB_EVENT_NAME: eventName,
+      GITHUB_EVENT_PATH: eventPath,
+      GITHUB_OUTPUT: outputPath,
+      GITHUB_STEP_SUMMARY: join(directory, 'summary.md'),
+    },
+  })
+  expect(result.status, result.stderr).toBe(0)
+  return readFileSync(outputPath, 'utf8')
+}
+
 describe('CodeQL workflow contract', () => {
-  it('uses pinned CodeQL actions and standard language categories without path-filtering triggers', () => {
+  it('uses pinned CodeQL actions, least-privilege permissions, and extended queries without path-filtering triggers', () => {
     const workflow = readFileSync('.github/workflows/codeql.yml', 'utf8').replaceAll('\r\n', '\n')
+    const scopeBlock = workflow.split('\n  scope:\n')[1]?.split('\n  analyze:\n')[0] ?? ''
+    const analyzeBlock = workflow.split('\n  analyze:\n')[1] ?? ''
+    expect(scopeBlock).not.toContain('security-events: write')
+    expect(analyzeBlock).toContain('security-events: write')
     expect(workflow).toContain('run: bun scripts/codeql-scope.ts')
     expect(workflow).toContain('build-mode: ${{ matrix.build_mode }}')
+    expect(workflow).toContain('queries: security-extended')
     expect(workflow).toContain('category: /language:${{ matrix.language }}')
     expect(workflow).not.toContain('paths:')
     expect(workflow).not.toContain('paths-ignore:')
     expect(workflow).toMatch(/uses: github\/codeql-action\/init@[0-9a-f]{40}/)
     expect(workflow).toMatch(/uses: github\/codeql-action\/analyze@[0-9a-f]{40}/)
   })
+})
 
-  it('writes the scoped matrix output from a real Git pull_request event', () => {
+describe('CodeQL scope CLI', () => {
+  it('writes scoped matrices from real Git pull_request and merge_group events', () => {
     const directory = mkdtempSync(join(tmpdir(), 'codeql-scope-'))
     const git = (...args: string[]) =>
       execFileSync('git', args, { cwd: directory, encoding: 'utf8', env: fixtureEnv }).trim()
@@ -107,28 +133,19 @@ describe('CodeQL workflow contract', () => {
       const base = commit('base')
       writeFileSync(join(directory, 'README.md'), 'docs change\n')
       const head = commit('docs')
-      const eventPath = join(directory, 'event.json')
-      writeFileSync(
-        eventPath,
-        JSON.stringify({ pull_request: { base: { sha: base }, head: { sha: head } } })
-      )
-      const outputPath = join(directory, 'output.txt')
-      const result = spawnSync('bun', [resolve('scripts/codeql-scope.ts')], {
-        cwd: directory,
-        encoding: 'utf8',
-        env: {
-          ...fixtureEnv,
-          GITHUB_EVENT_NAME: 'pull_request',
-          GITHUB_EVENT_PATH: eventPath,
-          GITHUB_OUTPUT: outputPath,
-          GITHUB_STEP_SUMMARY: join(directory, 'summary.md'),
-        },
+
+      const prOutput = runScopeCli(directory, 'pull_request', {
+        pull_request: { base: { sha: base }, head: { sha: head } },
       })
-      expect(result.status, result.stderr).toBe(0)
-      const output = readFileSync(outputPath, 'utf8')
-      expect(output).toContain('"javascript-typescript"')
-      expect(output).not.toContain('"rust"')
-      expect(output).not.toContain('"swift"')
+      expect(prOutput).toContain('"javascript-typescript"')
+      expect(prOutput).not.toContain('"rust"')
+      expect(prOutput).not.toContain('"swift"')
+
+      const mgOutput = runScopeCli(directory, 'merge_group', {
+        merge_group: { base_sha: base, head_sha: head },
+      })
+      expect(mgOutput).toContain('"rust"')
+      expect(mgOutput).not.toContain('"swift"')
     } finally {
       rmSync(directory, { recursive: true })
     }

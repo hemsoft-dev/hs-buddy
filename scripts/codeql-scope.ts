@@ -61,27 +61,43 @@ function readChangedFiles(base: string, head: string): string[] {
     .filter(Boolean)
 }
 
-if (import.meta.main) {
-  const eventName = process.env.GITHUB_EVENT_NAME ?? ''
-  const event = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH!, 'utf8')) as {
-    before?: string
-    after?: string
-    pull_request?: { base: { sha: string }; head: { sha: string } }
-  }
-  let files: string[] = []
+const HEX_SHA_PATTERN = /^[0-9a-f]{40}$/
+
+function validDiffRange(
+  base: string | undefined,
+  head: string | undefined
+): [string, string] | null {
+  if (!base || !head || /^0+$/.test(base)) return null
+  if (!HEX_SHA_PATTERN.test(base) || !HEX_SHA_PATTERN.test(head)) return null
+  return [base, head]
+}
+
+interface CodeqlEvent {
+  before?: string
+  after?: string
+  pull_request?: { base: { sha: string }; head: { sha: string } }
+  merge_group?: { base_sha?: string; head_sha?: string }
+}
+
+function eventDiffRange(eventName: string, event: CodeqlEvent): [string, string] | null {
   if (eventName === 'pull_request') {
     if (!event.pull_request) throw new Error('Missing pull request context')
-    files = readChangedFiles(event.pull_request.base.sha, event.pull_request.head.sha)
-  } else if (
-    eventName === 'push' &&
-    event.before &&
-    event.after &&
-    !/^0+$/.test(event.before) &&
-    /^[0-9a-f]{40}$/.test(event.before) &&
-    /^[0-9a-f]{40}$/.test(event.after)
-  ) {
-    files = readChangedFiles(event.before, event.after)
+    return [event.pull_request.base.sha, event.pull_request.head.sha]
   }
+  if (eventName === 'merge_group') {
+    return validDiffRange(event.merge_group?.base_sha, event.merge_group?.head_sha)
+  }
+  if (eventName === 'push') {
+    return validDiffRange(event.before, event.after)
+  }
+  return null
+}
+
+if (import.meta.main) {
+  const eventName = process.env.GITHUB_EVENT_NAME ?? ''
+  const event = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH!, 'utf8')) as CodeqlEvent
+  const range = eventDiffRange(eventName, event)
+  const files = range ? readChangedFiles(range[0], range[1]) : []
   const matrix = codeqlMatrix(eventName, files)
   const json = JSON.stringify(matrix)
   appendFileSync(process.env.GITHUB_OUTPUT!, `matrix=${json}\n`)

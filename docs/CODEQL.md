@@ -8,7 +8,9 @@ GitHub CodeQL advanced setup analyzes this repository through
 The repository uses:
 
 - advanced setup (`.github/workflows/codeql.yml`), with default setup disabled;
-- `github/codeql-action` pinned to commit SHAs;
+- `github/codeql-action` pinned to commit SHAs, with `security-events: write`
+  restricted to the `analyze` job (`scope` is read-only);
+- the `security-extended` query suite;
 - `build-mode: none` for `actions`, `javascript-typescript`, `python`, and `rust`,
   and `build-mode: autobuild` on `macos-15` for `swift` test helpers; and
 - pull-request, `main` push, merge-group, manual dispatch, and weekly Monday
