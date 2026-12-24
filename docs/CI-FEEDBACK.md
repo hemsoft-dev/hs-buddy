@@ -9,11 +9,17 @@ fail-closed `scope` classifier (`scripts/ci-scope-policy.ts`).
   `package-smoke` when Electron packaging or runtime inputs change, and the
   reusable `rust-check` workflow (Ubuntu + Windows Rust format, clippy,
   workspace tests, `cargo-deny`, and/or standalone Python/Node/PowerShell smoke
-  guards) whenever Rust or native-smoke inputs change. Smoke-only PRs run
-  `smoke-guards` without compiling Rust. Heavy benchmarks, three-sample Windows
-  Electron memory collection, macOS `package-smoke`, and four-OS installed
-  native qualification (`rust.yml`) defer to `main`, nightly scheduled runs,
-  manual dispatches, merge groups, or PRs carrying the `full-qual` label.
+  guards) whenever Rust, Cargo build inputs (`perf/matching-fixture.json`,
+  `public/icon.ico`, `package.json` version), or native-smoke inputs change.
+  Rust PRs run both `rust-source` and `smoke-guards` in parallel; smoke-only PRs
+  run `smoke-guards` without compiling Rust. Heavy Electron benchmarks,
+  three-sample Windows Electron memory collection, and macOS `package-smoke`
+  defer to `main`, nightly scheduled runs, manual `ci.yml` dispatches, merge
+  groups, or PRs carrying the `full-qual` label. Full four-OS native packaging,
+  installed UI qualification, paired performance comparisons, and cross-runtime
+  probes (`terminal-transport`, `electron-rollback`, `credential-interop`) run
+  in `.github/workflows/rust.yml` on path-matched pushes to `main` and manual
+  `gh workflow run rust.yml` dispatches.
 - **Triggering `full-qual` on an open PR:** `ci.yml` intentionally omits the
   `labeled` PR event so unrelated labels such as `model:*` never cancel or
   restart in-progress checks. Adding `full-qual` to an already-open PR takes
@@ -22,11 +28,11 @@ fail-closed `scope` classifier (`scripts/ci-scope-policy.ts`).
 - **Strict final gate:** `ci-complete` verifies that `scope` succeeded and
   accepts a `skipped` result only for jobs that `scope` explicitly marked
   `skip` (`benchmarks`, `test-electron-memory`, `package-smoke`,
-  `package-smoke-macos`, and `rust-check`). On `main` pushes, nightly runs, and
-  manual dispatches, zero skips are permitted across the Electron qualification
-  jobs while `rust-check` skips because `rust.yml` owns full four-OS native
-  qualification. On `merge_group` and `full-qual` PRs, zero skips are permitted
-  across all jobs including `rust-check`.
+  `package-smoke-macos`, and `rust-check`). On `main` pushes, zero skips are
+  permitted across the Electron qualification jobs while `rust-check` skips
+  because `rust.yml` owns push-to-`main` native qualification. On nightly
+  scheduled runs, manual `ci.yml` dispatches, `merge_group`, and `full-qual`
+  PRs, zero skips are permitted across all jobs including `rust-check`.
 - **Draft PRs with `full-qual`:** When memory qualification runs on a draft PR,
   `ci-memory-policy.ts` still defers sampling until ready for review; mark the
   PR ready to complete memory qualification before merge.

@@ -33,13 +33,13 @@ const NON_ELECTRON_PACKAGE_PATTERNS: RegExp[] = [
 
 const RUST_SOURCE_PATTERNS: RegExp[] = [
   /^rust\//,
-  /^src\/types\/config\.ts$/,
-  /^src\/constants/,
-  /^electron\/services\/pollenCredentials/,
+  /^perf\/matching-fixture\.json$/,
+  /^public\/icon\.ico$/,
   /^\.github\/workflows\/rust-check\.yml$/,
 ]
 
 const SMOKE_GUARD_PATTERNS: RegExp[] = [
+  /^rust\//,
   /^scripts\/native-smoke\//,
   /^scripts\/package-native/,
   /^scripts\/native-binary\.mjs$/,
@@ -51,7 +51,7 @@ const SMOKE_GUARD_PATTERNS: RegExp[] = [
   /^\.github\/workflows\/(rust|rust-check)\.yml$/,
 ]
 
-const RUST_WORKFLOW_OWNED_EVENTS = new Set(['push', 'schedule', 'workflow_dispatch'])
+const RUST_WORKFLOW_OWNED_EVENTS = new Set(['push'])
 
 function isVersionOnlyPackageChange(change: ScopeChange): boolean {
   if (change.path !== 'package.json' || !change.before || !change.after) return false
@@ -67,8 +67,20 @@ function cannotAffectElectronPackage(change: ScopeChange): boolean {
   return isVersionOnlyPackageChange(change)
 }
 
+function isPackageVersionChanged(change: ScopeChange): boolean {
+  if (change.path !== 'package.json') return false
+  if (!change.before || !change.after) return true
+  const before = JSON.parse(change.before) as Record<string, unknown>
+  const after = JSON.parse(change.after) as Record<string, unknown>
+  return before.version !== after.version
+}
+
 function matchesAny(changes: ScopeChange[], patterns: RegExp[]): boolean {
   return changes.length === 0 || changes.some(change => patterns.some(p => p.test(change.path)))
+}
+
+function needsRustSource(changes: ScopeChange[]): boolean {
+  return matchesAny(changes, RUST_SOURCE_PATTERNS) || changes.some(isPackageVersionChanged)
 }
 
 function fullTierDecision(rustAction: ScopeAction, reason: string): ScopeDecision {
@@ -88,7 +100,7 @@ function fullTierDecision(rustAction: ScopeAction, reason: string): ScopeDecisio
 function prTierDecision(changes: ScopeChange[]): ScopeDecision {
   const packageRelevant =
     changes.length === 0 || changes.some(change => !cannotAffectElectronPackage(change))
-  const rustSource: ScopeAction = matchesAny(changes, RUST_SOURCE_PATTERNS) ? 'run' : 'skip'
+  const rustSource: ScopeAction = needsRustSource(changes) ? 'run' : 'skip'
   const smokeGuards: ScopeAction = matchesAny(changes, SMOKE_GUARD_PATTERNS) ? 'run' : 'skip'
   const rustCheck: ScopeAction = rustSource === 'run' || smokeGuards === 'run' ? 'run' : 'skip'
   return {
@@ -122,8 +134,8 @@ export function scopePolicy(
     return fullTierDecision(
       rustOwnedElsewhere ? 'skip' : 'run',
       rustOwnedElsewhere
-        ? 'Full Electron qualification required; rust.yml owns post-merge and dispatch native qualification.'
-        : 'Full qualification required for merge group or unknown event, including Rust checks.'
+        ? 'Full Electron qualification required; rust.yml owns push-to-main native qualification.'
+        : 'Full qualification required for schedule, manual dispatch, merge group, or unknown event, including Rust checks.'
     )
   }
   if (labels.includes('full-qual')) {

@@ -12,22 +12,19 @@ const fixtureEnv = Object.fromEntries(
 )
 
 describe('CI scope full-tier selection', () => {
-  it.each(['push', 'schedule', 'workflow_dispatch'])(
-    'runs full Electron qualification and defers rust-check to rust.yml for %s',
-    event => {
-      const decision = scopePolicy(event, [], changes(['docs/guide.md']))
-      expect(decision.tier).toBe('full')
-      expect(scopePolicyMap(decision)).toEqual({
-        benchmarks: 'run',
-        'test-electron-memory': 'run',
-        'package-smoke': 'run',
-        'package-smoke-macos': 'run',
-        'rust-check': 'skip',
-      })
-    }
-  )
+  it('runs full Electron qualification and defers rust-check to rust.yml for main push', () => {
+    const decision = scopePolicy('push', [], changes(['docs/guide.md']))
+    expect(decision.tier).toBe('full')
+    expect(scopePolicyMap(decision)).toEqual({
+      benchmarks: 'run',
+      'test-electron-memory': 'run',
+      'package-smoke': 'run',
+      'package-smoke-macos': 'run',
+      'rust-check': 'skip',
+    })
+  })
 
-  it.each(['merge_group', 'unknown'])(
+  it.each(['schedule', 'workflow_dispatch', 'merge_group', 'unknown'])(
     'runs full qualification including rust-check with zero skips for %s',
     event => {
       const decision = scopePolicy(event, [], changes(['docs/guide.md']))
@@ -56,10 +53,10 @@ describe('CI scope full-tier selection', () => {
 })
 
 describe('CI scope native PR routing', () => {
-  it('routes Rust-only PRs to rust-source without Electron packaging or smoke guards', () => {
+  it('routes Rust-only PRs to rust-source and smoke-guards without Electron packaging', () => {
     const decision = scopePolicy('pull_request', [], changes(['rust/crates/buddy-app/src/main.rs']))
     expect(decision.rustSource).toBe('run')
-    expect(decision.smokeGuards).toBe('skip')
+    expect(decision.smokeGuards).toBe('run')
     expect(scopePolicyMap(decision)).toEqual({
       benchmarks: 'skip',
       'test-electron-memory': 'skip',
@@ -84,6 +81,28 @@ describe('CI scope native PR routing', () => {
       'package-smoke-macos': 'skip',
       'rust-check': 'run',
     })
+  })
+
+  it.each(['perf/matching-fixture.json', 'public/icon.ico'])(
+    'routes Cargo build/test input %s to rust-source',
+    file => {
+      const decision = scopePolicy('pull_request', [], changes([file]))
+      expect(decision.rustSource).toBe('run')
+      expect(decision.rustCheck).toBe('run')
+    }
+  )
+
+  it('routes package.json version bumps to rust-source while skipping dependency-only edits', () => {
+    const before = JSON.stringify({ version: '1.0.0', dependencies: { react: '19' } })
+    const versionBump = JSON.stringify({ version: '1.0.1', dependencies: { react: '19' } })
+    const depBump = JSON.stringify({ version: '1.0.0', dependencies: { react: '20' } })
+    expect(
+      scopePolicy('pull_request', [], [{ path: 'package.json', before, after: versionBump }])
+        .rustSource
+    ).toBe('run')
+    expect(
+      scopePolicy('pull_request', [], [{ path: 'package.json', before, after: depBump }]).rustSource
+    ).toBe('skip')
   })
 })
 
