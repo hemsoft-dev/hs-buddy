@@ -9,10 +9,12 @@ fail-closed `scope` classifier (`scripts/ci-scope-policy.ts`).
   `package-smoke` when Electron packaging or runtime inputs change, and the
   reusable `rust-check` workflow (Ubuntu + Windows Rust format, clippy,
   workspace tests, `cargo-deny`, and/or standalone Python/Node/PowerShell smoke
-  guards) whenever Rust, Cargo build inputs (`perf/matching-fixture.json`,
-  `public/icon.ico`, `package.json` version), or native-smoke inputs change.
-  Rust PRs run both `rust-source` and `smoke-guards` in parallel; smoke-only PRs
-  run `smoke-guards` without compiling Rust. Heavy Electron benchmarks,
+  guards) whenever Rust, Cargo build inputs (`scripts/ralph-loops/**`,
+  `perf/matching-fixture.json`, `public/icon.ico`, `package.json` version), or
+  native-smoke/perf Python inputs change. Rust PRs run both `rust-source` and
+  `smoke-guards` in parallel; smoke-only PRs run `smoke-guards` without
+  compiling Rust (OCR/`ffmpeg` replay guards that depend on installed
+  `tesseract`/`ffmpeg` binaries defer to `rust.yml`). Heavy Electron benchmarks,
   three-sample Windows Electron memory collection, and macOS `package-smoke`
   defer to `main`, nightly scheduled runs, manual `ci.yml` dispatches, merge
   groups, or PRs carrying the `full-qual` label. Full four-OS native packaging,

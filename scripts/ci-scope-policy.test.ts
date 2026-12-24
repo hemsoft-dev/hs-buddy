@@ -66,7 +66,7 @@ describe('CI scope native PR routing', () => {
     })
   })
 
-  it('routes native-smoke-only PRs to smoke-guards without compiling Rust', () => {
+  it('routes native-smoke and perf Python PRs to smoke-guards without compiling Rust', () => {
     const decision = scopePolicy(
       'pull_request',
       [],
@@ -81,9 +81,12 @@ describe('CI scope native PR routing', () => {
       'package-smoke-macos': 'skip',
       'rust-check': 'run',
     })
+    const perfPy = scopePolicy('pull_request', [], changes(['perf/native-comparison.py']))
+    expect(perfPy.rustSource).toBe('skip')
+    expect(perfPy.smokeGuards).toBe('run')
   })
 
-  it.each(['perf/matching-fixture.json', 'public/icon.ico'])(
+  it.each(['scripts/ralph-loops/ralph-pr.ps1', 'perf/matching-fixture.json', 'public/icon.ico'])(
     'routes Cargo build/test input %s to rust-source',
     file => {
       const decision = scopePolicy('pull_request', [], changes([file]))

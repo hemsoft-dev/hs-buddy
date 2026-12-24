@@ -33,6 +33,7 @@ const NON_ELECTRON_PACKAGE_PATTERNS: RegExp[] = [
 
 const RUST_SOURCE_PATTERNS: RegExp[] = [
   /^rust\//,
+  /^scripts\/ralph-loops\//,
   /^perf\/matching-fixture\.json$/,
   /^public\/icon\.ico$/,
   /^\.github\/workflows\/rust-check\.yml$/,
@@ -44,6 +45,7 @@ const SMOKE_GUARD_PATTERNS: RegExp[] = [
   /^scripts\/package-native/,
   /^scripts\/native-binary\.mjs$/,
   /^scripts\/lib\/bounded-apt\.sh$/,
+  /^perf\/.*\.py$/,
   /^Package\.swift$/,
   /^public\/icon-512\.png$/,
   /^public\/icon\.ico$/,
