@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import { readdirSync, readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 
@@ -93,28 +94,26 @@ it('keeps Spotlight off the native DMG while it is detached', () => {
   expect(step).toContain("if: runner.os == 'macOS'")
 })
 
-it('runs every installed macOS scene on every full Rust run', () => {
+it('runs every installed scene via scenes.json on every full Rust run', () => {
   // #913: a Local Network prompt from a unit-test HTTP server covered the app
   // and swallowed clicks. With the cause fixed, no Mac scene sits behind an
-  // opt-in input, and every full (main or dispatched) run qualifies all of them.
+  // opt-in input, and every full (main or dispatched) run qualifies all scenes
+  // declared in scripts/native-smoke/scenes.json.
   const native = readFileSync('.github/workflows/rust.yml', 'utf8').replaceAll('\r\n', '\n')
   const unix = readFileSync('scripts/native-smoke/install-unix.sh', 'utf8').replaceAll('\r\n', '\n')
+  const windows = readFileSync('scripts/native-smoke/install-windows.ps1', 'utf8')
+  const manifest = JSON.parse(readFileSync('scripts/native-smoke/scenes.json', 'utf8')) as {
+    scenes: Array<{ name: string; platforms: string[] }>
+  }
   // A manual run must not cancel, or be cancelled by, a push run on the same ref.
   expect(native).toContain('  group: rust-${{ github.event_name }}-${{ github.ref }}\n')
   expect(native).not.toContain('mac_interactive_qualification')
   expect(native).not.toContain('BUDDY_MAC_INTERACTIVE_QUALIFICATION')
   expect(unix).not.toContain('BUDDY_MAC_INTERACTIVE_QUALIFICATION')
-  const darwin = unix.indexOf('if [[ "$(uname -s)" == Darwin ]]; then')
-  const mac = unix.slice(darwin, unix.indexOf('\nelse\n', darwin))
-  const scenes = [
-    ...mac.matchAll(
-      /\n {2}(?:BUDDY_SETTINGS_FIXTURE=1 )?scene ([a-z-]+) python3|\n {4}BUDDY_SETTINGS_FIXTURE=1 scene (settings) python3/g
-    ),
-  ].map(scene => scene[1] ?? scene[2])
-  expect(scenes).toEqual([
+  const macScenes = manifest.scenes.filter(s => s.platforms.includes('macos')).map(s => s.name)
+  expect(macScenes).toEqual([
     'desktop',
     'macos-menus',
-    'settings',
     'settings',
     'github',
     'terminal',
@@ -128,36 +127,58 @@ it('runs every installed macOS scene on every full Rust run', () => {
     'browser',
     'tab-menu',
   ])
-  expect(unix.slice(0, darwin)).toContain('python3 "$1/settings-desktop.py"')
-  expect(unix.slice(0, darwin)).toContain('python3 "$1/github-desktop.py"')
-  const windows = readFileSync('scripts/native-smoke/install-windows.ps1', 'utf8')
-  expect(windows).toContain("'settings-desktop.py'")
-  // #971: the tab menu scene runs on every hosted package, not only on macOS.
-  expect(unix.slice(0, darwin)).toContain('python3 "$1/tab-menu-desktop.py"')
-  expect(windows).toContain("'tab-menu-desktop.py'")
+  const linuxScenes = manifest.scenes.filter(s => s.platforms.includes('linux')).map(s => s.name)
+  const windowsScenes = manifest.scenes
+    .filter(s => s.platforms.includes('windows'))
+    .map(s => s.name)
+  for (const required of ['settings', 'github', 'tab-menu']) {
+    expect(linuxScenes).toContain(required)
+    expect(windowsScenes).toContain(required)
+  }
+  const darwin = unix.indexOf('if [[ "$(uname -s)" == Darwin ]]; then')
+  expect(unix.slice(0, darwin)).toContain('scene-runner.py')
+  expect(unix.slice(darwin)).toContain('scene-runner.py')
+  expect(windows).toContain("'scene-runner.py'")
 })
 
-it('keeps rust.yml post-merge and dispatch-only without bun.lock churn', () => {
+it('keeps rust.yml post-merge and dispatch-only with non-qualifying diagnostic repair', () => {
   // Four-OS packaging, installed UI and performance qualification held each
   // native PR for hours on scarce macOS runners. rust.yml now owns full
-  // four-OS post-merge and manual dispatch qualification without bun.lock churn.
+  // four-OS post-merge and manual dispatch qualification without bun.lock churn,
+  // plus diagnostic single-scene / package_run_id dispatch that never uploads
+  // release-qualifying buddy-native-* artifacts.
   const native = readFileSync('.github/workflows/rust.yml', 'utf8').replaceAll('\r\n', '\n')
   expect(native).not.toMatch(/\n {2}pull_request:\n/)
   expect(native).not.toContain("- 'bun.lock'")
   expect(native).toContain('  cancel-in-progress: false\n')
   expect(native).toContain('shared-key: rust-workspace-${{ matrix.os }}')
   expect(native).toContain(
-    `(github.event_name == 'workflow_dispatch' && inputs.target_os == 'windows-2025') && '["windows-2025"]' || '["ubuntu-24.04", "windows-2025", "macos-15-intel", "macos-15"]'`
+    `(github.event_name == 'workflow_dispatch' && inputs.target_os != 'all') && format('["{0}"]', inputs.target_os) || '["ubuntu-24.04", "windows-2025", "macos-15-intel", "macos-15"]'`
   )
+  expect(native).toContain("format('Diagnostic / {0}', matrix.os) || matrix.os")
+  expect(native).toContain('name: buddy-diagnostic-${{ matrix.os }}')
   const performance = native.split('\n  matching-fixture-performance:\n')[1] ?? ''
   expect(performance).toContain(
-    `if: \${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.run_performance != false) }}`
+    `if: \${{ !cancelled() && (github.event_name != 'workflow_dispatch' || (inputs.run_performance != false && inputs.scenes == '' && inputs.package_run_id == '')) }}`
   )
   const dispatch =
     native.split('\n  workflow_dispatch:\n')[1]?.split('\npermissions:\n', 1)[0] ?? ''
-  expect(dispatch).toContain('run_performance:')
-  expect(dispatch).toContain('type: boolean')
-  expect(dispatch).toContain('default: true')
+  for (const field of ['run_performance:', 'target_os:', 'scenes:', 'package_run_id:']) {
+    expect(dispatch).toContain(field)
+  }
+  expect(native).toContain('${extra[@]+"${extra[@]}"}')
+})
+
+it('parses every handwritten workflow as valid YAML with no unquoted ! conditions', () => {
+  const files = readdirSync('.github/workflows')
+    .filter(f => f.endsWith('.yml') && !f.endsWith('.lock.yml'))
+    .map(f => `.github/workflows/${f}`)
+  for (const path of files) {
+    const text = readFileSync(path, 'utf8').replaceAll('\r\n', '\n')
+    expect(text, `${path} contains unquoted YAML ! tag in if:`).not.toMatch(/^\s+if:\s*!/m)
+  }
+  const check = `for (const p of process.argv.slice(1)) { const d = Bun.YAML.parse(await Bun.file(p).text()); if (!d?.jobs || typeof d.jobs !== 'object') throw new Error(p); }`
+  execFileSync('bun', ['-e', check, ...files], { encoding: 'utf8' })
 })
 
 it('gates PR Rust and smoke-guard checks through rust-check in ci-complete', () => {

@@ -6,6 +6,11 @@ $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true' -or -not $env:RUNNER_TEMP) {
     throw 'Installer qualification requires an ephemeral GitHub Actions runner'
 }
+$scenesFilter = if ($null -ne $env:BUDDY_NATIVE_SCENES) { $env:BUDDY_NATIVE_SCENES } else { '' }
+$sceneRunner = Join-Path $PSScriptRoot 'scene-runner.py'
+$sceneManifest = Join-Path $PSScriptRoot 'scenes.json'
+& python $sceneRunner --manifest $sceneManifest --platform windows --validate-scenes --scenes $scenesFilter | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "Invalid BUDDY_NATIVE_SCENES filter for Windows: $scenesFilter" }
 $metadata = Get-Content (Join-Path $PackageDirectory 'build.json') -Raw | ConvertFrom-Json
 if ($metadata.sourceDirty -or $metadata.profile -ne 'release' -or $metadata.target -ne 'x86_64-pc-windows-msvc') {
     throw 'Expected a committed Windows MSVC release package'
@@ -50,35 +55,18 @@ try {
     if ($shortcuts.Count -ne 1) { throw 'Missing or ambiguous Start menu registration' }
     $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcuts[0].FullName)
     if ($shortcut.TargetPath -ne $exe) { throw 'Start menu shortcut targets another executable' }
-    & python (Join-Path $PSScriptRoot 'desktop.py') --executable $exe --output $Output --version $metadata.version --session windows
-    if ($LASTEXITCODE -ne 0) { throw 'Installed desktop qualification failed' }
-    $env:BUDDY_SETTINGS_FIXTURE = '1'
-    & python (Join-Path $PSScriptRoot 'settings-desktop.py') --executable $exe --output (Join-Path $Output 'settings') --session windows
-    if ($LASTEXITCODE -ne 0) { throw 'Installed settings qualification failed' }
-    & python (Join-Path $PSScriptRoot 'github-desktop.py') --executable $exe --output (Join-Path $Output 'github') --session windows --version $metadata.version
-    if ($LASTEXITCODE -ne 0) { throw 'Installed GitHub qualification failed' }
-    & python (Join-Path $PSScriptRoot 'terminal-desktop.py') --executable $exe --output (Join-Path $Output 'terminal') --session windows --version $metadata.version
-    if ($LASTEXITCODE -ne 0) { throw 'Installed terminal qualification failed' }
-    & python (Join-Path $PSScriptRoot 'copilot-desktop.py') --executable $exe --output (Join-Path $Output 'copilot') --session windows --version $metadata.version
-    if ($LASTEXITCODE -ne 0) { throw 'Installed Copilot qualification failed' }
-    & python (Join-Path $PSScriptRoot 'todoist-desktop.py') --executable $exe --output (Join-Path $Output 'todoist') --session windows --version $metadata.version
-    if ($LASTEXITCODE -ne 0) { throw 'Installed Todoist qualification failed' }
-    & python (Join-Path $PSScriptRoot 'tempo-desktop.py') --executable $exe --output (Join-Path $Output 'tempo') --session windows --version $metadata.version --source-sha $metadata.sourceSha
-    if ($LASTEXITCODE -ne 0) { throw 'Installed Tempo qualification failed' }
-    & python (Join-Path $PSScriptRoot 'automation-desktop.py') --executable $exe --output (Join-Path $Output 'automation') --session windows --version $metadata.version
-    if ($LASTEXITCODE -ne 0) { throw 'Installed automation qualification failed' }
-    & python (Join-Path $PSScriptRoot 'ralph-desktop.py') --executable $exe --output (Join-Path $Output 'ralph') --session windows --version $metadata.version
-    if ($LASTEXITCODE -ne 0) { throw 'Installed Ralph qualification failed' }
-    & python (Join-Path $PSScriptRoot 'crew-desktop.py') --executable $exe --output (Join-Path $Output 'crew') --session windows --version $metadata.version
-    if ($LASTEXITCODE -ne 0) { throw 'Installed Crew qualification failed' }
-    & python (Join-Path $PSScriptRoot 'bookmarks-desktop.py') --executable $exe --output (Join-Path $Output 'bookmarks') --session windows --version $metadata.version
-    if ($LASTEXITCODE -ne 0) { throw 'Installed Bookmarks qualification failed' }
-    & python (Join-Path $PSScriptRoot 'browser-desktop.py') --executable $exe --output (Join-Path $Output 'browser') --session windows --version $metadata.version
-    if ($LASTEXITCODE -ne 0) { throw 'Installed browser qualification failed' }
-    & python (Join-Path $PSScriptRoot 'tab-menu-desktop.py') --executable $exe --output (Join-Path $Output 'tab-menu') --session windows --version $metadata.version
-    if ($LASTEXITCODE -ne 0) { throw 'Installed tab menu qualification failed' }
+    New-Item -ItemType Directory -Force -Path $Output | Out-Null
     $entry | Select-Object DisplayName,DisplayVersion,DisplayIcon,InstallLocation |
         ConvertTo-Json | Set-Content (Join-Path $Output 'registration.json')
+    & python $sceneRunner `
+        --manifest $sceneManifest `
+        --platform windows `
+        --executable $exe `
+        --output $Output `
+        --version $metadata.version `
+        --source-sha $metadata.sourceSha `
+        --scenes $scenesFilter
+    if ($LASTEXITCODE -ne 0) { throw 'Installed native scene suite failed' }
 }
 catch { $nativePrimaryError = $_; throw }
 finally {
