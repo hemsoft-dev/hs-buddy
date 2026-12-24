@@ -78,6 +78,14 @@ def installed_binary(executable, version):
 
 def analysis_images(path):
     yield from settings.ocr.analysis_images(path, settings.run)
+    # Light-theme white text on saturated blue active sidebar rows (#0078D4)
+    # drops out in plain grayscale negation; gamma 2.0 lifts the negated blue
+    # fill while keeping white text dark and preserving red/black content text.
+    boosted = path.with_suffix(".ocr-scale3-inverted-gamma2.png")
+    settings.run("ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", path,
+        "-vf", "scale=iw*3:ih*3:flags=neighbor,format=gray,negate,eq=gamma=2.0",
+        "-frames:v", "1", boosted)
+    yield boosted
 
 
 def browser_analysis(path):
@@ -86,14 +94,56 @@ def browser_analysis(path):
     # footer permits the existing Linux contrast profile; ambiguity and tool
     # failures still stop immediately. Use the selected profile for the body.
     smooth = sys.platform == "linux"
+    dark_footer = False
     try:
         image = settings.ocr.status_content_image(path, settings.run, suffix=".browser-ocr.png", smooth_inverted=smooth)
     except settings.ocr.MissingStatusFooter:
-        if sys.platform != "win32":
-            raise
-        smooth = True
-        image = settings.ocr.status_content_image(path, settings.run, suffix=".browser-ocr.png", smooth_inverted=smooth)
+        if sys.platform == "win32":
+            smooth = True
+            try:
+                image = settings.ocr.status_content_image(path, settings.run, suffix=".browser-ocr.png", smooth_inverted=smooth)
+            except settings.ocr.MissingStatusFooter:
+                # A bright white WebView2 page over the Wave 1 dark status bar
+                # (#9d9d9d on #181818) defeats global Tesseract binarization;
+                # Windows native OCR reads the untouched capture's footer row cleanly.
+                words = settings.ocr.recognize_windows(path)
+                path.with_suffix(".footer-ocr-win32.json").write_text(json.dumps(words), encoding="utf-8")
+                footer = settings.ocr.status_footer(words)
+                if not footer:
+                    raise
+                bottom = int(footer["top"] - footer["height"] / 2)
+                image = settings.ocr.crop_content_image(path, bottom, settings.run, ".browser-ocr.png")
+                dark_footer = True
+        else:
+            # A bright white web page over the Wave 1 dark status bar (#9d9d9d on #181818)
+            # can defeat default Tesseract binarization on Linux/macOS too; a 3x negated
+            # gamma=0.45 pass darkens the inverted footer labels while keeping the bar light.
+            gamma_footer = path.with_suffix(".footer-gamma.png")
+            settings.run("ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", path,
+                "-vf", "scale=iw*3:ih*3:flags=neighbor,format=gray,negate,eq=gamma=0.45",
+                "-frames:v", "1", gamma_footer)
+            footer = None
+            for mode in (11, 3, 6):
+                words = settings.ocr.recognize(gamma_footer, mode=mode)
+                gamma_footer.with_suffix(f".footer-ocr-{mode}.json").write_text(json.dumps(words), encoding="utf-8")
+                footer = settings.ocr.status_footer(words)
+                if footer:
+                    break
+            if not footer:
+                raise
+            bottom = int((footer["top"] - footer["height"] / 2) / 3)
+            image = settings.ocr.crop_content_image(path, bottom, settings.run, ".browser-ocr.png")
+            dark_footer = True
     yield from settings.ocr.analysis_images(image, settings.run, smooth_inverted=smooth)
+    if dark_footer:
+        # Muted dark-theme inactive tabs (#9d9d9d on #2d2d2d) above a bright white
+        # web page wash out in plain grayscale negation; gamma 0.45 darkens
+        # the inverted tab text while keeping the negated dark tab fill light.
+        boosted = image.with_suffix(".ocr-scale3-inverted-gamma.png")
+        settings.run("ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", image,
+            "-vf", "scale=iw*3:ih*3:flags=neighbor,format=gray,negate,eq=gamma=0.45",
+            "-frames:v", "1", boosted)
+        yield boosted
 
 
 def has_marker(text, marker):
@@ -167,6 +217,17 @@ def check_status_bar(path):
             except RuntimeError as error:
                 failure = error
                 continue
+            return
+    if sys.platform == "darwin" and os.environ.get("BUDDY_SETTINGS_OCR_HELPER"):
+        words = settings.ocr.recognize_macos(path)
+        path.with_suffix(".status-words-darwin.json").write_text(json.dumps(words), encoding="utf-8")
+        try:
+            verify_status_bar(words)
+        except settings.ocr.AmbiguousLabel:
+            raise
+        except RuntimeError as error:
+            failure = error
+        else:
             return
     raise RuntimeError("Screenshot does not show the status bar items in one OCR layout") from failure
 
@@ -440,7 +501,8 @@ RALPH_ENTRY = "Start Ralph Loop…"
 # five lines, as Electron's rows=5 textarea does, so the body's line is on
 # screen.
 ISSUE_BODY = "Synthetic issue body"
-RALPH_FORM = ("Ralph Loop", "Launch", "Fix GitHub Issue #11", "fix/issue-11", ISSUE_BODY)
+RALPH_FORM_HEADER = ("Ralph Loop", "Launch", "Fix GitHub Issue #11", "fix/issue-11")
+RALPH_FORM = (*RALPH_FORM_HEADER, ISSUE_BODY)
 
 
 def issue_menu_actions(theme):
@@ -471,14 +533,18 @@ def qualify_issue_row_menu(driver, config, api, theme="dark"):
         if theme == "dark":
             # Content scope: the workspace tab "Launch Ralph" also reads
             # "Launch" (Windows run 46387294547), the form's button only below it.
+            # With the Ralph sidebar open, the 5-line prompt body can sit below
+            # Windows' 788px viewport, so verify the header and scroll to the body.
             actions += [("content", RALPH_ENTRY), ("wait_content", "Launch"), ("sleep", 1),
-                ("capture", "issue-row-ralph-dark")]
+                ("capture", "issue-row-ralph-dark"),
+                ("wait_scroll_text", ISSUE_BODY), ("capture", "issue-row-ralph-body-dark")]
         else:
             actions += [("key", "Escape"), ("sleep", 1)]
         directory = driver.drive(f"issue-row-menu-{theme}", actions, record=theme == "dark")
         check(directory / f"issue-row-menu-{theme}.png", ISSUE_ROW_UNDER_MENU, *ISSUE_MENU)
         if theme == "dark":
-            check(directory / "issue-row-ralph-dark.png", *RALPH_FORM)
+            check(directory / "issue-row-ralph-dark.png", *RALPH_FORM_HEADER)
+            check(directory / "issue-row-ralph-body-dark.png", "Fix GitHub Issue #11", ISSUE_BODY)
         if any(request["method"] != "GET" and request["path"] != "/graphql" for request in api.requests[start:]):
             raise RuntimeError("The issue row menu wrote to GitHub")
         if any(request["path"] == "/graphql" and graphql_operation(request) != "query"
@@ -631,7 +697,11 @@ def qualify(executable, output, session, version, backend, api):
         ("content", "#7 First private navigation review"), ("tab", "Reviews"),
         ("tab", "Commits"), ("tab", "Checks"), ("tab", "Files"), ("wheel", -360), ("capture", "diff-dark"),
         ("tab", "History"), ("tab", "Review threads"), ("content", "src/navigation.rs"),
-        ("content", "Back"), ("tab", "Conversation"), ("wheel", -180),
+        # On macOS, "PR comment" and "Review comment..." are already visible at
+        # the top of the Conversation tab; a coarse -180 wheel scrolls "PR comment"
+        # above the scroll container's top clip edge.
+        ("content", "Back"), ("tab", "Conversation"),
+        *(() if session == "macos" else (("wheel", -180),)),
         ("input", "PR comment", "Installed native fixture comment"), ("content", "Review comment"),
         ("capture", "confirmation-dark"), ("content", "Confirm action"), ("sleep", 1),
         ("capture", "write-ack-dark"),

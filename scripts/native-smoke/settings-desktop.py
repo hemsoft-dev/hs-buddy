@@ -171,7 +171,7 @@ def drag_values(values):
     return tuple(values)
 
 
-REVEAL_MIN_SCROLL_STEPS = 3
+REVEAL_MIN_SCROLL_STEPS = 5
 
 
 def wait_visible(window, directory, text, timeout=15, scroll=None, content=False, min_scroll_steps=0):
@@ -336,7 +336,7 @@ class Driver:
                 elif kind in ("wait_text", "wait_content", "wait_scroll_text", "wait_scroll_above", "wait_scroll_up"):
                     encoded = values[:2] if kind in ("wait_scroll_text", "wait_scroll_up") else values[:1]
                     # Windows aims above-anchor waits at the window middle,
-                    # stepping twice per miss like the Unix driver.
+                    # stepping twice per miss on Windows (Unix steps three times).
                     command = ("waitcontent64:" if kind == "wait_content" else "waittext64:" if kind == "wait_text"
                         else "waituptext64:" if kind == "wait_scroll_up" else "waitscrollend64:" if kind == "wait_scroll_above"
                         else "waitscrolltext64:")
@@ -367,6 +367,9 @@ class Driver:
             extra = sum(MODEL_CATALOG_TIMEOUT - 15 for action in actions if action[0] in COLD_START_WAITS)
             extra += math.ceil(sum(action[1] for action in actions if action[0] == "sleep"))
             extra += colour_blocks.WAIT_SECONDS * sum(action[0] == "wait_colour" for action in actions)
+            # Match windows-window.ps1's per-revealtext64 helper timeout extension
+            # (300 s per reveal covers five full OCR ladders plus scrolls).
+            extra += 300 * sum(action[0] == "reveal_text" for action in actions)
             run(*arguments, cwd=self.checkout, timeout=180 + extra)
         else:
             self.unix(directory, actions, concurrent, record)
@@ -445,7 +448,10 @@ class Driver:
                             colour_blocks.wait_for(window.screenshot, directory / "colour-locator.png",
                                 colour_name(values[0]), int(values[1]), blocks=colour_blocks_wanted(values))
                         elif kind == "hover":
-                            window.hover(*values)
+                            if self.session == "macos":
+                                self.hover_macos(window, *values)
+                            else:
+                                window.hover(*values)
                         elif kind in ("wait_text", "wait_content", "wait_scroll_text", "wait_scroll_above", "wait_scroll_up", *COLD_START_WAITS):
                             if kind in ("wait_scroll_text", "wait_scroll_above", "wait_scroll_up"):
                                 self.wait_scrolled(window, directory, values[0], values[1] if len(values) > 1 else None,
@@ -581,7 +587,7 @@ class Driver:
                 # step. Fine reveal gestures are for nearby chat feedback.
                 # An OCR miss can consume most of the wait. Reach the
                 # bounded request page's end before inspecting another frame.
-                for _ in range(2 if above_anchor else 1):
+                for _ in range(3 if above_anchor else 1):
                     self.scroll(window, 1200 if up else -1200, point, precise=False)
 
         wait_visible(window, directory, text, scroll=move)
@@ -617,6 +623,22 @@ class Driver:
         else:
             raise RuntimeError("This session has no owned drag input")
         time.sleep(0.7)
+
+    def hover_macos(self, window, where="page"):
+        """Move the macOS pointer onto the owned title bar or page middle."""
+        metadata = json.loads(run(Path(os.environ["RUNNER_TEMP"]) / "buddy-window-info", window.process.pid))
+        bounds = metadata["kCGWindowBounds"]
+        x = bounds["Width"] / 2
+        if where == "title":
+            y = 15
+        elif where == "page":
+            y = bounds["Height"] / 2
+        else:
+            raise RuntimeError(f"Unknown pointer rest: {where}")
+        run("osascript", "-e", window.apple("set frontmost to true"))
+        with mac_input_guard(window):
+            OwnedMacInput(window.process).move(bounds["X"] + x, bounds["Y"] + y)
+        time.sleep(0.3)
 
     def scroll(self, window, delta, point=None, *, precise=None):
         if self.session == "x11":
@@ -968,12 +990,24 @@ def verify_text(path, *markers, mode=11):
 
 def verify_color(path, expected, session):
     if session != "macos":
-        verify_text(path, expected)
-        return
+        try:
+            verify_text(path, expected)
+            return
+        except MissingVisibleText:
+            pass
+        if session == "windows":
+            words = ocr.recognize_windows(path)
+            path.with_suffix(".color-ocr-win32.json").write_text(json.dumps(words), encoding="utf-8")
+            if any(word["text"].strip().casefold() == expected.casefold() for word in words):
+                return
     import struct
     label = ocr.locate_image(path, "Accent", field=True, save_row=True, column_sibling="Font")
-    metadata = json.loads(path.with_suffix(".window.json").read_text())
-    region = ocr.color_region(label, metadata["capturePixelsPerWindowPoint"],
+    if session == "macos":
+        metadata = json.loads(path.with_suffix(".window.json").read_text())
+        scale = metadata["capturePixelsPerWindowPoint"]
+    else:
+        scale = 1.0
+    region = ocr.color_region(label, scale,
         struct.unpack(">II", path.read_bytes()[16:24]))
     # OCR analysis only. The original screenshot remains the review evidence.
     cropped = path.with_suffix(".color-ocr.png")
@@ -1100,9 +1134,10 @@ def qualify(executable, output, session, checkout, backend, *, placement=None):
     verify_text(accounts / "copilot-no-accounts-dark.png",
         "No GitHub accounts configured. Add accounts in the Accounts settings page.")
     verify_text(accounts / "codex-owned-dark.png", "The local Codex login is already assigned to fixture-native-one")
-    # Tesseract reads the monospace "gh" in "gh auth login" as "fh" on Ubuntu;
-    # "auth login" occurs only on that step.
-    verify_text(accounts / "accounts-auth-help-dark.png", "To authenticate:", "winget install GitHub.cli",
+    # Tesseract reads the monospace "gh" in "gh auth login" as "fh" on Ubuntu and
+    # clips the leading "w" in "winget install GitHub.cli" on macOS; "install
+    # GitHub.cli" and "auth login" occur only on those steps.
+    verify_text(accounts / "accounts-auth-help-dark.png", "To authenticate:", "install GitHub.cli",
         "auth login", "gh auth status")
     appearance = driver.drive("appearance", [("nav", "Appearance"), ("content", "Light"),
         ("field", "Accent", "#8246af"), ("save", "Accent"), ("capture", "appearance-light"),

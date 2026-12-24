@@ -39,7 +39,10 @@ def qualify(driver, backend, config, output, verify):
             ("nav", "Accounts"), ("nav", "Accounts"), ("nav", "Appearance"),
             ("capture", "three-category-opens-dark"),
         ], record=True)
-        verify(opened / "three-category-opens-dark.png", "Settings", "Accent")
+        # Light, Secondary, and Status bar are unique to Appearance, fit inside
+        # both 788px Windows and 820px Unix viewports, and avoid 1x Tesseract
+        # misreading "Accent" beside its swatch or active "Dark" on macOS.
+        verify(opened / "three-category-opens-dark.png", "Settings", "Light", "Secondary", "Status bar")
         after = backend.query("buddyStats:get")
         require_delta(before, after, 3)
         light = json.loads(original)

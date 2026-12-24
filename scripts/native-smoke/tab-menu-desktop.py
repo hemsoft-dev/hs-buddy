@@ -27,9 +27,13 @@ ACCOUNTS = ("fixture-one", "fixture-two")
 # minimum at both window sizes, left of where the 210px one ended.
 PANE_SIZES = (200, 1000)
 DASHBOARD, MY_PRS, REPOSITORIES = "Dashboard", "My PRs", "Repositories"
+# The 200px workspace tab cap ellipsizes "fixture-org Repositories" differently
+# per OS font ("fixture-org Reposito..." on Ubuntu, "fixture-org Repositori..."
+# on macOS) while keeping full "Repositories" in the popover.
+REPOSITORIES_TAB = "Repositories|Repositori|Reposito|fixture-org"
 FILTERS_AND_NAV = "Filters & navigation"
 # Left to right once the repository list is open (rust/crates/buddy-app/src/app.rs).
-TABS = (DASHBOARD, MY_PRS, REPOSITORIES)
+TABS = (DASHBOARD, MY_PRS, REPOSITORIES_TAB)
 # shell/tab_bar.rs lists Close first; every other command names it uniquely.
 CLOSE_OTHERS, CLOSE_RIGHT = "Close Others", "Close to the Right"
 COMMANDS = (CLOSE_OTHERS, CLOSE_RIGHT, "Close All", "Move Left", "Move Right")
@@ -87,7 +91,7 @@ def dismissed_actions(theme, compact):
     # The compact pass settles after its resize instead of reading a card.
     actions += [("resize", 900, 650), ("sleep", 1)] if compact else [("wait_content", "PRs Viewed")]
     return actions + [("capture", f"tabs-{theme}"),
-        ("workspace_menu", MY_PRS if compact else REPOSITORIES),
+        ("workspace_menu", MY_PRS if compact else REPOSITORIES_TAB),
         ("wait_text", MENU_OPEN), ("capture", f"menu-{theme}"),
         ("key", "Escape"), ("sleep", 1), ("capture", f"dismissed-{theme}")]
 
@@ -132,7 +136,10 @@ def tab_row_words(capture):
     except ocr.AmbiguousLabel:
         raise
     except RuntimeError:
-        top, bottom = ocr.workspace_geometry(capture)
+        try:
+            top, bottom = ocr.workspace_geometry(capture)
+        except RuntimeError:
+            top, bottom = ocr.workspace_geometry(capture, strip=(.8, .1))
         return [word for word in words if top <= word["top"] + word["height"] / 2 < bottom]
 
 
@@ -154,7 +161,10 @@ def tab_band_words(capture):
     Escape returned focus to that tab. The band alone reads it cleanly.
     """
     ocr = settings.ocr
-    top, bottom = ocr.workspace_geometry(capture)
+    try:
+        top, bottom = ocr.workspace_geometry(capture)
+    except RuntimeError:
+        top, bottom = ocr.workspace_geometry(capture, strip=(.8, .1))
     band = crop_band(capture, top, bottom)
     words = ocr.recognize_windows(band) if sys.platform == "win32" else ocr.recognize(band, 11)
     band.with_suffix(".ocr.json").write_text(json.dumps(words), encoding="utf-8")
@@ -301,13 +311,13 @@ def check_commands(flow):
     require_tab_row(flow / "three-tabs-dark.png", TABS)
     github.check(flow / "right-enabled-dark.png", *COMMANDS)
     github.check(flow / "closed-right-dark.png", MY_PRS, absent=ALWAYS_ENABLED)
-    require_tab_row(flow / "closed-right-dark.png", (DASHBOARD, MY_PRS), absent=(REPOSITORIES,))
+    require_tab_row(flow / "closed-right-dark.png", (DASHBOARD, MY_PRS), absent=(REPOSITORIES_TAB,))
     github.check(flow / "right-disabled-dark.png", *ALWAYS_ENABLED)
     github.check(flow / "closed-others-dark.png", MY_PRS, absent=ALWAYS_ENABLED)
-    require_tab_row(flow / "closed-others-dark.png", (MY_PRS,), absent=(DASHBOARD, REPOSITORIES))
+    require_tab_row(flow / "closed-others-dark.png", (MY_PRS,), absent=(DASHBOARD, REPOSITORIES_TAB))
     github.check(flow / "others-disabled-dark.png", *ALWAYS_ENABLED)
     github.check(flow / "single-tab-dark.png", MY_PRS, absent=ALWAYS_ENABLED)
-    require_tab_row(flow / "single-tab-dark.png", (MY_PRS,), absent=(DASHBOARD, REPOSITORIES))
+    require_tab_row(flow / "single-tab-dark.png", (MY_PRS,), absent=(DASHBOARD, REPOSITORIES_TAB))
 
 
 def qualify(executable, output, session, version, backend, api):

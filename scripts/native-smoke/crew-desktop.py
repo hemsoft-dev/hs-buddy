@@ -152,7 +152,7 @@ def qualify(executable, output, session, version):
     primary = None
     try:
         chats = driver.drive("conversations-dark", [
-            ("wait_content", "The Crew"), ("capture", "empty-dark"),
+            ("wait_content", "No projects yet"), ("capture", "empty-dark"),
             ("input", "Project folder", str(plain)), ("content", "Add project"),
             ("wait_text", "This folder is not inside a Git repository."), ("capture", "not-a-repository-dark"),
             ("input", "Project folder", str(alpha)), ("content", "Add project"),
@@ -251,7 +251,7 @@ def qualify(executable, output, session, version):
         github.check(errors / "replying-light.png", "Copilot is replying", "Partial synthetic answer", "Stop reply")
 
         reopened = driver.drive("restart-light", [
-            ("wait_content", "The Crew"), project_action("beta"),
+            ("wait_content", "fixture-org/beta"), project_action("beta"),
             ("wait_text", "Buddy closed before this reply finished."), ("capture", "interrupted-light"),
             project_action("alpha"), ("wait_text", "A question the provider refuses"), ("capture", "restored-light"),
             ("resize", 900, 650), ("sleep", 1), ("capture", "compact-light"),

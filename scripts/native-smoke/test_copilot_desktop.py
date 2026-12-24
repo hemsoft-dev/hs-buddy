@@ -89,6 +89,29 @@ class ReviewPublication(unittest.TestCase):
                         self.assertEqual(len(action), 3)
                         self.assertIn(action[2], (copilot.RESULT_PANE, copilot.RESULT_TOP))
 
+    def test_review_pull_request_clears_x11_hover_before_capturing_result(self):
+        class RecordingDriver:
+            def __init__(self, session):
+                self.session = session
+                self.actions = []
+
+            def drive(self, name, actions, *, record=False):
+                self.actions.extend(actions)
+                return Path('synthetic-recording')
+
+        for session, expects_hover in (('x11', True), ('macos', True), ('windows', False)):
+            with self.subTest(session=session):
+                driver = RecordingDriver(session)
+                with patch.object(copilot.github, 'check'), patch.object(copilot.github, 'check_column'):
+                    copilot.review_pull_request(driver)
+                opened = driver.actions.index(('content', 'Inspect saved result'))
+                captured = driver.actions.index(('capture', 'review-result-dark'))
+                between = driver.actions[opened + 1:captured]
+                if expects_hover:
+                    self.assertIn(('hover', 'title'), between)
+                else:
+                    self.assertNotIn(('hover', 'title'), driver.actions)
+
     def test_the_compact_pass_reaches_publish_with_a_coarse_step_at_the_pane(self):
         class RecordingDriver:
             def drive(self, name, actions, *, record=False):
@@ -406,7 +429,7 @@ class CopilotQualificationTests(unittest.TestCase):
         with patch.object(copilot.github, 'check') as checks:
             copilot.usage_pages(driver)
         self.assertTrue(driver.captured)
-        self.assertEqual(checks.call_count, 3)
+        self.assertEqual(checks.call_count, 4)
 
     def test_streaming_capture_handshake_is_scoped_and_restored_after_failure(self):
         with TemporaryDirectory() as temporary, patch.dict(os.environ, {'BUDDY_COPILOT_STREAM_CAPTURE': 'previous'}):

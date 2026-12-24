@@ -153,6 +153,11 @@ class OwnedMacInput:
         # GPUI's text input. Send the actual mouse events to the owned process.
         self.press(x, y, (5, 1, 2), LEFT_BUTTON)  # mouse moved, left down, left up
 
+    def move(self, x, y):
+        """Move the pointer inside the owned window to clear a hover tooltip."""
+        self.require_focus()
+        self.post_mouse(5, x, y)
+
     def secondary_click(self, x, y):
         """Right-click the owned app, the gesture that opens its context menus."""
         self.press(x, y, (5, 3, 4), RIGHT_BUTTON)  # mouse moved, right down, right up

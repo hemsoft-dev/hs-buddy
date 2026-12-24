@@ -153,6 +153,19 @@ try { Click-OwnedPoint 88 302 } catch { $errorMessage=$_.Exception.Message }
                 else:
                     self.assertIsNone(result["error"])
 
+    def test_reveal_wait_requires_minimum_scroll_steps_before_timing_out(self):
+        source = (HERE / "windows-actions.ps1").read_text(encoding="utf-8")
+        self.assertIn("$minScrollSteps = if ($parts[0] -eq 'revealtext64') { 5 } else { 0 }", source)
+        self.assertIn("$sparseProbe = ($parts[0] -eq 'revealtext64') -and ($scrollSteps -lt $minScrollSteps)", source)
+        self.assertIn("Find-OwnedLabelPoint $parts[1] $mode -SparseOnly:$sparseProbe | Out-Null", source)
+        self.assertIn("if ($sparseProbe) {", source)
+        self.assertIn("if ($started -ge $timeoutSeconds -and $scrollSteps -ge $minScrollSteps) { throw }", source)
+        self.assertIn("$scrollSteps++", source)
+        window_source = (HERE / "windows-window.ps1").read_text(encoding="utf-8")
+        self.assertIn("$revealCount = @($Actions -split ',' | Where-Object { $_ -like 'revealtext64:*' }).Count", window_source)
+        self.assertIn("$helperTimeoutMs = [uint32](120000 + 300000 * $revealCount)", window_source)
+        self.assertIn("WaitForSingleObject($helper.hProcess, $helperTimeoutMs)", window_source)
+
 
 if __name__ == "__main__":
     unittest.main()

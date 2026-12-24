@@ -69,7 +69,13 @@ def require_closed_sessions(before, after, launches):
 def require_dashboard(text, version):
     normalized = re.sub(r"\s+", " ", text).lower()
     # Dashboard in the tab bar alone does not prove that the body rendered.
-    for marker in ("universal productivity companion", "customize", "command center", "configure accounts"):
+    # At narrow widths (e.g. 900x650 at 125% simulated DPI with the shell
+    # sidebar open), "Your Universal Productivity Companion" wraps onto two
+    # lines and full-window OCR interleaves sidebar/meta text between the
+    # wrapped lines, so require all three subtitle words in reading order.
+    if not re.search(r"\buniversal\b.*\bproductivity\b.*\bcompanion\b", normalized):
+        raise RuntimeError("Dashboard screenshot is missing 'universal productivity companion'")
+    for marker in ("customize", "command center", "configure accounts"):
         if marker not in normalized:
             raise RuntimeError(f"Dashboard screenshot is missing {marker!r}")
     require_version(normalized, version)

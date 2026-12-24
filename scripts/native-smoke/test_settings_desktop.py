@@ -183,7 +183,7 @@ class DesktopLimits(unittest.TestCase):
                         self.assertGreaterEqual(clock['now'], 15)
                     else:
                         driver.wait_scrolled(Mock(), Path('owned-capture'), 'Inspect synthetic request 20', 'Next requests', above_anchor=True)
-                        self.assertEqual(len(moves), 2)
+                        self.assertEqual(len(moves), 3)
                         self.assertLess(clock['now'], 15)
 
     def test_linux_scroll_batch_reaches_request_twenty_before_another_slow_ocr_pass(self):
@@ -203,7 +203,7 @@ class DesktopLimits(unittest.TestCase):
             return dict(left=340, top=520, width=180, height=14)
         with patch.object(desktop.ocr, 'locate_image', side_effect=recognize), patch.object(desktop.time, 'monotonic', side_effect=lambda: clock['now']), patch.object(desktop.time, 'sleep'):
             driver.wait_scrolled(Mock(), Path('owned-capture'), 'Inspect synthetic request 20', 'Next requests', above_anchor=True)
-        self.assertEqual(len(moves), 2)
+        self.assertEqual(len(moves), 3)
         self.assertTrue(all(args[1:] == (-1200, (547, 529)) and kwargs == dict(precise=False) for args, kwargs in moves))
 
     def test_an_already_visible_request_does_not_measure_an_offscreen_anchor_or_scroll(self):
@@ -331,7 +331,7 @@ class DesktopLimits(unittest.TestCase):
         with patch.object(desktop, "wait_visible", side_effect=lambda _w, _d, _t, *, scroll: (scroll(), scroll())):
             driver.wait_scrolled(window, directory, "Inspect synthetic request 20", "Next requests", above_anchor=True)
         driver.scroll_anchor.assert_called_once_with(window, directory, "Next requests", above=True)
-        self.assertEqual(driver.scroll.call_count, 4)
+        self.assertEqual(driver.scroll.call_count, 6)
         driver.scroll.assert_called_with(window, -1200, (536, 524), precise=False)
         with self.assertRaises(RuntimeError):
             driver.wait_scrolled(window, directory, "Missing", above_anchor=True)
@@ -376,6 +376,21 @@ class ColorReadVerification(unittest.TestCase):
         with patch.object(desktop.ocr, "locate_image", return_value=label), \
                 patch.object(desktop, "run", side_effect=["", "#8246al", "#8246af"]):
             desktop.verify_color(self.capture(), "#8246af", "macos")
+
+    def test_windows_falls_back_to_native_and_cropped_hex_ocr_when_1x_full_window_ocr_misreads(self):
+        label = dict(left=385, save=dict(left=613, top=452, height=10))
+        with patch.object(desktop.ocr, "recognize_windows", return_value=[dict(text="#8246af", left=395, top=453, width=50, height=10, line="35")]), \
+                patch.object(desktop, "run", return_value="brand #824606 save"):
+            desktop.verify_color(self.capture(), "#8246af", "windows")
+        with patch.object(desktop.ocr, "recognize_windows", return_value=[]), \
+                patch.object(desktop.ocr, "locate_image", return_value=label), \
+                patch.object(desktop, "run", side_effect=["brand #824606 save", "", "#8246af"]):
+            desktop.verify_color(self.capture(), "#8246af", "windows")
+        with patch.object(desktop.ocr, "recognize_windows", return_value=[dict(text="#824606", left=395, top=453, width=50, height=10, line="35")]), \
+                patch.object(desktop.ocr, "locate_image", return_value=label), \
+                patch.object(desktop, "run", side_effect=["brand #824606 save", "", "#824606", "#824606"]):
+            with self.assertRaisesRegex(RuntimeError, "exact saved hex"):
+                desktop.verify_color(self.capture(), "#8246af", "windows")
 
 
 class DraftReadVerification(unittest.TestCase):
@@ -1109,6 +1124,10 @@ class WindowsScrollAnchors(unittest.TestCase):
             commands = run.call_args.args[run.call_args.args.index("-Actions") + 1].split(",")
             self.assertIn("content64:" + base64.b64encode(b"Jobs").decode(), commands)
             self.assertIn("waitcontent64:" + desktop.b64("The Crew"), commands)
+            self.assertEqual(run.call_args.kwargs["timeout"], 180)
+            with patch.object(desktop, "run") as run_reveal:
+                driver.drive("reveal-budget", [("reveal_text", "Synthetic upcoming task", "Tomorrow")])
+            self.assertEqual(run_reveal.call_args.kwargs["timeout"], 480)
             for session in ("x11", "macos"):
                 driver.session = session
                 image = directory / "locator.png"
@@ -1734,6 +1753,35 @@ class DiagnosticsEnvironment(unittest.TestCase):
                 with patch.object(desktop, "run", return_value=bad):
                     with self.assertRaises(desktop.MissingVisibleText):
                         desktop.verify_cache_cleared(image)
+
+    def test_macos_hover_moves_owned_pointer_inside_input_guard(self):
+        helper = object.__new__(desktop.OwnedMacInput)
+        helper.require_focus = Mock()
+        helper.post_mouse = Mock()
+        helper.move(320.5, 45.0)
+        helper.require_focus.assert_called_once_with()
+        helper.post_mouse.assert_called_once_with(5, 320.5, 45.0)
+
+        driver = object.__new__(desktop.Driver)
+        driver.session = "macos"
+        window = Mock(process=Mock(pid=4321), apple=Mock(return_value="activate"))
+        bounds = json.dumps(dict(kCGWindowBounds=dict(X=100, Y=50, Width=1200, Height=800)))
+        for where, expected in (("title", (700.0, 65.0)), ("page", (700.0, 450.0))):
+            with self.subTest(where=where):
+                owned = Mock()
+                with patch.dict(os.environ, {"RUNNER_TEMP": "/tmp/runner"}), \
+                        patch.object(desktop, "run", side_effect=[bounds, ""]) as run_cmd, \
+                        patch.object(desktop, "mac_input_guard") as guard, \
+                        patch.object(desktop, "OwnedMacInput", return_value=owned), \
+                        patch.object(desktop.time, "sleep"):
+                    driver.hover_macos(window, where)
+                owned.move.assert_called_once_with(*expected)
+                guard.assert_called_once_with(window)
+                self.assertEqual(run_cmd.call_count, 2)
+        with patch.dict(os.environ, {"RUNNER_TEMP": "/tmp/runner"}), \
+                patch.object(desktop, "run", return_value=bounds):
+            with self.assertRaisesRegex(RuntimeError, "Unknown pointer rest: sidebar"):
+                driver.hover_macos(window, "sidebar")
 
 
 if __name__ == "__main__":

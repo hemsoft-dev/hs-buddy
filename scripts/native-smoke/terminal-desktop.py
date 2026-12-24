@@ -269,7 +269,7 @@ def qualify_vanished_folder(driver, backend, output):
     github.mutate(backend, "terminalWorkspaces:saveWorkspace", dict(nodes=[dict(id="vanished-work", name="Vanished folder",
         sortOrder=0, layout=dict(type="pane", id="vanished-pane", cwd=vanished))], activeNodeId="vanished-work"))
     result = driver.drive("vanished-folder-light", [
-        ("wait_text", "is unavailable"), ("capture", "vanished-folder-light"),
+        ("wait_text", "because the saved folder"), ("capture", "vanished-folder-light"),
     ])
     github.check(result / "vanished-folder-light.png", "Started in", "because the saved folder", "is unavailable")
     layout = backend.query("terminalWorkspaces:getWorkspace")["nodes"][0]["layout"]

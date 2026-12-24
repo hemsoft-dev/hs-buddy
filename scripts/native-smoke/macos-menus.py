@@ -276,7 +276,7 @@ def capture_settings(window, image):
         image.with_suffix('.words.json').write_text(json.dumps(words, indent=2))
         try:
             # Prove the requested view, rather than merely any reopened window.
-            ocr.find_label(words, 'Settings', exact_line=True)
+            ocr.find_settings_heading(words)
             ocr.find_label(words, 'GitHub username', field=True)
             return
         except RuntimeError:

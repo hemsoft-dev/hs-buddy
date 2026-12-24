@@ -50,6 +50,32 @@ class StatusBar(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "No native status footer"):
             desktop.verify_status_bar([word("Copilot", 560, FOOTER_TOP), word("Buddy", 640, FOOTER_TOP)])
 
+    def test_check_status_bar_falls_back_to_macos_vision_when_tesseract_misreads_sync(self):
+        complete = footer(word("Next", 260, FOOTER_TOP), word("sync", 300, FOOTER_TOP), word("14m", 340, FOOTER_TOP),
+            word("Copilot", 560, FOOTER_TOP), word("Buddy", 640, FOOTER_TOP))
+        misread = footer(word("Next", 260, FOOTER_TOP), word("syne", 300, FOOTER_TOP), word("14m", 340, FOOTER_TOP),
+            word("Copilot", 560, FOOTER_TOP), word("Buddy", 640, FOOTER_TOP))
+        with TemporaryDirectory() as temporary:
+            image = Path(temporary) / "status-bar-dark.png"
+            image.write_bytes(b"png")
+            with patch.object(desktop.sys, "platform", "darwin"), \
+                    patch.dict("os.environ", {"BUDDY_SETTINGS_OCR_HELPER": "/tmp/buddy-ocr-words"}), \
+                    patch.object(desktop, "analysis_images", return_value=[image]), \
+                    patch.object(desktop.settings.ocr, "recognize", return_value=misread), \
+                    patch.object(desktop.settings.ocr, "recognize_macos", return_value=complete) as vision:
+                desktop.check_status_bar(image)
+            vision.assert_called_once_with(image)
+            self.assertEqual(json.loads(image.with_suffix(".status-words-darwin.json").read_text()), complete)
+
+            # Ambiguity from Vision must propagate directly rather than being wrapped.
+            with patch.object(desktop.sys, "platform", "darwin"), \
+                    patch.dict("os.environ", {"BUDDY_SETTINGS_OCR_HELPER": "/tmp/buddy-ocr-words"}), \
+                    patch.object(desktop, "analysis_images", return_value=[image]), \
+                    patch.object(desktop.settings.ocr, "recognize", return_value=misread), \
+                    patch.object(desktop.settings.ocr, "recognize_macos", side_effect=desktop.settings.ocr.AmbiguousLabel("two footers")):
+                with self.assertRaises(desktop.settings.ocr.AmbiguousLabel):
+                    desktop.check_status_bar(image)
+
 
 class InstalledEvidence(unittest.TestCase):
     def test_review_fixture_uses_visible_retained_routes_when_tooltip_covers_sidebar(self):
@@ -173,8 +199,8 @@ class InstalledEvidence(unittest.TestCase):
                     if args[0] == 'ffmpeg':
                         return ''
                     mode = int(args[args.index('--psm') + 1])
-                    text = next(layout['text'] for layout in capture['layouts']
-                        if layout['image'] == Path(args[1]).name and layout['mode'] == mode)
+                    text = next((layout['text'] for layout in capture['layouts']
+                        if layout['image'] == Path(args[1]).name and layout['mode'] == mode), '')
                     return text.replace(missing.casefold(), '') if missing else text
                 driver = Mock()
                 driver.drive.side_effect = drive
@@ -437,11 +463,14 @@ class InstalledEvidence(unittest.TestCase):
                 if theme == 'dark':
                     # Content scope keeps the wait off the "Launch Ralph" workspace tab.
                     self.assertEqual(actions[8:], [('content', 'Start Ralph Loop…'), ('wait_content', 'Launch'),
-                        ('sleep', 1), ('capture', 'issue-row-ralph-dark')])
+                        ('sleep', 1), ('capture', 'issue-row-ralph-dark'),
+                        ('wait_scroll_text', 'Synthetic issue body'), ('capture', 'issue-row-ralph-body-dark')])
                     form = check.call_args_list[1]
                     self.assertEqual(form.args[0].name, 'issue-row-ralph-dark.png')
-                    self.assertEqual(form.args[1:], ('Ralph Loop', 'Launch', 'Fix GitHub Issue #11', 'fix/issue-11',
-                        'Synthetic issue body'))
+                    self.assertEqual(form.args[1:], ('Ralph Loop', 'Launch', 'Fix GitHub Issue #11', 'fix/issue-11'))
+                    body = check.call_args_list[2]
+                    self.assertEqual(body.args[0].name, 'issue-row-ralph-body-dark.png')
+                    self.assertEqual(body.args[1:], ('Fix GitHub Issue #11', 'Synthetic issue body'))
                 else:
                     self.assertEqual(actions[8:], [('key', 'Escape'), ('sleep', 1)])
                     self.assertEqual(check.call_count, 1)
@@ -691,7 +720,8 @@ class InstalledEvidence(unittest.TestCase):
                     words = evidence['layouts'].get(path.with_suffix(f'.footer-ocr-{mode}.json').name, [])
                     return [word for word in words if not desktop.settings.ocr.normalize(word['text']).endswith('jobs')] if missing else words
                 with patch.object(desktop.settings, 'run', side_effect=run), \
-                        patch.object(desktop.settings.ocr, 'recognize', side_effect=recognize):
+                        patch.object(desktop.settings.ocr, 'recognize', side_effect=recognize), \
+                        patch.object(desktop.settings.ocr, 'recognize_windows', return_value=[]):
                     if missing:
                         with self.assertRaisesRegex(RuntimeError, 'no unique native status footer'):
                             list(desktop.browser_analysis(image))
@@ -766,13 +796,79 @@ class InstalledEvidence(unittest.TestCase):
     def test_browser_scope_requires_a_visible_footer_and_propagates_ambiguity(self):
         with TemporaryDirectory() as temporary:
             image, _, run, recognize = self.replay_browser_footer(temporary, missing_footer=True)
-            with patch.object(desktop.settings, 'run', side_effect=run), patch.object(desktop.settings.ocr, 'recognize', side_effect=recognize):
+            with patch.object(desktop.settings, 'run', side_effect=run), \
+                    patch.object(desktop.settings.ocr, 'recognize', side_effect=recognize), \
+                    patch.object(desktop.settings.ocr, 'recognize_windows', return_value=[]):
                 with self.assertRaisesRegex(RuntimeError, 'no unique native status footer'):
                     desktop.check(image, 'PROBE PAGE', browser=True)
             with patch.object(desktop.settings.ocr, 'recognize', side_effect=desktop.settings.ocr.AmbiguousLabel('competing footer')) as recognize:
                 with self.assertRaises(desktop.settings.ocr.AmbiguousLabel):
                     desktop.check(image, 'PROBE PAGE', browser=True)
                 self.assertEqual(recognize.call_count, 1)
+
+    @patch.object(desktop.sys, "platform", "win32")
+    def test_windows_browser_footer_falls_back_to_winrt_when_tesseract_misses_dark_footer(self):
+        winrt_footer = [
+            dict(text="PRs", left=39, top=765, width=20, height=12, line="1"),
+            dict(text="schedules", left=144, top=765, width=60, height=12, line="1"),
+            dict(text="jobs", left=238, top=765, width=23, height=12, line="1"),
+        ]
+        with TemporaryDirectory() as temporary:
+            image, crops, run, recognize = self.replay_browser_footer(temporary, missing_footer=True)
+            with patch.object(desktop.settings, 'run', side_effect=run), \
+                    patch.object(desktop.settings.ocr, 'recognize', side_effect=recognize), \
+                    patch.object(desktop.settings.ocr, 'recognize_windows', return_value=winrt_footer) as native:
+                list(desktop.browser_analysis(image))
+            native.assert_called_once_with(image)
+            self.assertEqual(crops, ['crop=iw:759:0:0:exact=1'])
+            self.assertEqual(json.loads(image.with_suffix('.footer-ocr-win32.json').read_text()), winrt_footer)
+
+    def test_unix_browser_footer_falls_back_to_gamma_negation_for_dark_footer(self):
+        # Scaled 3x footer coordinates (765 * 3 = 2295, height 12 * 3 = 36) -> bottom = int((2295 - 18) / 3) = 759.
+        gamma_footer = [
+            dict(text="PRs", left=117, top=2295, width=60, height=36, line="1"),
+            dict(text="schedules", left=432, top=2295, width=180, height=36, line="1"),
+            dict(text="jobs", left=714, top=2295, width=69, height=36, line="1"),
+        ]
+        for platform in ("linux", "darwin"):
+            with self.subTest(platform=platform), TemporaryDirectory() as temporary:
+                image, crops, run, _ = self.replay_browser_footer(temporary, missing_footer=True)
+                def recognize(path, mode):
+                    return gamma_footer if path.name.endswith('.footer-gamma.png') and mode == 3 else []
+                with patch.object(desktop.sys, "platform", platform), \
+                        patch.object(desktop.settings, 'run', side_effect=run), \
+                        patch.object(desktop.settings.ocr, 'recognize', side_effect=recognize):
+                    candidates = list(desktop.browser_analysis(image))
+                self.assertEqual(crops, ['crop=iw:759:0:0:exact=1'])
+                self.assertEqual(candidates[-1].name, 'blocked-dark.browser-ocr.ocr-scale3-inverted-gamma.png')
+                self.assertEqual(json.loads(image.with_suffix('.footer-gamma.footer-ocr-3.json').read_text()), gamma_footer)
+
+    def test_unix_gamma_footer_fallback_propagates_ambiguity_and_tool_failures(self):
+        for platform in ("linux", "darwin"):
+            for error in (desktop.settings.ocr.AmbiguousLabel('competing footer'),
+                    subprocess.CalledProcessError(1, ['tesseract'])):
+                with self.subTest(platform=platform, error=type(error).__name__), \
+                        patch.object(desktop.sys, "platform", platform), \
+                        patch.object(desktop.settings.ocr, 'status_content_image', side_effect=error), \
+                        patch.object(desktop.settings, 'run') as run:
+                    with self.assertRaises(type(error)):
+                        list(desktop.browser_analysis(Path('owned.png')))
+                    run.assert_not_called()
+            with self.subTest(platform=platform, case="gamma_ambiguous"), TemporaryDirectory() as temporary:
+                image, crops, run, _ = self.replay_browser_footer(temporary, missing_footer=True)
+                calls = []
+                def recognize(path, mode):
+                    if path.name.endswith('.footer-gamma.png'):
+                        calls.append(mode)
+                        raise desktop.settings.ocr.AmbiguousLabel('competing gamma footer')
+                    return []
+                with patch.object(desktop.sys, "platform", platform), \
+                        patch.object(desktop.settings, 'run', side_effect=run), \
+                        patch.object(desktop.settings.ocr, 'recognize', side_effect=recognize):
+                    with self.assertRaises(desktop.settings.ocr.AmbiguousLabel):
+                        list(desktop.browser_analysis(image))
+                self.assertEqual(calls, [11])
+                self.assertEqual(crops, [])
 
     def refresh_fixture(self):
         return json.loads(Path(__file__).with_name('fixtures').joinpath('github-refresh-acknowledgement.json').read_text())

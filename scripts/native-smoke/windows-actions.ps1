@@ -123,12 +123,13 @@ function Write-OwnedText([string] $Encoded) {
     }
     Start-Sleep -Milliseconds 400
 }
-function Find-OwnedLabelPoint([string] $Encoded, [string] $Mode, [int] $LabelBottomOffset = 20, [string[]] $BetweenLabels = @()) {
+function Find-OwnedLabelPoint([string] $Encoded, [string] $Mode, [int] $LabelBottomOffset = 20, [string[]] $BetweenLabels = @(), [switch] $SparseOnly) {
     if ($LabelBottomOffset -lt 20 -or $LabelBottomOffset -gt 40) { throw 'Owned input offset is outside its bounded range' }
     $image = Join-Path ([IO.Path]::GetDirectoryName($Log)) 'settings-locator.png'
     Save-OwnedImage $image
     $label = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Encoded))
     $arguments = @((Join-Path $PSScriptRoot 'settings-ocr.py'), '--image', $image, '--label', $label)
+    if ($SparseOnly) { $arguments += '--sparse-only' }
     if ($Mode -eq 'navigation') { $arguments += '--navigation' }
     if ($Mode -in @('content', 'navigation')) { $arguments += '--content' }
     if ($Mode -eq 'workspace') { $arguments += '--workspace' }
@@ -282,26 +283,50 @@ try {
                 # revealed the target and moved its anchor out of view.
                 $scrollPoint = $null
                 $scrollDelta = if ($parts[0] -eq 'revealtext64') { -120 } elseif ($parts[0] -eq 'waituptext64') { 1200 } else { -1200 }
+                # Match Unix wait_visible's bounded minimum scroll steps for
+                # reveal_text so slow OCR probes cannot abort before reaching
+                # targets pushed down by wrapped day chips or headers.
+                $minScrollSteps = if ($parts[0] -eq 'revealtext64') { 5 } else { 0 }
+                $scrollSteps = 0
                 # Model discovery includes the existing bounded cold SDK bootstrap.
                 $timeoutSeconds = if ($parts[0] -eq 'waitmodeltext64') { 200 } else { 15 }
                 $timer = [Diagnostics.Stopwatch]::StartNew()
                 while ($true) {
                     # A slow OCR pass can outlast the timeout. Give up only after a
-                    # probe that started at or after the deadline.
+                    # probe that started at or after the deadline (and after the
+                    # minimum reveal scroll steps have run).
                     $started = $timer.Elapsed.TotalSeconds
                     try {
                         $mode = if ($parts[0] -eq 'waitcontent64') { 'content' } else { 'button' }
-                        Find-OwnedLabelPoint $parts[1] $mode | Out-Null
+                        # Intermediate reveal probes before minScrollSteps use a single
+                        # sparse OCR pass (<=30s) so five offscreen probes cannot exhaust
+                        # the helper timeout before the fifth scroll; full OCR runs once
+                        # the minimum scrolls complete.
+                        $sparseProbe = ($parts[0] -eq 'revealtext64') -and ($scrollSteps -lt $minScrollSteps)
+                        Find-OwnedLabelPoint $parts[1] $mode -SparseOnly:$sparseProbe | Out-Null
                         break
                     } catch {
-                        if ($started -ge $timeoutSeconds) { throw }
+                        if ($started -ge $timeoutSeconds -and $scrollSteps -ge $minScrollSteps) { throw }
                         if ($parts[0] -in 'waitscrolltext64', 'waitscrollend64', 'waituptext64', 'revealtext64') {
-                            if ($hasAnchor -and $null -eq $scrollPoint) { $scrollPoint = Find-OwnedLabelPoint $parts[2] 'button' }
+                            if ($hasAnchor -and $null -eq $scrollPoint) {
+                                try {
+                                    $scrollPoint = Find-OwnedLabelPoint $parts[2] 'button'
+                                } catch {
+                                    # If a sparse probe missed an already-visible target whose
+                                    # scroll anchor is offscreen, verify with full OCR before failing.
+                                    if ($sparseProbe) {
+                                        Find-OwnedLabelPoint $parts[1] $mode | Out-Null
+                                        break
+                                    }
+                                    throw
+                                }
+                            }
                             # A bounded page's end matches the Unix above-anchor
-                            # wait: an OCR miss can consume most of the wait, so
-                            # take two coarse steps before inspecting another frame.
+                            # An OCR miss can consume most of the wait, so Windows
+                            # takes two coarse steps per miss (Unix takes three).
                             $steps = if ($parts[0] -eq 'waitscrollend64') { 2 } else { 1 }
                             for ($step = 0; $step -lt $steps; $step++) { Scroll-OwnedWindow $scrollDelta $scrollPoint }
+                            $scrollSteps++
                         }
                         Start-Sleep -Milliseconds 100
                     }

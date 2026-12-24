@@ -264,6 +264,27 @@ class DashboardGate(unittest.TestCase):
     def test_body_and_current_version_pass(self):
         require_dashboard(f"{BODY} Version 0.1.2", "0.1.2")
 
+    def test_wrapped_subtitle_with_interleaved_sidebar_passes(self):
+        wrapped = (
+            "Buddy Version 0.1.2\n"
+            "Your Universal Productivity\n"
+            "Customize\n"
+            "Needs Review\n"
+            "Companion\n"
+            "Command Center\n"
+            "Configure Accounts\n"
+        )
+        require_dashboard(wrapped, "0.1.2")
+
+    def test_incomplete_or_reordered_subtitle_fails(self):
+        for bad in (
+            "Your Universal Productivity Customize Command Center Configure Accounts Version 0.1.2",
+            "Companion Productivity Universal Customize Command Center Configure Accounts Version 0.1.2",
+            "Universal Productivity Companionship Customize Command Center Configure Accounts Version 0.1.2",
+        ):
+            with self.subTest(bad=bad), self.assertRaises(RuntimeError):
+                require_dashboard(bad, "0.1.2")
+
 
 class CachedFinance(unittest.TestCase):
     def test_the_seed_shows_only_finance_with_a_fresh_cache_for_its_watchlist(self):

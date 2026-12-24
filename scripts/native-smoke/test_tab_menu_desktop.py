@@ -73,8 +73,8 @@ def replay(actions):
             assert tabs.menu is None
         elif kind == "content" and values[0] == scene.REPOSITORIES:
             assert tabs.menu is None
-            tabs.items.append(scene.REPOSITORIES)
-            tabs.active = scene.REPOSITORIES
+            tabs.items.append(scene.REPOSITORIES_TAB)
+            tabs.active = scene.REPOSITORIES_TAB
         elif kind == "workspace":
             assert tabs.menu is None and values[0] in tabs.items
             tabs.active = values[0]
@@ -121,7 +121,7 @@ class ActionOrder(unittest.TestCase):
             commands=scene.command_actions())
 
     def test_every_pass_opens_three_tabs_before_its_first_menu_without_recording_activity(self):
-        self.assertEqual(scene.TABS, ("Dashboard", "My PRs", "Repositories"))
+        self.assertEqual(scene.TABS, ("Dashboard", "My PRs", scene.REPOSITORIES_TAB))
         for name, actions in self.passes().items():
             with self.subTest(name=name):
                 self.assertEqual(
@@ -148,7 +148,7 @@ class ActionOrder(unittest.TestCase):
         dark = next(action for action in self.passes()["dark"] if action[0] == "workspace_menu")
         light = next(action for action in self.passes()["light"] if action[0] == "workspace_menu")
         # The last tab shows Close to the Right disabled; the middle tab has every command.
-        self.assertEqual((dark[1], light[1]), ("Repositories", "My PRs"))
+        self.assertEqual((dark[1], light[1]), (scene.REPOSITORIES_TAB, "My PRs"))
 
     def test_the_dismissal_passes_only_open_and_escape_a_menu_over_the_dashboard(self):
         for theme, compact in (("dark", False), ("light", True)):
@@ -211,8 +211,8 @@ class ActionOrder(unittest.TestCase):
             self.assertEqual(following, ("sleep", 2 if command == scene.CLOSE_RIGHT else 1) if ran
                 else ("wait_text", scene.MENU_OPEN), command)
         self.assertEqual({name: frame["tabs"] for name, frame in frames.items()}, {
-            "three-tabs-dark": ["Dashboard", "My PRs", "Repositories"],
-            "right-enabled-dark": ["Dashboard", "My PRs", "Repositories"],
+            "three-tabs-dark": ["Dashboard", "My PRs", scene.REPOSITORIES_TAB],
+            "right-enabled-dark": ["Dashboard", "My PRs", scene.REPOSITORIES_TAB],
             "closed-right-dark": ["Dashboard", "My PRs"], "right-disabled-dark": ["Dashboard", "My PRs"],
             "closed-others-dark": ["My PRs"], "others-disabled-dark": ["My PRs"], "single-tab-dark": ["My PRs"]})
         self.assertEqual([name for name, frame in frames.items() if frame["menu"]],
@@ -426,6 +426,19 @@ class TabRow(unittest.TestCase):
                     patch.object(scene.settings.ocr, "recognize", side_effect=[missing_prs_full, missing_prs_band, scaled_band]):
                 with self.assertRaisesRegex(RuntimeError, "'Repositories' workspace tab is still open"):
                     scene.require_tab_row(capture, ("Dashboard", "My PRs"), absent=("Repositories",))
+            # Ellipsized Ubuntu ("Reposito...") and macOS ("Repositori...") tabs
+            # count as open when present and fail when expected absent.
+            for truncated in ("Reposito...", "Repositori..."):
+                ellipsized_full = [
+                    word("File", 96, 11, "1", 19), word("View", 160, 11, "1", 29), word("Help", 200, 11, "1", 26),
+                    word("Dashboard", 77, 44, "2"), word("My", 229, 44, "2"), word("PRs", 246, 44, "2"),
+                    word("fixture-org", 312, 44, "2"), word(truncated, 370, 44, "2"),
+                ]
+                with self.subTest(truncated=truncated), patch.object(scene.sys, "platform", "linux"), \
+                        patch.object(scene.settings.ocr, "recognize", return_value=ellipsized_full):
+                    scene.require_tab_row(capture, scene.TABS)
+                    with self.assertRaisesRegex(RuntimeError, "workspace tab is still open"):
+                        scene.require_tab_row(capture, ("Dashboard", "My PRs"), absent=(scene.REPOSITORIES_TAB,))
             # Ambiguity on the 1x band fails immediately without scaled retries.
             ambiguous_band = [word("Dashboard", 77, 10, "1"), word("Dashboard", 220, 10, "1")]
             with patch.object(scene.sys, "platform", "darwin"), \

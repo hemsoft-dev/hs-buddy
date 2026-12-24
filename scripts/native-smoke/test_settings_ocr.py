@@ -386,6 +386,118 @@ class LabelGuards(unittest.TestCase):
             # Each copy is converted once; the block pass rereads the same files.
             self.assertEqual(convert.call_count, 2)
 
+    def test_white_on_blue_button_is_read_from_negated_red_plane_copy(self):
+        red_block = [dict(text="+", left=2421, top=282, width=30, height=30, line="1/1/2"),
+            dict(text="Add", left=2487, top=282, width=72, height=30, line="1/1/2")]
+        with tempfile.TemporaryDirectory() as folder:
+            image = Path(folder) / "owned.png"
+            image.write_bytes(b"untouched original capture")
+            with patch.object(ocr.shutil, "which", return_value="tesseract"), \
+                    patch.object(ocr, "recognize", side_effect=[[], [], [], [], [], [], [], red_block]) as recognize, \
+                    patch.object(ocr.subprocess, "run") as convert:
+                self.assertEqual(ocr.locate_image(image, "Add"), dict(left=829, top=94, width=24, height=10))
+            self.assertEqual(image.read_bytes(), b"untouched original capture")
+            self.assertEqual(recognize.call_args.args, (image.with_suffix(".ocr-analysis-3x-red-inverted.png"), 6))
+            self.assertIn("extractplanes=r,negate,format=gray", " ".join(convert.call_args.args[0]))
+
+    def test_macos_settings_heading_tolerates_single_glyph_folder_icon_prefix(self):
+        words = [
+            dict(text="D", left=70, top=75, width=17, height=16, line="4"),
+            dict(text="Settings", left=88, top=74, width=54, height=17, line="4"),
+            dict(text="Accounts", left=97, top=106, width=71, height=15, line="5"),
+            dict(text="Appearance", left=96, top=137, width=93, height=18, line="6"),
+            dict(text="Accounts", left=362, top=100, width=100, height=25, line="7"),
+            dict(text="Reload", left=1000, top=100, width=50, height=14, line="8"),
+            dict(text="synced", left=1055, top=100, width=50, height=14, line="8"),
+            dict(text="settings", left=1110, top=100, width=60, height=14, line="8"),
+        ]
+        heading = ocr.find_settings_heading(words)
+        self.assertEqual((heading["left"], heading["top"]), (88, 74))
+        target = ocr.locate_label(words, "Accounts", navigation=True)
+        self.assertEqual((target["left"], target["top"]), (97, 106))
+
+    def test_blue_plane_pass_recovers_save_beside_focused_input(self):
+        blue_words = [
+            word("SETTINGS", 60, 44, "1"),
+            word("Settings", 91, 78, "2"),
+            word("Accent", 421, 455, "3"),
+            word("Font", 830, 455, "4"),
+            word("Save", 707, 480, "5"),
+            word("Save", 1115, 480, "6"),
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            image = Path(folder) / "owned.png"
+            image.write_bytes(b"untouched original capture")
+            with patch.object(ocr.shutil, "which", return_value="tesseract"), \
+                    patch.object(ocr, "recognize", side_effect=[[], [], [], [], [], [], [], [], [], blue_words]) as recognize, \
+                    patch.object(ocr.subprocess, "run") as convert:
+                result = ocr.locate_image(image, "Accent", field=True, save_row=True, column_sibling="Font")
+            self.assertEqual(result["save"]["left"], 707)
+            self.assertEqual(recognize.call_args.args, (image.with_suffix(".ocr-analysis-blue.png"), 11))
+            self.assertIn("extractplanes=b,format=gray", " ".join(convert.call_args.args[0]))
+
+    def test_windows_native_ocr_falls_back_to_negated_red_plane_copy(self):
+        red_native = [dict(text="+", left=2418, top=282, width=30, height=30, line="1"),
+            dict(text="Add", left=2484, top=282, width=75, height=30, line="1")]
+        with tempfile.TemporaryDirectory() as folder:
+            image = Path(folder) / "owned.png"
+            image.write_bytes(b"untouched original capture")
+            with patch.object(ocr.shutil, "which", return_value="tesseract"), \
+                    patch.object(ocr.sys, "platform", "win32"), \
+                    patch.object(ocr, "recognize", return_value=[]), \
+                    patch.object(ocr, "recognize_windows", side_effect=[[], red_native], create=True) as native, \
+                    patch.object(ocr.subprocess, "run"):
+                self.assertEqual(ocr.locate_image(image, "Add"), dict(left=828, top=94, width=25, height=10))
+            self.assertEqual([call.args[0] for call in native.call_args_list],
+                [image, image.with_suffix(".ocr-analysis-3x-red-inverted.png")])
+
+    def test_windows_native_ocr_caps_upscale_within_winrt_2600px_limit(self):
+        # A 1044x788 capture scaled 3x would be 3132px wide (> WinRT's 2600px limit);
+        # WinRT retries must cap at 2x (2088x1576) and scale bounds back by 2.
+        png_1044x788 = b"\x89PNG\r\n\x1a\n" + b"\x00" * 8 + (1044).to_bytes(4, "big") + (788).to_bytes(4, "big")
+        red_native_2x = [dict(text="+", left=1612, top=188, width=20, height=20, line="1"),
+            dict(text="Add", left=1656, top=188, width=50, height=20, line="1")]
+        with tempfile.TemporaryDirectory() as folder:
+            image = Path(folder) / "owned.png"
+            image.write_bytes(png_1044x788)
+            self.assertEqual(ocr.winrt_scale(image, 3), 2)
+            with patch.object(ocr.shutil, "which", return_value="tesseract"), \
+                    patch.object(ocr.sys, "platform", "win32"), \
+                    patch.object(ocr, "recognize", return_value=[]), \
+                    patch.object(ocr, "recognize_windows", side_effect=[[], red_native_2x], create=True) as native, \
+                    patch.object(ocr.subprocess, "run") as convert:
+                self.assertEqual(ocr.locate_image(image, "Add"), dict(left=828, top=94, width=25, height=10))
+            self.assertEqual([call.args[0] for call in native.call_args_list],
+                [image, image.with_suffix(".ocr-analysis-2x-red-inverted.png")])
+            self.assertIn("scale=iw*2:ih*2:flags=neighbor,format=gbrp,extractplanes=r,format=gray,negate",
+                " ".join(convert.call_args.args[0]))
+            # When WinRT succeeds on the untouched 1x capture, the 2x red-plane
+            # fallback must not be generated upfront.
+            orig_native = [dict(text="Add", left=828, top=94, width=25, height=10, line="1")]
+            with patch.object(ocr.shutil, "which", return_value="tesseract"), \
+                    patch.object(ocr.sys, "platform", "win32"), \
+                    patch.object(ocr, "recognize", return_value=[]), \
+                    patch.object(ocr, "recognize_windows", side_effect=[orig_native], create=True) as native_orig, \
+                    patch.object(ocr.subprocess, "run") as convert_orig:
+                self.assertEqual(ocr.locate_image(image, "Add"), dict(left=828, top=94, width=25, height=10))
+            self.assertEqual([call.args[0] for call in native_orig.call_args_list], [image])
+            self.assertFalse(any("2x-red-inverted" in " ".join(c.args[0]) for c in convert_orig.call_args_list))
+            # Competing Save buttons on the untouched native capture must fail
+            # immediately as AmbiguousLabel without retrying the red-plane pass.
+            ambiguous_save = [
+                dict(text="Accent", left=72, top=333, width=48, height=10, line="1"),
+                dict(text="Save", left=600, top=367, width=30, height=10, line="2"),
+                dict(text="Save", left=1134, top=367, width=30, height=10, line="2"),
+            ]
+            with patch.object(ocr.shutil, "which", return_value="tesseract"), \
+                    patch.object(ocr.sys, "platform", "win32"), \
+                    patch.object(ocr, "recognize", return_value=[]), \
+                    patch.object(ocr, "recognize_windows", side_effect=[ambiguous_save], create=True) as native_amb, \
+                    patch.object(ocr.subprocess, "run"):
+                with self.assertRaises(ocr.AmbiguousLabel):
+                    ocr.locate_image(image, "Accent", field=True, save_row=True)
+            self.assertEqual([call.args[0] for call in native_amb.call_args_list], [image])
+
     def test_button_label_wins_over_the_same_word_in_status_prose(self):
         words = [word("Refresh", 142, 188, "button"),
             word("Comment", 64, 282, "status"), word("posted.", 99, 282, "status"),
@@ -442,6 +554,11 @@ class LabelGuards(unittest.TestCase):
         actual = ocr.aligned_save(words, label)
         self.assertEqual(actual["top"] + actual["height"] / 2, 372)
         self.assertEqual(label["top"] + label["height"] + 20, 363)
+        # Transient OCR block/line indices and "Save"/"save" casing jitter must
+        # not leak into macOS target stability checks.
+        self.assertEqual(set(actual), {"left", "top", "width", "height"})
+        reindexed = ocr.aligned_save([dict(save, text="save", line="21/1/1")], label)
+        self.assertEqual(actual, reindexed)
 
     def test_a_missing_row_cannot_fall_back_to_the_next_fields_save(self):
         with self.assertRaisesRegex(RuntimeError, "not visible"):
@@ -503,6 +620,116 @@ class LabelGuards(unittest.TestCase):
                 "Appearance",
                 navigation=True,
             )
+
+    def test_find_settings_heading_supports_scaled_stacked_pair_and_rejects_duplicates(self):
+        # 3x upscaled OCR coordinates (e.g. 3x analysis image on Windows/Linux).
+        scaled = [
+            dict(text="SETTINGS", left=171, top=124, width=186, height=39, line="panel"),
+            dict(text="Settings", left=210, top=224, width=225, height=49, line="group"),
+        ]
+        self.assertEqual(ocr.find_settings_heading(scaled)["top"], 224)
+        with self.assertRaises(ocr.AmbiguousLabel):
+            ocr.find_settings_heading(scaled + [dict(text="Settings", left=210, top=320, width=225, height=49, line="extra")])
+        with self.assertRaises(RuntimeError):
+            ocr.find_settings_heading([word("Accounts", 92, 146, "other")])
+
+    def test_vertical_settings_sidebar_never_falls_back_to_content_heading(self):
+        # Reproduces Windows run 51010358426: 1x Tesseract missed the active
+        # blue-highlighted "Accounts" row in the sidebar while reading the
+        # non-clickable "Accounts" content heading at left=331, top=103.
+        words = [
+            word("SETTINGS", 68, 45, "panel"),
+            word("Settings", 98, 78, "group"),
+            word("Appearance", 106, 141, "nav-2"),
+            word("Copilot", 106, 205, "nav-4"),
+            word("Accounts", 331, 103, "content-heading"),
+        ]
+        with self.assertRaises(RuntimeError):
+            ocr.find_label(words, "Accounts", navigation=True)
+        # Even when sparse 1x OCR omits lower rows like Copilot (leaving only
+        # Appearance above strip_bottom) or omits the SETTINGS panel header,
+        # the non-clickable Accounts content heading at x=331 must stay rejected.
+        sparse_stacked = [w for w in words if w["text"] != "Copilot"]
+        with self.assertRaises(RuntimeError):
+            ocr.find_label(sparse_stacked, "Accounts", navigation=True)
+        sparse_single_heading = [w for w in sparse_stacked if w["text"] != "SETTINGS"]
+        with self.assertRaises(RuntimeError):
+            ocr.find_label(sparse_single_heading, "Accounts", navigation=True)
+
+    def test_sidebar_target_retries_at_3x_when_1x_ocr_misses_active_row(self):
+        chrome_1x = [
+            word("File", 28, 10, "m"), word("Edit", 64, 10, "m"),
+            word("View", 101, 10, "m"), word("Help", 146, 10, "m"),
+            word("Dashboard", 312, 44, "t"),
+            word("Needs", 326, 96, "h"), word("Review", 376, 96, "h"),
+            word("Filters", 830, 96, "h"), word("&", 862, 96, "h"), word("navigation", 872, 96, "h"),
+        ]
+        words_3x = [
+            dict(w, left=w["left"] * 3, top=w["top"] * 3, width=w["width"] * 3, height=w["height"] * 3)
+            for w in chrome_1x + [word("Needs", 107, 134, "sb"), word("Review", 147, 134, "sb")]
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            image = Path(directory) / "capture.png"
+            image.write_bytes(b"\x89PNG\r\n\x1a\n")
+            engine_attr = "recognize_windows" if sys.platform == "win32" else "recognize"
+            with patch.object(ocr, engine_attr, side_effect=[chrome_1x, words_3x]), \
+                    patch.object(ocr.subprocess, "run") as ffmpeg:
+                target = ocr.sidebar_target(image, "Needs Review")
+        self.assertEqual(ffmpeg.call_count, 1)
+        self.assertEqual((target["left"], target["top"]), (107.0, 134.0))
+
+    def test_sidebar_target_caps_windows_winrt_retry_to_2x_for_1044px_capture(self):
+        chrome_1x = [
+            word("File", 28, 10, "m"), word("Edit", 64, 10, "m"),
+            word("View", 101, 10, "m"), word("Help", 146, 10, "m"),
+            word("Dashboard", 312, 44, "t"),
+            word("Needs", 326, 96, "h"), word("Review", 376, 96, "h"),
+            word("Filters", 830, 96, "h"), word("&", 862, 96, "h"), word("navigation", 872, 96, "h"),
+        ]
+        words_2x = [
+            dict(w, left=w["left"] * 2, top=w["top"] * 2, width=w["width"] * 2, height=w["height"] * 2)
+            for w in chrome_1x + [word("Needs", 107, 134, "sb"), word("Review", 147, 134, "sb")]
+        ]
+        png_1044x788 = b"\x89PNG\r\n\x1a\n" + b"\x00" * 8 + (1044).to_bytes(4, "big") + (788).to_bytes(4, "big")
+        with tempfile.TemporaryDirectory() as directory:
+            image = Path(directory) / "capture.png"
+            image.write_bytes(png_1044x788)
+            with patch.object(ocr.sys, "platform", "win32"), \
+                    patch.object(ocr, "recognize_windows", side_effect=[chrome_1x, words_2x]) as winrt, \
+                    patch.object(ocr.subprocess, "run") as ffmpeg:
+                target = ocr.sidebar_target(image, "Needs Review")
+        self.assertEqual(ffmpeg.call_count, 1)
+        self.assertIn("scale=iw*2:ih*2:flags=neighbor", " ".join(ffmpeg.call_args.args[0]))
+        self.assertEqual(winrt.call_args_list[1].args[0], image.with_suffix(".sidebar-analysis-2x.png"))
+        self.assertEqual((target["left"], target["top"]), (107.0, 134.0))
+
+    def test_sidebar_label_locates_automation_runs_despite_recent_runs_button(self):
+        words = [
+            word("File", 28, 10, "m"), word("Edit", 64, 10, "m"),
+            word("View", 101, 10, "m"), word("Help", 146, 10, "m"),
+            word("Dashboard", 312, 44, "t"),
+            word("Automation", 99, 78, "sb-folder"),
+            word("Jobs", 106, 106, "sb-1"),
+            word("Schedules", 106, 134, "sb-2"),
+            word("Runs", 107, 163, "sb-3"),
+            word("Jobs", 321, 94, "heading"),
+            word("AUTOMATION", 512, 361, "cmd"),
+            word("Recent", 661, 393, "btn"), word("runs", 707, 396, "btn"),
+        ]
+        self.assertEqual(ocr.sidebar_label(words, "Runs")["left"], 107)
+        self.assertEqual(ocr.sidebar_label(words, "Jobs")["left"], 106)
+        self.assertEqual(ocr.sidebar_label(words, "Schedules")["left"], 106)
+        # Stacked "AUTOMATION" panel title + "Automation" folder heading must
+        # also resolve cleanly without raising AmbiguousLabel, including when
+        # WinRT reads the tree chevron + folder icon as two single-glyph tokens.
+        stacked = words + [word("AUTOMATION", 72, 60, "sb-panel-title")]
+        self.assertEqual(ocr.sidebar_label(stacked, "Runs")["left"], 107)
+        self.assertEqual(ocr.sidebar_label(stacked, "Jobs")["left"], 106)
+        chevron_folder = words + [
+            word("v", 66, 81, "sb-folder"),
+            word("B", 80, 76, "sb-folder"),
+        ]
+        self.assertEqual(ocr.sidebar_label(chevron_folder, "Runs")["left"], 107)
 
     def test_utf8_tesseract_output_is_independent_of_a_windows_code_page(self):
         output = ("level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
@@ -668,6 +895,14 @@ class LabelGuards(unittest.TestCase):
             word("#8", 662, 369, "pr"), word("Paginated", 687, 368, "pr")]
         self.assertEqual(ocr.chrome_rows(words), (23, 56))
         self.assertEqual(ocr.find_label(words, "#8 Paginated", content=True)["top"], 368)
+        # Wave 1 centered title ("HemSoft Developments BUDDY") sits right of Edit/View/Help.
+        wave1_misread = [
+            word("ile", 95, 13, "menu"), word("Edit", 126, 10, "menu"),
+            word("View", 165, 10, "menu"), word("Help", 212, 10, "menu"),
+            word("HemSoft", 455, 10, "menu"), word("BUDDY", 631, 11, "menu"),
+            word("Dashboard", 347, 44, "tab"),
+        ]
+        self.assertEqual(ocr.chrome_rows(wave1_misread), (23, 56))
         # All four menu labels together stay one unique menu row, never two.
         full = [word("Buddy", 45, 11, "menu"), word("File", 90, 11, "menu"),
             word("Edit", 125, 11, "menu"), word("View", 160, 11, "menu"),
@@ -724,6 +959,50 @@ class LabelGuards(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     ocr.workspace_target(image, "Repositories")
                 self.assertEqual(native.call_count, 2)
+
+    def test_icon_prefixed_control_label_beats_prose_without_hiding_competing_controls(self):
+        # Apple Vision reads RefreshCw + "Refresh" as ["S", "Refresh"] alongside
+        # the Todoist banner "Previous tasks were retained. Refresh to load a stable list."
+        prose = [
+            word("Previous", 360, 185, "banner"), word("tasks", 415, 185, "banner"),
+            word("retained.", 460, 185, "banner"), word("Refresh", 520, 185, "banner"),
+            word("to", 570, 185, "banner"), word("load", 590, 185, "banner"),
+        ]
+        icon_button = [word("S", 881, 95, "btn"), word("Refresh", 902, 95, "btn")]
+        found = ocr.find_label(icon_button + prose, "Refresh")
+        self.assertEqual(found["left"], 902)
+        self.assertEqual(found["top"], 95)
+        # A bare exact label still takes precedence over an icon-prefixed match.
+        bare_button = [word("Refresh", 600, 95, "bare")]
+        bare_found = ocr.find_label(icon_button + bare_button + prose, "Refresh")
+        self.assertEqual(bare_found["left"], 600)
+        # Two competing icon-prefixed controls still fail as ambiguous.
+        second_icon = [word("R", 881, 140, "btn2"), word("Refresh", 902, 140, "btn2")]
+        with self.assertRaises(ocr.AmbiguousLabel):
+            ocr.find_label(icon_button + second_icon + prose, "Refresh")
+
+    def test_field_anchor_accepts_single_glyph_icon_prefix_but_rejects_word_prefix(self):
+        # Vision reads RefreshCw + "Refresh" as ["C", "Refresh"] in Bookmarks light theme,
+        # which bounds ("between", "Fixture", "Refresh", "Search").
+        words = [
+            word("C", 1008, 90, "refresh"), word("Refresh", 1025, 90, "refresh"),
+            word("D", 64, 105, "tree"), word("Fixture", 82, 105, "tree"),
+            word("Search", 359, 146, "search"),
+            word("G", 395, 289, "card"), word("Fixture", 412, 289, "card"),
+        ]
+        found = ocr.find_label(words, "Fixture", between=("Refresh", "Search"))
+        self.assertEqual((found["left"], found["top"]), (82, 105))
+        # Multi-character word prefixes must still never satisfy field=True.
+        with self.assertRaises(RuntimeError):
+            ocr.find_label([word("Premium", 100, 90, "row"), word("Model", 145, 90, "row"),
+                word("ID", 190, 90, "row")], "Model ID", field=True)
+        # Trailing prose in the same spatial group after a single-glyph prefix must not satisfy field=True.
+        with self.assertRaises(RuntimeError):
+            ocr.find_label([word("A", 100, 90, "row"), word("Refresh", 145, 90, "row"),
+                word("hint", 190, 90, "row")], "Refresh", field=True)
+        # A bare start-of-group field match still wins over an icon-prefixed match.
+        bare = [word("Refresh", 300, 90, "bare"), word("now", 360, 90, "bare")]
+        self.assertEqual(ocr.find_label(words + bare, "Refresh", field=True)["left"], 300)
 
 
 if __name__ == "__main__":

@@ -383,6 +383,20 @@ class MacMenuFailureState(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), 'compiled')
 
+    def test_capture_settings_accepts_stacked_sidebar_headings(self):
+        words = [
+            dict(text='SETTINGS', left=57.0, top=41.0, width=62.0, height=13.0, line='3'),
+            dict(text='Settings', left=70.0, top=75.0, width=75.0, height=16.0, line='4'),
+            dict(text='GitHub', left=365.0, top=238.0, width=46.0, height=13.0, line='21'),
+            dict(text='username', left=416.0, top=238.0, width=62.0, height=13.0, line='21'),
+        ]
+        window = owned_window(None)
+        window.screenshot = Mock()
+        with tempfile.TemporaryDirectory() as directory, patch.object(menus.ocr, 'recognize_macos', return_value=words):
+            image = Path(directory) / 'settings.png'
+            menus.capture_settings(window, image)
+            self.assertTrue(image.with_suffix('.words.json').exists())
+
     def test_escape_failure_after_a_good_capture_stays_fatal(self):
         escape = RuntimeError('osascript failed with exit 1: escape')
         boundary = OwnedDesktop(escape=escape)

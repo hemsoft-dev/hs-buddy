@@ -31,6 +31,7 @@ MARKERS = ("FIXTURE PAGE", "Buddy Fixture OK")
 NO_FOOTER = "no unique native status footer"
 DEFAULT_FILTERS = ["scale=iw*3:ih*3:flags=neighbor", "scale=iw*3:ih*3:flags=neighbor,format=gray,negate"]
 SMOOTH_FILTERS = ["scale=iw*3:ih*3:flags=neighbor", "scale=iw*2:ih*2:flags=lanczos,format=gray,negate"]
+GAMMA_FILTER = "scale=iw*3:ih*3:flags=neighbor,format=gray,negate,eq=gamma=0.45"
 SMOOTH = ".ocr-scale2-inverted"
 
 
@@ -97,7 +98,10 @@ class Replay:
         name, mode = Path(command[1]).name, command[command.index("--psm") + 1]
         suffix = name.replace("capture", "").replace(".png", "")
         self.footer_calls.append((suffix, mode))
-        return SimpleNamespace(stdout=self.footer(suffix, mode, LAYOUTS["footerTsv"][suffix][mode]))
+        recorded = LAYOUTS["footerTsv"].get(suffix, {}).get(mode)
+        if recorded is None:
+            recorded = LAYOUTS["footerTsv"][""]["11"].splitlines()[0] + "\n"
+        return SimpleNamespace(stdout=self.footer(suffix, mode, recorded))
 
     def __enter__(self):
         self.patches = [patch.object(settings, "run", side_effect=self.run),
@@ -131,13 +135,13 @@ class RetainedCompactCapture(unittest.TestCase):
         self.assertEqual(struct.unpack(">II", CAPTURE.read_bytes()[16:24]), (900, 650))
         self.assertEqual(PROVENANCE["engine"]["tesseract"], "tesseract 5.3.4")
 
-    def test_macos_default_profile_still_rejects_the_capture_in_all_nine_layouts(self):
+    def test_macos_default_profile_still_rejects_the_capture_in_all_layouts(self):
         for platform in ("darwin",):
             with self.subTest(platform=platform), Replay(self.directory) as replay:
                 with self.assertRaisesRegex(RuntimeError, NO_FOOTER):
                     self.check(replay, platform)
-                self.assertEqual(replay.filters, DEFAULT_FILTERS)
-                self.assertEqual(len(replay.footer_calls), 9)
+                self.assertEqual(replay.filters, DEFAULT_FILTERS + [GAMMA_FILTER])
+                self.assertEqual(len(replay.footer_calls), 12)
                 self.assertEqual(replay.crops, [])
 
     def test_direct_default_measurement_is_unchanged_on_linux(self):
@@ -167,7 +171,7 @@ class RetainedCompactCapture(unittest.TestCase):
         with Replay(self.directory, footer=lambda _s, _m, tsv: without(tsv, "prs", "schedules", "jobs")) as replay:
             with self.assertRaisesRegex(RuntimeError, NO_FOOTER):
                 self.check(replay)
-            self.assertEqual(len(replay.footer_calls), 9)
+            self.assertEqual(len(replay.footer_calls), 12)
             self.assertEqual(replay.crops, [])
 
     def test_labels_from_different_layouts_are_not_united(self):

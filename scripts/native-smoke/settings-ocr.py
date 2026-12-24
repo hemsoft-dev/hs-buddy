@@ -14,6 +14,19 @@ import sys
 
 # shell/status_bar.rs uses this height at 100% native zoom.
 STATUS_BAR_HEIGHT = 22.0
+# Windows.Media.Ocr.OcrEngine rejects bitmaps larger than 2,600 px on either axis.
+WINRT_MAX_DIMENSION = 2600
+
+
+def winrt_scale(image, preferred=3):
+    """Return the largest integer scale up to `preferred` within WinRT's 2,600 px limit."""
+    header = image.read_bytes()[:24] if image.is_file() else b""
+    if len(header) >= 24 and header[:8] == b"\x89PNG\r\n\x1a\n":
+        width, height = struct.unpack(">II", header[16:24])
+        longest = max(width, height)
+        if longest > 0:
+            return min(preferred, WINRT_MAX_DIMENSION // longest)
+    return preferred
 
 class AmbiguousLabel(RuntimeError):
     """A later OCR mode must not hide competing visible controls."""
@@ -179,7 +192,8 @@ def chrome_rows(words):
         if normalize(candidate["text"]) == "file":
             if matches_pattern(row, ("file", "view", "help")):
                 menus.append(candidate)
-        elif (matches_pattern(row, ("buddy", "edit", "view", "help"))
+        elif ((matches_pattern(row, ("buddy", "edit", "view", "help"))
+                    or matches_pattern(row, ("edit", "view", "help", "hemsoft", "buddy")))
                 and not any(normalize(word["text"]) == "file" for word in row)
                 and not any(abs(existing["top"] - candidate["top"])
                     <= max(existing["height"], candidate["height"]) / 2
@@ -237,7 +251,7 @@ def workspace_geometry(image, *, strip=(.6, .25)):
         raise RuntimeError("The workspace has no measured chrome bands")
     menu, tabs = runs[:2]
     menu_height, tab_height = menu[1] - menu[0], tabs[1] - tabs[0]
-    if not (menu[0] <= 2 and 0 < tabs[0] - menu[1] <= 3 and .85 <= tab_height/menu_height <= 1.2):
+    if not (menu[0] <= 2 and 0 <= tabs[0] - menu[1] <= 3 and .85 <= tab_height/menu_height <= 1.2):
         raise RuntimeError("The workspace chrome bands do not match the shell layout")
     image.with_suffix('.workspace-band.json').write_text(json.dumps(dict(
         captureSize=[width, height], menu=menu, workspace=tabs)), encoding='utf-8')
@@ -254,7 +268,13 @@ def workspace_target(image, labels):
     except AmbiguousLabel:
         raise
     except RuntimeError:
-        top, bottom = workspace_geometry(image)
+        try:
+            top, bottom = workspace_geometry(image)
+        except RuntimeError:
+            # Wave 1 centers the version badge near x=60%, which can intersect
+            # the default (0.6, 0.25) strip; retry on the farther-right blank
+            # strip that still enforces every chrome-band layout guard.
+            top, bottom = workspace_geometry(image, strip=(.8, .1))
         cropped = image.with_suffix('.workspace-band.png')
         flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 
@@ -299,28 +319,49 @@ def content_words(words, chrome=None, *, workspace_bottom=None):
 
 
 def sidebar_label(words, labels, *, workspace_bottom=None):
-    """PR modes sit left of the workspace Repositories control or collapsed PR header."""
+    """PR modes sit left of the workspace Repositories control or collapsed PR header,
+    and Automation views sit stacked below the sidebar Automation folder."""
     words = content_words(words, workspace_bottom=workspace_bottom)
     try:
         boundary = find_label(words, "Repositories", field=True)["left"]
     except AmbiguousLabel:
         raise
     except RuntimeError:
-        # Fresh Wave 1 PR lists collapse Repositories behind "Filters & navigation".
-        # Match the pull_list_header title on the exact same row as "Filters & navigation"
-        # (independent of the sidebar "GitHub" heading, which can share the tab bar row).
-        filters = find_label(words, "Filters & navigation")
-        row_band = max(16, 2 * filters["height"])
-        row_words = [
-            word for word in words
-            if abs(word["top"] - filters["top"]) <= row_band
-            and word["left"] + word["width"] < filters["left"]
-        ]
-        header = locate_label(
-            row_words,
-            "My Pull Requests|Needs Review|Recently Merged|Needs a nudge",
-        )
-        boundary = header["left"]
+        try:
+            # Fresh Wave 1 PR lists collapse Repositories behind "Filters & navigation".
+            # Match the pull_list_header title on the exact same row as "Filters & navigation"
+            # (independent of the sidebar "GitHub" heading, which can share the tab bar row).
+            filters = find_label(words, "Filters & navigation")
+            row_band = max(16, 2 * filters["height"])
+            row_words = [
+                word for word in words
+                if abs(word["top"] - filters["top"]) <= row_band
+                and word["left"] + word["width"] < filters["left"]
+            ]
+            header = locate_label(
+                row_words,
+                "My Pull Requests|Needs Review|Recently Merged|Needs a nudge",
+            )
+            boundary = header["left"]
+        except AmbiguousLabel:
+            raise
+        except RuntimeError:
+            # Automation sidebar items ("Jobs", "Schedules", "Runs") sit stacked
+            # directly below the top-row "Automation" folder heading (accepting
+            # the stacked "AUTOMATION" panel title + "Automation" group pair),
+            # keeping them separate from content controls like "Recent runs" and
+            # "Upcoming Scheduled Jobs" (and ignoring "AUTOMATION" inside job commands).
+            top_edge = min(word["top"] for word in words) if words else 0
+            top_words = [word for word in words if word["top"] <= top_edge + 64]
+            heading, _ = _locate_stacked_heading(top_words, "Automation")
+            column_limit = max(80, 6 * heading["height"])
+            sidebar_bottom = heading["top"] + heading["height"] + max(300, 25 * heading["height"])
+            scoped = [
+                word for word in words
+                if heading["top"] < word["top"] < sidebar_bottom
+                and abs(word["left"] - heading["left"]) <= column_limit
+            ]
+            return locate_label(scoped, labels)
     return locate_label([word for word in words if word["left"] + word["width"] < boundary], labels)
 
 
@@ -328,23 +369,132 @@ def sidebar_target(image, labels):
     # Pin one engine per platform, as for workspace tabs. A selected mode's
     # label also appears as the content heading, so content-only is ambiguous.
     engine = recognize_windows if sys.platform == "win32" else lambda path: recognize(path, 11)
+    def locate_from(words):
+        try:
+            _, bottom = chrome_rows(words)
+        except AmbiguousLabel:
+            raise
+        except RuntimeError:
+            # Sparse OCR can read File as Fie on Mac. Reuse the workspace tab
+            # locator's validated painted bands without changing target engines.
+            # Four mode tabs can occupy the default strip. The farther-right
+            # blank portion still has to pass every existing band-layout guard.
+            _, bottom = workspace_geometry(image, strip=(.8, .1))
+        return sidebar_label(words, labels, workspace_bottom=bottom)
     words = engine(image)
     if image.is_file():
         image.with_suffix('.sidebar-ocr.json').write_text(json.dumps(words), encoding='utf-8')
     try:
-        _, bottom = chrome_rows(words)
+        return locate_from(words)
     except AmbiguousLabel:
         raise
     except RuntimeError:
-        # Sparse OCR can read File as Fie on Mac. Reuse the workspace tab
-        # locator's validated painted bands without changing target engines.
-        # Four mode tabs can occupy the default strip. The farther-right
-        # blank portion still has to pass every existing band-layout guard.
-        _, bottom = workspace_geometry(image, strip=(.8, .1))
-    return sidebar_label(words, labels, workspace_bottom=bottom)
+        if not image.is_file():
+            raise
+    # Active sidebar rows render white text on the primary accent background,
+    # which 1x OCR can drop. Retry on scaled and inverted analysis copies with
+    # the same pinned platform engine, capping Windows retries to WinRT's
+    # 2,600 px maximum dimension and scaling bounds back to window pixels.
+    scale = winrt_scale(image, 3) if sys.platform == "win32" else 3
+    if scale < 1:
+        raise RuntimeError(f"Capture exceeds WinRT {WINRT_MAX_DIMENSION}px OCR limit")
+    retries = []
+    if scale > 1:
+        retries.append((f".sidebar-analysis-{scale}x.png", f"scale=iw*{scale}:ih*{scale}:flags=neighbor"))
+        retries.append((f".sidebar-analysis-{scale}x-inverted.png", f"scale=iw*{scale}:ih*{scale}:flags=neighbor,format=gray,negate"))
+    else:
+        retries.append((".sidebar-analysis-1x-inverted.png", "format=gray,negate"))
+    last_error = None
+    for suffix, filters in retries:
+        analysis = image.with_suffix(suffix)
+        subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", str(image),
+            "-vf", filters, "-frames:v", "1", str(analysis)],
+            capture_output=True, check=True, timeout=30,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+        raw = engine(analysis)
+        scaled = raw if scale == 1 else [dict(word, **{key: word[key] / scale for key in ("left", "top", "width", "height")}) for word in raw]
+        analysis.with_suffix('.sidebar-ocr.json').write_text(json.dumps(raw), encoding='utf-8')
+        try:
+            return locate_from(scaled)
+        except AmbiguousLabel:
+            raise
+        except RuntimeError as error:
+            last_error = error
+    raise last_error
 
 
 CLOCK_TIME = re.compile(r"\d:\d")
+
+
+def spatial_groups(words):
+    lines = {}
+    for word in words:
+        lines.setdefault(word["line"], []).append(word)
+    groups = []
+    for line in lines.values():
+        line.sort(key=lambda word: word["left"])
+        group = []
+        for word in line:
+            if group:
+                previous = group[-1]
+                gap = word["left"] - previous["left"] - previous["width"]
+                if gap > max(24, 2 * max(previous["height"], word["height"])):
+                    groups.append(group)
+                    group = []
+            group.append(word)
+        if group:
+            groups.append(group)
+    return groups
+
+
+def _locate_stacked_heading(words, label):
+    """Locate a sidebar heading, accepting a stacked panel title + group header
+    pair (and a single-glyph Apple Vision folder icon prefix) while rejecting
+    unrelated duplicate headings elsewhere in the window."""
+    wanted = normalize(label)
+    filtered = [word for word in words if normalize(word["text"])]
+    heading_matches = []
+    for line in spatial_groups(filtered):
+        if "".join(normalize(word["text"]) for word in line) == wanted:
+            span = line
+        elif (len(line) in (2, 3)
+                and all(len(normalize(word["text"])) == 1 for word in line[:-1])
+                and normalize(line[-1]["text"]) == wanted):
+            # OCR can read the tree chevron and/or folder icon beside a tree
+            # group header as one or two single-glyph tokens (e.g. "D Settings"
+            # or "v B Automation") in the same spatial group.
+            span = line[-1:]
+        else:
+            continue
+        left = min(word["left"] for word in span)
+        top = min(word["top"] for word in span)
+        right = max(word["left"] + word["width"] for word in span)
+        bottom = max(word["top"] + word["height"] for word in span)
+        heading_matches.append(dict(left=left, top=top, width=right - left, height=bottom - top))
+    if len(heading_matches) == 1:
+        return heading_matches[0], False
+    if len(heading_matches) == 2:
+        ordered = sorted(heading_matches, key=lambda item: item["top"])
+        top_heading, lower_heading = ordered[0], ordered[1]
+        vertical_gap = lower_heading["top"] - top_heading["top"]
+        scale_limit = max(80, 6 * max(top_heading["height"], lower_heading["height"]))
+        if abs(lower_heading["left"] - top_heading["left"]) <= scale_limit and 0 < vertical_gap <= scale_limit:
+            return lower_heading, True
+        raise AmbiguousLabel(f"Cannot locate '{label}' unambiguously: observed {len(heading_matches)} visible matches")
+    if len(heading_matches) > 2:
+        raise AmbiguousLabel(f"Cannot locate '{label}' unambiguously: observed {len(heading_matches)} visible matches")
+    raise RuntimeError(f"Expected exactly one visible '{label}' label, observed 0")
+
+
+def _locate_settings_heading(words):
+    return _locate_stacked_heading(words, "Settings")
+
+
+def find_settings_heading(words):
+    """Locate the Settings sidebar heading, accepting the stacked 'SETTINGS'
+    panel header and 'Settings' tree group header pair while rejecting
+    unrelated duplicate 'Settings' headings elsewhere in the window."""
+    return _locate_settings_heading(words)[0]
 
 
 def find_label(words, label, navigation=False, field=False, exact_line=False, tab=False, content=False, between=None):
@@ -371,7 +521,7 @@ def find_label(words, label, navigation=False, field=False, exact_line=False, ta
         words = [word for word in words if start["top"] < word["top"] and (end is None or word["top"] < end["top"])]
     if field:
         try:
-            heading = find_label(words, "Settings", exact_line=True)
+            heading = find_settings_heading(words)
             # Glyph bounding boxes differ slightly even at the same layout x.
             # The recorded heading S starts at 81 while Accent's A starts at 80.
             content_left = heading["left"] - max(4, heading["height"] // 2)
@@ -385,24 +535,8 @@ def find_label(words, label, navigation=False, field=False, exact_line=False, ta
     # so grouping, gaps and exact-group ranking are unchanged; only a span
     # that contains it cannot match.
     clock_free = ":" not in label
-    lines = {}
-    for word in words:
-        lines.setdefault(word["line"], []).append(word)
     matches = []
-    groups = []
-    for line in lines.values():
-        line.sort(key=lambda word: word["left"])
-        group = []
-        for word in line:
-            if group:
-                previous = group[-1]
-                gap = word["left"] - previous["left"] - previous["width"]
-                if gap > max(24, 2 * max(previous["height"], word["height"])):
-                    groups.append(group)
-                    group = []
-            group.append(word)
-        if group:
-            groups.append(group)
+    groups = spatial_groups(words)
     # Field labels are short, so longer groups are prose. A requested label
     # with more words still bounds its own group, never a longer line.
     longest = max(5, len(label.split()))
@@ -412,7 +546,11 @@ def find_label(words, label, navigation=False, field=False, exact_line=False, ta
         # A field label starts its spatial group. OCR may combine the sidebar
         # and both account columns into one line. A missing Model ID must still
         # never fall back to the adjacent words in Premium model ID.
-        for start in ([0] if field else range(len(line))):
+        # Allow a single-glyph OCR'd icon prefix (for example Vision reading
+        # RefreshCw + "Refresh" as ["C", "Refresh"]) as a lower-priority
+        # icon_exact match when no bare start-of-group match exists.
+        starts = ([0, 1] if len(line) > 1 and len(normalize(line[0]["text"])) == 1 else [0]) if field else range(len(line))
+        for start in starts:
             for end in range(start + 1, len(line) + 1):
                 span = line[start:end]
                 if "".join(normalize(word["text"]) for word in span) != wanted:
@@ -420,49 +558,52 @@ def find_label(words, label, navigation=False, field=False, exact_line=False, ta
                 if clock_free and any(CLOCK_TIME.search(word["text"]) for word in span):
                     continue
                 exact = start == 0 and end == len(line)
+                icon_exact = (not exact and start == 1 and end == len(line)
+                    and len(normalize(line[0]["text"])) == 1)
+                if field and start == 1 and not icon_exact:
+                    continue
                 if exact_line and not exact:
                     continue
                 left = min(word["left"] for word in span)
                 top = min(word["top"] for word in span)
                 right = max(word["left"] + word["width"] for word in span)
                 bottom = max(word["top"] + word["height"] for word in span)
-                matches.append(dict(left=left, top=top, width=right-left, height=bottom-top, exact=exact))
+                matches.append(dict(left=left, top=top, width=right-left, height=bottom-top,
+                    exact=exact, icon_exact=icon_exact, bare_start=start == 0))
     if navigation:
-        # The Settings sidebar renders both a "SETTINGS" panel header and a
-        # "Settings" tree group header stacked in the left sidebar column.
-        # Accept either a single heading or that stacked pair while rejecting
-        # unrelated duplicate headings elsewhere in the window.
-        heading_matches = []
-        for line in groups:
-            if "".join(normalize(word["text"]) for word in line) != "settings":
-                continue
-            left = min(word["left"] for word in line)
-            top = min(word["top"] for word in line)
-            right = max(word["left"] + word["width"] for word in line)
-            bottom = max(word["top"] + word["height"] for word in line)
-            heading_matches.append(dict(left=left, top=top, width=right - left, height=bottom - top))
-        if len(heading_matches) == 1:
-            heading = heading_matches[0]
-        elif len(heading_matches) == 2:
-            ordered = sorted(heading_matches, key=lambda item: item["top"])
-            top_heading, lower_heading = ordered[0], ordered[1]
-            vertical_gap = lower_heading["top"] - top_heading["top"]
-            if abs(lower_heading["left"] - top_heading["left"]) <= 80 and 0 < vertical_gap <= 80:
-                heading = lower_heading
-            else:
-                raise AmbiguousLabel(f"Cannot locate 'Settings' unambiguously: observed {len(heading_matches)} visible matches")
-        elif len(heading_matches) > 2:
-            raise AmbiguousLabel(f"Cannot locate 'Settings' unambiguously: observed {len(heading_matches)} visible matches")
-        else:
-            raise RuntimeError("Expected exactly one visible 'Settings' label, observed 0")
+        heading, stacked_heading = _locate_settings_heading(words)
         strip_bottom = heading["top"] + heading["height"] + 70
-        sidebar_bottom = heading["top"] + heading["height"] + 500
+        sidebar_bottom = heading["top"] + heading["height"] + max(500, 35 * heading["height"])
+        column_limit = max(80, 6 * heading["height"])
+        tight_column_limit = max(24, 2 * heading["height"])
         sidebar_matches = [
             match for match in matches
             if heading["top"] < match["top"] < sidebar_bottom
-            and abs(match["left"] - heading["left"]) <= 80
+            and abs(match["left"] - heading["left"]) <= column_limit
         ]
-        if sidebar_matches:
+        # In the vertical Settings sidebar layout, never fall back to the legacy
+        # horizontal strip band when the active sidebar row is missed by 1x OCR;
+        # doing so would click the non-clickable content heading (e.g. Accounts
+        # at left=331, top=103) instead of letting locate_image retry at 3x/WinRT.
+        settings_categories = (
+            "accounts", "appearance", "pullrequests", "copilot",
+            "notifications", "weather", "advanced",
+        )
+        non_first_categories = settings_categories[1:]
+        has_vertical_sidebar = stacked_heading or any(
+            (
+                strip_bottom <= min(w["top"] for w in line) < sidebar_bottom
+                and abs(min(w["left"] for w in line) - heading["left"]) <= column_limit
+                and any(cat in "".join(normalize(w["text"]) for w in line) for cat in settings_categories)
+            )
+            or (
+                heading["top"] < min(w["top"] for w in line) < sidebar_bottom
+                and abs(min(w["left"] for w in line) - heading["left"]) <= tight_column_limit
+                and any(cat in "".join(normalize(w["text"]) for w in line) for cat in non_first_categories)
+            )
+            for line in groups
+        )
+        if sidebar_matches or has_vertical_sidebar:
             matches = sidebar_matches
         else:
             matches = [match for match in matches if heading["top"] < match["top"] < strip_bottom]
@@ -476,13 +617,22 @@ def find_label(words, label, navigation=False, field=False, exact_line=False, ta
     # A complete spatial label identifies the control more precisely than
     # the same word embedded in status/help prose. Two complete labels still
     # fail below; never resolve competing controls by their discovery order.
+    # When no bare exact label exists, an icon-prefixed control label (for
+    # example Vision reading RefreshCw + "Refresh" as ["S", "Refresh"]) still
+    # beats the same word embedded in prose, while competing icon labels fail.
+    if field and any(match["bare_start"] for match in matches):
+        matches = [match for match in matches if match["bare_start"]]
     if any(match["exact"] for match in matches):
         matches = [match for match in matches if match["exact"]]
+    elif any(match["icon_exact"] for match in matches):
+        matches = [match for match in matches if match["icon_exact"]]
     if len(matches) > 1:
         raise AmbiguousLabel(f"Cannot locate '{label}' unambiguously: observed {len(matches)} visible matches")
     if not matches:
         raise RuntimeError(f"Expected exactly one visible '{label}' label, observed {len(matches)}")
     matches[0].pop("exact")
+    matches[0].pop("icon_exact")
+    matches[0].pop("bare_start")
     return matches[0]
 
 
@@ -618,8 +768,12 @@ def aligned_save(words, label, column_sibling=None):
     nearest = min(word["top"] for word in candidates)
     candidates = [word for word in candidates if word["top"] < nearest + label["height"]]
     if len(candidates) != 1:
-        raise RuntimeError("The field's aligned Save button is ambiguous")
-    return candidates[0]
+        raise AmbiguousLabel("The field's aligned Save button is ambiguous")
+    # Return geometry only (matching find_label/aligned_control) so transient
+    # OCR block/line indices or "Save"/"save" casing jitter cannot break macOS
+    # target stability checks.
+    button = candidates[0]
+    return {key: button[key] for key in ("left", "top", "width", "height") if key in button}
 
 
 def aligned_control(words, label, text):
@@ -752,19 +906,92 @@ def locate_image(image, labels, navigation=False, field=False, save_row=False, t
                     analysis.with_suffix(f".ocr-{mode}.json").write_text(json.dumps(raw), encoding="utf-8")
                     if isinstance(error, AmbiguousLabel):
                         raise
+        # White text on saturated blue primary buttons (e.g. light-theme "+ Add")
+        # loses contrast in standard grayscale negation because blue contributes
+        # luminance. Negating the red plane maps pure blue to white and white text
+        # to black while keeping bounds in window pixels; checking psm 3 as well
+        # recovers buttons beside bright blue focus rings (Ubuntu Appearance Save).
+        red_inverted = image.with_suffix(".ocr-analysis-3x-red-inverted.png")
+        subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", str(image),
+            "-vf", "scale=iw*3:ih*3:flags=neighbor,format=gbrp,extractplanes=r,negate,format=gray",
+            "-frames:v", "1", str(red_inverted)],
+            capture_output=True, check=True, timeout=30,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+        for mode in (6, 3):
+            raw = recognize(red_inverted, mode)
+            words = [dict(word, **{key: word[key] / 3 for key in ("left", "top", "width", "height")}) for word in raw]
+            try:
+                label = locate_label(words, labels, navigation, field, tab, content=content, between=between)
+                if save_row:
+                    label["save"] = aligned_save(words, label, column_sibling=column_sibling)
+                if row_control is not None:
+                    label["row_control"] = aligned_control(words, label, row_control)
+                return label
+            except RuntimeError as error:
+                red_inverted.with_suffix(f".ocr-{mode}.json").write_text(json.dumps(raw), encoding="utf-8")
+                if isinstance(error, AmbiguousLabel):
+                    raise
+        # A light-theme blue focus ring can hide an adjacent Save button from
+        # grayscale Tesseract; the blue plane fades blue rings into the white card.
+        blue_plane = image.with_suffix(".ocr-analysis-blue.png")
+        subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", str(image),
+            "-vf", "format=gbrp,extractplanes=b,format=gray",
+            "-frames:v", "1", str(blue_plane)],
+            capture_output=True, check=True, timeout=30,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+        raw = recognize(blue_plane, 11)
+        try:
+            label = locate_label(raw, labels, navigation, field, tab, content=content, between=between)
+            if save_row:
+                label["save"] = aligned_save(raw, label, column_sibling=column_sibling)
+            if row_control is not None:
+                label["row_control"] = aligned_control(raw, label, row_control)
+            return label
+        except RuntimeError as error:
+            blue_plane.with_suffix(".ocr-11.json").write_text(json.dumps(raw), encoding="utf-8")
+            if isinstance(error, AmbiguousLabel):
+                raise
         if sys.platform in ("win32", "darwin"):
             # Native OCR can read controls that Tesseract's sparse
-            # segmentation misses. Use the untouched capture and identical
-            # matching rules, never a guessed point or a relaxed label.
+            # segmentation misses. Use the untouched capture first and only
+            # prepare/fall back to a negated red-plane copy if the original
+            # misses, keeping Windows images within WinRT's 2,600 px limit and
+            # scaling bounds back to window pixels.
             engine = recognize_windows if sys.platform == "win32" else recognize_macos
-            words = engine(image)
-            image.with_suffix(f".ocr-{sys.platform}.json").write_text(json.dumps(words), encoding="utf-8")
-            label = locate_label(words, labels, navigation, field, tab, content=content, between=between)
-            if save_row:
-                label["save"] = aligned_save(words, label, column_sibling=column_sibling)
-            if row_control is not None:
-                label["row_control"] = aligned_control(words, label, row_control)
-            return label
+            if sys.platform == "win32":
+                scale = winrt_scale(image, 3)
+                attempts = []
+                if scale >= 1:
+                    attempts.append((lambda: image, 1))
+                    if scale == 3:
+                        attempts.append((lambda: red_inverted, 3))
+                    else:
+                        def prepare_winrt_red(scale=scale):
+                            winrt_red = image.with_suffix(f".ocr-analysis-{scale}x-red-inverted.png")
+                            vf = (f"scale=iw*{scale}:ih*{scale}:flags=neighbor," if scale > 1 else "") + "format=gbrp,extractplanes=r,format=gray,negate"
+                            subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", str(image),
+                                "-vf", vf, "-frames:v", "1", str(winrt_red)],
+                                capture_output=True, check=True, timeout=30,
+                                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+                            return winrt_red
+                        attempts.append((prepare_winrt_red, scale))
+            else:
+                attempts = [(lambda: image, 1), (lambda: red_inverted, 3)]
+            for index, (get_target, scale) in enumerate(attempts):
+                target_image = get_target()
+                raw = engine(target_image)
+                target_image.with_suffix(f".ocr-{sys.platform}.json").write_text(json.dumps(raw), encoding="utf-8")
+                words = raw if scale == 1 else [dict(word, **{key: word[key] / scale for key in ("left", "top", "width", "height")}) for word in raw]
+                try:
+                    label = locate_label(words, labels, navigation, field, tab, content=content, between=between)
+                    if save_row:
+                        label["save"] = aligned_save(words, label, column_sibling=column_sibling)
+                    if row_control is not None:
+                        label["row_control"] = aligned_control(words, label, row_control)
+                    return label
+                except RuntimeError as error:
+                    if isinstance(error, AmbiguousLabel) or index == len(attempts) - 1:
+                        raise
     raise RuntimeError(f"No OCR mode found the visible label {labels!r} unambiguously")
 
 
@@ -781,8 +1008,9 @@ def main():
     parser.add_argument("--sidebar", action="store_true")
     parser.add_argument("--save-row", action="store_true")
     parser.add_argument("--column-sibling")
+    parser.add_argument("--sparse-only", action="store_true")
     args = parser.parse_args()
-    print(json.dumps(locate_image(args.image, args.label, args.navigation, args.field, save_row=args.save_row, tab=args.tab, content=args.content, between=args.between_labels, workspace=args.workspace, sidebar=args.sidebar, column_sibling=args.column_sibling)))
+    print(json.dumps(locate_image(args.image, args.label, args.navigation, args.field, save_row=args.save_row, tab=args.tab, content=args.content, between=args.between_labels, workspace=args.workspace, sidebar=args.sidebar, sparse_only=args.sparse_only, column_sibling=args.column_sibling)))
 
 
 if __name__ == "__main__":

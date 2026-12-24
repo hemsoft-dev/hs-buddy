@@ -135,7 +135,8 @@ def add_and_delete(driver, theme, victim):
     # Tesseract read its "GPUI" as "GPUL" or "GPU" in every layout of the
     # Windows light capture (run 45669020415), so Rust Book, the other Rust
     # bookmark under Development, stands for the category's cards here.
-    github.check(flow / f"category-{theme}.png", "All bookmarks", "In Development", "Rust", "Web", "Rust Book",
+    # On Ubuntu, the category dropdown ellipsizes "In Development" to "In Develop...".
+    github.check(flow / f"category-{theme}.png", "All bookmarks", "In Develop", "Rust", "Web", "Rust Book",
         "MDN reference", absent=("Morning news",))
     github.check(flow / f"editor-{theme}.png", "New bookmark", "URL", "Title", "Category", "Tags", "Add bookmark")
     # "Bookmark added." is waited for before Reading is chosen, which clears it;

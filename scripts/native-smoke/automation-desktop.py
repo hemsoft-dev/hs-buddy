@@ -250,12 +250,12 @@ def qualify_runs(driver, backend, output, workspace, sentinel):
         # The queued notice clears when the run settles and the list moves up a
         # line. History can show Completed one dispatcher tick before that, while
         # the run is still being reported; the notice clears with "Dispatcher idle".
-        ("content", "Runs"), ("wait_text", "Completed"), ("wait_text", "Dispatcher idle"), ("sleep", 1),
+        ("sidebar", "Runs"), ("wait_text", "Completed"), ("wait_text", "Dispatcher idle"), ("sleep", 1),
         ("content", "Show output"),
         ("wait_text", "NATIVEAUTOMATIONREADY"), ("capture", "output-dark"),
-        ("input", "Filter", "Long job"), ("content", "Jobs"), ("sleep", 1),
+        ("input", "Filter", "Long job"), ("sidebar", "Jobs"), ("sleep", 1),
         ("content", "Run now"), ("content", "Queue run"), ("sleep", 1),
-        ("content", "Runs"), ("sleep", 1), ("content", "Show output"),
+        ("sidebar", "Runs"), ("sleep", 1), ("content", "Show output"),
         ("wait_text", "NATIVESTARTED"), ("capture", "running-dark"),
         ("content", "Cancel run"), ("wait_text", "Cancelled"), ("sleep", 2), ("capture", "cancelled-dark"),
         *RUN_VIEW_DARK_STEPS,
@@ -282,9 +282,9 @@ def qualify_editing(driver, backend, config, echo, long):
         value.setdefault("automation", {}).update(scheduleForecastDays=7)))
     # The list chosen in runs-dark is what the restarted app opens History with.
     restarted = driver.drive("restart-light", [
-        ("content", "Runs"), ("sleep", 2), ("capture", "history-after-restart-light"),
+        ("sidebar", "Runs"), ("sleep", 2), ("capture", "history-after-restart-light"),
         *RUN_VIEW_LIGHT_STEPS,
-        ("content", "Jobs"), ("content", "New job"), ("sleep", 1), ("capture", "new-job-light"),
+        ("sidebar", "Jobs"), ("content", "New job"), ("sleep", 1), ("capture", "new-job-light"),
         ("input", "Name", "Native created job"), ("input", "Command", "echo native_created"),
         ("content", "Save"), ("sleep", 3),
         ("input", "Filter", "Native created"), ("sleep", 1), ("capture", "job-created-light"),
@@ -293,12 +293,12 @@ def qualify_editing(driver, backend, config, echo, long):
         # Schedule button is located below the job's title.
         ("between", "Schedule", "Native created job"), ("sleep", 1), ("input", "Name", "Native weekdays"),
         ("content", "Run the latest missed"), ("capture", "schedule-editor-light"), ("content", "Save"), ("sleep", 3),
-        ("content", "Schedules"), ("sleep", 1), ("capture", "schedule-created-light"),
+        ("sidebar", "Schedules"), ("sleep", 1), ("capture", "schedule-created-light"),
         # Scroll to each schedule button before clicking it, in case the
         # 1044x788 Windows window leaves it below the fold.
         ("wait_scroll_text", "Pause"), ("content", "Pause"), ("sleep", 3), ("capture", "schedule-paused-light"),
         ("wait_scroll_text", "Details"), ("content", "Details"), ("sleep", 2), ("capture", "schedule-detail-light"),
-        ("content", "Runs"), ("sleep", 1), ("content", "Cleanup old runs"), ("capture", "cleanup-confirm-light"),
+        ("sidebar", "Runs"), ("sleep", 1), ("content", "Cleanup old runs"), ("capture", "cleanup-confirm-light"),
         ("content", "Delete"), ("sleep", 3), ("capture", "cleanup-done-light"),
     ])
     github.check(restarted / "history-after-restart-light.png", "Completed", "Cancelled", "Echo job", "Long job",
@@ -341,12 +341,9 @@ def qualify_editing(driver, backend, config, echo, long):
 
     # Echo and Long job commands contain NATIVE markers; filter on the full name.
     changed = driver.drive("change-light", [
-        ("input", "Filter", "Native created"), ("content", "Schedules"), ("sleep", 1),
+        ("input", "Filter", "Native created"), ("sidebar", "Schedules"), ("sleep", 1),
         ("content", "Delete"), ("capture", "schedule-delete-light"), ("content", "Delete schedule"), ("sleep", 3),
-        # The Schedules pane's "Upcoming Scheduled Jobs" heading is a second
-        # visible "Jobs" (and the driver's "sidebar" action is the GitHub
-        # PR-mode list), so leave through History, where "Jobs" is unique.
-        ("content", "Runs"), ("sleep", 1), ("content", "Jobs"), ("sleep", 1),
+        ("sidebar", "Runs"), ("sleep", 1), ("sidebar", "Jobs"), ("sleep", 1),
         ("content", "Edit"), ("sleep", 1), ("capture", "edit-job-light"),
         ("input", "Command", "echo native_updated"), ("content", "Save"), ("sleep", 3),
         ("resize", 900, 650), ("sleep", 1), ("capture", "compact-light"),
