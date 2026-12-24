@@ -279,8 +279,8 @@ describe('desktop package qualification workflow', () => {
 
   it('qualifies packages before CI can complete', () => {
     const ciComplete = workflow.split('  ci-complete:')[1]?.split(/\n {2}[\w-]+:/, 1)[0]
-
-    expect(parseNeeds(ciComplete)).toContain('package-smoke')
+    for (const job of ['scope', 'package-smoke', 'package-smoke-macos'])
+      expect(parseNeeds(ciComplete)).toContain(job)
     expect(workflow).toContain('if-no-files-found: warn')
     expect(workflow).toContain('release/package-smoke*.log')
     expect(workflow).toMatch(/name: Upload failed distributable\n\s+if: failure\(\)/)

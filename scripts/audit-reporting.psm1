@@ -169,6 +169,7 @@ function Get-AuditCIScope {
         'crap' = @('CRAP Score'); 'crap-coverage' = @('CRAP Score')
     }
     $excluded = @{
+        'scope' = 'Hosted PR versus main tier classification is not local qualification'
         'benchmarks' = 'Requires controlled hosted benchmark environment and maintained comparison artifacts'
         'memory-policy' = 'Hosted change classification is not packaged memory measurement'
         'mutation' = 'Independent Stryker gate; run bun run test:mutation separately'
@@ -179,7 +180,8 @@ function Get-AuditCIScope {
         'test-electron-e2e' = 'Requires Electron runtime and display environment; run bun run test:e2e:electron separately'
         'electron-memory-sample' = 'Requires packaged Windows app and three controlled memory samples'
         'test-electron-memory' = 'Requires hosted classification and qualified packaged-memory samples'
-        'package-smoke' = 'Requires Windows, Linux and both macOS architectures with installer execution'
+        'package-smoke' = 'Requires Windows and Linux installer execution on hosted runners'
+        'package-smoke-macos' = 'Requires macOS Intel and Apple silicon DMG qualification on hosted runners'
         'lighthouse' = 'Requires Chrome and separate E2E-mode build; run bun run lhci separately'
         'ci-feedback' = 'Hosted fast-feedback aggregate; local subset does not satisfy this check'
         'ci-complete' = 'Hosted final qualification aggregate; local baseline is not complete CI qualification'

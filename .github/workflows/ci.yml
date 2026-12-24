@@ -21,7 +21,30 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  scope:
+    runs-on: ubuntu-latest
+    outputs:
+      tier: ${{ steps.scope.outputs.tier }}
+      benchmarks: ${{ steps.scope.outputs.benchmarks }}
+      electron_memory: ${{ steps.scope.outputs.electron_memory }}
+      package_smoke: ${{ steps.scope.outputs.package_smoke }}
+      package_smoke_macos: ${{ steps.scope.outputs.package_smoke_macos }}
+      policy_json: ${{ steps.scope.outputs.policy_json }}
+    steps:
+      - name: Checkout repository and comparison history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Setup Bun
+        uses: ./.github/actions/setup-bun
+      - name: Classify CI scope tier
+        id: scope
+        run: bun scripts/ci-scope-policy.ts
+
   benchmarks:
+    needs: scope
+    if: needs.scope.outputs.benchmarks == 'run'
     uses: ./.github/workflows/benchmarks.yml
 
   memory-policy:
@@ -544,8 +567,8 @@ jobs:
           retention-days: 7
 
   electron-memory-sample:
-    needs: memory-policy
-    if: needs.memory-policy.outputs.mode == 'run'
+    needs: [scope, memory-policy]
+    if: needs.scope.outputs.electron_memory == 'run' && needs.memory-policy.outputs.mode == 'run'
     runs-on: windows-latest
     timeout-minutes: 25
     strategy:
@@ -650,7 +673,8 @@ jobs:
 
   package-smoke:
     name: Package smoke (${{ matrix.name }})
-    needs: typecheck
+    needs: [scope, typecheck]
+    if: needs.scope.outputs.package_smoke == 'run'
     timeout-minutes: 50
     strategy:
       fail-fast: false
@@ -669,18 +693,6 @@ jobs:
             target: deb
             platform: linux
             arch: x64
-          - name: macOS Intel
-            runner: macos-15-intel
-            builder-platform: mac
-            target: dmg
-            platform: darwin
-            arch: x64
-          - name: macOS Apple silicon
-            runner: macos-15
-            builder-platform: mac
-            target: dmg
-            platform: darwin
-            arch: arm64
     runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout repository
@@ -765,22 +777,8 @@ jobs:
           -ReleaseDirectory release
           -InstallDirectory (Join-Path $env:RUNNER_TEMP 'Buddy-installed')
 
-      - name: Mount macOS distributable
-        if: runner.os == 'macOS'
-        run: |
-          dmg="$(find release -type f -name '*.dmg' -print -quit)"
-          mount="$RUNNER_TEMP/buddy-dmg"
-          hdiutil attach "$dmg" -nobrowse -readonly -mountpoint "$mount"
-          executable="$mount/Buddy.app/Contents/MacOS/Buddy"
-          test -x "$executable"
-          echo "BUDDY_PACKAGE_EXECUTABLE=$executable" >> "$GITHUB_ENV"
-
       - name: Start packaged application
         run: bun run package:smoke -- ${{ matrix.platform }} ${{ matrix.arch }}
-
-      - name: Unmount macOS distributable
-        if: always() && runner.os == 'macOS'
-        run: hdiutil detach "$RUNNER_TEMP/buddy-dmg" || true
 
       - name: Upload startup diagnostics
         if: always()
@@ -801,6 +799,118 @@ jobs:
           path: |
             release/**/*.exe
             release/**/*.deb
+          if-no-files-found: warn
+          retention-days: 7
+
+  package-smoke-macos:
+    name: Package smoke (${{ matrix.name }})
+    needs: [scope, typecheck]
+    if: needs.scope.outputs.package_smoke_macos == 'run'
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS Intel
+            runner: macos-15-intel
+            builder-platform: mac
+            target: dmg
+            platform: darwin
+            arch: x64
+          - name: macOS Apple silicon
+            runner: macos-15
+            builder-platform: mac
+            target: dmg
+            platform: darwin
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node-version || '24.12.0' }}
+
+      - name: Setup Bun
+        uses: ./.github/actions/setup-bun
+
+      # A stalled cache restore once consumed the whole job timeout on macOS.
+      # The cache only saves time, so fall back to a cold install instead.
+      - name: Cache Bun dependencies
+        id: bun-cache
+        timeout-minutes: 5
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-${{ runner.arch }}-bun-v2-${{ hashFiles('bun.lock', '.github/actions/setup-bun/action.yml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-bun-v2-
+
+      - name: Install dependencies
+        timeout-minutes: 10
+        run: bun install --frozen-lockfile
+
+      - name: Save Bun dependencies cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bun-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 5
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ steps.bun-cache.outputs.cache-primary-key }}
+
+      - name: Qualify node-pty prebuilt binary
+        run: bun run native:pty
+
+      - name: Build application
+        run: bunx vite build
+        env:
+          VITE_CONVEX_URL: https://placeholder-package-ci.convex.cloud
+
+      - name: Build distributable
+        run: bunx electron-builder --${{ matrix.builder-platform }} ${{ matrix.target }} --${{ matrix.arch }} --publish never --config.npmRebuild=false
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+          ELECTRON_BUILDER_CACHE: ${{ runner.temp }}/electron-builder-cache
+
+      - name: Mount macOS distributable
+        run: |
+          dmg="$(find release -type f -name '*.dmg' -print -quit)"
+          mount="$RUNNER_TEMP/buddy-dmg"
+          hdiutil attach "$dmg" -nobrowse -readonly -mountpoint "$mount"
+          executable="$mount/Buddy.app/Contents/MacOS/Buddy"
+          test -x "$executable"
+          echo "BUDDY_PACKAGE_EXECUTABLE=$executable" >> "$GITHUB_ENV"
+
+      - name: Start packaged application
+        run: bun run package:smoke -- ${{ matrix.platform }} ${{ matrix.arch }}
+
+      - name: Unmount macOS distributable
+        if: always()
+        run: hdiutil detach "$RUNNER_TEMP/buddy-dmg" || true
+
+      - name: Upload startup diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: package-smoke-${{ matrix.platform }}-${{ matrix.arch }}
+          path: |
+            release/package-smoke*.json
+            release/package-smoke*.log
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Upload failed distributable
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: failed-package-${{ matrix.platform }}-${{ matrix.arch }}
+          path: |
             release/**/*.dmg
           if-no-files-found: warn
           retention-days: 7
@@ -883,8 +993,8 @@ jobs:
 
   test-electron-memory:
     runs-on: ubuntu-latest
-    needs: [memory-policy, electron-memory-sample]
-    if: always()
+    needs: [scope, memory-policy, electron-memory-sample]
+    if: always() && needs.scope.outputs.electron_memory == 'run'
     steps:
       - name: Validate qualification policy and sample jobs
         env:
@@ -1015,11 +1125,21 @@ jobs:
   ci-complete:
     runs-on: ubuntu-latest
     needs:
-      [ci-feedback, test-electron-memory, package-smoke, react-doctor, lighthouse, benchmarks, crap]
+      [scope, ci-feedback, test-electron-memory, package-smoke, package-smoke-macos, react-doctor, lighthouse, benchmarks, crap]
     if: always()
     steps:
       - name: Check final qualification
         env:
           RESULTS: ${{ toJSON(needs) }}
+          SCOPE_RESULT: ${{ needs.scope.result }}
+          SCOPE_POLICY: ${{ needs.scope.outputs.policy_json }}
         run: |
-          echo "$RESULTS" | jq -e 'all(.[]; .result == "success")'
+          test "$SCOPE_RESULT" = success
+          test -n "$SCOPE_POLICY"
+          jq -en --argjson results "$RESULTS" --argjson policy "$SCOPE_POLICY" '
+            ($policy | type == "object") and
+            ($results | to_entries | all(
+              .value.result == "success" or
+              (.value.result == "skipped" and ($policy[.key] == "skip"))
+            ))
+          '

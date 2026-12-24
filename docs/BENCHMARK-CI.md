@@ -1,14 +1,17 @@
-# Pre-merge benchmark gate
+# Benchmark qualification gate
 
-CI calls `.github/workflows/benchmarks.yml` for pull requests, main pushes,
-merge groups, scheduled runs, and manual dispatch. `ci-complete` requires that
-call to succeed. The standalone benchmark workflow also supports manual dispatch;
-main trend runs now come through CI, avoiding a duplicate workflow per push.
+CI calls `.github/workflows/benchmarks.yml` on `main` pushes, merge groups,
+scheduled runs, manual dispatches, and pull requests carrying the `full-qual`
+label. Regular pull requests defer `benchmarks` through `scripts/ci-scope-policy.ts`,
+and `ci-complete` accepts `skipped` only when `scope` explicitly deferred it.
+On `main` pushes and scheduled runs, `.github/workflows/benchmarks.yml` resolves
+the most recent successful `main` push CI run SHA (`BENCH_BASELINE_SHA`) so
+intermediate commits never hide a regression.
 
 ## Scope and advisory decisions
 
-Every PR receives a benchmark job. `scripts/bench-policy.ts` classifies its
-changes before dependency installation or measurements:
+When `benchmarks.yml` runs, `scripts/bench-policy.ts` classifies the diff
+before dependency installation or measurements:
 
 - Runtime changes under `src`, `electron`, `convex`, `shared`, or `perf`, lockfile
   changes, dependency changes, and CI wiring changes run a blocking comparison.

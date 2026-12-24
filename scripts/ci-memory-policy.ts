@@ -18,9 +18,10 @@ function metadataOnly(change: Change): boolean {
 
 function cannotAffectMemory(change: Change): boolean {
   return (
-    /^(docs\/|e2e\/)/.test(change.path) ||
+    /^(docs|e2e|rust|scripts\/native-smoke)\//.test(change.path) ||
     /^(README|CHANGELOG|CONTRIBUTING)\.md$/.test(change.path) ||
     change.path === 'playwright.config.ts' ||
+    change.path === 'Package.swift' ||
     metadataOnly(change)
   )
 }

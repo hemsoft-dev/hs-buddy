@@ -10,12 +10,20 @@ describe('memory qualification selection', () => {
       expect(memoryPolicy(event, true, changes(['docs/guide.md'])).mode).toBe('run')
     }
   )
-  it('skips browser-test and documentation changes on PRs', () => {
+  it('skips browser-test, native-only, and documentation changes on PRs', () => {
     expect(
       memoryPolicy(
         'pull_request',
         false,
-        changes(['e2e/fixtures.ts', 'playwright.config.ts', 'docs/testing.md', 'README.md'])
+        changes([
+          'e2e/fixtures.ts',
+          'playwright.config.ts',
+          'docs/testing.md',
+          'README.md',
+          'rust/crates/buddy-app/src/main.rs',
+          'scripts/native-smoke/tab-menu-desktop.py',
+          'Package.swift',
+        ])
       ).mode
     ).toBe('skip')
   })
