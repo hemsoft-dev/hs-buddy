@@ -313,6 +313,25 @@ jobs:
         if: github.event_name != 'workflow_dispatch' || inputs.package_run_id == ''
         run: cargo build --locked -p buddy-core --example terminal-host --example terminal-smoke
 
+      - name: Stage terminal-smoke probe for diagnostic reuse
+        if: github.event_name != 'workflow_dispatch' || (inputs.scenes == '' && inputs.package_run_id == '')
+        working-directory: .
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import hashlib, os, pathlib, shutil
+          suffix = ".exe" if os.name == "nt" else ""
+          src = pathlib.Path("rust/target/debug/examples") / f"terminal-smoke{suffix}"
+          assert src.is_file() and not src.is_symlink(), f"Missing terminal-smoke probe at {src}"
+          dest_dir = pathlib.Path("release/native/probes")
+          dest_dir.mkdir(parents=True, exist_ok=True)
+          dest = dest_dir / src.name
+          shutil.copy2(src, dest)
+          digest = hashlib.sha256(dest.read_bytes()).hexdigest()
+          (dest_dir / f"{src.name}.sha256").write_text(f"{digest}  {src.name}\n", encoding="ascii")
+          PY
+
       - name: Qualify PTY input, output, resize, interrupt, and process cleanup
         if: github.event_name != 'workflow_dispatch' || inputs.package_run_id == ''
         working-directory: .
@@ -429,10 +448,11 @@ jobs:
         env:
           REUSED_ROOT: ${{ runner.temp }}/reused-package
           MATRIX_OS: ${{ matrix.os }}
+          INPUT_SCENES: ${{ inputs.scenes }}
         run: |
           set -euo pipefail
           python - <<'PY'
-          import hashlib, json, os, pathlib
+          import hashlib, json, os, pathlib, shutil, stat
           expected_targets = {
               "windows-2025": "x86_64-pc-windows-msvc",
               "ubuntu-24.04": "x86_64-unknown-linux-gnu",
@@ -452,6 +472,30 @@ jobs:
           assert package_file.parent == package_dir and package_file.is_file(), "Invalid package artifact path"
           digest = hashlib.sha256(package_file.read_bytes()).hexdigest()
           assert digest == manifest["package"]["sha256"], "Reused package SHA-256 mismatch"
+          suffix = ".exe" if os.name == "nt" else ""
+          probe_name = f"terminal-smoke{suffix}"
+          probes = [p for p in root.rglob(probe_name) if p.parent.name == "probes" and p.is_file() and not p.is_symlink()]
+          requested = [s.strip() for s in os.environ.get("INPUT_SCENES", "").split(",") if s.strip()]
+          needs_terminal = (not requested) or ("terminal" in requested)
+          if probes:
+              assert len(probes) == 1, f"Expected 1 reused {probe_name}, found {len(probes)}"
+              probe = probes[0]
+              sha_file = probe.with_name(f"{probe_name}.sha256")
+              assert sha_file.is_file(), f"Missing probe checksum file {sha_file}"
+              expected_probe_sha = sha_file.read_text(encoding="ascii").strip().split()[0]
+              actual_probe_sha = hashlib.sha256(probe.read_bytes()).hexdigest()
+              assert actual_probe_sha == expected_probe_sha, "Reused terminal-smoke SHA-256 mismatch"
+              dest_dir = pathlib.Path("rust/target/debug/examples")
+              dest_dir.mkdir(parents=True, exist_ok=True)
+              dest = dest_dir / probe_name
+              shutil.copy2(probe, dest)
+              if os.name != "nt":
+                  dest.chmod(dest.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+          elif needs_terminal:
+              raise SystemExit(
+                  f"Reused artifact lacks probes/{probe_name} required by the terminal scene; "
+                  "select scenes without terminal or reuse a run built with probe bundling."
+              )
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"directory={package_dir}\n")
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
@@ -523,6 +567,7 @@ jobs:
         env:
           PACKAGE_DIRECTORY: ${{ steps.package.outputs.directory || steps.reused-package.outputs.directory }}
           BUDDY_NATIVE_SCENES: ${{ github.event_name == 'workflow_dispatch' && inputs.scenes || '' }}
+          BUDDY_REUSED_PACKAGE: ${{ (github.event_name == 'workflow_dispatch' && inputs.package_run_id != '') && '1' || '' }}
         run: bash scripts/native-smoke/install-unix.sh "$PACKAGE_DIRECTORY" "$RUNNER_TEMP/native-evidence"
 
       - name: Qualify Ubuntu installed runtime upgrade and rollback
@@ -555,6 +600,7 @@ jobs:
             release/native/**/*.sha256
             release/native/**/*.deb
             release/native/**/*.dmg
+            release/native/probes/**
             release/*/*.deb
             ${{ runner.temp }}/native-upload/**
             ${{ runner.temp }}/buddy-settings-backend-*/backend.log

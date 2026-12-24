@@ -221,6 +221,21 @@ class SceneManifestAndSuite(unittest.TestCase):
         self.assertIn("--compare-placement", cmd_arm)
         self.assertEqual(timeout_arm, 1200.0)
 
+        cmd_arm_reused, _, _ = runner.build_scene_invocation(
+            by_name["settings"],
+            script_dir,
+            "macos",
+            "/app/buddy-native",
+            Path("/out"),
+            "1.0.0",
+            "abc123",
+            package_directory="/pkg",
+            arch="arm64",
+            skip_placement_comparison=True,
+            base_env={},
+        )
+        self.assertNotIn("--compare-placement", cmd_arm_reused)
+
         _, _, timeout_intel = runner.build_scene_invocation(
             by_name["copilot"],
             script_dir,

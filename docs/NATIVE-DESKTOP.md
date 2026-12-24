@@ -161,9 +161,10 @@ packaging, installed UI qualification, and paired performance comparisons in
 `.github/workflows/rust.yml`. Non-performance PR dispatches can pass
 `-f run_performance=false`, and diagnostic scene repairs can target one OS and
 subset of scenes (`-f target_os=ubuntu-24.04 -f scenes=tab-menu`) or reuse an
-existing built package without recompiling Rust (`-f package_run_id=<run-id>`).
-Diagnostic runs upload `buddy-diagnostic-*` artifacts only and are never
-release-qualifying. All hosted scenes are declared in `scripts/native-smoke/scenes.json` and
+existing built package without recompiling Rust (`-f package_run_id=<run-id>`,
+which restores the verified `terminal-smoke` probe when bundled and skips ARM
+Mac exact-SHA placement comparison on cross-commit reuse). Diagnostic runs
+upload `buddy-diagnostic-*` artifacts only and are never release-qualifying. All hosted scenes are declared in `scripts/native-smoke/scenes.json` and
 executed through `scripts/native-smoke/scene-runner.py` (including Linux
 clean-container `desktop-x11` and `desktop-wayland` sessions), which bounds
 per-scene timeouts across Windows, Linux, and macOS, continues after assertion

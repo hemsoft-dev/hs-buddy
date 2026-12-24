@@ -129,9 +129,13 @@ if [[ "$(uname -s)" == Darwin ]]; then
   codesign --verify --deep --strict "$app"
   mkdir -p "$output"
   export BUDDY_SETTINGS_DISPLAY_RECEIPT="$output/macos-display-fixture.json"
-  if [[ "$(uname -m)" == arm64 ]]; then
+  placement_args=()
+  if [[ "$(uname -m)" == arm64 && "${BUDDY_REUSED_PACKAGE:-}" != 1 ]]; then
     BUDDY_SETTINGS_FIXTURE=1 BUDDY_SETTINGS_COMPARISON=initial-x-v1 "$RUNNER_TEMP/buddy-window-info" --settings-display "$BUDDY_SETTINGS_DISPLAY_RECEIPT" &
   else
+    if [[ "${BUDDY_REUSED_PACKAGE:-}" == 1 ]]; then
+      placement_args=(--skip-placement-comparison)
+    fi
     BUDDY_SETTINGS_FIXTURE=1 "$RUNNER_TEMP/buddy-window-info" --settings-display "$BUDDY_SETTINGS_DISPLAY_RECEIPT" &
   fi
   display_pid=$!
@@ -153,6 +157,7 @@ if [[ "$(uname -s)" == Darwin ]]; then
     --version "$version" \
     --source-sha "$source_sha" \
     --package-directory "$package_directory" \
+    ${placement_args[@]+"${placement_args[@]}"} \
     --scenes "$scenes_filter"
 else
   # linux-runtime.sh installed this package before installing test tools.

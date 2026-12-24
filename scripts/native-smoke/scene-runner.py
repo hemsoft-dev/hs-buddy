@@ -186,6 +186,7 @@ def build_scene_invocation(
     package_directory=None,
     arch=None,
     intel_multiplier=2,
+    skip_placement_comparison=False,
     python_executable=None,
     base_env=None,
 ):
@@ -209,6 +210,7 @@ def build_scene_invocation(
         entry.get("comparePlacementOnMacArm64")
         and target_platform == "macos"
         and arch == "arm64"
+        and not skip_placement_comparison
     ):
         if not package_directory:
             raise ValueError("settings on macOS arm64 requires --package-directory")
@@ -322,6 +324,7 @@ def run_suite(
     arch=None,
     requested_raw=None,
     extra_expected_raw=None,
+    skip_placement_comparison=False,
     receipts_path=None,
     summary_path=None,
     runner=run_scene,
@@ -351,6 +354,7 @@ def run_suite(
             package_directory=package_directory,
             arch=resolved_arch,
             intel_multiplier=intel_multiplier,
+            skip_placement_comparison=skip_placement_comparison,
         )
         # Continue across scene failures so one run surfaces every broken scene,
         # but stop launching additional scenes if interrupted (exit code 130).
@@ -387,6 +391,7 @@ def main():
     parser.add_argument("--source-sha")
     parser.add_argument("--package-directory", type=Path)
     parser.add_argument("--arch")
+    parser.add_argument("--skip-placement-comparison", action="store_true")
     parser.add_argument("--summary-json", type=Path)
     parser.add_argument("--name")
     parser.add_argument("--timeout", type=float)
@@ -446,6 +451,7 @@ def main():
             arch=args.arch,
             requested_raw=args.scenes,
             extra_expected_raw=args.extra_expected,
+            skip_placement_comparison=args.skip_placement_comparison,
             receipts_path=args.receipts,
             summary_path=args.summary_json,
         )
