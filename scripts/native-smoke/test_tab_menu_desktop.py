@@ -649,17 +649,23 @@ class HostGuard(unittest.TestCase):
             parser.assert_not_called()
 
     def test_the_scene_is_registered_for_every_hosted_package(self):
+        manifest = json.loads((HERE / "scenes.json").read_text(encoding="utf-8"))
+        entry = next(s for s in manifest["scenes"] if s["name"] == "tab-menu")
+        self.assertEqual(entry["script"], "tab-menu-desktop.py")
+        self.assertEqual(entry["platforms"], ["windows", "linux", "macos"])
+        self.assertTrue(entry["needsSettingsFixture"])
+        self.assertTrue(entry["needsVersion"])
+        self.assertTrue(entry["needsSession"])
         unix = (HERE / "install-unix.sh").read_text(encoding="utf-8")
         darwin = unix.index('if [[ "$(uname -s)" == Darwin ]]; then')
-        self.assertIn('python3 "$1/tab-menu-desktop.py" --executable "$(command -v buddy-native)" '
-            '--output "$2/tab-menu" --session x11 --version "$3"', unix[:darwin])
-        self.assertIn('scene tab-menu python3 "$script_directory/tab-menu-desktop.py" '
-            '--executable "$app/Contents/MacOS/buddy-native" --output "$output/tab-menu" --session macos',
-            unix[darwin:])
+        self.assertIn('scene-runner.py', unix[:darwin])
+        self.assertIn('--platform linux', unix[:darwin])
+        self.assertIn('scene-runner.py', unix[darwin:])
+        self.assertIn('--platform macos', unix[darwin:])
         windows = (HERE / "install-windows.ps1").read_text(encoding="utf-8")
-        self.assertIn("'tab-menu-desktop.py') --executable $exe --output (Join-Path $Output 'tab-menu') "
-            "--session windows", windows)
-        self.assertIn("throw 'Installed tab menu qualification failed'", windows)
+        self.assertIn("'scene-runner.py'", windows)
+        self.assertIn("--platform windows", windows)
+        self.assertIn("throw 'Installed native scene suite failed'", windows)
 
 
 if __name__ == "__main__":

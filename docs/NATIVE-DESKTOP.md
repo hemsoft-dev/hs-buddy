@@ -151,14 +151,24 @@ The Mac window-capture helper is a SwiftPM executable defined in
 [`Package.swift`](../Package.swift). From the repository root on macOS, build it
 with `swift build --configuration release --product buddy-window-info`.
 Qualification copies that executable to the runner's temporary directory.
-The package also lets CodeQL discover and build the Swift source automatically.
 
-The Rust workflow preserves formatting, warnings-denied Clippy, workspace
-tests, and the dependency audit. Pull requests run those checks on Ubuntu and
-Windows only. Pushes to `main` and manual dispatches
-(`gh workflow run rust.yml --ref <branch>`) run the full four-OS qualification
-below; non-performance PR dispatches can pass `-f run_performance=false` to
-skip the paired benchmark pass after installed UI qualification. It builds and
+Pull request Rust formatting, warnings-denied Clippy, workspace tests,
+`cargo-deny`, and native-smoke unit guards run through the reusable
+`rust-check.yml` workflow gated by `ci-complete` (see
+[`docs/CI-FEEDBACK.md`](./CI-FEEDBACK.md)). Pushes to `main` and manual
+dispatches (`gh workflow run rust.yml --ref <branch>`) run full four-OS
+packaging, installed UI qualification, and paired performance comparisons in
+`.github/workflows/rust.yml`. Non-performance PR dispatches can pass
+`-f run_performance=false`, and diagnostic scene repairs can target one OS and
+subset of scenes (`-f target_os=ubuntu-24.04 -f scenes=tab-menu`) or reuse an
+existing built package without recompiling Rust (`-f package_run_id=<run-id>`).
+Diagnostic runs upload `buddy-diagnostic-*` artifacts only and are never
+release-qualifying. All hosted scenes are declared in
+`scripts/native-smoke/scenes.json` and executed by
+`scripts/native-smoke/scene-runner.py`, which bounds per-scene timeouts across
+Windows, Linux, and macOS, continues after assertion failures to surface every
+failing scene in one summary table, and fails closed if any expected scene
+fails or lacks a receipt. It builds and
 installs an NSIS package, Intel
 and ARM DMGs, and a DEB. Linux installs the DEB into a fresh Ubuntu 24.04
 container and checks ELF runtime libraries before installing any test tools.

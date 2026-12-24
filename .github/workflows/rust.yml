@@ -31,15 +31,27 @@ on:
         type: boolean
         default: true
       target_os:
-        description: Target OS matrix for manual dispatch (all or windows-2025)
+        description: Target OS matrix for manual dispatch
         type: choice
         default: all
         options:
           - all
           - windows-2025
+          - ubuntu-24.04
+          - macos-15
+          - macos-15-intel
+      scenes:
+        description: Optional comma-separated scene names for diagnostic repair (empty runs full suite)
+        type: string
+        default: ''
+      package_run_id:
+        description: Optional Rust workflow run ID to reuse its built package without compiling Rust (diagnostic only)
+        type: string
+        default: ''
 
 permissions:
   contents: read
+  actions: read
 
 # Pull request source and smoke-guard checks run through ci.yml -> rust-check.yml
 # so they are gated by ci-complete. Full four-OS packaging, installed UI, and
@@ -58,7 +70,7 @@ defaults:
 
 jobs:
   check:
-    name: ${{ matrix.os }}
+    name: ${{ (github.event_name == 'workflow_dispatch' && (inputs.scenes != '' || inputs.package_run_id != '')) && format('Diagnostic / {0}', matrix.os) || matrix.os }}
     runs-on: ${{ matrix.os }}
     # Since #918 every installed Mac scene runs again (#930): ARM qualified in
     # 79m after 45-51m of build/test, Intel in 114m after 84m. Allow the full
@@ -76,7 +88,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.target_os == 'windows-2025') && '["windows-2025"]' || '["ubuntu-24.04", "windows-2025", "macos-15-intel", "macos-15"]') }}
+        os: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.target_os != 'all') && format('["{0}"]', inputs.target_os) || '["ubuntu-24.04", "windows-2025", "macos-15-intel", "macos-15"]') }}
     env:
       CARGO_TERM_COLOR: always
       CARGO_BUILD_JOBS: 4
@@ -87,6 +99,44 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
 
+      - name: Validate diagnostic dispatch inputs
+        if: github.event_name == 'workflow_dispatch' && (inputs.scenes != '' || inputs.package_run_id != '')
+        working-directory: .
+        shell: bash
+        env:
+          INPUT_SCENES: ${{ inputs.scenes }}
+          INPUT_PACKAGE_RUN_ID: ${{ inputs.package_run_id }}
+          MATRIX_OS: ${{ matrix.os }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$INPUT_PACKAGE_RUN_ID" && ! "$INPUT_PACKAGE_RUN_ID" =~ ^[0-9]+$ ]]; then
+            echo "::error::package_run_id must be a numeric GitHub Actions run ID"
+            exit 1
+          fi
+          case "$RUNNER_OS" in
+            Windows) platform=windows; extra=() ;;
+            Linux) platform=linux; extra=(--include-container-desktop) ;;
+            macOS) platform=macos; extra=() ;;
+            *) echo "::error::Unsupported runner OS: $RUNNER_OS"; exit 1 ;;
+          esac
+          if [[ -n "$INPUT_SCENES" ]]; then
+            python scripts/native-smoke/scene-runner.py \
+              --manifest scripts/native-smoke/scenes.json \
+              --platform "$platform" \
+              "${extra[@]}" \
+              --validate-scenes \
+              --scenes "$INPUT_SCENES"
+          fi
+          {
+            echo "## Diagnostic native run (non-qualifying)"
+            echo ""
+            echo "- Runner: \`$MATRIX_OS\`"
+            echo "- Scenes filter: \`${INPUT_SCENES:-all}\`"
+            echo "- Reused package run ID: \`${INPUT_PACKAGE_RUN_ID:-none (fresh build)}\`"
+            echo "- Release artifacts (\`buddy-native-*\`) are not uploaded on diagnostic runs."
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
       # The Ubuntu mirror has delivered as little as 155 kB/s (#976, #977), so a
       # cold install could spend its whole limit downloading. Keep the .deb files
       # between runs; apt verifies each against the signed index, downloads only
@@ -94,7 +144,7 @@ jobs:
       # the cache does not grow. Pull requests can restore what main saved.
       - name: Prepare cached apt downloads
         id: apt-image
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && !(github.event_name == 'workflow_dispatch' && inputs.package_run_id != '')
         shell: bash
         run: |
           sudo chown "$USER" /var/cache/apt/archives
@@ -102,7 +152,7 @@ jobs:
 
       - name: Restore cached apt downloads
         id: apt-cache
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && !(github.event_name == 'workflow_dispatch' && inputs.package_run_id != '')
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v4
         with:
           path: /var/cache/apt/archives/*.deb
@@ -114,7 +164,7 @@ jobs:
       # scripts/lib/bounded-apt.sh limits each attempt, so a slow mirror fails
       # here with a message rather than at the job limit.
       - name: Install Linux build dependencies
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && !(github.event_name == 'workflow_dispatch' && inputs.package_run_id != '')
         working-directory: .
         timeout-minutes: 45
         run: |
@@ -128,7 +178,7 @@ jobs:
             libwebkit2gtk-4.1-dev libgtk-3-dev
 
       - name: Drop superseded apt downloads
-        if: runner.os == 'Linux' && steps.apt-cache.outputs.cache-hit != 'true'
+        if: runner.os == 'Linux' && !(github.event_name == 'workflow_dispatch' && inputs.package_run_id != '') && steps.apt-cache.outputs.cache-hit != 'true'
         shell: bash
         run: sudo apt-get autoclean -q
 
@@ -231,12 +281,14 @@ jobs:
           node-version: 24.12.0
 
       - name: Install Rust toolchain
+        if: !(github.event_name == 'workflow_dispatch' && inputs.package_run_id != '')
         uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable, 2026-10-07
         with:
           toolchain: stable
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: !(github.event_name == 'workflow_dispatch' && inputs.package_run_id != '')
         with:
           shared-key: rust-workspace-${{ matrix.os }}
           workspaces: rust
@@ -246,18 +298,23 @@ jobs:
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
       - name: Format
+        if: !(github.event_name == 'workflow_dispatch' && inputs.package_run_id != '')
         run: cargo fmt --all --check
 
       - name: Clippy
+        if: !(github.event_name == 'workflow_dispatch' && inputs.package_run_id != '')
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Test
+        if: !(github.event_name == 'workflow_dispatch' && inputs.package_run_id != '')
         run: cargo test --workspace
 
       - name: Build headless terminal transport probes
+        if: !(github.event_name == 'workflow_dispatch' && inputs.package_run_id != '')
         run: cargo build --locked -p buddy-core --example terminal-host --example terminal-smoke
 
       - name: Qualify PTY input, output, resize, interrupt, and process cleanup
+        if: !(github.event_name == 'workflow_dispatch' && inputs.package_run_id != '')
         working-directory: .
         timeout-minutes: 5
         run: python scripts/native-smoke/terminal-transport.py --expected-source ${{ github.sha }}
@@ -269,6 +326,7 @@ jobs:
         run: bun install --frozen-lockfile
 
       - name: Qualify Electron config rollback
+        if: !(github.event_name == 'workflow_dispatch' && inputs.package_run_id != '')
         shell: bash
         run: |
           cargo build --locked --workspace --example config-migration-probe
@@ -277,10 +335,11 @@ jobs:
           bun crates/buddy-core/tests/electron-rollback.ts "$probe"
 
       - name: Build the credential interop probe
+        if: !(github.event_name == 'workflow_dispatch' && inputs.package_run_id != '')
         run: cargo build -p buddy-core --example pollen-credential-probe
 
       - name: Qualify credential sharing on Windows and macOS
-        if: runner.os != 'Linux'
+        if: runner.os != 'Linux' && !(github.event_name == 'workflow_dispatch' && inputs.package_run_id != '')
         working-directory: .
         env:
           BUDDY_CREDENTIAL_FIXTURE: '1'
@@ -288,7 +347,7 @@ jobs:
         run: bun scripts/native-smoke/credential-interop.ts
 
       - name: Qualify persistent Secret Service credential sharing
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && !(github.event_name == 'workflow_dispatch' && inputs.package_run_id != '')
         working-directory: .
         env:
           BUDDY_CREDENTIAL_FIXTURE: '1'
@@ -326,7 +385,7 @@ jobs:
       # Advisory, license and source gate for the Rust dependency graph
       # (policy in rust/deny.toml). Once per run is enough.
       - name: Dependency audit (cargo-deny)
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && !(github.event_name == 'workflow_dispatch' && inputs.package_run_id != '')
         uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           manifest-path: rust/Cargo.toml
@@ -334,6 +393,7 @@ jobs:
           rust-version: stable
 
       - name: Install pinned native packager
+        if: !(github.event_name == 'workflow_dispatch' && inputs.package_run_id != '')
         shell: bash
         run: |
           version="$(node -p "require('./desktop-package.json').packagerVersion")"
@@ -342,16 +402,66 @@ jobs:
       # Spotlight indexing of the freshly mounted DMG volume kept it busy, and
       # create-dmg's three detach attempts failed with "Resource busy".
       - name: Stop Spotlight indexing for DMG packaging
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && !(github.event_name == 'workflow_dispatch' && inputs.package_run_id != '')
         working-directory: .
         run: sudo mdutil -a -i off
 
       - name: Build native release package
+        if: !(github.event_name == 'workflow_dispatch' && inputs.package_run_id != '')
         id: package
         working-directory: .
         run: node scripts/package-native.mjs
 
+      - name: Download reused native package
+        if: github.event_name == 'workflow_dispatch' && inputs.package_run_id != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: buddy-native-${{ matrix.os }}
+          run-id: ${{ inputs.package_run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/reused-package
+
+      - name: Verify reused native package
+        if: github.event_name == 'workflow_dispatch' && inputs.package_run_id != ''
+        id: reused-package
+        working-directory: .
+        shell: bash
+        env:
+          REUSED_ROOT: ${{ runner.temp }}/reused-package
+          MATRIX_OS: ${{ matrix.os }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import hashlib, json, os, pathlib
+          expected_targets = {
+              "windows-2025": "x86_64-pc-windows-msvc",
+              "ubuntu-24.04": "x86_64-unknown-linux-gnu",
+              "macos-15": "aarch64-apple-darwin",
+              "macos-15-intel": "x86_64-apple-darwin",
+          }
+          root = pathlib.Path(os.environ["REUSED_ROOT"])
+          manifests = list(root.rglob("build.json"))
+          assert len(manifests) == 1, f"Expected 1 build.json in reused artifact, found {len(manifests)}"
+          manifest_path = manifests[0]
+          manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+          assert not manifest.get("sourceDirty") and manifest.get("profile") == "release", "Expected committed release package"
+          expected_target = expected_targets[os.environ["MATRIX_OS"]]
+          assert manifest.get("target") == expected_target, f"Target mismatch: {manifest.get('target')} != {expected_target}"
+          package_dir = manifest_path.parent
+          package_file = package_dir / manifest["package"]["file"]
+          assert package_file.parent == package_dir and package_file.is_file(), "Invalid package artifact path"
+          digest = hashlib.sha256(package_file.read_bytes()).hexdigest()
+          assert digest == manifest["package"]["sha256"], "Reused package SHA-256 mismatch"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"directory={package_dir}\n")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write(
+                  f"- Reused package version `{manifest['version']}` from commit `{manifest['sourceSha']}`\n"
+              )
+          PY
+
       - name: Upload native measurement binary
+        if: !(github.event_name == 'workflow_dispatch' && (inputs.scenes != '' || inputs.package_run_id != ''))
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: buddy-performance-binary-${{ matrix.os }}
@@ -361,7 +471,7 @@ jobs:
           if-no-files-found: error
 
       - name: Qualify Windows Electron upgrade and rollback
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && !(github.event_name == 'workflow_dispatch' && (inputs.scenes != '' || inputs.package_run_id != ''))
         timeout-minutes: 25
         working-directory: .
         shell: pwsh
@@ -395,7 +505,8 @@ jobs:
         working-directory: .
         shell: pwsh
         env:
-          PACKAGE_DIRECTORY: ${{ steps.package.outputs.directory }}
+          PACKAGE_DIRECTORY: ${{ steps.package.outputs.directory || steps.reused-package.outputs.directory }}
+          BUDDY_NATIVE_SCENES: ${{ github.event_name == 'workflow_dispatch' && inputs.scenes || '' }}
         run: |
           & scripts/native-smoke/install-windows.ps1 -PackageDirectory $env:PACKAGE_DIRECTORY -Output "$env:RUNNER_TEMP/native-evidence/windows"
 
@@ -410,11 +521,12 @@ jobs:
         working-directory: .
         shell: bash
         env:
-          PACKAGE_DIRECTORY: ${{ steps.package.outputs.directory }}
+          PACKAGE_DIRECTORY: ${{ steps.package.outputs.directory || steps.reused-package.outputs.directory }}
+          BUDDY_NATIVE_SCENES: ${{ github.event_name == 'workflow_dispatch' && inputs.scenes || '' }}
         run: bash scripts/native-smoke/install-unix.sh "$PACKAGE_DIRECTORY" "$RUNNER_TEMP/native-evidence"
 
       - name: Qualify Ubuntu installed runtime upgrade and rollback
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && !(github.event_name == 'workflow_dispatch' && (inputs.scenes != '' || inputs.package_run_id != ''))
         timeout-minutes: 25
         working-directory: .
         shell: bash
@@ -433,7 +545,7 @@ jobs:
         run: python scripts/native-smoke/prepare-evidence.py "$RUNNER_TEMP/native-evidence" "$RUNNER_TEMP/native-upload"
 
       - name: Upload native packages and qualification evidence
-        if: always()
+        if: always() && !(github.event_name == 'workflow_dispatch' && (inputs.scenes != '' || inputs.package_run_id != ''))
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: buddy-native-${{ matrix.os }}
@@ -448,16 +560,26 @@ jobs:
             ${{ runner.temp }}/buddy-settings-backend-*/backend.log
           if-no-files-found: error
 
+      - name: Upload diagnostic qualification evidence
+        if: always() && github.event_name == 'workflow_dispatch' && (inputs.scenes != '' || inputs.package_run_id != '')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: buddy-diagnostic-${{ matrix.os }}
+          path: |
+            ${{ runner.temp }}/native-upload/**
+            ${{ runner.temp }}/buddy-settings-backend-*/backend.log
+          if-no-files-found: warn
+
   matching-fixture-performance:
     name: Performance / ${{ matrix.os }}
     needs: check
-    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.run_performance != false) }}
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || (inputs.run_performance != false && inputs.scenes == '' && inputs.package_run_id == '')) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.target_os == 'windows-2025') && '["windows-2025"]' || '["ubuntu-24.04", "windows-2025", "macos-15-intel", "macos-15"]') }}
+        os: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.target_os != 'all') && format('["{0}"]', inputs.target_os) || '["ubuntu-24.04", "windows-2025", "macos-15-intel", "macos-15"]') }}
     defaults:
       run:
         working-directory: .

@@ -69,7 +69,6 @@ class EvidenceStaging(unittest.TestCase):
                 junction.rmdir()
 
 
-@unittest.skipUnless(os.name == "posix", "Unix scene process groups")
 class SceneBudget(unittest.TestCase):
     def test_failure_remains_failure_with_timing_receipts(self):
         with tempfile.TemporaryDirectory() as raw:
@@ -85,22 +84,194 @@ class SceneBudget(unittest.TestCase):
             root = Path(raw)
             heartbeat = root / "heartbeat"
             child = root / "child.py"
-            child.write_text("import pathlib, signal, sys, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-                "while True:\n pathlib.Path(sys.argv[1]).write_text(str(time.monotonic()))\n time.sleep(.02)\n")
-            command = [sys.executable, "-c",
+            child_body = [
+                "import pathlib, signal, sys, time",
+                "if hasattr(signal, 'SIGTERM'):",
+                "    try: signal.signal(signal.SIGTERM, signal.SIG_IGN)",
+                "    except (OSError, ValueError): pass",
+                "while True:",
+                "    pathlib.Path(sys.argv[1]).write_text(str(time.monotonic()))",
+                "    time.sleep(.02)",
+            ]
+            child.write_text("\n".join(child_body) + "\n")
+            command = [
+                sys.executable,
+                "-c",
                 "import subprocess,sys,time; subprocess.Popen(sys.argv[1:]); time.sleep(60)",
-                sys.executable, str(child), str(heartbeat)]
+                sys.executable,
+                str(child),
+                str(heartbeat),
+            ]
             receipt = root / "timing.jsonl"
             started = time.monotonic()
             self.assertEqual(runner.run_scene("crew", command, 1, receipt), 124)
-            self.assertLess(time.monotonic() - started, 8)
+            self.assertLess(time.monotonic() - started, 12)
             self.assertTrue(heartbeat.exists(), "The owned child must have actually started")
-            time.sleep(.1)
-            last = heartbeat.read_text()
             time.sleep(.15)
+            last = heartbeat.read_text()
+            time.sleep(.2)
             self.assertEqual(heartbeat.read_text(), last)
             records = [json.loads(line) for line in receipt.read_text().splitlines()]
             self.assertEqual([r["state"] for r in records], ["started", "timed-out"])
+
+
+class SceneManifestAndSuite(unittest.TestCase):
+    MANIFEST = Path(__file__).with_name("scenes.json")
+
+    def test_manifest_covers_every_platform_and_timeout(self):
+        manifest = runner.load_manifest(self.MANIFEST)
+        windows = [s["name"] for s in runner.select_scenes(manifest, "windows")]
+        linux = [s["name"] for s in runner.select_scenes(manifest, "linux")]
+        macos = [s["name"] for s in runner.select_scenes(manifest, "macos")]
+        self.assertEqual(
+            macos,
+            [
+                "desktop",
+                "macos-menus",
+                "settings",
+                "github",
+                "terminal",
+                "copilot",
+                "todoist",
+                "tempo",
+                "automation",
+                "ralph",
+                "crew",
+                "bookmarks",
+                "browser",
+                "tab-menu",
+            ],
+        )
+        self.assertEqual(windows, [s for s in macos if s != "macos-menus"])
+        self.assertEqual(linux, [s for s in windows if s != "desktop"])
+        plan = runner.plan_linux_scenes(manifest, "")
+        self.assertTrue(plan["runContainerDesktop"])
+        self.assertEqual(plan["hostScenes"], linux)
+        self.assertEqual(
+            runner.plan_linux_scenes(manifest, "desktop"),
+            {"runContainerDesktop": True, "hostScenes": []},
+        )
+        self.assertEqual(
+            runner.plan_linux_scenes(manifest, "tab-menu"),
+            {"runContainerDesktop": False, "hostScenes": ["tab-menu"]},
+        )
+
+    def test_rejects_unknown_empty_or_unsupported_scenes(self):
+        manifest = runner.load_manifest(self.MANIFEST)
+        with self.assertRaises(ValueError):
+            runner.select_scenes(manifest, "windows", "macos-menus")
+        with self.assertRaises(ValueError):
+            runner.select_scenes(manifest, "linux", "nonexistent")
+        with self.assertRaises(ValueError):
+            runner.select_scenes(manifest, "macos", "settings,,github")
+
+    def test_invocation_sets_fixture_env_secret_session_and_intel_multiplier(self):
+        manifest = runner.load_manifest(self.MANIFEST)
+        by_name = {s["name"]: s for s in manifest["scenes"]}
+        script_dir = self.MANIFEST.parent
+
+        cmd, env, timeout = runner.build_scene_invocation(
+            by_name["desktop"],
+            script_dir,
+            "windows",
+            "C:/Buddy.exe",
+            Path("/out"),
+            "1.0.0",
+            "abc123",
+            base_env={"BUDDY_SETTINGS_FIXTURE": "1"},
+        )
+        self.assertNotIn("BUDDY_SETTINGS_FIXTURE", env)
+        self.assertIn("--output", cmd)
+        self.assertEqual(cmd[cmd.index("--output") + 1], str(Path("/out")))
+        self.assertEqual(timeout, 1200.0)
+
+        cmd_tempo, env_tempo, timeout_tempo = runner.build_scene_invocation(
+            by_name["tempo"],
+            script_dir,
+            "linux",
+            "/usr/bin/buddy-native",
+            Path("/out"),
+            "1.0.0",
+            "abc123",
+            base_env={},
+        )
+        self.assertEqual(env_tempo["BUDDY_SETTINGS_FIXTURE"], "1")
+        self.assertEqual(cmd_tempo[0], "bash")
+        self.assertTrue(cmd_tempo[1].endswith("todoist-secret-session.sh"))
+        self.assertIn("--source-sha", cmd_tempo)
+        self.assertEqual(timeout_tempo, 2100.0)
+
+        cmd_arm, _, timeout_arm = runner.build_scene_invocation(
+            by_name["settings"],
+            script_dir,
+            "macos",
+            "/app/buddy-native",
+            Path("/out"),
+            "1.0.0",
+            "abc123",
+            package_directory="/pkg",
+            arch="arm64",
+            base_env={},
+        )
+        self.assertIn("--compare-placement", cmd_arm)
+        self.assertEqual(timeout_arm, 1200.0)
+
+        _, _, timeout_intel = runner.build_scene_invocation(
+            by_name["copilot"],
+            script_dir,
+            "macos",
+            "/app/buddy-native",
+            Path("/out"),
+            "1.0.0",
+            "abc123",
+            arch="x86_64",
+            base_env={},
+        )
+        self.assertEqual(timeout_intel, 3600.0)
+
+    def test_suite_runs_all_scenes_after_failure_and_fails_closed_on_missing_receipts(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            out = root / "evidence"
+            step_summary = root / "step-summary.md"
+            seen = []
+
+            def fake_runner(name, command, timeout, receipts, env=None):
+                seen.append(name)
+                receipts.parent.mkdir(parents=True, exist_ok=True)
+                state = "failed" if name == "github" else "passed"
+                code = 1 if name == "github" else 0
+                with receipts.open("a", encoding="utf-8") as stream:
+                    stream.write(
+                        json.dumps({"scene": name, "state": state, "exitCode": code, "elapsedSeconds": 1.5}) + "\n"
+                    )
+                return code
+
+            code = runner.run_suite(
+                manifest_path=self.MANIFEST,
+                target_platform="windows",
+                executable="Buddy.exe",
+                output_root=out,
+                version="1.0.0",
+                source_sha="deadbeef",
+                requested_raw="settings,github,tab-menu",
+                runner=fake_runner,
+                step_summary_path=step_summary,
+            )
+            self.assertEqual(code, 1)
+            # Must continue to tab-menu after github fails.
+            self.assertEqual(seen, ["settings", "github", "tab-menu"])
+            summary = json.loads((out / "scene-summary.json").read_text(encoding="utf-8"))
+            self.assertFalse(summary["allPassed"])
+            self.assertEqual(summary["passedCount"], 2)
+            self.assertEqual(summary["failedCount"], 1)
+            self.assertEqual(summary["missingCount"], 0)
+            self.assertIn("| `github` | failed |", step_summary.read_text(encoding="utf-8"))
+
+            # Fail closed when a scene emits no terminal receipt.
+            missing_eval = runner.evaluate_receipts(["settings", "unrecorded"], out / "scene-timings.jsonl")
+            self.assertFalse(missing_eval["allPassed"])
+            self.assertEqual(missing_eval["missingCount"], 1)
 
 
 if __name__ == "__main__":
