@@ -8,8 +8,8 @@ on:
       - 'perf/**'
       - 'src/types/config.ts'
       - 'src/constants*'
-      - 'bun.lock'
       - '.github/workflows/rust.yml'
+      - '.github/workflows/rust-check.yml'
       # build.rs embeds the version from package.json; a release bump must
       # produce native binaries too.
       - 'package.json'
@@ -17,25 +17,7 @@ on:
       - 'scripts/package-native*'
       - 'scripts/native-binary.mjs'
       - 'scripts/native-smoke/**'
-      # linux-desktop-tools.sh sources it; test_linux_desktop_tools.py runs here.
-      - 'scripts/lib/bounded-apt.sh'
-      - 'electron/services/pollenCredentials*'
-      - 'public/icon-512.png'
-      - 'public/icon.ico'
-      - 'LICENSE'
-  pull_request:
-    paths:
-      - 'rust/**'
-      - 'perf/**'
-      - 'src/types/config.ts'
-      - 'src/constants*'
-      - 'bun.lock'
-      - '.github/workflows/rust.yml'
-      - 'package.json'
-      - 'Package.swift'
-      - 'scripts/package-native*'
-      - 'scripts/native-binary.mjs'
-      - 'scripts/native-smoke/**'
+      - 'scripts/ralph-loops/**'
       # linux-desktop-tools.sh sources it; test_linux_desktop_tools.py runs here.
       - 'scripts/lib/bounded-apt.sh'
       - 'electron/services/pollenCredentials*'
@@ -59,16 +41,16 @@ on:
 permissions:
   contents: read
 
-# Pull requests get a fast Ubuntu and Windows check. The full four-OS
-# packaging, installed UI, and performance qualification runs after merge on
-# main, and on demand for a branch: gh workflow run rust.yml --ref <branch>
-# (pass -f run_performance=false on non-performance PR dispatches to skip the
-# paired benchmark pass after installed UI qualification).
-# A newer pull request push cancels its stale run. On main, the running
-# qualification finishes and GitHub replaces only the pending one.
+# Pull request source and smoke-guard checks run through ci.yml -> rust-check.yml
+# so they are gated by ci-complete. Full four-OS packaging, installed UI, and
+# performance qualification run here after merge on main, and on demand for a
+# branch: gh workflow run rust.yml --ref <branch> (pass -f run_performance=false
+# on non-performance PR dispatches to skip paired benchmarks).
+# On main, the running qualification finishes and GitHub replaces only the
+# pending one.
 concurrency:
   group: rust-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: false
 
 defaults:
   run:
@@ -94,7 +76,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-24.04", "windows-2025"]' || (github.event_name == 'workflow_dispatch' && inputs.target_os == 'windows-2025') && '["windows-2025"]' || '["ubuntu-24.04", "windows-2025", "macos-15-intel", "macos-15"]') }}
+        os: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.target_os == 'windows-2025') && '["windows-2025"]' || '["ubuntu-24.04", "windows-2025", "macos-15-intel", "macos-15"]') }}
     env:
       CARGO_TERM_COLOR: always
       CARGO_BUILD_JOBS: 4
@@ -102,7 +84,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       # The Ubuntu mirror has delivered as little as 155 kB/s (#976, #977), so a
@@ -256,6 +238,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          shared-key: rust-workspace-${{ matrix.os }}
           workspaces: rust
           # Preserve compiled dependencies when an installed UI assertion fails.
           # Cargo fingerprints and every qualification gate still run next time.
@@ -277,7 +260,7 @@ jobs:
       - name: Qualify PTY input, output, resize, interrupt, and process cleanup
         working-directory: .
         timeout-minutes: 5
-        run: python scripts/native-smoke/terminal-transport.py --expected-source ${{ github.event.pull_request.head.sha || github.sha }}
+        run: python scripts/native-smoke/terminal-transport.py --expected-source ${{ github.sha }}
 
       - uses: ./.github/actions/setup-bun
 
@@ -351,7 +334,6 @@ jobs:
           rust-version: stable
 
       - name: Install pinned native packager
-        if: github.event_name != 'pull_request'
         shell: bash
         run: |
           version="$(node -p "require('./desktop-package.json').packagerVersion")"
@@ -365,13 +347,11 @@ jobs:
         run: sudo mdutil -a -i off
 
       - name: Build native release package
-        if: github.event_name != 'pull_request'
         id: package
         working-directory: .
         run: node scripts/package-native.mjs
 
       - name: Upload native measurement binary
-        if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: buddy-performance-binary-${{ matrix.os }}
@@ -381,7 +361,7 @@ jobs:
           if-no-files-found: error
 
       - name: Qualify Windows Electron upgrade and rollback
-        if: runner.os == 'Windows' && github.event_name != 'pull_request'
+        if: runner.os == 'Windows'
         timeout-minutes: 25
         working-directory: .
         shell: pwsh
@@ -411,7 +391,7 @@ jobs:
           "$rollbackSha  $rollbackName`n" | Set-Content -LiteralPath "$rollbackTarget.sha256" -NoNewline -Encoding ascii
 
       - name: Install and qualify Windows package
-        if: runner.os == 'Windows' && github.event_name != 'pull_request'
+        if: runner.os == 'Windows'
         working-directory: .
         shell: pwsh
         env:
@@ -420,7 +400,7 @@ jobs:
           & scripts/native-smoke/install-windows.ps1 -PackageDirectory $env:PACKAGE_DIRECTORY -Output "$env:RUNNER_TEMP/native-evidence/windows"
 
       - name: Install and qualify Unix package
-        if: runner.os != 'Windows' && github.event_name != 'pull_request'
+        if: runner.os != 'Windows'
         # ARM qualification took 109-112m in three green runs on 2026-11-26
         # (45765302050, 45817682123, 45858657336), and a PR adding Tempo and
         # Todoist steps ran out at 120m (45867660942): 150m gives it room again.
@@ -434,7 +414,7 @@ jobs:
         run: bash scripts/native-smoke/install-unix.sh "$PACKAGE_DIRECTORY" "$RUNNER_TEMP/native-evidence"
 
       - name: Qualify Ubuntu installed runtime upgrade and rollback
-        if: runner.os == 'Linux' && github.event_name != 'pull_request'
+        if: runner.os == 'Linux'
         timeout-minutes: 25
         working-directory: .
         shell: bash
@@ -447,13 +427,13 @@ jobs:
             bash scripts/native-smoke/linux-lifecycle-session.sh "$PACKAGE_DIRECTORY" "$RUNNER_TEMP/native-evidence/linux-lifecycle"
 
       - name: Stage native evidence without fixture symlinks
-        if: always() && github.event_name != 'pull_request'
+        if: always()
         working-directory: .
         shell: bash
         run: python scripts/native-smoke/prepare-evidence.py "$RUNNER_TEMP/native-evidence" "$RUNNER_TEMP/native-upload"
 
       - name: Upload native packages and qualification evidence
-        if: always() && github.event_name != 'pull_request'
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: buddy-native-${{ matrix.os }}
@@ -471,7 +451,7 @@ jobs:
   matching-fixture-performance:
     name: Performance / ${{ matrix.os }}
     needs: check
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.run_performance != false) }}
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.run_performance != false) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     strategy:
@@ -484,7 +464,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

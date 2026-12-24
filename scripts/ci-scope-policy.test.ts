@@ -12,8 +12,20 @@ const fixtureEnv = Object.fromEntries(
 )
 
 describe('CI scope full-tier selection', () => {
-  it.each(['push', 'schedule', 'workflow_dispatch', 'merge_group', 'unknown'])(
-    'runs full qualification with zero skips for %s',
+  it('runs full Electron qualification and defers rust-check to rust.yml for main push', () => {
+    const decision = scopePolicy('push', [], changes(['docs/guide.md']))
+    expect(decision.tier).toBe('full')
+    expect(scopePolicyMap(decision)).toEqual({
+      benchmarks: 'run',
+      'test-electron-memory': 'run',
+      'package-smoke': 'run',
+      'package-smoke-macos': 'run',
+      'rust-check': 'skip',
+    })
+  })
+
+  it.each(['schedule', 'workflow_dispatch', 'merge_group', 'unknown'])(
+    'runs full qualification including rust-check with zero skips for %s',
     event => {
       const decision = scopePolicy(event, [], changes(['docs/guide.md']))
       expect(decision.tier).toBe('full')
@@ -22,11 +34,12 @@ describe('CI scope full-tier selection', () => {
         'test-electron-memory': 'run',
         'package-smoke': 'run',
         'package-smoke-macos': 'run',
+        'rust-check': 'run',
       })
     }
   )
 
-  it('runs full qualification on PRs carrying the full-qual label', () => {
+  it('runs full qualification including rust-check on PRs carrying the full-qual label', () => {
     const decision = scopePolicy('pull_request', ['full-qual'], changes(['docs/guide.md']))
     expect(decision.tier).toBe('full')
     expect(scopePolicyMap(decision)).toEqual({
@@ -34,25 +47,79 @@ describe('CI scope full-tier selection', () => {
       'test-electron-memory': 'run',
       'package-smoke': 'run',
       'package-smoke-macos': 'run',
+      'rust-check': 'run',
     })
   })
 })
 
+describe('CI scope native PR routing', () => {
+  it('routes Rust-only PRs to rust-source and smoke-guards without Electron packaging', () => {
+    const decision = scopePolicy('pull_request', [], changes(['rust/crates/buddy-app/src/main.rs']))
+    expect(decision.rustSource).toBe('run')
+    expect(decision.smokeGuards).toBe('run')
+    expect(scopePolicyMap(decision)).toEqual({
+      benchmarks: 'skip',
+      'test-electron-memory': 'skip',
+      'package-smoke': 'skip',
+      'package-smoke-macos': 'skip',
+      'rust-check': 'run',
+    })
+  })
+
+  it('routes native-smoke and perf Python PRs to smoke-guards without compiling Rust', () => {
+    const decision = scopePolicy(
+      'pull_request',
+      [],
+      changes(['scripts/native-smoke/tab-menu-desktop.py', 'Package.swift'])
+    )
+    expect(decision.rustSource).toBe('skip')
+    expect(decision.smokeGuards).toBe('run')
+    expect(scopePolicyMap(decision)).toEqual({
+      benchmarks: 'skip',
+      'test-electron-memory': 'skip',
+      'package-smoke': 'skip',
+      'package-smoke-macos': 'skip',
+      'rust-check': 'run',
+    })
+    const perfPy = scopePolicy('pull_request', [], changes(['perf/native-comparison.py']))
+    expect(perfPy.rustSource).toBe('skip')
+    expect(perfPy.smokeGuards).toBe('run')
+  })
+
+  it.each(['scripts/ralph-loops/ralph-pr.ps1', 'perf/matching-fixture.json', 'public/icon.ico'])(
+    'routes Cargo build/test input %s to rust-source',
+    file => {
+      const decision = scopePolicy('pull_request', [], changes([file]))
+      expect(decision.rustSource).toBe('run')
+      expect(decision.rustCheck).toBe('run')
+    }
+  )
+
+  it('routes package.json version bumps to rust-source while skipping dependency-only edits', () => {
+    const before = JSON.stringify({ version: '1.0.0', dependencies: { react: '19' } })
+    const versionBump = JSON.stringify({ version: '1.0.1', dependencies: { react: '19' } })
+    const depBump = JSON.stringify({ version: '1.0.0', dependencies: { react: '20' } })
+    expect(
+      scopePolicy('pull_request', [], [{ path: 'package.json', before, after: versionBump }])
+        .rustSource
+    ).toBe('run')
+    expect(
+      scopePolicy('pull_request', [], [{ path: 'package.json', before, after: depBump }]).rustSource
+    ).toBe('skip')
+  })
+})
+
 describe('CI scope PR-tier selection', () => {
-  it('defers heavy qualification and skips package-smoke for non-Electron PR changes', () => {
+  it('defers heavy qualification and skips package-smoke and rust-check for docs-only PRs', () => {
     const decision = scopePolicy(
       'pull_request',
       [],
       changes([
         'docs/CI-FEEDBACK.md',
         'README.md',
-        'rust/crates/buddy-app/src/main.rs',
-        'scripts/native-smoke/tab-menu-desktop.py',
-        'Package.swift',
         'e2e/fixtures.ts',
         'src/utils/dateUtils.test.ts',
         'scripts/ci-scope-policy.test.ts',
-        '.github/workflows/rust.yml',
       ])
     )
     expect(decision.tier).toBe('pr')
@@ -61,6 +128,7 @@ describe('CI scope PR-tier selection', () => {
       'test-electron-memory': 'skip',
       'package-smoke': 'skip',
       'package-smoke-macos': 'skip',
+      'rust-check': 'skip',
     })
   })
 
@@ -74,7 +142,7 @@ describe('CI scope PR-tier selection', () => {
     '.github/workflows/ci.yml',
     'scripts/package-smoke.ts',
     'unknown-root-file.txt',
-  ])('runs Linux/Windows package-smoke on PR when %s changes', file => {
+  ])('runs Linux/Windows package-smoke without rust-check on PR when %s changes', file => {
     const decision = scopePolicy('pull_request', [], changes(['docs/guide.md', file]))
     expect(decision.tier).toBe('pr')
     expect(scopePolicyMap(decision)).toEqual({
@@ -82,14 +150,19 @@ describe('CI scope PR-tier selection', () => {
       'test-electron-memory': 'skip',
       'package-smoke': 'run',
       'package-smoke-macos': 'skip',
+      'rust-check': 'skip',
     })
   })
 
-  it('fails closed to running package-smoke on empty PR diff, renames, or non-version package edits', () => {
+  it('fails closed to running package-smoke and rust-check on empty PR diff', () => {
     const before = JSON.stringify({ version: '1.0.0', dependencies: { react: '19' } })
     const versionBump = JSON.stringify({ version: '1.0.1', dependencies: { react: '19' } })
     const depBump = JSON.stringify({ version: '1.0.0', dependencies: { react: '20' } })
-    expect(scopePolicy('pull_request', [], []).packageSmoke).toBe('run')
+    const emptyDecision = scopePolicy('pull_request', [], [])
+    expect(emptyDecision.packageSmoke).toBe('run')
+    expect(emptyDecision.rustSource).toBe('run')
+    expect(emptyDecision.smokeGuards).toBe('run')
+    expect(emptyDecision.rustCheck).toBe('run')
     expect(
       scopePolicy('pull_request', [], changes(['electron/runtime.ts', 'docs/runtime.ts']))
         .packageSmoke
@@ -102,6 +175,9 @@ describe('CI scope PR-tier selection', () => {
       scopePolicy('pull_request', [], [{ path: 'package.json', before, after: depBump }])
         .packageSmoke
     ).toBe('run')
+    expect(
+      scopePolicy('pull_request', [], [{ path: 'package.json', before, after: depBump }]).rustCheck
+    ).toBe('skip')
   })
 })
 

@@ -3,10 +3,14 @@ import { existsSync, readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 
 const workflow = readFileSync('.github/workflows/ci.yml', 'utf8').replaceAll('\r\n', '\n')
-function stepScript(name: string): string {
-  const start = workflow.indexOf(`      - name: ${name}\n`)
+const rustCheckWorkflow = readFileSync('.github/workflows/rust-check.yml', 'utf8').replaceAll(
+  '\r\n',
+  '\n'
+)
+function stepScript(name: string, source = workflow): string {
+  const start = source.indexOf(`      - name: ${name}\n`)
   if (start < 0) throw new Error(`Missing workflow step ${name}`)
-  const block = workflow.slice(start).split('\n      - name:')[0]
+  const block = source.slice(start).split('\n      - name:')[0]
   const script = `${block}\n`.match(/ {8}run: \|\n((?: {10}.*\n|\n)+)/)?.[1]
   if (!script) throw new Error(`Missing script for ${name}`)
   return script
@@ -14,14 +18,18 @@ function stepScript(name: string): string {
     .map(line => line.slice(10))
     .join('\n')
 }
-function runGate(name: string, env: Record<string, string>) {
+function runGate(name: string, env: Record<string, string>, source = workflow) {
   const windowsBash = String.raw`C:\Program Files\Git\bin\bash.exe`
   const bash = process.platform === 'win32' && existsSync(windowsBash) ? windowsBash : 'bash'
-  return spawnSync(bash, ['--noprofile', '--norc', '-eo', 'pipefail', '-c', stepScript(name)], {
-    env: { ...process.env, ...env },
-    encoding: 'utf8',
-    timeout: 10000,
-  })
+  return spawnSync(
+    bash,
+    ['--noprofile', '--norc', '-eo', 'pipefail', '-c', stepScript(name, source)],
+    {
+      env: { ...process.env, ...env },
+      encoding: 'utf8',
+      timeout: 10000,
+    }
+  )
 }
 
 describe('CI qualification gates', () => {
@@ -66,12 +74,14 @@ describe('CI final qualification scope gate', () => {
     'test-electron-memory': 'run',
     'package-smoke': 'run',
     'package-smoke-macos': 'run',
+    'rust-check': 'run',
   })
   const prPolicy = JSON.stringify({
     benchmarks: 'skip',
     'test-electron-memory': 'skip',
     'package-smoke': 'run',
     'package-smoke-macos': 'skip',
+    'rust-check': 'skip',
   })
 
   it('rejects failure, cancellation, and any skip on full tier', () => {
@@ -98,6 +108,7 @@ describe('CI final qualification scope gate', () => {
           'test-electron-memory': { result: 'skipped' },
           'package-smoke': { result: 'success' },
           'package-smoke-macos': { result: 'skipped' },
+          'rust-check': { result: 'skipped' },
         }),
       }).status
     ).toBe(0)
@@ -123,4 +134,32 @@ describe('CI final qualification scope gate', () => {
       ).toBe(1)
     }
   })
+})
+
+describe('rust-check reusable workflow gate', () => {
+  it.each([
+    ['true', 'false', 'success', 'skipped', 0],
+    ['false', 'true', 'skipped', 'success', 0],
+    ['true', 'true', 'success', 'success', 0],
+    ['false', 'false', 'skipped', 'skipped', 1],
+    ['true', 'false', 'failure', 'skipped', 1],
+    ['true', 'false', 'skipped', 'skipped', 1],
+    ['false', 'true', 'skipped', 'failure', 1],
+    ['true', 'true', 'success', 'skipped', 1],
+  ])(
+    'enforces rust=%s guards=%s with results %s/%s -> %d',
+    (runRust, runGuards, rustResult, guardsResult, expected) => {
+      const result = runGate(
+        'Verify requested Rust checks',
+        {
+          RUN_RUST: runRust,
+          RUN_SMOKE_GUARDS: runGuards,
+          RUST_SOURCE_RESULT: rustResult,
+          SMOKE_GUARDS_RESULT: guardsResult,
+        },
+        rustCheckWorkflow
+      )
+      expect(result.status, result.stderr).toBe(expected)
+    }
+  )
 })

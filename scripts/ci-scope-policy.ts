@@ -15,6 +15,9 @@ interface ScopeDecision {
   electronMemory: ScopeAction
   packageSmoke: ScopeAction
   packageSmokeMacos: ScopeAction
+  rustSource: ScopeAction
+  smokeGuards: ScopeAction
+  rustCheck: ScopeAction
   reasons: string[]
 }
 
@@ -23,10 +26,34 @@ const NON_ELECTRON_PACKAGE_PATTERNS: RegExp[] = [
   /^(README|CHANGELOG|CONTRIBUTING|AGENTS)\.md$/,
   /^playwright\.config\.ts$/,
   /^Package\.swift$/,
-  /^\.github\/workflows\/(rust|release-windows-gpui|dependabot-lockfile|security|codeql|coverage-thresholds)\.yml$/,
+  /^\.github\/workflows\/(rust|rust-check|release-windows-gpui|dependabot-lockfile|security|codeql|coverage-thresholds)\.yml$/,
   /^scripts\/.*\.(test|spec)\.[jt]sx?$/,
   /^(src|electron|convex|shared)\/.*\.(test|spec)\.[jt]sx?$/,
 ]
+
+const RUST_SOURCE_PATTERNS: RegExp[] = [
+  /^rust\//,
+  /^scripts\/ralph-loops\//,
+  /^perf\/matching-fixture\.json$/,
+  /^public\/icon\.ico$/,
+  /^\.github\/workflows\/rust-check\.yml$/,
+]
+
+const SMOKE_GUARD_PATTERNS: RegExp[] = [
+  /^rust\//,
+  /^scripts\/native-smoke\//,
+  /^scripts\/package-native/,
+  /^scripts\/native-binary\.mjs$/,
+  /^scripts\/lib\/bounded-apt\.sh$/,
+  /^perf\/.*\.py$/,
+  /^Package\.swift$/,
+  /^public\/icon-512\.png$/,
+  /^public\/icon\.ico$/,
+  /^LICENSE$/,
+  /^\.github\/workflows\/(rust|rust-check)\.yml$/,
+]
+
+const RUST_WORKFLOW_OWNED_EVENTS = new Set(['push'])
 
 function isVersionOnlyPackageChange(change: ScopeChange): boolean {
   if (change.path !== 'package.json' || !change.before || !change.after) return false
@@ -42,46 +69,84 @@ function cannotAffectElectronPackage(change: ScopeChange): boolean {
   return isVersionOnlyPackageChange(change)
 }
 
-export function scopePolicy(
-  eventName: string,
-  labels: string[],
-  changes: ScopeChange[]
-): ScopeDecision {
-  if (eventName !== 'pull_request') {
-    return {
-      tier: 'full',
-      benchmarks: 'run',
-      electronMemory: 'run',
-      packageSmoke: 'run',
-      packageSmokeMacos: 'run',
-      reasons: ['Full qualification required for main push, schedule, dispatch, or merge group.'],
-    }
+function isPackageVersionChanged(change: ScopeChange): boolean {
+  if (change.path !== 'package.json') return false
+  if (!change.before || !change.after) return true
+  const before = JSON.parse(change.before) as Record<string, unknown>
+  const after = JSON.parse(change.after) as Record<string, unknown>
+  return before.version !== after.version
+}
+
+function matchesAny(changes: ScopeChange[], patterns: RegExp[]): boolean {
+  return changes.length === 0 || changes.some(change => patterns.some(p => p.test(change.path)))
+}
+
+function needsRustSource(changes: ScopeChange[]): boolean {
+  return matchesAny(changes, RUST_SOURCE_PATTERNS) || changes.some(isPackageVersionChanged)
+}
+
+function fullTierDecision(rustAction: ScopeAction, reason: string): ScopeDecision {
+  return {
+    tier: 'full',
+    benchmarks: 'run',
+    electronMemory: 'run',
+    packageSmoke: 'run',
+    packageSmokeMacos: 'run',
+    rustSource: rustAction,
+    smokeGuards: rustAction,
+    rustCheck: rustAction,
+    reasons: [reason],
   }
-  if (labels.includes('full-qual')) {
-    return {
-      tier: 'full',
-      benchmarks: 'run',
-      electronMemory: 'run',
-      packageSmoke: 'run',
-      packageSmokeMacos: 'run',
-      reasons: ['PR carries full-qual label; running full qualification suite.'],
-    }
-  }
+}
+
+function prTierDecision(changes: ScopeChange[]): ScopeDecision {
   const packageRelevant =
     changes.length === 0 || changes.some(change => !cannotAffectElectronPackage(change))
+  const rustSource: ScopeAction = needsRustSource(changes) ? 'run' : 'skip'
+  const smokeGuards: ScopeAction = matchesAny(changes, SMOKE_GUARD_PATTERNS) ? 'run' : 'skip'
+  const rustCheck: ScopeAction = rustSource === 'run' || smokeGuards === 'run' ? 'run' : 'skip'
   return {
     tier: 'pr',
     benchmarks: 'skip',
     electronMemory: 'skip',
     packageSmoke: packageRelevant ? 'run' : 'skip',
     packageSmokeMacos: 'skip',
+    rustSource,
+    smokeGuards,
+    rustCheck,
     reasons: [
       'Regular PR tier defers benchmarks, Electron memory sampling, and macOS packaging to main/nightly/release.',
       packageRelevant
         ? 'Packaging or runtime inputs changed (or empty diff); running Linux and Windows package-smoke.'
         : 'Only non-Electron paths changed; skipping package-smoke.',
+      rustCheck === 'run'
+        ? `Native inputs changed (rustSource=${rustSource}, smokeGuards=${smokeGuards}); gating PR via rust-check.`
+        : 'No Rust or native-smoke inputs changed; skipping rust-check.',
     ],
   }
+}
+
+export function scopePolicy(
+  eventName: string,
+  labels: string[],
+  changes: ScopeChange[]
+): ScopeDecision {
+  if (eventName !== 'pull_request') {
+    const rustOwnedElsewhere = RUST_WORKFLOW_OWNED_EVENTS.has(eventName)
+    return fullTierDecision(
+      rustOwnedElsewhere ? 'skip' : 'run',
+      rustOwnedElsewhere
+        ? 'Full Electron qualification required; rust.yml owns push-to-main native qualification.'
+        : 'Full qualification required for schedule, manual dispatch, merge group, or unknown event, including Rust checks.'
+    )
+  }
+  if (labels.includes('full-qual')) {
+    return fullTierDecision(
+      'run',
+      'PR carries full-qual label; running full qualification suite including Rust checks.'
+    )
+  }
+  return prTierDecision(changes)
 }
 
 export function scopePolicyMap(decision: ScopeDecision): Record<string, ScopeAction> {
@@ -90,6 +155,7 @@ export function scopePolicyMap(decision: ScopeDecision): Record<string, ScopeAct
     'test-electron-memory': decision.electronMemory,
     'package-smoke': decision.packageSmoke,
     'package-smoke-macos': decision.packageSmokeMacos,
+    'rust-check': decision.rustCheck,
   }
 }
 
@@ -151,6 +217,9 @@ if (import.meta.main) {
       `electron_memory=${decision.electronMemory}`,
       `package_smoke=${decision.packageSmoke}`,
       `package_smoke_macos=${decision.packageSmokeMacos}`,
+      `rust_source=${decision.rustSource}`,
+      `smoke_guards=${decision.smokeGuards}`,
+      `rust_check=${decision.rustCheck}`,
       `policy_json=${policyJson}`,
       '',
     ].join('\n')
