@@ -27,9 +27,10 @@ ACCOUNTS = ("fixture-one", "fixture-two")
 # minimum at both window sizes, left of where the 210px one ended.
 PANE_SIZES = (200, 1000)
 DASHBOARD, MY_PRS, REPOSITORIES = "Dashboard", "My PRs", "Repositories"
-# The 200px workspace tab cap ellipsizes "fixture-org Repositories" to
-# "fixture-org Reposito..." on Ubuntu while keeping "Repositories" in the popover.
-REPOSITORIES_TAB = "Repositories|Reposito"
+# The 200px workspace tab cap ellipsizes "fixture-org Repositories" differently
+# per OS font ("fixture-org Reposito..." on Ubuntu, "fixture-org Repositori..."
+# on macOS) while keeping full "Repositories" in the popover.
+REPOSITORIES_TAB = "Repositories|Repositori|Reposito|fixture-org"
 FILTERS_AND_NAV = "Filters & navigation"
 # Left to right once the repository list is open (rust/crates/buddy-app/src/app.rs).
 TABS = (DASHBOARD, MY_PRS, REPOSITORIES_TAB)
