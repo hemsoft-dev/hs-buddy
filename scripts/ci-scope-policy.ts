@@ -26,7 +26,8 @@ const NON_ELECTRON_PACKAGE_PATTERNS: RegExp[] = [
   /^(README|CHANGELOG|CONTRIBUTING|AGENTS)\.md$/,
   /^playwright\.config\.ts$/,
   /^Package\.swift$/,
-  /^\.github\/workflows\/(rust|rust-check|native-os-qualify|native-windows|native-linux|native-macos-arm|release-windows-gpui|dependabot-lockfile|security|codeql|coverage-thresholds)\.yml$/,
+  /^\.github\/workflows\/(rust-check|native-os-qualify|native-windows|native-linux|native-macos-arm|native-nightly|main-health|release-windows-gpui|dependabot-lockfile|security|codeql|coverage-thresholds)\.yml$/,
+  /^scripts\/main-health\.ts$/,
   /^scripts\/.*\.(test|spec)\.[jt]sx?$/,
   /^(src|electron|convex|shared)\/.*\.(test|spec)\.[jt]sx?$/,
 ]
@@ -50,7 +51,7 @@ const SMOKE_GUARD_PATTERNS: RegExp[] = [
   /^public\/icon-512\.png$/,
   /^public\/icon\.ico$/,
   /^LICENSE$/,
-  /^\.github\/workflows\/(rust|rust-check|native-os-qualify|native-windows|native-linux|native-macos-arm)\.yml$/,
+  /^\.github\/workflows\/(rust-check|native-os-qualify|native-windows|native-linux|native-macos-arm|native-nightly)\.yml$/,
 ]
 
 const RUST_WORKFLOW_OWNED_EVENTS = new Set(['push'])
@@ -136,7 +137,7 @@ export function scopePolicy(
     return fullTierDecision(
       rustOwnedElsewhere ? 'skip' : 'run',
       rustOwnedElsewhere
-        ? 'Full Electron qualification required; rust.yml owns push-to-main native qualification.'
+        ? 'Full Electron qualification required; native OS workflows own push-to-main native qualification.'
         : 'Full qualification required for schedule, manual dispatch, merge group, or unknown event, including Rust checks.'
     )
   }

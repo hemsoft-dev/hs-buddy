@@ -414,16 +414,6 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
-      - name: Upload native measurement binary
-        if: needs.plan.outputs.is_diagnostic != 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: buddy-performance-binary-${{ inputs.runner_os }}
-          path: |
-            rust/target/release/buddy
-            rust/target/release/buddy.exe
-          if-no-files-found: error
-
   scenes:
     name: Scenes / ${{ inputs.runner_os }} / ${{ matrix.shard }}
     needs: [plan, package, validate]
@@ -627,6 +617,7 @@ jobs:
 
       - name: Install and qualify Windows scenes
         if: runner.os == 'Windows'
+        timeout-minutes: 50
         shell: pwsh
         env:
           PACKAGE_DIRECTORY: ${{ steps.package-dir.outputs.directory }}
@@ -636,6 +627,7 @@ jobs:
 
       - name: Install and qualify Unix scenes
         if: runner.os != 'Windows'
+        timeout-minutes: ${{ inputs.runner_os == 'macos-15-intel' && 105 || inputs.runner_os == 'macos-15' && 65 || 50 }}
         shell: bash
         env:
           PACKAGE_DIRECTORY: ${{ steps.package-dir.outputs.directory }}
