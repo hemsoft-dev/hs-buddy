@@ -167,6 +167,7 @@ it('keeps rust.yml post-merge and dispatch-only with non-qualifying diagnostic r
     expect(dispatch).toContain(field)
   }
   expect(native).toContain('${extra[@]+"${extra[@]}"}')
+  expect(native).not.toMatch(/\n {2}push:\n/)
 })
 
 it('parses every handwritten workflow as valid YAML with no unquoted ! conditions', () => {
@@ -350,6 +351,7 @@ const aptWorkflows = [
   '.github/workflows/ci.yml',
   '.github/workflows/rust.yml',
   '.github/workflows/rust-check.yml',
+  '.github/workflows/native-os-qualify.yml',
 ]
 
 describe('bounded apt installs', () => {
@@ -402,7 +404,7 @@ describe('bounded apt installs', () => {
         .split(/\n\s+- (?=name:|uses:)/)
         .filter(step => step.includes('buddy_apt'))
     )
-    expect(steps).toHaveLength(6)
+    expect(steps).toHaveLength(9)
     for (const step of steps) {
       expect(step).toMatch(/\n\s+timeout-minutes: \d+\n/)
       expect(step).toContain('source scripts/lib/bounded-apt.sh')
@@ -433,7 +435,7 @@ describe('bounded apt installs', () => {
         }
       }
     }
-    expect(checked).toBe(6)
+    expect(checked).toBe(9)
   })
 })
 

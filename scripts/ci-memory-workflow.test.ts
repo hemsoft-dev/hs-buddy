@@ -7,6 +7,10 @@ const rustCheckWorkflow = readFileSync('.github/workflows/rust-check.yml', 'utf8
   '\r\n',
   '\n'
 )
+const nativeQualifyWorkflow = readFileSync(
+  '.github/workflows/native-os-qualify.yml',
+  'utf8'
+).replaceAll('\r\n', '\n')
 function stepScript(name: string, source = workflow): string {
   const start = source.indexOf(`      - name: ${name}\n`)
   if (start < 0) throw new Error(`Missing workflow step ${name}`)
@@ -162,4 +166,49 @@ describe('rust-check reusable workflow gate', () => {
       expect(result.status, result.stderr).toBe(expected)
     }
   )
+})
+
+describe('native-os-qualify fail-closed aggregator gate', () => {
+  const baseEnv = {
+    PLAN_RESULT: 'success',
+    VALIDATE_RESULT: 'success',
+    PACKAGE_RESULT: 'success',
+    SCENES_RESULT: 'success',
+    LIFECYCLE_RESULT: 'success',
+    IS_DIAGNOSTIC: 'false',
+    REUSE_PACKAGE: 'false',
+    PLATFORM_INPUT: 'windows',
+    SUMMARY_RC: '0',
+  }
+
+  it.each([
+    ['full Windows qualifying pass', {}, 0],
+    [
+      'full macOS qualifying pass (lifecycle skipped)',
+      { PLATFORM_INPUT: 'macos', LIFECYCLE_RESULT: 'skipped' },
+      0,
+    ],
+    [
+      'diagnostic package reuse pass',
+      {
+        IS_DIAGNOSTIC: 'true',
+        REUSE_PACKAGE: 'true',
+        VALIDATE_RESULT: 'skipped',
+        PACKAGE_RESULT: 'skipped',
+        LIFECYCLE_RESULT: 'skipped',
+      },
+      0,
+    ],
+    ['missing or failed scene summary', { SUMMARY_RC: '1' }, 1],
+    ['skipped Windows lifecycle on qualifying run', { LIFECYCLE_RESULT: 'skipped' }, 1],
+    ['failed validate job', { VALIDATE_RESULT: 'failure' }, 1],
+    ['skipped package without reuse', { PACKAGE_RESULT: 'skipped' }, 1],
+  ])('%s -> %d', (_, overrides, expected) => {
+    const result = runGate(
+      'Enforce fail-closed qualification gate',
+      { ...baseEnv, ...overrides },
+      nativeQualifyWorkflow
+    )
+    expect(result.status, result.stderr).toBe(expected)
+  })
 })

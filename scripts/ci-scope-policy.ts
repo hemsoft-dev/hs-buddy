@@ -26,7 +26,7 @@ const NON_ELECTRON_PACKAGE_PATTERNS: RegExp[] = [
   /^(README|CHANGELOG|CONTRIBUTING|AGENTS)\.md$/,
   /^playwright\.config\.ts$/,
   /^Package\.swift$/,
-  /^\.github\/workflows\/(rust|rust-check|release-windows-gpui|dependabot-lockfile|security|codeql|coverage-thresholds)\.yml$/,
+  /^\.github\/workflows\/(rust|rust-check|native-os-qualify|native-windows|native-linux|native-macos-arm|release-windows-gpui|dependabot-lockfile|security|codeql|coverage-thresholds)\.yml$/,
   /^scripts\/.*\.(test|spec)\.[jt]sx?$/,
   /^(src|electron|convex|shared)\/.*\.(test|spec)\.[jt]sx?$/,
 ]
@@ -50,7 +50,7 @@ const SMOKE_GUARD_PATTERNS: RegExp[] = [
   /^public\/icon-512\.png$/,
   /^public\/icon\.ico$/,
   /^LICENSE$/,
-  /^\.github\/workflows\/(rust|rust-check)\.yml$/,
+  /^\.github\/workflows\/(rust|rust-check|native-os-qualify|native-windows|native-linux|native-macos-arm)\.yml$/,
 ]
 
 const RUST_WORKFLOW_OWNED_EVENTS = new Set(['push'])

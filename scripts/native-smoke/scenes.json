@@ -1,6 +1,31 @@
 {
   "version": 1,
   "intelTimeoutMultiplier": 2,
+  "shards": {
+    "windows": [
+      { "shard": "shard-1", "scenes": ["tempo"] },
+      { "shard": "shard-2", "scenes": ["copilot", "github"] },
+      { "shard": "shard-3", "scenes": ["todoist", "settings", "ralph", "bookmarks"] },
+      {
+        "shard": "shard-4",
+        "scenes": ["terminal", "automation", "crew", "browser", "desktop", "tab-menu"]
+      }
+    ],
+    "linux": [
+      { "shard": "container", "scenes": ["desktop"] },
+      { "shard": "shard-1", "scenes": ["tempo", "tab-menu"] },
+      { "shard": "shard-2", "scenes": ["copilot", "automation", "browser"] },
+      { "shard": "shard-3", "scenes": ["github", "todoist", "crew"] },
+      { "shard": "shard-4", "scenes": ["settings", "terminal", "ralph", "bookmarks"] }
+    ],
+    "macos": [
+      { "shard": "shard-1", "scenes": ["tempo"] },
+      { "shard": "shard-2", "scenes": ["copilot", "desktop", "macos-menus", "tab-menu"] },
+      { "shard": "shard-3", "scenes": ["settings", "terminal"] },
+      { "shard": "shard-4", "scenes": ["github", "automation", "browser"] },
+      { "shard": "shard-5", "scenes": ["todoist", "bookmarks", "ralph", "crew"] }
+    ]
+  },
   "scenes": [
     {
       "name": "desktop",

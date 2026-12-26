@@ -2,7 +2,7 @@ name: Publish Windows GPUI Release Assets
 
 on:
   workflow_run:
-    workflows: [Rust, Release]
+    workflows: [Native Windows, Release]
     types: [completed]
   workflow_dispatch:
     inputs:
@@ -20,7 +20,8 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event.workflow_run.head_branch == 'main' &&
-        ((github.event.workflow_run.name == 'Rust' && github.event.workflow_run.event == 'push') ||
+        ((github.event.workflow_run.name == 'Native Windows' &&
+          (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch')) ||
          (github.event.workflow_run.name == 'Release' && github.event.workflow_run.conclusion == 'success')))
     runs-on: ubuntu-latest
     concurrency:
@@ -50,12 +51,12 @@ jobs:
             TARGET_SHA="$TRIGGER_SHA"
           fi
 
-          find_qualified_rust_run() {
+          find_qualified_windows_run() {
             local candidate_id jobs win_ok
             for candidate_id in "$@"; do
               [ -n "$candidate_id" ] || continue
               jobs="$(gh api --paginate "repos/$REPOSITORY/actions/runs/$candidate_id/jobs?per_page=100" --slurp)"
-              win_ok="$(jq '[.[].jobs[] | select(.name == "windows-2025" and .status == "completed" and .conclusion == "success")] | length' <<< "$jobs")"
+              win_ok="$(jq '[.[].jobs[] | select((.name == "windows-2025-qualified" or (.name | endswith(" / windows-2025-qualified"))) and .status == "completed" and .conclusion == "success")] | length' <<< "$jobs")"
               if [ "$win_ok" = "1" ] && [ "$(gh api "repos/$REPOSITORY/actions/runs/$candidate_id" --jq .head_sha)" = "$TARGET_SHA" ]; then
                 printf '%s\n' "$candidate_id"
                 return 0
@@ -64,21 +65,21 @@ jobs:
             return 1
           }
 
-          RUST_RUN_ID=""
-          if [ "$EVENT_NAME" = "workflow_run" ] && [ "$TRIGGER_WORKFLOW" = "Rust" ]; then
-            RUST_RUN_ID="$(find_qualified_rust_run "$TRIGGER_RUN_ID" || true)"
+          WINDOWS_RUN_ID=""
+          if [ "$EVENT_NAME" = "workflow_run" ] && [ "$TRIGGER_WORKFLOW" = "Native Windows" ]; then
+            WINDOWS_RUN_ID="$(find_qualified_windows_run "$TRIGGER_RUN_ID" || true)"
           else
             mapfile -t candidates < <(
-              gh api "repos/$REPOSITORY/actions/workflows/rust.yml/runs?head_sha=$TARGET_SHA&status=completed&per_page=20" \
+              gh api "repos/$REPOSITORY/actions/workflows/native-windows.yml/runs?head_sha=$TARGET_SHA&status=completed&per_page=20" \
                 --jq '.workflow_runs[].id'
             )
             if [ "${#candidates[@]}" -gt 0 ]; then
-              RUST_RUN_ID="$(find_qualified_rust_run "${candidates[@]}" || true)"
+              WINDOWS_RUN_ID="$(find_qualified_windows_run "${candidates[@]}" || true)"
             fi
           fi
 
-          if [ -z "$RUST_RUN_ID" ]; then
-            echo "No completed Rust run with a passing windows-2025 job found for $TARGET_SHA yet; skipping."
+          if [ -z "$WINDOWS_RUN_ID" ]; then
+            echo "No completed Native Windows run with a passing windows-2025-qualified job found for $TARGET_SHA yet; skipping."
             exit 0
           fi
 
@@ -108,7 +109,7 @@ jobs:
 
           work="$RUNNER_TEMP/windows-release"
           mkdir -p "$work"
-          gh run download "$RUST_RUN_ID" --repo "$REPOSITORY" -n buddy-native-windows-2025 -D "$work"
+          gh run download "$WINDOWS_RUN_ID" --repo "$REPOSITORY" -n buddy-native-windows-2025 -D "$work"
 
           build_json="$(find "$work" -path '*x86_64-pc-windows-msvc*' -name build.json | head -n 1)"
           test -n "$build_json"

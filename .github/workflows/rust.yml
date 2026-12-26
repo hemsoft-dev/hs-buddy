@@ -1,29 +1,6 @@
 name: Rust
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'rust/**'
-      - 'perf/**'
-      - 'src/types/config.ts'
-      - 'src/constants*'
-      - '.github/workflows/rust.yml'
-      - '.github/workflows/rust-check.yml'
-      # build.rs embeds the version from package.json; a release bump must
-      # produce native binaries too.
-      - 'package.json'
-      - 'Package.swift'
-      - 'scripts/package-native*'
-      - 'scripts/native-binary.mjs'
-      - 'scripts/native-smoke/**'
-      - 'scripts/ralph-loops/**'
-      # linux-desktop-tools.sh sources it; test_linux_desktop_tools.py runs here.
-      - 'scripts/lib/bounded-apt.sh'
-      - 'electron/services/pollenCredentials*'
-      - 'public/icon-512.png'
-      - 'public/icon.ico'
-      - 'LICENSE'
   workflow_dispatch:
     inputs:
       run_performance:

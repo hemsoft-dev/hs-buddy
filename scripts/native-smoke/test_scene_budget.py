@@ -340,6 +340,48 @@ class SceneManifestAndSuite(unittest.TestCase):
             # Ensure Windows scenes do not disable Ctrl+C via CREATE_NEW_PROCESS_GROUP.
             self.assertNotIn("CREATE_NEW_PROCESS_GROUP", Path(runner.__file__).read_text(encoding="utf-8"))
 
+    def test_shard_plan_and_merged_receipt_aggregation(self):
+        manifest = runner.load_manifest(self.MANIFEST)
+        win_plan = runner.plan_shards(manifest, "windows")
+        self.assertEqual(len(win_plan["shards"]), 4)
+        self.assertTrue(win_plan["needsTerminalProbe"])
+        self.assertEqual(len(win_plan["expectedScenes"]), 13)
+
+        linux_plan = runner.plan_shards(manifest, "linux")
+        self.assertEqual(len(linux_plan["shards"]), 5)
+        self.assertEqual(linux_plan["shards"][0], {"shard": "container", "scenes": "desktop"})
+        self.assertIn("desktop-x11", linux_plan["expectedScenes"])
+        self.assertIn("desktop-wayland", linux_plan["expectedScenes"])
+        self.assertEqual(len(linux_plan["expectedScenes"]), 14)
+
+        mac_plan = runner.plan_shards(manifest, "macos")
+        self.assertEqual(len(mac_plan["shards"]), 5)
+        self.assertEqual(len(mac_plan["expectedScenes"]), 14)
+
+        diag_plan = runner.plan_shards(manifest, "windows", "tab-menu")
+        self.assertEqual(diag_plan["shards"], [{"shard": "diagnostic", "scenes": "tab-menu"}])
+        self.assertEqual(diag_plan["expectedScenes"], ["tab-menu"])
+        self.assertFalse(diag_plan["needsTerminalProbe"])
+
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            (root / "shard-1").mkdir()
+            (root / "shard-2").mkdir()
+            (root / "shard-1" / "scene-timings.jsonl").write_text(
+                json.dumps({"scene": "tempo", "state": "passed", "exitCode": 0, "elapsedSeconds": 10.0}) + "\n",
+                encoding="utf-8",
+            )
+            (root / "shard-2" / "scene-timings.jsonl").write_text(
+                json.dumps({"scene": "tab-menu", "state": "passed", "exitCode": 0, "elapsedSeconds": 2.0}) + "\n",
+                encoding="utf-8",
+            )
+            merged = runner.merge_receipt_files(root, root / "merged" / "scene-timings.jsonl")
+            ok_eval = runner.evaluate_receipts(["tempo", "tab-menu"], merged)
+            self.assertTrue(ok_eval["allPassed"])
+            missing_eval = runner.evaluate_receipts(["tempo", "tab-menu", "copilot"], merged)
+            self.assertFalse(missing_eval["allPassed"])
+            self.assertEqual(missing_eval["missingCount"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

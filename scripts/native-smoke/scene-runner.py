@@ -114,7 +114,44 @@ def load_manifest(path):
                     raise ValueError(f"Scene {name!r} requires a non-empty outputSubdir for {plat!r}")
         elif not subdir:
             raise ValueError(f"Scene {name!r} requires a non-empty outputSubdir")
+    _validate_shards(manifest)
     return manifest
+
+
+def _validate_shards(manifest):
+    shards = manifest.get("shards")
+    if shards is None:
+        return
+    if not isinstance(shards, dict):
+        raise ValueError("Manifest 'shards' must be a mapping keyed by platform")
+    for target_platform in SUPPORTED_PLATFORMS:
+        entries = shards.get(target_platform)
+        if not isinstance(entries, list) or not entries:
+            raise ValueError(f"Manifest shards for {target_platform!r} must be a non-empty list")
+        expected = {
+            s["name"]
+            for s in manifest["scenes"]
+            if _supports_platform(s, target_platform, include_container=True)
+        }
+        seen_shards = set()
+        assigned = []
+        for item in entries:
+            shard_name = item.get("shard") if isinstance(item, dict) else None
+            shard_scenes = item.get("scenes") if isinstance(item, dict) else None
+            if not shard_name or not isinstance(shard_name, str) or shard_name in seen_shards:
+                raise ValueError(f"Invalid or duplicate shard name for {target_platform!r}: {shard_name!r}")
+            if not isinstance(shard_scenes, list) or not shard_scenes:
+                raise ValueError(f"Shard {shard_name!r} for {target_platform!r} must list at least one scene")
+            seen_shards.add(shard_name)
+            assigned.extend(shard_scenes)
+        if len(assigned) != len(set(assigned)):
+            raise ValueError(f"Duplicate scene across shards for {target_platform!r}")
+        if set(assigned) != expected:
+            missing = sorted(expected - set(assigned))
+            extra = sorted(set(assigned) - expected)
+            raise ValueError(
+                f"Shard assignment mismatch for {target_platform!r}: missing={missing}, extra={extra}"
+            )
 
 
 def parse_requested_scenes(raw):
@@ -166,6 +203,53 @@ def plan_linux_scenes(manifest, requested_raw=None):
         "runContainerDesktop": run_container_desktop,
         "hostScenes": host_scenes,
     }
+
+
+def _expand_expected_receipt_names(target_platform, scene_names):
+    expanded = []
+    for name in scene_names:
+        if target_platform == "linux" and name == "desktop":
+            expanded.extend(["desktop-x11", "desktop-wayland"])
+        else:
+            expanded.append(name)
+    return expanded
+
+
+def plan_shards(manifest, target_platform, requested_raw=None):
+    selected = select_scenes(manifest, target_platform, requested_raw, include_container=True)
+    selected_names = [entry["name"] for entry in selected]
+    if requested_raw and requested_raw.strip():
+        shards = [{"shard": "diagnostic", "scenes": ",".join(selected_names)}]
+    else:
+        raw_shards = manifest.get("shards", {}).get(target_platform)
+        if not raw_shards:
+            raise ValueError(f"No shards defined in manifest for platform {target_platform!r}")
+        shards = [
+            {"shard": item["shard"], "scenes": ",".join(item["scenes"])}
+            for item in raw_shards
+        ]
+    return {
+        "shards": shards,
+        "expectedScenes": _expand_expected_receipt_names(target_platform, selected_names),
+        "needsTerminalProbe": "terminal" in selected_names,
+    }
+
+
+def merge_receipt_files(search_root, merged_path):
+    merged_path = Path(merged_path)
+    merged_path.parent.mkdir(parents=True, exist_ok=True)
+    lines = []
+    root = Path(search_root)
+    if root.exists():
+        for receipt_file in sorted(root.rglob("scene-timings.jsonl")):
+            if receipt_file.resolve() == merged_path.resolve():
+                continue
+            for raw_line in receipt_file.read_text(encoding="utf-8").splitlines():
+                line = raw_line.strip()
+                if line:
+                    lines.append(line)
+    merged_path.write_text(("\n".join(lines) + "\n") if lines else "", encoding="utf-8")
+    return merged_path
 
 
 def resolve_output_dir(entry, target_platform, output_root):
@@ -380,7 +464,9 @@ def main():
     parser.add_argument("--platform", choices=SUPPORTED_PLATFORMS)
     parser.add_argument("--validate-scenes", action="store_true")
     parser.add_argument("--plan-linux", action="store_true")
+    parser.add_argument("--plan-shards", action="store_true")
     parser.add_argument("--summarize", action="store_true")
+    parser.add_argument("--merge-receipts", type=Path)
     parser.add_argument("--include-container-desktop", action="store_true")
     parser.add_argument("--scenes", default="")
     parser.add_argument("--extra-expected", default="")
@@ -406,6 +492,8 @@ def main():
         if not expected:
             parser.error("--summarize requires non-empty --expected")
         receipts = args.receipts or (args.output / "scene-timings.jsonl")
+        if args.merge_receipts:
+            merge_receipt_files(args.merge_receipts, receipts)
         summary_file = args.summary_json or (args.output / "scene-summary.json")
         summary = write_suite_summary(
             expected,
@@ -423,6 +511,9 @@ def main():
             raise SystemExit(0)
         if not args.platform:
             parser.error("--platform is required with --manifest")
+        if args.plan_shards:
+            print(json.dumps(plan_shards(manifest, args.platform, args.scenes)))
+            raise SystemExit(0)
         if args.validate_scenes:
             selected = select_scenes(
                 manifest,
