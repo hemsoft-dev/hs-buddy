@@ -13,6 +13,13 @@ describe('split per-OS native qualification workflows', () => {
     expect(qualify).toContain("format('Diagnostic / {0}', inputs.runner_os)")
     expect(qualify).toContain('name: buddy-native-${{ inputs.runner_os }}')
     expect(qualify).toContain('name: buddy-diagnostic-${{ inputs.runner_os }}')
+    const gatePos = qualify.indexOf('- name: Enforce fail-closed qualification gate')
+    const uploadPos = qualify.indexOf(
+      '- name: Upload canonical native package and qualification bundle'
+    )
+    expect(gatePos).toBeGreaterThan(-1)
+    expect(uploadPos).toBeGreaterThan(gatePos)
+    expect(qualify).toContain('"$PACKAGE_DIRECTORY/"*.deb gnome-keyring libglib2.0-bin')
   })
 
   it.each([
