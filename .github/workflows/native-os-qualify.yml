@@ -414,16 +414,6 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
-      - name: Upload native measurement binary
-        if: needs.plan.outputs.is_diagnostic != 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: buddy-performance-binary-${{ inputs.runner_os }}
-          path: |
-            rust/target/release/buddy
-            rust/target/release/buddy.exe
-          if-no-files-found: error
-
   scenes:
     name: Scenes / ${{ inputs.runner_os }} / ${{ matrix.shard }}
     needs: [plan, package, validate]

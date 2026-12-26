@@ -15,16 +15,15 @@ permissions:
   actions: read
   issues: write
 
-concurrency:
-  group: main-health-${{ github.event.workflow_run.name }}
-  cancel-in-progress: false
-
 jobs:
   track:
     name: Track main health (${{ github.event.workflow_run.name }})
     if: >-
       github.event.workflow_run.head_branch == 'main' &&
       (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'schedule')
+    concurrency:
+      group: main-health-${{ github.event.workflow_run.name }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

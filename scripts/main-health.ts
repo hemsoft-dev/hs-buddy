@@ -36,7 +36,7 @@ export type HealthAction =
   | { kind: 'update'; issueNumber: number; body: string; comment: string | null }
   | { kind: 'close'; issueNumber: number; comment: string }
 
-const FAILURE_CONCLUSIONS = new Set(['failure', 'timed_out'])
+const FAILURE_CONCLUSIONS = new Set(['failure', 'timed_out', 'startup_failure', 'action_required'])
 const MONITORED_EVENTS = new Set(['push', 'schedule'])
 export const MAIN_RED_LABEL = 'main-red'
 
@@ -54,6 +54,13 @@ export function workflowMarker(name: string): string {
 
 export function runMarker(runId: number): string {
   return `<!-- main-health:run=${runId} -->`
+}
+
+export function parseRecordedRunId(body: string): number | null {
+  const match = body.match(/<!-- main-health:run=(\d+) -->/)
+  if (!match) return null
+  const parsed = Number(match[1])
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null
 }
 
 export function formatFailureBody(
@@ -119,35 +126,57 @@ export function formatRecoveryComment(run: MainHealthRun): string {
   ].join('\n')
 }
 
+function planSuccessAction(run: MainHealthRun, existing: TrackedIssue | null): HealthAction {
+  if (!existing) return { kind: 'noop', reason: `${run.workflowName} is green with no open issue` }
+  const recordedRunId = parseRecordedRunId(existing.body)
+  if (recordedRunId !== null && run.runId < recordedRunId) {
+    return {
+      kind: 'noop',
+      reason: `Ignoring stale green run #${run.runId}; issue #${existing.number} tracks newer run #${recordedRunId}`,
+    }
+  }
+  return {
+    kind: 'close',
+    issueNumber: existing.number,
+    comment: formatRecoveryComment(run),
+  }
+}
+
+function staleFailureReason(
+  run: MainHealthRun,
+  existing: TrackedIssue | null,
+  latestGreenRunId: number | null
+): string | null {
+  if (latestGreenRunId !== null && run.runId < latestGreenRunId) {
+    return `Ignoring stale failure #${run.runId}; newer green run #${latestGreenRunId} already recovered main`
+  }
+  const recordedRunId = existing ? parseRecordedRunId(existing.body) : null
+  if (existing && recordedRunId !== null && run.runId < recordedRunId) {
+    return `Ignoring stale failure #${run.runId}; issue #${existing.number} tracks newer run #${recordedRunId}`
+  }
+  return null
+}
+
 export function planHealthAction(
   run: MainHealthRun,
   existing: TrackedIssue | null,
   failedJobs: FailedJob[],
   lastGreenSha: string | null,
-  commits: SuspectCommit[]
+  commits: SuspectCommit[],
+  latestGreenRunId: number | null = null
 ): HealthAction {
   if (!MONITORED_EVENTS.has(run.event)) {
     return { kind: 'noop', reason: `Ignoring non-monitored event ${run.event}` }
   }
-  if (run.conclusion === 'success') {
-    if (!existing)
-      return { kind: 'noop', reason: `${run.workflowName} is green with no open issue` }
-    return {
-      kind: 'close',
-      issueNumber: existing.number,
-      comment: formatRecoveryComment(run),
-    }
-  }
+  if (run.conclusion === 'success') return planSuccessAction(run, existing)
   if (!FAILURE_CONCLUSIONS.has(run.conclusion)) {
     return { kind: 'noop', reason: `Ignoring non-failing conclusion ${run.conclusion}` }
   }
+  const staleReason = staleFailureReason(run, existing, latestGreenRunId)
+  if (staleReason) return { kind: 'noop', reason: staleReason }
   const body = formatFailureBody(run, failedJobs, lastGreenSha, commits)
   if (!existing) {
-    return {
-      kind: 'open',
-      title: `[main-red] ${run.workflowName}`,
-      body,
-    }
+    return { kind: 'open', title: `[main-red] ${run.workflowName}`, body }
   }
   const alreadyRecorded = existing.body.includes(runMarker(run.runId))
   return {
@@ -217,19 +246,26 @@ function fetchFailedJobs(repository: string, runId: number): FailedJob[] {
     .map(job => ({ name: job.name, conclusion: job.conclusion!, htmlUrl: job.html_url }))
 }
 
-function fetchLastGreenSha(
+function fetchGreenRunContext(
   repository: string,
   workflowId: number,
   currentRunId: number
-): string | null {
+): { lastGreenSha: string | null; latestGreenRunId: number | null } {
   const data = ghJson<{
     workflow_runs: Array<{ id: number; event: string; head_sha: string }>
   }>([
     'api',
     `repos/${repository}/actions/workflows/${workflowId}/runs?branch=main&status=success&per_page=30`,
   ])
-  const match = data.workflow_runs.find(r => r.id !== currentRunId && MONITORED_EVENTS.has(r.event))
-  return match?.head_sha ?? null
+  const greenRuns = data.workflow_runs.filter(
+    r => r.id !== currentRunId && MONITORED_EVENTS.has(r.event)
+  )
+  const latestGreenRunId = greenRuns.reduce<number | null>(
+    (max, r) => (max === null || r.id > max ? r.id : max),
+    null
+  )
+  const priorGreen = greenRuns.filter(r => r.id < currentRunId).sort((a, b) => b.id - a.id)[0]
+  return { lastGreenSha: priorGreen?.head_sha ?? null, latestGreenRunId }
 }
 
 function fetchSuspectCommits(
@@ -299,10 +335,19 @@ if (import.meta.main) {
   const existing = findTrackedIssue(run.repository, run.workflowName)
   const isFailure = FAILURE_CONCLUSIONS.has(run.conclusion)
   const failedJobs = isFailure ? fetchFailedJobs(run.repository, run.runId) : []
-  const lastGreenSha = isFailure
-    ? fetchLastGreenSha(run.repository, run.workflowId, run.runId)
-    : null
-  const commits = isFailure ? fetchSuspectCommits(run.repository, lastGreenSha, run.headSha) : []
-  const action = planHealthAction(run, existing, failedJobs, lastGreenSha, commits)
+  const green = isFailure
+    ? fetchGreenRunContext(run.repository, run.workflowId, run.runId)
+    : { lastGreenSha: null, latestGreenRunId: null }
+  const commits = isFailure
+    ? fetchSuspectCommits(run.repository, green.lastGreenSha, run.headSha)
+    : []
+  const action = planHealthAction(
+    run,
+    existing,
+    failedJobs,
+    green.lastGreenSha,
+    commits,
+    green.latestGreenRunId
+  )
   executeAction(run.repository, action)
 }

@@ -13,6 +13,7 @@ describe('split per-OS native qualification workflows', () => {
     expect(qualify).toContain("format('Diagnostic / {0}', inputs.runner_os)")
     expect(qualify).toContain('name: buddy-native-${{ inputs.runner_os }}')
     expect(qualify).toContain('name: buddy-diagnostic-${{ inputs.runner_os }}')
+    expect(qualify).not.toContain('buddy-performance-binary-')
     const gatePos = qualify.indexOf('- name: Enforce fail-closed qualification gate')
     const uploadPos = qualify.indexOf(
       '- name: Upload canonical native package and qualification bundle'
@@ -55,7 +56,9 @@ describe('split per-OS native qualification workflows', () => {
     }
     expect(health).toContain('issues: write')
     expect(health).toContain('ref: ${{ github.event.repository.default_branch }}')
-    expect(health).toContain('group: main-health-${{ github.event.workflow_run.name }}')
+    expect(health).toContain(
+      '    concurrency:\n      group: main-health-${{ github.event.workflow_run.name }}'
+    )
     expect(health).toContain("github.event.workflow_run.head_branch == 'main'")
     expect(health).toContain('bun scripts/main-health.ts')
   })
