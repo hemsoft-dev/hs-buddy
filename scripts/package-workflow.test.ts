@@ -76,7 +76,10 @@ it('preserves in-progress main CI runs and shares Bun caches per OS without PR c
   expect(workflow).toContain("  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n")
   expect(workflow).not.toContain('${{ github.job }}-bun-native-')
   expect(workflow).not.toMatch(/uses: actions\/cache@/)
-  const native = readFileSync('.github/workflows/rust.yml', 'utf8').replaceAll('\r\n', '\n')
+  const native = readFileSync('.github/workflows/native-os-qualify.yml', 'utf8').replaceAll(
+    '\r\n',
+    '\n'
+  )
   expect(native).toContain(
     "save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}"
   )
@@ -85,7 +88,10 @@ it('preserves in-progress main CI runs and shares Bun caches per OS without PR c
 it('keeps Spotlight off the native DMG while it is detached', () => {
   // Native macOS packaging failed twice (main 201a, #839 c14ca7c7) when
   // create-dmg could not detach its volume: "hdiutil: couldn't eject - Resource busy".
-  const native = readFileSync('.github/workflows/rust.yml', 'utf8').replaceAll('\r\n', '\n')
+  const native = readFileSync('.github/workflows/native-os-qualify.yml', 'utf8').replaceAll(
+    '\r\n',
+    '\n'
+  )
   const indexing = native.indexOf('sudo mdutil -a -i off')
   const packaging = native.indexOf('- name: Build native release package')
   expect(indexing).toBeGreaterThan(-1)
@@ -94,21 +100,21 @@ it('keeps Spotlight off the native DMG while it is detached', () => {
   expect(step).toContain("if: runner.os == 'macOS'")
 })
 
-it('runs every installed scene via scenes.json on every full Rust run', () => {
+it('runs every installed scene via scenes.json across sharded native workflows', () => {
   // #913: a Local Network prompt from a unit-test HTTP server covered the app
   // and swallowed clicks. With the cause fixed, no Mac scene sits behind an
-  // opt-in input, and every full (main or dispatched) run qualifies all scenes
-  // declared in scripts/native-smoke/scenes.json.
-  const native = readFileSync('.github/workflows/rust.yml', 'utf8').replaceAll('\r\n', '\n')
+  // opt-in input, and every full run qualifies all scenes in scenes.json.
+  const qualify = readFileSync('.github/workflows/native-os-qualify.yml', 'utf8').replaceAll(
+    '\r\n',
+    '\n'
+  )
   const unix = readFileSync('scripts/native-smoke/install-unix.sh', 'utf8').replaceAll('\r\n', '\n')
   const windows = readFileSync('scripts/native-smoke/install-windows.ps1', 'utf8')
   const manifest = JSON.parse(readFileSync('scripts/native-smoke/scenes.json', 'utf8')) as {
     scenes: Array<{ name: string; platforms: string[] }>
   }
-  // A manual run must not cancel, or be cancelled by, a push run on the same ref.
-  expect(native).toContain('  group: rust-${{ github.event_name }}-${{ github.ref }}\n')
-  expect(native).not.toContain('mac_interactive_qualification')
-  expect(native).not.toContain('BUDDY_MAC_INTERACTIVE_QUALIFICATION')
+  expect(qualify).not.toContain('mac_interactive_qualification')
+  expect(qualify).not.toContain('BUDDY_MAC_INTERACTIVE_QUALIFICATION')
   expect(unix).not.toContain('BUDDY_MAC_INTERACTIVE_QUALIFICATION')
   const macScenes = manifest.scenes.filter(s => s.platforms.includes('macos')).map(s => s.name)
   expect(macScenes).toEqual([
@@ -141,33 +147,21 @@ it('runs every installed scene via scenes.json on every full Rust run', () => {
   expect(windows).toContain("'scene-runner.py'")
 })
 
-it('keeps rust.yml post-merge and dispatch-only with non-qualifying diagnostic repair', () => {
-  // Four-OS packaging, installed UI and performance qualification held each
-  // native PR for hours on scarce macOS runners. rust.yml now owns full
-  // four-OS post-merge and manual dispatch qualification without bun.lock churn,
-  // plus diagnostic single-scene / package_run_id dispatch that never uploads
-  // release-qualifying buddy-native-* artifacts.
-  const native = readFileSync('.github/workflows/rust.yml', 'utf8').replaceAll('\r\n', '\n')
-  expect(native).not.toMatch(/\n {2}pull_request:\n/)
-  expect(native).not.toContain("- 'bun.lock'")
-  expect(native).toContain('  cancel-in-progress: false\n')
-  expect(native).toContain('shared-key: rust-workspace-${{ matrix.os }}')
-  expect(native).toContain(
-    `(github.event_name == 'workflow_dispatch' && inputs.target_os != 'all') && format('["{0}"]', inputs.target_os) || '["ubuntu-24.04", "windows-2025", "macos-15-intel", "macos-15"]'`
+it('moves Intel macOS and paired performance to native-nightly without monolithic rust.yml', () => {
+  expect(readdirSync('.github/workflows')).not.toContain('rust.yml')
+  const nightly = readFileSync('.github/workflows/native-nightly.yml', 'utf8').replaceAll(
+    '\r\n',
+    '\n'
   )
-  expect(native).toContain("format('Diagnostic / {0}', matrix.os) || matrix.os")
-  expect(native).toContain('name: buddy-diagnostic-${{ matrix.os }}')
-  const performance = native.split('\n  matching-fixture-performance:\n')[1] ?? ''
+  expect(nightly).toContain('  schedule:\n')
+  expect(nightly).toContain('  cancel-in-progress: false\n')
+  expect(nightly).toContain('runner_os: macos-15-intel')
+  expect(nightly).toContain('shared-key: rust-release-${{ matrix.os }}')
+  const performance = nightly.split('\n  matching-fixture-performance:\n')[1] ?? ''
+  expect(performance).toContain('needs: build-performance-binary')
   expect(performance).toContain(
     `if: \${{ !cancelled() && (github.event_name != 'workflow_dispatch' || (inputs.run_performance != false && inputs.scenes == '' && inputs.package_run_id == '')) }}`
   )
-  const dispatch =
-    native.split('\n  workflow_dispatch:\n')[1]?.split('\npermissions:\n', 1)[0] ?? ''
-  for (const field of ['run_performance:', 'target_os:', 'scenes:', 'package_run_id:']) {
-    expect(dispatch).toContain(field)
-  }
-  expect(native).toContain('${extra[@]+"${extra[@]}"}')
-  expect(native).not.toMatch(/\n {2}push:\n/)
 })
 
 it('parses every handwritten workflow as valid YAML with no unquoted ! conditions', () => {
@@ -200,52 +194,43 @@ it('gates PR Rust and smoke-guard checks through rust-check in ci-complete', () 
   expect(parseNeeds(ciComplete)).toContain('rust-check')
 })
 
-it('gives native jobs measured headroom with a bounded hang limit', () => {
-  // Since #918 every installed Mac scene runs again (#930). Its green head
-  // qualified ARM in 79m after 51m at most of build/test, and Intel in 114m
-  // after 84m. Main's next ARM run was stopped at the old 90m scene budget.
-  // By 2026-11-26 green ARM runs qualified in 108-112m after 51-55m of
-  // build/test, and a run that added scene steps ran out at 120m (#1026).
-  // On 2026-11-29 green Intel jobs took 272-273m of 275m, 95-111m of it
-  // before qualification and 161-166m in it, and a slower one was cancelled
-  // mid-suite (#1034).
-  const native = readFileSync('.github/workflows/rust.yml', 'utf8')
-  const limit = native.match(
-    /^ {4}timeout-minutes: \$\{\{ matrix\.os == 'macos-15-intel' && (\d+) \|\| matrix\.os == 'macos-15' && (\d+) \|\| (\d+) \}\}/m
+it('gives sharded native scene jobs step headroom before hard job cancellation', () => {
+  const qualify = readFileSync('.github/workflows/native-os-qualify.yml', 'utf8').replaceAll(
+    '\r\n',
+    '\n'
   )
-  const [intel, arm, other] = limit?.slice(1).map(Number) ?? []
-  expect(intel).toBeGreaterThanOrEqual(300)
-  expect(intel).toBeLessThanOrEqual(360)
-  expect(arm).toBeGreaterThanOrEqual(220)
-  expect(arm).toBeLessThanOrEqual(240)
-  // Green Ubuntu and Windows jobs took up to 115m; a slow apt mirror pushed
-  // Ubuntu past the old 120m limit (#931).
-  expect(other).toBeGreaterThanOrEqual(Math.ceil(115 * 1.25))
-  expect(other).toBeLessThanOrEqual(180)
-  const install = native
-    .split('- name: Install and qualify Unix package')[1]
-    ?.split('\n      - name:', 1)[0]
-  const budget = install?.match(
-    /timeout-minutes: \$\{\{ matrix\.os == 'macos-15-intel' && (\d+) \|\| matrix\.os == 'macos-15' && (\d+) \|\| (\d+) \}\}/
-  )
-  // A completed suite fits with 25% headroom, and the slowest build plus the
-  // whole scene budget still leaves time for evidence staging/upload before
-  // the job's hard kill.
-  const [intelSuite, armSuite, linuxSuite] = budget?.slice(1).map(Number) ?? []
-  expect(armSuite).toBeGreaterThanOrEqual(Math.ceil(112 * 1.25))
-  expect(intelSuite).toBeGreaterThanOrEqual(Math.ceil(166 * 1.25))
-  expect(55 + armSuite + 5).toBeLessThan(arm)
-  expect(111 + intelSuite + 5).toBeLessThan(intel)
-  // Linux keeps its own shorter budget, so a hang in install-unix.sh fails
-  // the step before the job's hard kill and evidence upload still runs.
-  expect(linuxSuite).toBe(90)
-  expect(55 + linuxSuite + 5).toBeLessThan(other)
+  const scenesJob = qualify.split('\n  scenes:\n')[1].split('\n  lifecycle:\n', 1)[0]
+  const parseTriple = (block: string) =>
+    block
+      .match(
+        /timeout-minutes: \$\{\{ inputs\.runner_os == 'macos-15-intel' && (\d+) \|\| inputs\.runner_os == 'macos-15' && (\d+) \|\| (\d+) \}\}/
+      )!
+      .slice(1)
+      .map(Number)
+  const [intel, arm, other] = parseTriple(scenesJob)
+  expect(intel).toBeGreaterThanOrEqual(110)
+  expect(arm).toBeGreaterThanOrEqual(70)
+  expect(other).toBeGreaterThanOrEqual(55)
+  const unixStep = scenesJob
+    .split('- name: Install and qualify Unix scenes')[1]
+    .split('\n      - name:', 1)[0]
+  const [intelStep, armStep, linuxStep] = parseTriple(unixStep)
+  expect(intelStep + 10).toBeLessThanOrEqual(intel)
+  expect(armStep + 10).toBeLessThanOrEqual(arm)
+  expect(linuxStep + 10).toBeLessThanOrEqual(other)
+  const winStep = scenesJob
+    .split('- name: Install and qualify Windows scenes')[1]
+    .split('\n      - name:', 1)[0]
+  expect(Number(winStep.match(/timeout-minutes: (\d+)/)![1]) + 10).toBeLessThanOrEqual(other)
 })
 
 it('fails the Windows OCR install when Chocolatey installs nothing', () => {
   // A 503 from the Chocolatey feed printed "installed 0/0 packages", the step
   // passed, and the job failed about 50 minutes later at tesseract (#851).
-  const native = readFileSync('.github/workflows/rust.yml', 'utf8').replaceAll('\r\n', '\n')
+  const native = readFileSync('.github/workflows/native-os-qualify.yml', 'utf8').replaceAll(
+    '\r\n',
+    '\n'
+  )
   const step = native.split('- name: Install Windows OCR')[1]?.split('\n      - name:', 1)[0]
 
   expect(step).toContain("if: runner.os == 'Windows'")
@@ -349,9 +334,9 @@ describe('desktop package qualification workflow', () => {
 
 const aptWorkflows = [
   '.github/workflows/ci.yml',
-  '.github/workflows/rust.yml',
   '.github/workflows/rust-check.yml',
   '.github/workflows/native-os-qualify.yml',
+  '.github/workflows/native-nightly.yml',
 ]
 
 describe('bounded apt installs', () => {
@@ -441,10 +426,12 @@ describe('bounded apt installs', () => {
 
 describe('cached apt downloads', () => {
   const read = (path: string) => readFileSync(path, 'utf8').replaceAll('\r\n', '\n')
-  const workflow = read('.github/workflows/rust.yml')
   const jobs = {
-    'native-build': workflow.split('\n  matching-fixture-performance:\n')[0],
-    'native-runtime': workflow.split('\n  matching-fixture-performance:\n')[1] ?? '',
+    'native-build': read('.github/workflows/native-os-qualify.yml').split('\n  package:\n')[0],
+    'native-runtime':
+      read('.github/workflows/native-nightly.yml').split(
+        '\n  matching-fixture-performance:\n'
+      )[1] ?? '',
   }
 
   it.each(Object.entries(jobs))(
@@ -492,7 +479,7 @@ describe('performance runtime provisioning', () => {
   // introspection data and tools pulled in only by that development closure.
   const read = (path: string) => readFileSync(path, 'utf8').replaceAll('\r\n', '\n')
   const job =
-    read('.github/workflows/rust.yml')
+    read('.github/workflows/native-nightly.yml')
       .split('\n  matching-fixture-performance:\n')[1]
       ?.split(/\n {2}(?=[\w-]+:\n)/, 1)[0] ?? ''
   const install =

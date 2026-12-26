@@ -1,0 +1,277 @@
+name: Native Nightly
+
+on:
+  schedule:
+    # 05:37 UTC (12:37 AM EST), clear of the 06:00 UTC snapshot cron and 07:23 UTC CI nightly.
+    - cron: '37 5 * * *'
+  workflow_dispatch:
+    inputs:
+      run_intel:
+        description: Run sharded Intel macOS qualification
+        type: boolean
+        default: true
+      run_performance:
+        description: Run paired Electron vs Native performance benchmarks
+        type: boolean
+        default: true
+      target_os:
+        description: Target OS matrix for paired performance (all, windows-2025, ubuntu-24.04, macos-15, macos-15-intel)
+        type: choice
+        default: all
+        options:
+          - all
+          - windows-2025
+          - ubuntu-24.04
+          - macos-15
+          - macos-15-intel
+      scenes:
+        description: Optional comma-separated Intel macOS scenes for diagnostic repair (disables performance)
+        type: string
+        default: ''
+      package_run_id:
+        description: Optional Native Nightly run ID to reuse Intel macOS package without compiling Rust (diagnostic only)
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: native-nightly-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  intel-macos:
+    if: github.event_name != 'workflow_dispatch' || inputs.run_intel != false
+    uses: ./.github/workflows/native-os-qualify.yml
+    with:
+      runner_os: macos-15-intel
+      platform: macos
+      scenes: ${{ inputs.scenes || '' }}
+      package_run_id: ${{ inputs.package_run_id || '' }}
+
+  build-performance-binary:
+    name: Performance Binary / ${{ matrix.os }}
+    if: github.event_name != 'workflow_dispatch' || (inputs.run_performance != false && inputs.scenes == '' && inputs.package_run_id == '')
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 95
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.target_os != 'all') && format('["{0}"]', inputs.target_os) || '["ubuntu-24.04", "windows-2025", "macos-15-intel", "macos-15"]') }}
+    defaults:
+      run:
+        working-directory: rust
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_BUILD_JOBS: 4
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Prepare cached apt downloads
+        id: apt-image
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo chown "$USER" /var/cache/apt/archives
+          echo "image=$ImageOS-$ImageVersion" >> "$GITHUB_OUTPUT"
+
+      - name: Restore cached apt downloads
+        id: apt-cache
+        if: runner.os == 'Linux'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v4
+        with:
+          path: /var/cache/apt/archives/*.deb
+          key: apt-native-build-${{ steps.apt-image.outputs.image }}-${{ hashFiles('.github/workflows/native-os-qualify.yml') }}
+          restore-keys: |
+            apt-native-build-${{ steps.apt-image.outputs.image }}-
+            apt-native-build-
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        working-directory: .
+        timeout-minutes: 45
+        run: |
+          source scripts/lib/bounded-apt.sh
+          buddy_apt sudo update
+          buddy_apt sudo install -y --no-install-recommends \
+            build-essential cmake clang pkg-config mold \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev \
+            libxcb1-dev libxcb-xkb-dev libfontconfig1-dev libasound2-dev \
+            libssl-dev libdbus-1-dev dbus-x11 gnome-keyring libglib2.0-bin \
+            libwebkit2gtk-4.1-dev libgtk-3-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable, 2026-10-07
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: rust-release-${{ matrix.os }}
+          workspaces: rust
+          cache-on-failure: true
+          save-if: 'false'
+
+      - name: Build native release measurement binary
+        run: cargo build --release --locked -p buddy-app
+
+      - name: Upload native measurement binary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: buddy-performance-binary-${{ matrix.os }}
+          path: |
+            rust/target/release/buddy
+            rust/target/release/buddy.exe
+          if-no-files-found: error
+          retention-days: 3
+
+  matching-fixture-performance:
+    name: Performance / ${{ matrix.os }}
+    needs: build-performance-binary
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || (inputs.run_performance != false && inputs.scenes == '' && inputs.package_run_id == '')) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.target_os != 'all') && format('["{0}"]', inputs.target_os) || '["ubuntu-24.04", "windows-2025", "macos-15-intel", "macos-15"]') }}
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: buddy-performance-binary-${{ matrix.os }}
+          path: rust/target/release
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.12.0
+
+      - uses: ./.github/actions/setup-bun
+
+      - name: Restore Bun dependencies cache
+        timeout-minutes: 5
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-${{ runner.arch }}-bun-v2-${{ hashFiles('bun.lock', '.github/actions/setup-bun/action.yml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-bun-v2-
+
+      - name: Prepare cached apt downloads
+        id: apt-image
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo chown "$USER" /var/cache/apt/archives
+          echo "image=$ImageOS-$ImageVersion" >> "$GITHUB_OUTPUT"
+
+      - name: Restore cached apt downloads
+        id: apt-cache
+        if: runner.os == 'Linux'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v4
+        with:
+          path: /var/cache/apt/archives/*.deb
+          key: apt-native-runtime-${{ steps.apt-image.outputs.image }}-${{ hashFiles('.github/workflows/native-nightly.yml') }}
+          restore-keys: |
+            apt-native-runtime-${{ steps.apt-image.outputs.image }}-
+            apt-native-runtime-
+
+      - name: Install performance dependencies
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          bun install --frozen-lockfile
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            source scripts/lib/bounded-apt.sh
+            buddy_apt sudo update
+            buddy_apt sudo install -y --no-install-recommends \
+              libwebkit2gtk-4.1-0 libjavascriptcoregtk-4.1-0 libsoup-3.0-0 \
+              libgtk-3-0t64 libfontconfig1 libfreetype6 libdbus-1-3 \
+              libxcb1 libxcb-xkb1 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 \
+              libvulkan1 mesa-vulkan-drivers libasound2t64 xvfb openbox
+          fi
+          if [[ "$RUNNER_OS" != Windows ]]; then chmod +x rust/target/release/buddy; fi
+
+      - name: Drop superseded apt downloads
+        if: runner.os == 'Linux' && steps.apt-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: sudo apt-get autoclean -q
+
+      - name: Save cached apt downloads
+        if: runner.os == 'Linux' && steps.apt-cache.outputs.cache-hit != 'true' && github.event_name == 'schedule' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v4
+        with:
+          path: /var/cache/apt/archives/*.deb
+          key: ${{ steps.apt-cache.outputs.cache-primary-key }}
+
+      - name: Prepare matching-fixture performance control
+        working-directory: .
+        shell: bash
+        env:
+          VITE_CONVEX_URL: http://127.0.0.1:9
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          python -m pip install --break-system-packages psutil==7.2.2 websocket-client==1.9.2
+          python -m unittest discover -s perf -p 'test_*.py'
+          node node_modules/electron/install.js
+          bun x vite build
+          arch="$(node -p 'process.arch')"
+          case "$RUNNER_OS" in
+            Windows) platform=win ;;
+            macOS) platform=mac ;;
+            Linux) platform=linux ;;
+          esac
+          bun x electron-builder --dir "--$platform" "--$arch" -c.npmRebuild=false
+
+      - name: Compare native and Electron matching fixtures
+        working-directory: .
+        shell: bash
+        timeout-minutes: 65
+        run: |
+          native="rust/target/release/buddy"
+          version="$(node -p "require('./package.json').version")"
+          case "$RUNNER_OS" in
+            Windows) native="$native.exe"; electron="release/$version/win-unpacked/Buddy.exe" ;;
+            Linux) electron="release/$version/linux-unpacked/Buddy" ;;
+            macOS)
+              folder=mac
+              if [[ "$(node -p 'process.arch')" == arm64 ]]; then folder=mac-arm64; fi
+              electron="release/$version/$folder/Buddy.app/Contents/MacOS/Buddy"
+              ;;
+          esac
+          args=(python perf/native-comparison.py --native "$native" --electron "$electron"
+                --output "$RUNNER_TEMP/native-evidence/performance/comparison.json")
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            sandbox="$(dirname "$electron")/chrome-sandbox"
+            sudo chown root:root "$sandbox"
+            sudo chmod 4755 "$sandbox"
+            xvfb-run -a -s '-screen 0 1600x1000x24' dbus-run-session -- bash -c '
+              openbox >"$RUNNER_TEMP/performance-openbox.log" 2>&1 &
+              wm=$!
+              trap "kill $wm" EXIT
+              "$@"
+            ' bash "${args[@]}"
+          else
+            "${args[@]}"
+          fi
+
+      - name: Upload paired performance evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: buddy-performance-${{ matrix.os }}
+          path: ${{ runner.temp }}/native-evidence/performance/**
+          if-no-files-found: error

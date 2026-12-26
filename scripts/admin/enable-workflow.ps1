@@ -2,7 +2,9 @@
 param(
     [Parameter(Mandatory, Position = 0)]
     [ValidateSet('CI', 'ci.yml', 'Security Scanning', 'security.yml',
-        'Benchmarks', 'benchmarks.yml', 'Rust', 'rust.yml',
+        'Benchmarks', 'benchmarks.yml', 'Native Windows', 'native-windows.yml',
+        'Native Linux', 'native-linux.yml', 'Native macOS ARM', 'native-macos-arm.yml',
+        'Native Nightly', 'native-nightly.yml', 'Main Health', 'main-health.yml',
         'Dependabot Lockfile Fix', 'dependabot-lockfile.yml', 'Release', 'release.yml')]
     [string]$Workflow
 )

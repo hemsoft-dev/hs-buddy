@@ -126,7 +126,7 @@ newer, and `cargo-packager` pinned to the version in
 [`rust/desktop-package.json`](../rust/desktop-package.json). Windows release
 packaging requires the MSVC toolchain and Visual Studio C++ Build Tools, rather
 than the GNU Rust target. macOS needs Xcode Command Line Tools. Linux needs the
-build dependencies listed in [the Rust workflow](../.github/workflows/rust.yml),
+build dependencies listed in [the native qualification workflow](../.github/workflows/native-os-qualify.yml),
 including Clang, mold, Vulkan, font, X11, Wayland, ALSA, and D-Bus development
 libraries.
 
@@ -170,8 +170,8 @@ repairs can dispatch any OS workflow with `-f scenes=<csv>` and optional
 `terminal-smoke` probe without recompiling Rust, while skipping ARM Mac
 placement comparison on package reuse). Diagnostic runs upload
 `buddy-diagnostic-*` artifacts only and are never release-qualifying. Intel
-macOS and four-OS paired performance remain available on manual dispatch in
-`.github/workflows/rust.yml`. All hosted scenes are declared in
+macOS sharded qualification and independent four-OS paired performance run
+nightly and on manual dispatch in `.github/workflows/native-nightly.yml`. All hosted scenes are declared in
 `scripts/native-smoke/scenes.json` and executed through
 `scripts/native-smoke/scene-runner.py` (including Linux clean-container
 `desktop-x11` and `desktop-wayland` sessions), which bounds per-scene timeouts

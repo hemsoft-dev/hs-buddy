@@ -23,8 +23,13 @@ fail-closed `scope` classifier (`scripts/ci-scope-policy.ts`).
   cross-runtime probes (`terminal-transport`, `electron-rollback`,
   `credential-interop`) run independently on path-matched pushes to `main` in
   `native-windows.yml`, `native-linux.yml`, and `native-macos-arm.yml` (via
-  `native-os-qualify.yml`). Intel macOS and four-OS paired performance remain
-  dispatchable via `.github/workflows/rust.yml`.
+  `native-os-qualify.yml`). Intel macOS sharded qualification and four-OS
+  paired performance run nightly and on manual dispatch in
+  `.github/workflows/native-nightly.yml`. `.github/workflows/main-health.yml`
+  tracks failed `push` and `schedule` runs on `main` across `CI`, `Native
+  Windows`, `Native Linux`, `Native macOS ARM`, and `Native Nightly` by opening
+  or updating one `main-red` issue per workflow and closing it automatically on
+  recovery.
 - **Triggering `full-qual` on an open PR:** `ci.yml` intentionally omits the
   `labeled` PR event so unrelated labels such as `model:*` never cancel or
   restart in-progress checks. Adding `full-qual` to an already-open PR takes

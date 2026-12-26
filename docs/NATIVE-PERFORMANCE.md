@@ -117,7 +117,7 @@ remain required before cutover.
 ## CI and budgets
 
 The `Compare native and Electron matching fixtures` step in the separate
-`matching-fixture-performance` job in the [Rust matrix](../.github/workflows/rust.yml) runs on Windows 2025, Ubuntu 24.04,
+`matching-fixture-performance` job in the [Native Nightly workflow](../.github/workflows/native-nightly.yml) runs on Windows 2025, Ubuntu 24.04,
 macOS 15 Intel and macOS 15 Apple silicon after downloading the release binary artifact. Existing build job timeouts stay
 unchanged. The performance job has a 120-minute bound and the measurement step
 has a 65-minute bound. It uses an

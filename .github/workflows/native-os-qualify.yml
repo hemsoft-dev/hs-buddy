@@ -627,6 +627,7 @@ jobs:
 
       - name: Install and qualify Windows scenes
         if: runner.os == 'Windows'
+        timeout-minutes: 50
         shell: pwsh
         env:
           PACKAGE_DIRECTORY: ${{ steps.package-dir.outputs.directory }}
@@ -636,6 +637,7 @@ jobs:
 
       - name: Install and qualify Unix scenes
         if: runner.os != 'Windows'
+        timeout-minutes: ${{ inputs.runner_os == 'macos-15-intel' && 105 || inputs.runner_os == 'macos-15' && 65 || 50 }}
         shell: bash
         env:
           PACKAGE_DIRECTORY: ${{ steps.package-dir.outputs.directory }}

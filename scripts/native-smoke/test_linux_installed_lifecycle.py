@@ -350,11 +350,10 @@ class CanonicalPackageControls(unittest.TestCase):
         source = Path(__file__).with_name("linux-installed-lifecycle.py").read_text()
         self.assertNotIn('"dpkg-deb", "-x"', source)
         self.assertNotIn('"--no-sandbox"', source)
-        for name in ("native-os-qualify.yml", "rust.yml"):
-            workflow = Path(__file__).resolve().parents[2] / ".github/workflows" / name
-            step = workflow.read_text().split("- name: Qualify Ubuntu installed runtime upgrade and rollback", 1)[1].split("\n      - name:", 1)[0]
-            self.assertIn("if: runner.os == 'Linux'", step)
-            self.assertIn("todoist-secret-session.sh xvfb-run", step)
+        workflow = Path(__file__).resolve().parents[2] / ".github/workflows/native-os-qualify.yml"
+        step = workflow.read_text().split("- name: Qualify Ubuntu installed runtime upgrade and rollback", 1)[1].split("\n      - name:", 1)[0]
+        self.assertIn("if: runner.os == 'Linux'", step)
+        self.assertIn("todoist-secret-session.sh xvfb-run", step)
 
 
 if __name__ == "__main__":
