@@ -14,14 +14,17 @@ fail-closed `scope` classifier (`scripts/ci-scope-policy.ts`).
   native-smoke/perf Python inputs change. Rust PRs run both `rust-source` and
   `smoke-guards` in parallel; smoke-only PRs run `smoke-guards` without
   compiling Rust (OCR/`ffmpeg` replay guards that depend on installed
-  `tesseract`/`ffmpeg` binaries defer to `rust.yml`). Heavy Electron benchmarks,
+  `tesseract`/`ffmpeg` binaries defer to the post-merge OS qualification
+  workflows). Heavy Electron benchmarks,
   three-sample Windows Electron memory collection, and macOS `package-smoke`
   defer to `main`, nightly scheduled runs, manual `ci.yml` dispatches, merge
-  groups, or PRs carrying the `full-qual` label. Full four-OS native packaging,
-  installed UI qualification, paired performance comparisons, and cross-runtime
-  probes (`terminal-transport`, `electron-rollback`, `credential-interop`) run
-  in `.github/workflows/rust.yml` on path-matched pushes to `main` and manual
-  `gh workflow run rust.yml` dispatches.
+  groups, or PRs carrying the `full-qual` label. Full per-OS native packaging,
+  sharded installed UI qualification, upgrade/rollback lifecycle, and
+  cross-runtime probes (`terminal-transport`, `electron-rollback`,
+  `credential-interop`) run independently on path-matched pushes to `main` in
+  `native-windows.yml`, `native-linux.yml`, and `native-macos-arm.yml` (via
+  `native-os-qualify.yml`). Intel macOS and four-OS paired performance remain
+  dispatchable via `.github/workflows/rust.yml`.
 - **Triggering `full-qual` on an open PR:** `ci.yml` intentionally omits the
   `labeled` PR event so unrelated labels such as `model:*` never cancel or
   restart in-progress checks. Adding `full-qual` to an already-open PR takes
@@ -32,7 +35,9 @@ fail-closed `scope` classifier (`scripts/ci-scope-policy.ts`).
   `skip` (`benchmarks`, `test-electron-memory`, `package-smoke`,
   `package-smoke-macos`, and `rust-check`). On `main` pushes, zero skips are
   permitted across the Electron qualification jobs while `rust-check` skips
-  because `rust.yml` owns push-to-`main` native qualification. On nightly
+  because the per-OS native workflows (`native-windows.yml`,
+  `native-linux.yml`, `native-macos-arm.yml`) own push-to-`main` native
+  qualification. On nightly
   scheduled runs, manual `ci.yml` dispatches, `merge_group`, and `full-qual`
   PRs, zero skips are permitted across all jobs including `rust-check`.
 - **Draft PRs with `full-qual`:** When memory qualification runs on a draft PR,

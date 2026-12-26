@@ -1,0 +1,51 @@
+name: Native Windows
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'rust/**'
+      - 'perf/**'
+      - 'src/types/config.ts'
+      - 'src/constants*'
+      - '.github/workflows/native-windows.yml'
+      - '.github/workflows/native-os-qualify.yml'
+      - '.github/workflows/rust-check.yml'
+      # build.rs embeds the version from package.json; a release bump must
+      # produce native binaries too.
+      - 'package.json'
+      - 'scripts/package-native*'
+      - 'scripts/native-binary.mjs'
+      - 'scripts/native-smoke/**'
+      - 'scripts/ralph-loops/**'
+      - 'electron/services/pollenCredentials*'
+      - 'public/icon-512.png'
+      - 'public/icon.ico'
+      - 'LICENSE'
+  workflow_dispatch:
+    inputs:
+      scenes:
+        description: Optional comma-separated scene names for diagnostic repair (empty runs full sharded suite)
+        type: string
+        default: ''
+      package_run_id:
+        description: Optional Native Windows run ID to reuse its built package without compiling Rust (diagnostic only)
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: native-windows-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  qualify:
+    uses: ./.github/workflows/native-os-qualify.yml
+    with:
+      runner_os: windows-2025
+      platform: windows
+      scenes: ${{ inputs.scenes || '' }}
+      package_run_id: ${{ inputs.package_run_id || '' }}

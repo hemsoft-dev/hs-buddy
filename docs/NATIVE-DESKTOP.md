@@ -155,21 +155,29 @@ Qualification copies that executable to the runner's temporary directory.
 Pull request Rust formatting, warnings-denied Clippy, workspace tests,
 `cargo-deny`, and native-smoke unit guards run through the reusable
 `rust-check.yml` workflow gated by `ci-complete` (see
-[`docs/CI-FEEDBACK.md`](./CI-FEEDBACK.md)). Pushes to `main` and manual
-dispatches (`gh workflow run rust.yml --ref <branch>`) run full four-OS
-packaging, installed UI qualification, and paired performance comparisons in
-`.github/workflows/rust.yml`. Non-performance PR dispatches can pass
-`-f run_performance=false`, and diagnostic scene repairs can target one OS and
-subset of scenes (`-f target_os=ubuntu-24.04 -f scenes=tab-menu`) or reuse an
-existing built package without recompiling Rust (`-f package_run_id=<run-id>`,
-which restores the verified `terminal-smoke` probe when bundled and skips ARM
-Mac exact-SHA placement comparison on cross-commit reuse). Diagnostic runs
-upload `buddy-diagnostic-*` artifacts only and are never release-qualifying. All hosted scenes are declared in `scripts/native-smoke/scenes.json` and
-executed through `scripts/native-smoke/scene-runner.py` (including Linux
-clean-container `desktop-x11` and `desktop-wayland` sessions), which bounds
-per-scene timeouts across Windows, Linux, and macOS, continues after assertion
-failures to surface every failing scene in one summary table, and fails closed
-if any expected scene fails or lacks a receipt. It builds and
+[`docs/CI-FEEDBACK.md`](./CI-FEEDBACK.md)). On path-matched pushes to `main`,
+Windows (`native-windows.yml`), Linux (`native-linux.yml`), and Apple Silicon
+macOS (`native-macos-arm.yml`) qualify independently through the shared
+`.github/workflows/native-os-qualify.yml` pipeline: debug validation and release
+packaging run in parallel, installed UI scenes fan out across 4 to 5 balanced
+shards defined in `scripts/native-smoke/scenes.json`, upgrade/rollback lifecycle
+runs in parallel on Windows and Linux, and a fail-closed `qualified` aggregator
+merges all shard receipts before publishing the canonical `buddy-native-<os>`
+bundle. `release-windows-gpui.yml` triggers directly from `Native Windows`
+without waiting on Linux, macOS, or performance benchmarks. Diagnostic scene
+repairs can dispatch any OS workflow with `-f scenes=<csv>` and optional
+`-f package_run_id=<run-id>` (reusing the verified package and bundled
+`terminal-smoke` probe without recompiling Rust, while skipping ARM Mac
+placement comparison on package reuse). Diagnostic runs upload
+`buddy-diagnostic-*` artifacts only and are never release-qualifying. Intel
+macOS and four-OS paired performance remain available on manual dispatch in
+`.github/workflows/rust.yml`. All hosted scenes are declared in
+`scripts/native-smoke/scenes.json` and executed through
+`scripts/native-smoke/scene-runner.py` (including Linux clean-container
+`desktop-x11` and `desktop-wayland` sessions), which bounds per-scene timeouts
+across Windows, Linux, and macOS, continues after assertion failures to surface
+every failing scene in one summary table, and fails closed if any expected scene
+fails or lacks a receipt. It builds and
 installs an NSIS package, Intel
 and ARM DMGs, and a DEB. Linux installs the DEB into a fresh Ubuntu 24.04
 container and checks ELF runtime libraries before installing any test tools.

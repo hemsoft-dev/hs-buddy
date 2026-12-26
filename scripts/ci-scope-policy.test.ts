@@ -84,6 +84,14 @@ describe('CI scope native PR routing', () => {
     const perfPy = scopePolicy('pull_request', [], changes(['perf/native-comparison.py']))
     expect(perfPy.rustSource).toBe('skip')
     expect(perfPy.smokeGuards).toBe('run')
+    const nativeWf = scopePolicy(
+      'pull_request',
+      [],
+      changes(['.github/workflows/native-os-qualify.yml', '.github/workflows/native-windows.yml'])
+    )
+    expect(nativeWf.packageSmoke).toBe('skip')
+    expect(nativeWf.rustSource).toBe('skip')
+    expect(nativeWf.smokeGuards).toBe('run')
   })
 
   it.each(['scripts/ralph-loops/ralph-pr.ps1', 'perf/matching-fixture.json', 'public/icon.ico'])(
