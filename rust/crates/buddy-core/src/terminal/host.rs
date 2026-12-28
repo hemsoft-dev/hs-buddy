@@ -69,6 +69,51 @@ enum Message {
     Failed(&'static str),
 }
 
+enum PtyOperation {
+    Input { id: u64, bytes: Vec<u8> },
+    Resize(TerminalSize),
+}
+
+fn run_pty_operation<W, R, E>(
+    operation: PtyOperation,
+    writer: &mut W,
+    mut resize: R,
+    mut emit: E,
+) -> Result<(), &'static str>
+where
+    W: Write,
+    R: FnMut(TerminalSize) -> Result<bool, &'static str>,
+    E: FnMut(&Event) -> io::Result<()>,
+{
+    match operation {
+        PtyOperation::Input { id, bytes } => {
+            if writer
+                .write_all(&bytes)
+                .and_then(|()| writer.flush())
+                .is_err()
+            {
+                return Err(
+                    "The PTY input write failed; its result is uncertain and will not be replayed.",
+                );
+            }
+            let _ = emit(&Event::InputWritten {
+                id,
+                bytes: bytes.len(),
+            });
+            Ok(())
+        }
+        PtyOperation::Resize(size) => {
+            if resize(size)? {
+                let _ = emit(&Event::Resized {
+                    columns: size.columns(),
+                    rows: size.rows(),
+                });
+            }
+            Ok(())
+        }
+    }
+}
+
 struct ShellChild {
     child: Box<dyn Child + Send + Sync>,
     #[cfg(unix)]
@@ -178,11 +223,12 @@ fn run() -> io::Result<()> {
     let mut reader = pair.master.try_clone_reader().map_err(io::Error::other)?;
     // Taking and dropping this writer is required even when no input is ever sent.
     let mut writer = pair.master.take_writer().map_err(io::Error::other)?;
+    let master = Arc::new(Mutex::new(Some(pair.master)));
     let output = Arc::new(Mutex::new(io::stdout()));
     send(&output, &Event::Started { shell_pid: pid })?;
     let closing = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::sync_channel(128);
-    let (write_tx, write_rx) = mpsc::sync_channel::<(u64, Vec<u8>)>(64);
+    let (write_tx, write_rx) = mpsc::sync_channel::<PtyOperation>(64);
 
     let controls = tx.clone();
     thread::Builder::new()
@@ -243,16 +289,45 @@ fn run() -> io::Result<()> {
     let write_output = output.clone();
     let write_events = tx.clone();
     let write_closing = closing.clone();
-    let write_thread=thread::Builder::new().name("terminal-host-input".into()).spawn(move || {
-        while let Ok((id,bytes))=write_rx.recv() {
-            if write_closing.load(Ordering::Acquire) { break; }
-            if writer.write_all(&bytes).and_then(|()|writer.flush()).is_err() {
-                let _=write_events.send(Message::Failed("The PTY input write failed; its result is uncertain and will not be replayed."));
-                break;
+    let write_master = master.clone();
+    let write_thread = thread::Builder::new()
+        .name("terminal-host-input".into())
+        .spawn(move || {
+            while let Ok(operation) = write_rx.recv() {
+                if write_closing.load(Ordering::Acquire) {
+                    break;
+                }
+                let mut emitted = true;
+                let result = run_pty_operation(
+                    operation,
+                    &mut writer,
+                    |size| {
+                        let guard = write_master.lock().unwrap_or_else(|e| e.into_inner());
+                        let Some(master) = guard.as_ref() else {
+                            return Ok(false);
+                        };
+                        master
+                            .resize(pty_size(size))
+                            .map(|()| true)
+                            .map_err(|_| "The PTY resize failed.")
+                    },
+                    |event| {
+                        let result = send(&write_output, event);
+                        if result.is_err() {
+                            emitted = false;
+                        }
+                        result
+                    },
+                );
+                if let Err(message) = result {
+                    let _ = write_events.send(Message::Failed(message));
+                    break;
+                }
+                if !emitted {
+                    break;
+                }
             }
-            if send(&write_output,&Event::InputWritten{id,bytes:bytes.len()}).is_err() { break; }
-        }
-    })?;
+        })?;
     drop(tx);
     let mut last_input = 0;
     let mut failure = None;
@@ -272,23 +347,20 @@ fn run() -> io::Result<()> {
                     break;
                 }
                 last_input = id;
-                if write_tx.try_send((id, bytes)).is_err() {
+                if write_tx
+                    .try_send(PtyOperation::Input { id, bytes })
+                    .is_err()
+                {
                     failure = Some("Terminal input exceeded its bounded queue.");
                     break;
                 }
             }
             Ok(Message::Command(command @ Command::Resize { .. })) => {
                 let size = command.size().map_err(io::Error::other)?;
-                pair.master
-                    .resize(pty_size(size))
-                    .map_err(io::Error::other)?;
-                send(
-                    &output,
-                    &Event::Resized {
-                        columns: size.columns(),
-                        rows: size.rows(),
-                    },
-                )?;
+                if write_tx.try_send(PtyOperation::Resize(size)).is_err() {
+                    failure = Some("Terminal input exceeded its bounded queue.");
+                    break;
+                }
             }
             Ok(Message::Command(Command::Start { .. })) => {
                 failure = Some("The terminal host cannot be started twice.");
@@ -324,7 +396,7 @@ fn run() -> io::Result<()> {
         send(&output, &Event::Exited { code })?;
     }
     drop(write_tx);
-    drop(pair.master);
+    drop(master.lock().unwrap_or_else(|e| e.into_inner()).take());
     // Parent ownership bounds supervisor shutdown. On Windows a sole Job handle also
     // contains descendants which outlive the shell; on Unix cleanup signals its SID groups.
     write_thread
@@ -366,6 +438,53 @@ mod tests {
         );
         assert!(terminal_environment(false, |_| false).contains(&("TERM_PROGRAM", "hs-buddy")));
     }
+
+    #[test]
+    fn pty_input_and_resize_operations_emit_ordered_acknowledgements() {
+        let mut written = Vec::new();
+        let mut events = Vec::new();
+        let mut resizes = Vec::new();
+        let size = TerminalSize::new(22, 26).unwrap();
+
+        run_pty_operation(
+            PtyOperation::Input {
+                id: 1,
+                bytes: b"python -c 'ok'".to_vec(),
+            },
+            &mut written,
+            |_| {
+                resizes.push("unexpected");
+                Ok(true)
+            },
+            |event| {
+                events.push(format!("{event:?}"));
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        run_pty_operation(
+            PtyOperation::Resize(size),
+            &mut written,
+            |requested| {
+                assert_eq!(requested, size);
+                resizes.push("resized");
+                Ok(true)
+            },
+            |event| {
+                events.push(format!("{event:?}"));
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(written, b"python -c 'ok'");
+        assert_eq!(resizes, ["resized"]);
+        assert_eq!(events.len(), 2);
+        assert!(events[0].starts_with("InputWritten"));
+        assert!(events[1].starts_with("Resized"));
+    }
+
     #[test]
     fn stream_permission_failures_are_not_clean_terminal_eof() {
         assert!(!expected_pty_eof(&io::Error::new(

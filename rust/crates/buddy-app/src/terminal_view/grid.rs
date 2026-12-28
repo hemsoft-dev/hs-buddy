@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use buddy_core::terminal::{
     InputError, InputStatus, InputTicket, Key, Modifiers, ScreenSnapshot, Session, SessionStatus,
+    TerminalSize,
 };
 use gpui_kit::base::input::{Copy as MenuCopy, Paste as MenuPaste, SelectAll as MenuSelectAll};
 use gpui_kit::component::button::Button;
@@ -49,6 +50,52 @@ struct Paste {
     copy: bool,
 }
 
+/// Defers PTY resizes while a paste write is in flight and briefly after its
+/// acknowledgement so Windows ConPTY / PSReadLine does not race a
+/// `ResizePseudoConsole` triggered by the paste status banner against pasted
+/// input bytes.
+const PASTE_RESIZE_SETTLE: Duration = Duration::from_millis(350);
+
+#[derive(Default)]
+struct ResizeGate {
+    pending: Option<TerminalSize>,
+    deferred_until: Option<Instant>,
+}
+
+impl ResizeGate {
+    fn hold_for_paste(&mut self, now: Instant) {
+        self.deferred_until = Some(now + PASTE_RESIZE_SETTLE);
+    }
+
+    fn is_held(&self, paste_in_flight: bool, now: Instant) -> bool {
+        paste_in_flight || self.deferred_until.is_some_and(|until| now < until)
+    }
+
+    fn request(
+        &mut self,
+        size: TerminalSize,
+        paste_in_flight: bool,
+        now: Instant,
+    ) -> Option<TerminalSize> {
+        if self.is_held(paste_in_flight, now) {
+            self.pending = Some(size);
+            None
+        } else {
+            self.deferred_until = None;
+            self.pending = None;
+            Some(size)
+        }
+    }
+
+    fn flush(&mut self, paste_in_flight: bool, now: Instant) -> Option<TerminalSize> {
+        if self.is_held(paste_in_flight, now) {
+            return None;
+        }
+        self.deferred_until = None;
+        self.pending.take()
+    }
+}
+
 struct PendingPaste {
     paste: Paste,
     ticket: InputTicket,
@@ -73,6 +120,7 @@ pub struct TerminalGrid {
     composition_selection: Range<usize>,
     confirmation: Option<Paste>,
     pending: Option<PendingPaste>,
+    resize_gate: ResizeGate,
     unsent_text: Option<String>,
     status: Option<String>,
     session_status: SessionStatus,
@@ -122,6 +170,7 @@ impl TerminalGrid {
             composition_selection: 0..0,
             confirmation: None,
             pending: None,
+            resize_gate: ResizeGate::default(),
             unsent_text: None,
             status: None,
             session_status: snapshot.status,
@@ -163,6 +212,15 @@ impl TerminalGrid {
         self.poll(cx);
     }
 
+    pub(super) fn request_resize(&mut self, size: TerminalSize) {
+        if let Some(size) = self
+            .resize_gate
+            .request(size, self.pending.is_some(), Instant::now())
+        {
+            let _ = self.session.resize(size);
+        }
+    }
+
     fn poll(&mut self, cx: &mut Context<Self>) {
         let revision = self.session.revision();
         if self.visible && self.revision != revision {
@@ -189,32 +247,41 @@ impl TerminalGrid {
             self.revision = snapshot.revision;
             cx.notify();
         }
-        let Some(pending) = self.pending.as_ref() else {
-            return;
-        };
-        match self.session.input_status(&pending.ticket) {
-            Some(InputStatus::Written) => {
-                let pending = self.pending.take().expect("checked pending paste");
-                if pending.paste.copy && self.visible && self.selected {
-                    cx.write_to_clipboard(ClipboardItem::new_string(pending.paste.text));
+        if let Some(pending) = self.pending.as_ref() {
+            match self.session.input_status(&pending.ticket) {
+                Some(InputStatus::Written) => {
+                    let pending = self.pending.take().expect("checked pending paste");
+                    self.resize_gate.hold_for_paste(Instant::now());
+                    if pending.paste.copy && self.visible && self.selected {
+                        cx.write_to_clipboard(ClipboardItem::new_string(pending.paste.text));
+                    }
+                    self.status =
+                        Some("Paste written to the terminal. No Enter key was added.".into());
+                    cx.emit(GridEvent::PasteWritten {
+                        tag: pending.paste.tag,
+                    });
+                    cx.notify();
                 }
-                self.status = Some("Paste written to the terminal. No Enter key was added.".into());
-                cx.emit(GridEvent::PasteWritten {
-                    tag: pending.paste.tag,
-                });
-                cx.notify();
+                Some(InputStatus::Pending)
+                    if pending.started.elapsed() < Duration::from_secs(10) => {}
+                _ => {
+                    let pending = self.pending.take().expect("checked pending paste");
+                    self.status = Some(
+                        "Paste delivery is uncertain. It will not be sent again automatically."
+                            .into(),
+                    );
+                    cx.emit(GridEvent::PasteUncertain {
+                        tag: pending.paste.tag,
+                    });
+                    cx.notify();
+                }
             }
-            Some(InputStatus::Pending) if pending.started.elapsed() < Duration::from_secs(10) => {}
-            _ => {
-                let pending = self.pending.take().expect("checked pending paste");
-                self.status = Some(
-                    "Paste delivery is uncertain. It will not be sent again automatically.".into(),
-                );
-                cx.emit(GridEvent::PasteUncertain {
-                    tag: pending.paste.tag,
-                });
-                cx.notify();
-            }
+        }
+        if let Some(size) = self
+            .resize_gate
+            .flush(self.pending.is_some(), Instant::now())
+        {
+            let _ = self.session.resize(size);
         }
     }
 
@@ -233,11 +300,13 @@ impl TerminalGrid {
     fn send_paste(&mut self, paste: Paste, confirmed: bool, cx: &mut Context<Self>) {
         match self.session.paste(&paste.text, confirmed) {
             Ok(ticket) => {
+                let now = Instant::now();
                 self.pending = Some(PendingPaste {
                     paste,
                     ticket,
-                    started: Instant::now(),
+                    started: now,
                 });
+                self.resize_gate.hold_for_paste(now);
                 self.status = Some("Waiting for the terminal write acknowledgement…".into());
                 self.selection = None;
             }
@@ -559,7 +628,9 @@ impl Render for TerminalGrid {
 
 #[cfg(test)]
 mod tests {
-    use super::native_text;
+    use super::{PASTE_RESIZE_SETTLE, ResizeGate, native_text};
+    use buddy_core::terminal::TerminalSize;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn only_a_shell_that_ran_started_in_its_directory() {
@@ -580,5 +651,42 @@ mod tests {
         assert!(native_text(Some("å"), false, true, true));
         assert!(native_text(Some("a"), false, false, false));
         assert!(!native_text(None, false, false, false));
+    }
+
+    #[test]
+    fn resize_gate_defers_and_coalesces_during_paste_settle_window() {
+        let mut gate = ResizeGate::default();
+        let t0 = Instant::now();
+        let initial = TerminalSize::new(22, 29).unwrap();
+        let banner = TerminalSize::new(22, 26).unwrap();
+        let final_size = TerminalSize::new(22, 25).unwrap();
+
+        // Normal resizes pass through immediately.
+        assert_eq!(gate.request(initial, false, t0), Some(initial));
+
+        // While a paste is in flight, resizes are held and coalesced.
+        gate.hold_for_paste(t0);
+        assert_eq!(gate.request(banner, true, t0), None);
+        assert_eq!(
+            gate.flush(true, t0 + PASTE_RESIZE_SETTLE + Duration::from_secs(1)),
+            None
+        );
+
+        // After the paste is acknowledged, resizes stay held for the settle window.
+        let ack = t0 + Duration::from_millis(10);
+        gate.hold_for_paste(ack);
+        assert_eq!(
+            gate.request(final_size, false, ack + Duration::from_millis(5)),
+            None
+        );
+        assert_eq!(
+            gate.flush(false, ack + PASTE_RESIZE_SETTLE - Duration::from_millis(1)),
+            None
+        );
+
+        // Once the settle window elapses, the latest deferred size flushes once.
+        let settled = ack + PASTE_RESIZE_SETTLE;
+        assert_eq!(gate.flush(false, settled), Some(final_size));
+        assert_eq!(gate.flush(false, settled + Duration::from_millis(10)), None);
     }
 }

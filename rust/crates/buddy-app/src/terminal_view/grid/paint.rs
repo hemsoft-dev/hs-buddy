@@ -123,7 +123,7 @@ impl Element for GridElement {
             grid.bounds = Some(bounds);
             grid.cell_size = size(width, height);
             if let Ok(size) = TerminalSize::new(columns, rows) {
-                let _ = grid.session.resize(size);
+                grid.request_resize(size);
             }
         });
         let grid = self.grid.read(cx);
