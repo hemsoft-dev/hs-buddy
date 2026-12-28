@@ -15,13 +15,11 @@ yanked = "deny"
 # that only their upstreams can replace.
 unmaintained = "workspace"
 ignore = [
-  # Transitive Linux desktop session-bus dependency via gpui-pre-linux 0.3.16
-  # (accesskit_unix 0.24.2, ashpd 0.13.13, atspi-* 0.13.0, notify-rust 4.18.1,
-  # oo7 0.6.0), all of which currently require zbus 5.x while the fix is in
-  # zbus >= 6.9.0. Buddy is an unprivileged desktop app, not a system-bus
-  # service. Remove once gpui-kit / gpui-pre-linux and accesskit_unix upgrade
-  # to zbus >= 6.9.0.
-  { id = "RUSTSEC-2026-0724", reason = "transitive Linux-only zbus 5.x via gpui-pre-linux 0.3.16 / accesskit_unix 0.24.2 (fix requires zbus >= 6.9.0)" },
+  # rust/Cargo.lock is already updated to patched zbus 5.19.1
+  # (GHSA-pw6x-mf6v-82h4), which includes the RUSTSEC-2026-0724 fix.
+  # rustsec/advisory-db still lists only >= 6.9.0 until rustsec/advisory-db#3841
+  # adds ^5.19.1. Remove this ignore once advisory-db recognizes 5.19.1.
+  { id = "RUSTSEC-2026-0724", reason = "zbus already updated to patched 5.19.1 (GHSA-pw6x-mf6v-82h4); waiting for rustsec/advisory-db#3841 to add ^5.19.1" },
 ]
 
 [licenses]
