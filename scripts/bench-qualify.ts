@@ -47,24 +47,39 @@ function processSpeedMean(samples: SampleSet, key: string): number | undefined {
   return Math.exp(rates.reduce((sum, rate) => sum + Math.log(rate), 0) / rates.length)
 }
 
+function medianOfThree(values: number[]): number {
+  const sorted = [...values].sort((a, b) => a - b)
+  return sorted[1]
+}
+
 export function qualifyBenchmarks(baseRuns: BenchmarkOutput[], candidateRuns: BenchmarkOutput[]) {
   validateSamples(baseRuns)
   validateSamples(candidateRuns)
   const baseline = buildMedianBenchmarkOutput(baseRuns)
   const candidate = buildMedianBenchmarkOutput(candidateRuns)
   const result = compareBenchmarks(baseline, candidate, CI_REGRESSION_THRESHOLD)
-  // Reject only drops beyond the maintained floor and both reported uncertainty bounds.
-  const base = parseBenchOutput(baseline)
-  // Some benchmarks settle at different speeds per process, and a three-run median
-  // then reports whichever speed two runs hit. A drop is treated as that noise only
-  // when the baseline itself produced the candidate's median speed, both revisions
-  // stay within the process-speed spread, and the geometric means, which average
-  // the noise out while every sample of a real slowdown shifts, stay within the
-  // threshold.
+  // Within each round, baseline and candidate run back-to-back on the same runner,
+  // while different rounds can land on runners with different CPU speeds. Qualify
+  // on per-round paired ratios so runner-to-runner speed variance cancels out, and
+  // retain the bimodal process-speed noise check for same-runner speed shifts.
   const baseSamples = baseRuns.map(run => parseBenchOutput(run))
   const candidateSamples = candidateRuns.map(run => parseBenchOutput(run))
   for (const entry of result.entries) {
-    const baselineLower = entry.baselineHz / (1 + base.get(entry.key)!.rme / 100)
+    const pairedChanges = baseSamples.map((baseSample, index) => {
+      const b = baseSample.get(entry.key)!
+      const c = candidateSamples[index].get(entry.key)!
+      return ((c.hz - b.hz) / b.hz) * 100
+    })
+    const pairedUpperRatios = baseSamples.map((baseSample, index) => {
+      const b = baseSample.get(entry.key)!
+      const c = candidateSamples[index].get(entry.key)!
+      const bLower = b.hz / (1 + b.rme / 100)
+      const cUpper = c.hz / (1 - c.rme / 100)
+      return cUpper / bLower
+    })
+    entry.changePercent = medianOfThree(pairedChanges)
+    const medianUpperRatio = medianOfThree(pairedUpperRatios)
+
     const candidateUpper = entry.currentHz / (1 - entry.rme / 100)
     const slowestBaselineLower = Math.min(
       ...baseSamples.map(sample => {
@@ -79,7 +94,8 @@ export function qualifyBenchmarks(baseRuns: BenchmarkOutput[], candidateRuns: Be
       baseMean !== undefined &&
       candidateMean !== undefined &&
       (candidateMean / baseMean - 1) * 100 >= -CI_REGRESSION_THRESHOLD
-    entry.passed ||= candidateUpper >= baselineLower || processSpeedNoise
+    entry.passed =
+      entry.changePercent >= -CI_REGRESSION_THRESHOLD || medianUpperRatio >= 1 || processSpeedNoise
   }
   result.passed = result.entries.every(entry => entry.passed)
   return { baseline, candidate, result }
@@ -119,7 +135,7 @@ if (import.meta.main) {
     const comparison = result.entries.length
       ? formatResults(result)
       : `## Benchmark comparison unavailable\n\nNo matching benchmark identities; ${result.newBenchmarks.length} new and ${result.removedBenchmarks.length} removed. Both measured revisions are retained for this advisory run.`
-    const summary = `${comparison}\n\nDecision uses ${CI_SAMPLE_COUNT}-run medians, a >${CI_REGRESSION_THRESHOLD}% throughput drop, and nonoverlapping reported uncertainty bounds. A drop counts as process-speed noise only when the baseline produced the candidate's median speed, every sample stays within a ${PROCESS_SPEED_SPREAD}x spread, and the geometric means stay within the threshold.\n\nGate: ${policy.mode}. ${policy.reasons.join('; ')}\n`
+    const summary = `${comparison}\n\nDecision uses ${CI_SAMPLE_COUNT}-round paired same-runner median ratios, a >${CI_REGRESSION_THRESHOLD}% throughput drop, and nonoverlapping reported uncertainty bounds. A drop counts as process-speed noise only when the baseline produced the candidate's median speed, every sample stays within a ${PROCESS_SPEED_SPREAD}x spread, and the geometric means stay within the threshold.\n\nGate: ${policy.mode}. ${policy.reasons.join('; ')}\n`
     console.log(summary)
     writeFileSync('bench-summary.md', summary)
     if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary)

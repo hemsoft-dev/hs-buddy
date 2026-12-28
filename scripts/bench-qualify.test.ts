@@ -97,6 +97,31 @@ describe('benchmark sample decisions', () => {
       false
     )
   })
+  it('cancels runner-to-runner speed differences via per-round paired ratios', () => {
+    // Three parallel runners with up to ~1.4x speed spread plus one noisy candidate sample:
+    // unpaired medians would compare 800k vs 605k (-24%), while paired ratios are -0.3%, -1.2%, -42.4%.
+    const noisy = qualifyBenchmarks(
+      samples([607_000, 850_000, 800_000]),
+      samples([605_000, 840_000, 461_000])
+    ).result
+    expect(noisy.passed).toBe(true)
+    expect(noisy.entries[0].changePercent).toBeCloseTo((840_000 / 850_000 - 1) * 100, 4)
+
+    // Wide 1.8x speed difference across runners with identical code passes.
+    const varied = qualifyBenchmarks(
+      samples([500_000, 900_000, 750_000]),
+      samples([495_000, 895_000, 745_000])
+    ).result
+    expect(varied.passed).toBe(true)
+
+    // Wide 1.8x speed difference across runners with a real -25% slowdown still fails.
+    const regressed = qualifyBenchmarks(
+      samples([500_000, 900_000, 750_000]),
+      samples([375_000, 675_000, 562_500])
+    ).result
+    expect(regressed.passed).toBe(false)
+    expect(regressed.entries[0].changePercent).toBeCloseTo(-25, 4)
+  })
   it('requires both a threshold crossing and nonoverlapping uncertainty bounds', () => {
     expect(qualifyBenchmarks(samples([100, 100, 100]), samples([80, 80, 80])).result.passed).toBe(
       true

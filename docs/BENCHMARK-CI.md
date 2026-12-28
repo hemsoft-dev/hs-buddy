@@ -36,26 +36,39 @@ An initial revision without a parent records advisory trend measurements.
 
 ## Measurements and decision
 
-Base and candidate run on the same GitHub-hosted Ubuntu runner, with Node 24.12.0
-and Bun 1.4.2. Each revision installs its own frozen dependencies. Results cached
-from another runner are never used as the gate baseline.
+The workflow separates policy classification, parallel round sampling, and
+final qualification into three jobs:
 
-The job collects three interleaved pairs, in this order:
+1. `policy` resolves the baseline SHA and runs `scripts/bench-policy.ts` before
+   any dependency installation.
+2. `benchmark-samples` fans out rounds `1`, `2`, and `3` in parallel on
+   GitHub-hosted Ubuntu runners with Node 24.12.0 and Bun 1.4.2. Within each
+   round, base and candidate run back-to-back on the exact same runner, each
+   installing its own frozen dependencies. Results cached from another runner
+   are never used as a round's baseline.
+3. `benchmarks` downloads `bench-policy.json` and all three round artifacts,
+   runs `scripts/bench-qualify.ts`, and uploads the combined `bench-results`
+   artifact.
 
-1. Base, candidate.
-2. Candidate, base.
-3. Base, candidate.
+The three parallel rounds preserve the alternating revision order:
 
-`bench-qualify.ts` requires three compatible, nonempty samples per revision and
-builds per-benchmark medians using `bench-median.ts`. The established CI threshold
-remains a throughput drop **greater than 20%**. Qualification additionally
-requires nonoverlapping reported uncertainty bounds: duration-relative RME is
-converted to reciprocal throughput bounds before comparison. Some benchmarks
-settle at different speeds in different processes; for example,
-`JSON.stringify (cache write) > 1000 entries` has measured about 540 or about
-720 ops/s per process on identical code. A three-run median reports whichever
-speed two runs hit. A drop that crosses the threshold is therefore treated as
-that noise only when all three of these hold:
+1. Round 1: base, candidate.
+2. Round 2: candidate, base.
+3. Round 3: base, candidate.
+
+`bench-qualify.ts` requires three compatible, nonempty samples per revision,
+retains per-benchmark medians in `bench-baseline.json` and `bench-results.json`
+via `bench-median.ts`, and qualifies each benchmark using the **median of the
+three same-runner paired ratios** (`candidate_i / baseline_i`) so runner-to-runner
+CPU speed variance across the three parallel runners cancels out. The established
+CI threshold remains a throughput drop **greater than 20%**. Qualification
+additionally requires nonoverlapping reported uncertainty bounds in the majority
+of paired rounds: duration-relative RME is converted to reciprocal throughput
+bounds before comparison. Some benchmarks settle at different speeds in different
+processes; for example, `JSON.stringify (cache write) > 1000 entries` has measured
+about 540 or about 720 ops/s per process on identical code. A three-run median
+reports whichever speed two runs hit. A drop that crosses the threshold is
+therefore treated as that noise only when all three of these hold:
 
 1. The baseline itself produced the candidate's median speed: the candidate
    median's upper bound reaches the slowest baseline sample's lower bound.
@@ -66,19 +79,21 @@ that noise only when all three of these hold:
    threshold. They average speed noise out, while every sample of a real
    slowdown shifts.
 
-These bounds do not account for every source of runner variance; interleaving
-and medians reduce order effects and single-sample noise. The local performance skill's five-run,
+These bounds do not account for every source of runner variance; interleaving,
+same-runner pairing within each round, and medians reduce order effects and
+single-sample noise. The local performance skill's five-run,
 5% baseline checks remain a separate, stricter investigation procedure.
 
-The job has a **35-minute timeout**, including setup, six benchmark invocations,
-comparison, and upload. Benchmark CLI calls use `--run` to disable watch mode.
-Timeouts fail the required gate. The Vitest 5 migration retains Tinybench 6's
-full 1,000 ms measurement window. Three interleaved pairs require six separate
-full benchmark invocations. Representative qualification run
+Each sampling round has a **20-minute timeout**, including setup, both revision
+installs, two benchmark invocations (baseline and candidate), and round upload;
+`policy` and `benchmarks` each have a 10-minute timeout. Benchmark CLI calls
+use `--run` to disable watch mode. Timeouts fail the required gate. The Vitest 5
+migration retains Tinybench 6's full 1,000 ms measurement window. Representative
+sequential qualification run
 [37280369901](https://github.com/hemsoft-dev/hs-buddy/actions/runs/37280369901)
-completed the benchmark job in 29m09s, above the previously documented 25-minute
-budget. The 35-minute budget covers this measured cost and setup, comparison,
-and upload while preserving all three pairs, the measurement window, regression
+completed six sequential invocations in 29m09s (~9 minutes per two-invocation
+round). The 20-minute per-round budget covers one paired round plus setup and
+upload while preserving all three pairs, the measurement window, regression
 threshold, and uncertainty qualification.
 
 Benchmark qualification is separate from fast lint, typecheck, and review
@@ -95,6 +110,10 @@ six samples, both median files, and `bench-summary.md` for 30 days. The same
 comparison is printed in the job log and Actions step summary, including the
 advisory reason when applicable. Skip-mode runs retain the policy file only;
 advisory baseline-install failures retain policy and an unavailable summary.
+Intermediate `bench-policy` and `bench-samples-round-*` artifacts expire after
+1 day; to collect fresh samples after a qualification failure, re-run all jobs
+(or the sampling matrix) rather than only failed jobs, because re-running only
+`benchmarks` re-evaluates the stored round artifacts.
 
 - Run `bun run test -- scripts/bench-policy.test.ts scripts/bench-qualify.test.ts
 scripts/benchmarks-workflow.test.ts scripts/ci-memory-workflow.test.ts` to check
