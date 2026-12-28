@@ -98,24 +98,36 @@ struct OwnedRuntime {
     client: Arc<AssistantRuntime>,
     state_directory: Option<tempfile::TempDir>,
 }
-fn close_temporary_directory(directory: tempfile::TempDir) -> bool {
+fn close_temporary_directory_within(
+    directory: tempfile::TempDir,
+    timeout: Duration,
+) -> Result<(), std::io::Error> {
     let path = directory.path().to_owned();
     if directory.close().is_ok() {
-        return true;
+        return Ok(());
     }
     // force_stop sends a kill signal; Windows can briefly retain file handles.
-    // This runs on the owned I/O task, after stop/abort, never in the view render.
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    // This runs on the owned I/O task or offline qualification, after stop/abort,
+    // never in the view render.
+    let deadline = std::time::Instant::now() + timeout;
     loop {
         match std::fs::remove_dir_all(&path) {
-            Ok(()) => return true,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(_) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(25))
+                std::thread::sleep(Duration::from_millis(25));
             }
-            Err(_) => return false,
+            Err(error) => return Err(error),
         }
     }
+}
+pub(crate) fn close_temporary_directory_result(
+    directory: tempfile::TempDir,
+) -> Result<(), std::io::Error> {
+    close_temporary_directory_within(directory, Duration::from_secs(5))
+}
+fn close_temporary_directory(directory: tempfile::TempDir) -> bool {
+    close_temporary_directory_result(directory).is_ok()
 }
 impl OwnedRuntime {
     fn close_directory(&mut self) -> bool {
