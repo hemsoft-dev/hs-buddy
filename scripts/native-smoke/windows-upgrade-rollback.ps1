@@ -7,6 +7,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'cleanup.ps1')
+. (Join-Path $PSScriptRoot 'windows-assertions.ps1')
 
 if ($env:GITHUB_ACTIONS -ne 'true' -or -not $env:RUNNER_TEMP) {
     throw 'Windows upgrade and rollback qualification requires an ephemeral GitHub Actions runner'
@@ -263,6 +264,11 @@ try {
     if (-not (Test-Path -LiteralPath $exe) -or -not (Test-Path -LiteralPath $electronAsar) -or -not (Test-Path -LiteralPath $electronUninstaller)) {
         throw 'Electron rollback did not restore Buddy.exe, resources\app.asar, and Uninstall Buddy.exe'
     }
+    $expectedHostedConvexUrl = 'https://balanced-trout-451.convex.cloud'
+    $asarVerification = Assert-ElectronRollbackAsar `
+        -AsarPath $electronAsar `
+        -ExpectedConvexUrl $expectedHostedConvexUrl `
+        -ExpectedVersion $metadata.version
     $rollbackMatches = @(Get-ChildItem 'HKCU:/Software/Microsoft/Windows/CurrentVersion/Uninstall' | Where-Object {
         $props = Get-ItemProperty $_.PSPath
         $props.DisplayName -like 'Buddy*'
@@ -289,6 +295,8 @@ try {
         nsisGuid = $guid
         electronInstallerFile = "Buddy-$($metadata.version)-Electron-Setup.exe"
         electronInstallerSha256 = $electronSha256
+        electronRollbackConvexUrl = $asarVerification.convexUrl
+        electronRollbackConvexUrlVerified = $asarVerification.verified
         electronUpgradeRemovedElectronFiles = $true
         nativeVersionVerified = $observedVersion
         electronRollbackRemovedNativeFiles = $true

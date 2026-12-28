@@ -41,6 +41,26 @@ describe('split per-OS native qualification workflows', () => {
     expect(releaseWin).toContain('workflows: [Native Windows, Release]')
     expect(releaseWin).toContain('windows-2025-qualified')
     expect(releaseWin).toContain('workflows/native-windows.yml/runs')
+    expect(releaseWin).toContain(
+      'test "$(jq -r .electronRollbackConvexUrlVerified "$rollback_json")" = "true"'
+    )
+  })
+
+  it('builds the published Windows Electron rollback installer with the hosted Convex URL', () => {
+    const electronConfig = read('electron/config.ts')
+    const hostedUrlMatch = electronConfig.match(
+      /export const CONVEX_URL =\s*import\.meta\.env\.VITE_CONVEX_URL \|\| '(https:\/\/[^']+)'/
+    )
+    expect(hostedUrlMatch?.[1]).toBe('https://balanced-trout-451.convex.cloud')
+
+    const qualify = read('.github/workflows/native-os-qualify.yml')
+    const rollbackStep = qualify
+      .split('- name: Qualify Windows Electron upgrade and rollback')[1]
+      ?.split('\n      - name:', 1)[0]
+    expect(rollbackStep).toBeDefined()
+    expect(rollbackStep).toContain(`VITE_CONVEX_URL: ${hostedUrlMatch?.[1]}`)
+    expect(rollbackStep).not.toContain('127.0.0.1')
+    expect(rollbackStep).not.toContain('placeholder-')
   })
 
   it('tracks main failures via main-health.yml across all main qualification workflows', () => {
