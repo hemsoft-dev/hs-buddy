@@ -1,7 +1,8 @@
 # Native macOS menus and runtime preparation
 
 Related to [#823](https://github.com/hemsoft-dev/hs-buddy/issues/823), slice 11.
-Electron remains primary. This slice does not authorize a default switch.
+Windows has cut over to GPUI ([#1084](https://github.com/hemsoft-dev/hs-buddy/pull/1084));
+macOS remains side-by-side `Buddy Native` until a later platform cutover ([#1042](https://github.com/hemsoft-dev/hs-buddy/issues/1042)).
 
 ## Application menu
 

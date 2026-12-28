@@ -1,8 +1,9 @@
 # Ubuntu installed lifecycle qualification
 
 This is a bounded part of [#823](https://github.com/hemsoft-dev/hs-buddy/issues/823).
-Electron remains primary. The harness does not approve cutover or close the
-issue. It changes qualification code only, with no production migration logic.
+Windows has cut over to GPUI ([#1084](https://github.com/hemsoft-dev/hs-buddy/pull/1084));
+Ubuntu remains side-by-side `Buddy Native` until a later platform cutover ([#1042](https://github.com/hemsoft-dev/hs-buddy/issues/1042)).
+This harness exercises installed lifecycle and native-to-native `.deb` upgrade persistence.
 
 ## What the installed harness measures
 
