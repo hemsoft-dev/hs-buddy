@@ -9,6 +9,8 @@ let mockSetTitle: ReturnType<typeof vi.fn>
 let mockLoadURL: ReturnType<typeof vi.fn>
 let mockIsDestroyed: ReturnType<typeof vi.fn>
 let mockDestroy: ReturnType<typeof vi.fn>
+let lastBrowserWindowOptions: Record<string, unknown> | undefined
+let onLoadURL: (() => void) | null = null
 let liveBrowserWindowCount = 0
 
 // Module-level loadURL response override — set before calling invoke to control
@@ -19,7 +21,8 @@ vi.mock('electron', () => ({
   BrowserWindow: class MockBrowserWindow {
     private destroyed = false
 
-    constructor() {
+    constructor(options?: Record<string, unknown>) {
+      lastBrowserWindowOptions = options
       liveBrowserWindowCount++
     }
 
@@ -34,7 +37,10 @@ vi.mock('electron', () => ({
     }
     setMenuBarVisibility = vi.fn()
     loadURL = (() => {
-      const fn = vi.fn(() => loadURLResponse)
+      const fn = vi.fn(() => {
+        onLoadURL?.()
+        return loadURLResponse
+      })
       mockLoadURL = fn
       return fn
     })()
@@ -122,6 +128,8 @@ describe('shellHandlers', () => {
     handlers = new Map()
     webContentsListeners = new Map()
     windowOpenHandler = null
+    lastBrowserWindowOptions = undefined
+    onLoadURL = null
     liveBrowserWindowCount = 0
     loadURLResponse = Promise.resolve()
     vi.mocked(ipcMain.handle).mockImplementation((channel, handler) => {
@@ -816,18 +824,18 @@ describe('shellHandlers', () => {
 
       const result = await invoke('https://example.com', 'Linux Window')
       expect(result).toEqual({ success: false, error: 'ERR_CONNECTION_REFUSED' })
+      expect(String(lastBrowserWindowOptions?.icon)).toMatch(/[\\/]public[\\/]icon\.png$/)
       expect(mockDestroy).toHaveBeenCalledTimes(1)
 
-      // Exercise the already-destroyed branch when loadURL rejects after window teardown
+      // Exercise the already-destroyed branch when the second window closes before loadURL rejects
       vi.mocked(lookup).mockResolvedValueOnce([{ address: '93.184.216.34' }] as never)
-      loadURLResponse = new Promise((_resolve, reject) => {
-        queueMicrotask(() => {
-          mockIsDestroyed.mockReturnValue(true)
-          reject(new Error('ERR_FAILED'))
-        })
-      })
+      onLoadURL = () => {
+        mockIsDestroyed.mockReturnValue(true)
+      }
+      loadURLResponse = Promise.reject(new Error('ERR_FAILED'))
       const second = await invoke('https://example.com', 'Destroyed Window')
       expect(second).toEqual({ success: false, error: 'ERR_FAILED' })
+      expect(mockDestroy).not.toHaveBeenCalled()
     })
   })
 })

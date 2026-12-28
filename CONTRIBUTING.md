@@ -58,7 +58,7 @@ VITE_CONVEX_URL=<your-convex-deployment-url>
 | `bun run test:watch`             | Run tests in watch mode                                  |
 | `bun run test:coverage`          | Run renderer coverage (99/99/100/100 minimum)            |
 | `bun run test:mutation`          | Run the blocking Stryker mutation-quality gate           |
-| `bun run test:electron:coverage` | Run Electron coverage (97/89/97/98 minimum)              |
+| `bun run test:electron:coverage` | Run Electron coverage (97/92/97/98 minimum)              |
 | `bun run test:convex:coverage`   | Run Convex coverage (90/90/90/90 minimum)                |
 | `bun run test:e2e`               | Run Playwright E2E tests                                 |
 | `bun run lint`                   | ESLint (zero warnings allowed)                           |
@@ -192,7 +192,7 @@ user-visible change.
 Coverage is enforced independently for each maintained suite, in statements/branches/functions/lines order:
 
 - **Renderer** (`bun run test:coverage`): 99% / 99% / 100% / 100%
-- **Electron** (`bun run test:electron:coverage`): 97% / 89% / 97% / 98%
+- **Electron** (`bun run test:electron:coverage`): 97% / 92% / 97% / 98%
 - **Convex** (`bun run test:convex:coverage`): 90% / 90% / 90% / 90%
 
 Renderer thresholds ratchet toward 100% when measured coverage permits. Use
