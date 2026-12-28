@@ -48,12 +48,39 @@ class CapturedLinuxAnalysis(unittest.TestCase):
     def test_footer_and_body_use_one_profile_selected_only_on_linux(self):
         for platform, smooth in (("linux", True), ("win32", False), ("darwin", False)):
             image = Path("capture.png")
+            boosted = image.with_suffix(".ocr-scale3-inverted-gamma.png")
+            expected = [image, boosted] if platform == "darwin" else [image]
             with self.subTest(platform=platform), patch.object(desktop.sys, "platform", platform), \
                     patch.object(desktop.settings.ocr, "status_content_image", return_value=image) as status, \
-                    patch.object(desktop.settings.ocr, "analysis_images", return_value=iter([image])) as analysis:
-                self.assertEqual(list(desktop.browser_analysis(image)), [image])
+                    patch.object(desktop.settings.ocr, "analysis_images", return_value=iter([image])) as analysis, \
+                    patch.object(desktop.settings, "run", return_value="") as run:
+                self.assertEqual(list(desktop.browser_analysis(image)), expected)
                 self.assertEqual(status.call_args.kwargs, dict(suffix=".browser-ocr.png", smooth_inverted=smooth))
                 self.assertEqual(analysis.call_args.kwargs, dict(smooth_inverted=smooth))
+                if platform == "darwin":
+                    self.assertEqual(run.call_count, 1)
+                    self.assertIn("eq=gamma=0.45", run.call_args.args[run.call_args.args.index("-vf") + 1])
+                else:
+                    self.assertEqual(run.call_count, 0)
+
+    def test_macos_dark_inactive_tabs_above_white_page_pass_via_gamma_fallback(self):
+        filters = []
+        def command(*args, **kwargs):
+            if args[0] == "ffmpeg":
+                filters.append(args[args.index("-vf") + 1])
+                return ""
+            name = str(args[1])
+            if ".ocr-scale3-inverted-gamma" in name:
+                return "Bookmarks: All\nBrowser: Buddy Probe\nDownloads are blocked\nPROBE PAGE"
+            return "Browser: Buddy Probe\nDownloads are blocked\nPROBE PAGE"
+        with TemporaryDirectory() as temporary:
+            image = Path(temporary) / "blocked-dark.png"
+            image.write_bytes((HERE / "fixtures/ubuntu-73d-browser-content.png").read_bytes())
+            with patch.object(desktop.sys, "platform", "darwin"), \
+                    patch.object(desktop.settings.ocr, "status_content_image", return_value=image), \
+                    patch.object(desktop.settings, "run", side_effect=command):
+                desktop.check(image, *MARKERS, browser=True, absent=("Other private account",))
+            self.assertIn("scale=iw*3:ih*3:flags=neighbor,format=gray,negate,eq=gamma=0.45", filters)
 
     def test_hosted_old_layouts_fail_without_union_and_controlled_candidate_passes(self):
         with self.assertRaisesRegex(RuntimeError, "one OCR layout"):

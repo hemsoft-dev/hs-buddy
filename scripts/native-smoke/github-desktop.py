@@ -135,10 +135,10 @@ def browser_analysis(path):
             image = settings.ocr.crop_content_image(path, bottom, settings.run, ".browser-ocr.png")
             dark_footer = True
     yield from settings.ocr.analysis_images(image, settings.run, smooth_inverted=smooth)
-    if dark_footer:
+    if dark_footer or sys.platform == "darwin":
         # Muted dark-theme inactive tabs (#9d9d9d on #2d2d2d) above a bright white
-        # web page wash out in plain grayscale negation; gamma 0.45 darkens
-        # the inverted tab text while keeping the negated dark tab fill light.
+        # web page wash out in plain grayscale negation; on macOS this also happens
+        # when the status footer already read on the initial pass (#1113).
         boosted = image.with_suffix(".ocr-scale3-inverted-gamma.png")
         settings.run("ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", image,
             "-vf", "scale=iw*3:ih*3:flags=neighbor,format=gray,negate,eq=gamma=0.45",

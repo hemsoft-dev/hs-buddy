@@ -247,8 +247,7 @@ async fn exercise(owned: PathBuf) -> Result<serde_json::Value, ()> {
     })?;
     drop(runtime);
     eprintln!("Offline SDK qualification: close unauthenticated state directory");
-    directory
-        .close()
+    super::close_temporary_directory_result(directory)
         .map_err(|error| report_io_failure("auth-directory-close", &error))?;
     eprintln!("Offline SDK qualification: create retained-session state directory");
     let directory = tempfile::Builder::new()
@@ -292,8 +291,7 @@ async fn exercise(owned: PathBuf) -> Result<serde_json::Value, ()> {
     }
     drop(retained);
     eprintln!("Offline SDK qualification: close retained-session state directory");
-    directory
-        .close()
+    super::close_temporary_directory_result(directory)
         .map_err(|error| report_io_failure("clone-directory-close", &error))?;
     eprintln!("Offline SDK qualification: verify no temporary turn directories remain");
     let remaining = std::fs::read_dir(owned.join("turns"))

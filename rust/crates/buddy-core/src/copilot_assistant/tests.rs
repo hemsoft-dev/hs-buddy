@@ -280,9 +280,30 @@ fn temporary_state_cleanup_waits_for_a_releasing_windows_file_handle() {
         std::thread::sleep(Duration::from_millis(75));
         drop(file);
     });
-    assert!(close_temporary_directory(directory));
+    assert!(close_temporary_directory_result(directory).is_ok());
     release.join().unwrap();
     assert!(!path.exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn temporary_state_cleanup_reports_error_when_windows_handle_never_releases() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let parent = tempfile::tempdir().unwrap();
+    let directory = tempfile::tempdir_in(parent.path()).unwrap();
+    let path = directory.path().to_owned();
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .share_mode(0)
+        .open(path.join("held-state"))
+        .unwrap();
+    let result = close_temporary_directory_within(directory, Duration::from_millis(60));
+    assert!(result.is_err());
+    drop(file);
+    std::fs::remove_dir_all(&path).unwrap();
 }
 
 #[test]
