@@ -732,6 +732,59 @@ describe('shellHandlers', () => {
       const result = await invoke('https://example.com/broken')
       expect(result).toEqual({ success: false, error: 'HTTP 500' })
     })
+
+    it('returns error for redirect missing a Location header', async () => {
+      const { validateUrl } = await import('../../src/utils/networkSecurity')
+      const { lookup } = await import('node:dns/promises')
+      const { net } = await import('electron')
+
+      vi.mocked(validateUrl).mockImplementation((url: string) => new URL(url))
+      vi.mocked(lookup).mockResolvedValue([{ address: '93.184.216.34' }] as never)
+      vi.mocked(net.fetch).mockResolvedValueOnce({
+        status: 302,
+        ok: false,
+        headers: new Headers(),
+      } as unknown as Response)
+
+      const result = await invoke('https://example.com/no-location')
+      expect(result).toEqual({ success: false, error: 'Redirect with no Location header' })
+    })
+
+    it('returns error when Content-Type header is absent', async () => {
+      const { validateUrl } = await import('../../src/utils/networkSecurity')
+      const { lookup } = await import('node:dns/promises')
+      const { net } = await import('electron')
+
+      vi.mocked(validateUrl).mockImplementation((url: string) => new URL(url))
+      vi.mocked(lookup).mockResolvedValue([{ address: '93.184.216.34' }] as never)
+      vi.mocked(net.fetch).mockResolvedValueOnce({
+        status: 200,
+        ok: true,
+        headers: new Headers(),
+        body: null,
+      } as unknown as Response)
+
+      const result = await invoke('https://example.com/no-content-type')
+      expect(result).toEqual({ success: false, error: 'Not an HTML page' })
+    })
+
+    it('returns error when an HTML response has no readable body', async () => {
+      const { validateUrl } = await import('../../src/utils/networkSecurity')
+      const { lookup } = await import('node:dns/promises')
+      const { net } = await import('electron')
+
+      vi.mocked(validateUrl).mockImplementation((url: string) => new URL(url))
+      vi.mocked(lookup).mockResolvedValue([{ address: '93.184.216.34' }] as never)
+      vi.mocked(net.fetch).mockResolvedValueOnce({
+        status: 200,
+        ok: true,
+        headers: new Headers({ 'content-type': 'text/html; charset=utf-8' }),
+        body: null,
+      } as unknown as Response)
+
+      const result = await invoke('https://example.com/empty-body')
+      expect(result).toEqual({ success: false, error: 'No body' })
+    })
   })
 
   describe('shell:open-in-app-browser — page-title-updated', () => {
@@ -750,6 +803,31 @@ describe('shellHandlers', () => {
       // Simulate the page title changing
       titleHandler!({}, 'New Page Title')
       expect(mockSetTitle).toHaveBeenCalledWith('New Page Title')
+    })
+
+    it('uses non-Windows icon path and skips destroying an already-destroyed window on load failure', async () => {
+      const { lookup } = await import('node:dns/promises')
+      vi.mocked(lookup).mockResolvedValue([{ address: '93.184.216.34' }] as never)
+      setPlatform('linux')
+      loadURLResponse = Promise.reject(new Error('ERR_CONNECTION_REFUSED'))
+
+      const invoke = (url: string, title?: string) =>
+        handlers.get('shell:open-in-app-browser')!({}, url, title)
+
+      const result = await invoke('https://example.com', 'Linux Window')
+      expect(result).toEqual({ success: false, error: 'ERR_CONNECTION_REFUSED' })
+      expect(mockDestroy).toHaveBeenCalledTimes(1)
+
+      // Exercise the already-destroyed branch when loadURL rejects after window teardown
+      vi.mocked(lookup).mockResolvedValueOnce([{ address: '93.184.216.34' }] as never)
+      loadURLResponse = new Promise((_resolve, reject) => {
+        queueMicrotask(() => {
+          mockIsDestroyed.mockReturnValue(true)
+          reject(new Error('ERR_FAILED'))
+        })
+      })
+      const second = await invoke('https://example.com', 'Destroyed Window')
+      expect(second).toEqual({ success: false, error: 'ERR_FAILED' })
     })
   })
 })
