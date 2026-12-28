@@ -29,9 +29,11 @@ window placement, and zoom formats using the shared file lock. Use
 | macOS 15 or newer | Apple silicon arm64 | Application in a DMG    | Metal-capable Mac                                                                                                       |
 | Ubuntu 24.04      | x64                 | DEB                     | X11 or Wayland session, Vulkan-capable GPU/driver or Mesa software Vulkan. APT installs the declared runtime libraries. |
 
-These are the declared package targets. Consult the exact commit's Rust
-workflow result for qualification evidence. Windows hosted CI uses Server 2025. It does not replace a Windows 11 hardware qualification. Other CPU
-architectures and older OS versions are outside this matrix.
+These are the declared package targets. Consult the exact commit's native
+qualification workflow results for automated evidence across all four targets.
+Windows hosted CI runs on Server 2025 as the declared automated qualification
+environment for Windows x64; physical multi-monitor hardware remains outside CI
+scope. Other CPU architectures and older OS versions are outside this matrix.
 
 The installed app does not require Node, Bun, Rust, Electron, or a source
 checkout. GitHub features require an installed and authenticated GitHub CLI.
@@ -161,7 +163,9 @@ macOS (`native-macos-arm.yml`) qualify independently through the shared
 `.github/workflows/native-os-qualify.yml` pipeline: debug validation and release
 packaging run in parallel, installed UI scenes fan out across 4 to 5 balanced
 shards defined in `scripts/native-smoke/scenes.json`, upgrade/rollback lifecycle
-runs in parallel on Windows and Linux, and a fail-closed `qualified` aggregator
+runs in parallel across Windows, Linux, and macOS (including native-to-native
+upgrade persistence preserving `config.json`, `window-state.json`, `zoom-level.json`,
+and Convex-synced data), and a fail-closed `qualified` aggregator
 merges all shard receipts before publishing the canonical `buddy-native-<os>`
 bundle. `release-windows-gpui.yml` triggers directly from `Native Windows`
 without waiting on Linux, macOS, or performance benchmarks. Diagnostic scene

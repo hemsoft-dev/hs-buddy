@@ -654,7 +654,7 @@ jobs:
   lifecycle:
     name: Lifecycle (${{ inputs.runner_os }})
     needs: [plan, package]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.is_diagnostic != 'true' && needs.package.result == 'success' && (inputs.platform == 'windows' || inputs.platform == 'linux') }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.is_diagnostic != 'true' && needs.package.result == 'success' }}
     runs-on: ${{ inputs.runner_os }}
     timeout-minutes: 60
     env:
@@ -765,6 +765,17 @@ jobs:
           bash scripts/native-smoke/todoist-secret-session.sh xvfb-run -a -s '-screen 0 1600x1000x24' \
             bash scripts/native-smoke/linux-lifecycle-session.sh "$PACKAGE_DIRECTORY" "$RUNNER_TEMP/native-evidence/linux-lifecycle"
 
+      - name: Qualify macOS installed native upgrade lifecycle
+        if: runner.os == 'macOS'
+        timeout-minutes: 25
+        shell: bash
+        env:
+          PACKAGE_DIRECTORY: ${{ steps.package-dir.outputs.directory }}
+        run: |
+          python3 scripts/native-smoke/macos-upgrade-lifecycle.py \
+            --package-directory "$PACKAGE_DIRECTORY" \
+            --output "$RUNNER_TEMP/native-evidence/macos-lifecycle"
+
       - name: Stage lifecycle evidence without fixture symlinks
         if: always()
         shell: bash
@@ -824,7 +835,7 @@ jobs:
           path: ${{ runner.temp }}/native-bundle/validate
 
       - name: Download lifecycle artifacts for canonical bundle
-        if: needs.plan.outputs.is_diagnostic != 'true' && (inputs.platform == 'windows' || inputs.platform == 'linux') && needs.lifecycle.result == 'success'
+        if: needs.plan.outputs.is_diagnostic != 'true' && needs.lifecycle.result == 'success'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: buddy-lifecycle-${{ inputs.runner_os }}
@@ -891,7 +902,7 @@ jobs:
             $scenes == "success" and
             $summary_rc == "0" and
             (if $reuse == "true" then ($validate == "skipped" and $pkg == "skipped") else ($validate == "success" and $pkg == "success") end) and
-            (if ($diagnostic != "true" and ($platform == "windows" or $platform == "linux")) then $lifecycle == "success" else $lifecycle == "skipped" end)
+            (if $diagnostic != "true" then $lifecycle == "success" else $lifecycle == "skipped" end)
           '
 
       - name: Upload canonical native package and qualification bundle

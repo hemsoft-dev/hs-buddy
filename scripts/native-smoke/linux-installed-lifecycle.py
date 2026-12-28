@@ -215,6 +215,23 @@ class Packages:
         self.record(action="install", package=name, version=version, sha256=digest(package))
         return name
 
+    def reinstall(self, package):
+        package = package.resolve()
+        name, version = self.field(package, "Package"), self.field(package, "Version")
+        if name not in self.owned or self.status(name) != "installed":
+            raise RuntimeError("Refuse native-to-native reinstall of an unowned or missing package")
+        self.record(action="reinstall-attempt", package=name, version=version, sha256=digest(package))
+        try:
+            self.run(["sudo", "apt-get", "install", "-y", "--no-install-recommends", "--reinstall", str(package)])
+            installed = subprocess.check_output(["dpkg-query", "-W", "-f=${Version}", name], text=True).strip()
+            if installed != version or self.status(name) != "installed":
+                raise RuntimeError("The reinstalled deb version or state does not match its package")
+        except BaseException as failure:
+            self.record(action="reinstall-failed", package=name, failureType=type(failure).__name__)
+            raise
+        self.record(action="reinstall", package=name, version=version, sha256=digest(package))
+        return name
+
     def remove(self, name, *, baseline=False):
         if name not in self.owned and not baseline:
             raise RuntimeError("Refuse cleanup of an unowned baseline package")
@@ -590,6 +607,13 @@ def qualify(native_package_directory, output):
                 raise RuntimeError("Native installation changed the existing Electron launcher")
             report["nativeUpgrade"] = native_pass(native_exe, profile, backend, output, "native-upgrade")
             report["nativeRestart"] = native_pass(native_exe, profile, backend, output, "native-restart")
+            # Exercise an in-place native-to-native .deb upgrade over the owned native package.
+            packages.reinstall(native_package)
+            if digest(native_exe) != manifest["binarySha256"]:
+                raise RuntimeError("Native-to-native deb upgrade binary SHA-256 mismatch")
+            if any(digest(Path(path)) != sha for path, sha in launchers.items()):
+                raise RuntimeError("Native-to-native deb upgrade changed the existing Electron launcher")
+            report["nativeToNativeUpgrade"] = native_pass(native_exe, profile, backend, output, "native-to-native-upgrade")
             # Separate selected-section fixtures exercise actual restored rows;
             # they do not pretend the selection itself migrated from Electron.
             for section, actions in (("bookmarks", [("wait_content", "Lifecycle bookmark"), ("capture", "restored-bookmark")]),

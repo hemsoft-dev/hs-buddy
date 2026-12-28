@@ -183,11 +183,7 @@ describe('native-os-qualify fail-closed aggregator gate', () => {
 
   it.each([
     ['full Windows qualifying pass', {}, 0],
-    [
-      'full macOS qualifying pass (lifecycle skipped)',
-      { PLATFORM_INPUT: 'macos', LIFECYCLE_RESULT: 'skipped' },
-      0,
-    ],
+    ['full macOS qualifying pass', { PLATFORM_INPUT: 'macos', LIFECYCLE_RESULT: 'success' }, 0],
     [
       'diagnostic package reuse pass',
       {
@@ -201,6 +197,11 @@ describe('native-os-qualify fail-closed aggregator gate', () => {
     ],
     ['missing or failed scene summary', { SUMMARY_RC: '1' }, 1],
     ['skipped Windows lifecycle on qualifying run', { LIFECYCLE_RESULT: 'skipped' }, 1],
+    [
+      'skipped macOS lifecycle on qualifying run',
+      { PLATFORM_INPUT: 'macos', LIFECYCLE_RESULT: 'skipped' },
+      1,
+    ],
     ['failed validate job', { VALIDATE_RESULT: 'failure' }, 1],
     ['skipped package without reuse', { PACKAGE_RESULT: 'skipped' }, 1],
   ])('%s -> %d', (_, overrides, expected) => {

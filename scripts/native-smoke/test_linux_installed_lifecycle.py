@@ -346,6 +346,30 @@ class CanonicalPackageControls(unittest.TestCase):
             self.assertEqual(packages.records[-1], dict(action="remove", package="buddy-native", baseline=True))
             self.assertEqual(packages.owned, set())
 
+    def test_reinstall_requires_owned_installed_package_and_uses_apt_reinstall(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            deb = root / "buddy-native.deb"
+            deb.write_bytes(b"synthetic-deb")
+            packages = lifecycle.Packages(root)
+            with patch.object(packages, "field", side_effect=["buddy-native", "0.1.1698"]), \
+                    patch.object(packages, "status", return_value="installed"), \
+                    patch.object(packages, "run") as run:
+                with self.assertRaisesRegex(RuntimeError, "unowned or missing"):
+                    packages.reinstall(deb)
+                run.assert_not_called()
+
+            packages.owned.add("buddy-native")
+            with patch.object(packages, "field", side_effect=["buddy-native", "0.1.1698"]), \
+                    patch.object(packages, "status", return_value="installed"), \
+                    patch.object(packages, "run") as run, \
+                    patch.object(lifecycle.subprocess, "check_output", return_value="0.1.1698\n"):
+                self.assertEqual(packages.reinstall(deb), "buddy-native")
+            run.assert_called_once_with([
+                "sudo", "apt-get", "install", "-y", "--no-install-recommends", "--reinstall", str(deb.resolve())
+            ])
+            self.assertEqual(packages.records[-1]["action"], "reinstall")
+
     def test_installer_is_not_substituted_with_extraction(self):
         source = Path(__file__).with_name("linux-installed-lifecycle.py").read_text()
         self.assertNotIn('"dpkg-deb", "-x"', source)
