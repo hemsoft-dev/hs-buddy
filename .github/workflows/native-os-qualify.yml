@@ -730,7 +730,10 @@ jobs:
         shell: pwsh
         env:
           PACKAGE_DIRECTORY: ${{ steps.package-dir.outputs.directory }}
-          VITE_CONVEX_URL: http://127.0.0.1:9
+          # The staged rollback installer is published to GitHub Releases by
+          # release-windows-gpui.yml, so Vite must bake the hosted Convex URL
+          # (matching electron/config.ts and buddy-core's HOSTED_CONVEX_URL).
+          VITE_CONVEX_URL: https://balanced-trout-451.convex.cloud
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
         run: |
           node node_modules/electron/install.js
