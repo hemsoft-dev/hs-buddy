@@ -59,7 +59,9 @@ impl<W: Write> EventWriter<W> {
     }
 
     fn emit(&mut self, event: &Event) -> io::Result<()> {
-        if self.closed {
+        // Keep draining final shell output after completion so exited shells
+        // retain trailing lines, while suppressing late input/resize acks.
+        if self.closed && !matches!(event, Event::Output { .. }) {
             return Ok(());
         }
         write_frame(&mut self.writer, event)
@@ -446,8 +448,8 @@ fn run() -> io::Result<()> {
     let cleanup = child.cleanup();
     let code = exit_code.take().unwrap_or(cleanup?);
     // Tell the parent to reap this supervisor and close its Windows Job even if an
-    // owned descendant retains a console handle. Gate stdout under the same mutex
-    // so late output, input, or resize acknowledgements cannot follow completion.
+    // owned descendant retains a console handle. Its reader continues draining
+    // output while late input/resize acknowledgements are suppressed after completion.
     if let Some(message) = failure {
         send_terminal(
             &output,
@@ -549,7 +551,7 @@ mod tests {
     }
 
     #[test]
-    fn event_writer_suppresses_late_events_after_terminal_completion() {
+    fn event_writer_suppresses_late_acks_while_preserving_trailing_output() {
         let mut sink = EventWriter::new(Vec::new());
         sink.emit(&Event::InputWritten { id: 1, bytes: 4 }).unwrap();
         sink.finish(&Event::Exited { code: 0 }).unwrap();
@@ -559,18 +561,26 @@ mod tests {
             rows: 24,
         })
         .unwrap();
+        sink.emit(&Event::Output {
+            bytes: b"final line\n".to_vec(),
+        })
+        .unwrap();
 
         let mut cursor = io::Cursor::new(sink.writer);
         let mut decoded = Vec::new();
         while let Some(event) = read_frame::<Event>(&mut cursor).unwrap() {
             decoded.push(event);
         }
-        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded.len(), 3);
         assert!(matches!(
             decoded[0],
             Event::InputWritten { id: 1, bytes: 4 }
         ));
         assert!(matches!(decoded[1], Event::Exited { code: 0 }));
+        assert!(matches!(
+            &decoded[2],
+            Event::Output { bytes } if bytes == b"final line\n"
+        ));
     }
 
     #[test]
