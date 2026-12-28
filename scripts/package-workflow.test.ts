@@ -153,15 +153,30 @@ it('moves Intel macOS and paired performance to native-nightly without monolithi
     '\r\n',
     '\n'
   )
+  const perfOs = readFileSync('.github/workflows/native-performance-os.yml', 'utf8').replaceAll(
+    '\r\n',
+    '\n'
+  )
   expect(nightly).toContain('  schedule:\n')
   expect(nightly).toContain('  cancel-in-progress: false\n')
   expect(nightly).toContain('runner_os: macos-15-intel')
-  expect(nightly).toContain('shared-key: rust-release-${{ matrix.os }}')
-  const performance = nightly.split('\n  matching-fixture-performance:\n')[1] ?? ''
+  for (const [job, os] of [
+    ['performance-linux', 'ubuntu-24.04'],
+    ['performance-windows', 'windows-2025'],
+    ['performance-macos-arm', 'macos-15'],
+    ['performance-macos-intel', 'macos-15-intel'],
+  ]) {
+    const block = nightly.split(`\n  ${job}:\n`)[1]?.split(/\n {2}[\w-]+:\n/, 1)[0] ?? ''
+    expect(block, job).toContain('uses: ./.github/workflows/native-performance-os.yml')
+    expect(block, job).toContain(`runner_os: ${os}`)
+    expect(block, job).toContain(`inputs.target_os == '${os}'`)
+    expect(block, job).toContain(
+      `inputs.run_performance != false && inputs.scenes == '' && inputs.package_run_id == ''`
+    )
+  }
+  expect(perfOs).toContain('shared-key: rust-release-${{ inputs.runner_os }}')
+  const performance = perfOs.split('\n  matching-fixture-performance:\n')[1] ?? ''
   expect(performance).toContain('needs: build-performance-binary')
-  expect(performance).toContain(
-    `if: \${{ !cancelled() && (github.event_name != 'workflow_dispatch' || (inputs.run_performance != false && inputs.scenes == '' && inputs.package_run_id == '')) }}`
-  )
 })
 
 it('parses every handwritten workflow as valid YAML with no unquoted ! conditions', () => {
@@ -336,7 +351,7 @@ const aptWorkflows = [
   '.github/workflows/ci.yml',
   '.github/workflows/rust-check.yml',
   '.github/workflows/native-os-qualify.yml',
-  '.github/workflows/native-nightly.yml',
+  '.github/workflows/native-performance-os.yml',
 ]
 
 describe('bounded apt installs', () => {
@@ -429,7 +444,7 @@ describe('cached apt downloads', () => {
   const jobs = {
     'native-build': read('.github/workflows/native-os-qualify.yml').split('\n  package:\n')[0],
     'native-runtime':
-      read('.github/workflows/native-nightly.yml').split(
+      read('.github/workflows/native-performance-os.yml').split(
         '\n  matching-fixture-performance:\n'
       )[1] ?? '',
   }
@@ -479,7 +494,7 @@ describe('performance runtime provisioning', () => {
   // introspection data and tools pulled in only by that development closure.
   const read = (path: string) => readFileSync(path, 'utf8').replaceAll('\r\n', '\n')
   const job =
-    read('.github/workflows/native-nightly.yml')
+    read('.github/workflows/native-performance-os.yml')
       .split('\n  matching-fixture-performance:\n')[1]
       ?.split(/\n {2}(?=[\w-]+:\n)/, 1)[0] ?? ''
   const install =
@@ -506,7 +521,7 @@ describe('performance runtime provisioning', () => {
   const harness = ['xvfb', 'openbox']
 
   it('runs a downloaded native binary instead of building one', () => {
-    expect(job).toContain('name: buddy-performance-binary-${{ matrix.os }}')
+    expect(job).toContain('name: buddy-performance-binary-${{ inputs.runner_os }}')
     expect(job).toContain('path: rust/target/release')
     expect(job).not.toMatch(/\bcargo\s/)
     expect(packages.length).toBeGreaterThan(0)
