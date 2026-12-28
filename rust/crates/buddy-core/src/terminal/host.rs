@@ -11,7 +11,7 @@ use std::time::Duration;
 use portable_pty::{Child, CommandBuilder, PtySize, native_pty_system};
 
 use super::TerminalSize;
-use super::input::MAX_PASTE_BYTES;
+use super::input::{MAX_PASTE_BYTES, MAX_PENDING_INPUTS};
 use super::protocol::{Command, Event, OUTPUT_CHUNK_BYTES, read_frame, write_frame};
 
 /// Electron's fallback `WT_SESSION` and `WT_PROFILE_ID` values.
@@ -45,7 +45,36 @@ fn terminal_environment(
     environment
 }
 
-type Output = Arc<Mutex<io::Stdout>>;
+struct EventWriter<W> {
+    writer: W,
+    closed: bool,
+}
+
+impl<W: Write> EventWriter<W> {
+    fn new(writer: W) -> Self {
+        Self {
+            writer,
+            closed: false,
+        }
+    }
+
+    fn emit(&mut self, event: &Event) -> io::Result<()> {
+        if self.closed {
+            return Ok(());
+        }
+        write_frame(&mut self.writer, event)
+    }
+
+    fn finish(&mut self, event: &Event) -> io::Result<()> {
+        if self.closed {
+            return Ok(());
+        }
+        self.closed = true;
+        write_frame(&mut self.writer, event)
+    }
+}
+
+type Output = Arc<Mutex<EventWriter<io::Stdout>>>;
 
 fn expected_pty_eof(error: &io::Error) -> bool {
     #[cfg(unix)]
@@ -56,10 +85,14 @@ fn expected_pty_eof(error: &io::Error) -> bool {
 }
 
 fn send(output: &Output, event: &Event) -> io::Result<()> {
-    write_frame(
-        &mut *output.lock().unwrap_or_else(|e| e.into_inner()),
-        event,
-    )
+    output.lock().unwrap_or_else(|e| e.into_inner()).emit(event)
+}
+
+fn send_terminal(output: &Output, event: &Event) -> io::Result<()> {
+    output
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .finish(event)
 }
 
 enum Message {
@@ -72,6 +105,23 @@ enum Message {
 enum PtyOperation {
     Input { id: u64, bytes: Vec<u8> },
     Resize(TerminalSize),
+}
+
+fn flush_pending_resize(
+    pending: &mut Option<TerminalSize>,
+    tx: &mpsc::SyncSender<PtyOperation>,
+) -> Result<(), &'static str> {
+    let Some(size) = *pending else {
+        return Ok(());
+    };
+    match tx.try_send(PtyOperation::Resize(size)) {
+        Ok(()) => {
+            *pending = None;
+            Ok(())
+        }
+        Err(mpsc::TrySendError::Full(_)) => Ok(()),
+        Err(mpsc::TrySendError::Disconnected(_)) => Err("The terminal input writer stopped."),
+    }
 }
 
 fn run_pty_operation<W, R, E>(
@@ -224,11 +274,13 @@ fn run() -> io::Result<()> {
     // Taking and dropping this writer is required even when no input is ever sent.
     let mut writer = pair.master.take_writer().map_err(io::Error::other)?;
     let master = Arc::new(Mutex::new(Some(pair.master)));
-    let output = Arc::new(Mutex::new(io::stdout()));
+    let output = Arc::new(Mutex::new(EventWriter::new(io::stdout())));
     send(&output, &Event::Started { shell_pid: pid })?;
     let closing = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::sync_channel(128);
-    let (write_tx, write_rx) = mpsc::sync_channel::<PtyOperation>(64);
+    // Reserve one extra slot beyond MAX_PENDING_INPUTS so a single in-flight
+    // resize can always be enqueued alongside a full input budget.
+    let (write_tx, write_rx) = mpsc::sync_channel::<PtyOperation>(MAX_PENDING_INPUTS + 1);
 
     let controls = tx.clone();
     thread::Builder::new()
@@ -330,9 +382,14 @@ fn run() -> io::Result<()> {
         })?;
     drop(tx);
     let mut last_input = 0;
+    let mut pending_resize = None;
     let mut failure = None;
     let mut exit_code = None;
     loop {
+        if let Err(message) = flush_pending_resize(&mut pending_resize, &write_tx) {
+            failure = Some(message);
+            break;
+        }
         match rx.recv_timeout(Duration::from_millis(25)) {
             Ok(Message::InputEnded | Message::OutputEnded | Message::Command(Command::Close)) => {
                 break;
@@ -346,6 +403,10 @@ fn run() -> io::Result<()> {
                     failure = Some("Invalid terminal input frame.");
                     break;
                 }
+                if let Err(message) = flush_pending_resize(&mut pending_resize, &write_tx) {
+                    failure = Some(message);
+                    break;
+                }
                 last_input = id;
                 if write_tx
                     .try_send(PtyOperation::Input { id, bytes })
@@ -357,8 +418,9 @@ fn run() -> io::Result<()> {
             }
             Ok(Message::Command(command @ Command::Resize { .. })) => {
                 let size = command.size().map_err(io::Error::other)?;
-                if write_tx.try_send(PtyOperation::Resize(size)).is_err() {
-                    failure = Some("Terminal input exceeded its bounded queue.");
+                pending_resize = Some(size);
+                if let Err(message) = flush_pending_resize(&mut pending_resize, &write_tx) {
+                    failure = Some(message);
                     break;
                 }
             }
@@ -384,16 +446,17 @@ fn run() -> io::Result<()> {
     let cleanup = child.cleanup();
     let code = exit_code.take().unwrap_or(cleanup?);
     // Tell the parent to reap this supervisor and close its Windows Job even if an
-    // owned descendant retains a console handle. Its reader continues draining output.
+    // owned descendant retains a console handle. Gate stdout under the same mutex
+    // so late output, input, or resize acknowledgements cannot follow completion.
     if let Some(message) = failure {
-        send(
+        send_terminal(
             &output,
             &Event::Error {
                 message: message.into(),
             },
         )?;
     } else {
-        send(&output, &Event::Exited { code })?;
+        send_terminal(&output, &Event::Exited { code })?;
     }
     drop(write_tx);
     drop(master.lock().unwrap_or_else(|e| e.into_inner()).take());
@@ -483,6 +546,61 @@ mod tests {
         assert_eq!(events.len(), 2);
         assert!(events[0].starts_with("InputWritten"));
         assert!(events[1].starts_with("Resized"));
+    }
+
+    #[test]
+    fn event_writer_suppresses_late_events_after_terminal_completion() {
+        let mut sink = EventWriter::new(Vec::new());
+        sink.emit(&Event::InputWritten { id: 1, bytes: 4 }).unwrap();
+        sink.finish(&Event::Exited { code: 0 }).unwrap();
+        sink.emit(&Event::InputWritten { id: 2, bytes: 4 }).unwrap();
+        sink.emit(&Event::Resized {
+            columns: 80,
+            rows: 24,
+        })
+        .unwrap();
+
+        let mut cursor = io::Cursor::new(sink.writer);
+        let mut decoded = Vec::new();
+        while let Some(event) = read_frame::<Event>(&mut cursor).unwrap() {
+            decoded.push(event);
+        }
+        assert_eq!(decoded.len(), 2);
+        assert!(matches!(
+            decoded[0],
+            Event::InputWritten { id: 1, bytes: 4 }
+        ));
+        assert!(matches!(decoded[1], Event::Exited { code: 0 }));
+    }
+
+    #[test]
+    fn pending_resize_coalesces_under_backpressure_and_flushes_when_capacity_frees() {
+        let (tx, rx) = mpsc::sync_channel::<PtyOperation>(1);
+        tx.try_send(PtyOperation::Input {
+            id: 1,
+            bytes: b"a".to_vec(),
+        })
+        .unwrap();
+
+        let first = TerminalSize::new(40, 20).unwrap();
+        let latest = TerminalSize::new(22, 26).unwrap();
+        let mut pending = Some(first);
+        assert_eq!(flush_pending_resize(&mut pending, &tx), Ok(()));
+        assert_eq!(pending, Some(first));
+
+        // Coalesce while channel remains full.
+        pending = Some(latest);
+        assert_eq!(flush_pending_resize(&mut pending, &tx), Ok(()));
+        assert_eq!(pending, Some(latest));
+
+        // Once capacity frees, the latest resize flushes without error.
+        assert!(matches!(
+            rx.recv().unwrap(),
+            PtyOperation::Input { id: 1, .. }
+        ));
+        assert_eq!(flush_pending_resize(&mut pending, &tx), Ok(()));
+        assert_eq!(pending, None);
+        assert!(matches!(rx.recv().unwrap(), PtyOperation::Resize(size) if size == latest));
     }
 
     #[test]

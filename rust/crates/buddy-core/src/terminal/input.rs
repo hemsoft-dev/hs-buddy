@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 
 pub const MAX_INPUT_BYTES: usize = 256 * 1024;
 pub const MAX_PASTE_BYTES: usize = 64 * 1024;
-const MAX_PENDING_INPUTS: usize = 64;
+pub(super) const MAX_PENDING_INPUTS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputError {
