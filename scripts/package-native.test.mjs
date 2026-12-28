@@ -7,7 +7,12 @@ import { delimiter, join } from 'node:path'
 import process from 'node:process'
 import { test } from 'node:test'
 import { URL } from 'node:url'
-import { inspectPackage, packageConfiguration, sourceSnapshot } from './package-native.mjs'
+import {
+  inspectPackage,
+  packageConfiguration,
+  runPackager,
+  sourceSnapshot,
+} from './package-native.mjs'
 import { hdiutilPath, runHdiutil } from './package-native-hdiutil.mjs'
 import {
   verifyBinaryArchitecture,
@@ -339,4 +344,104 @@ test('source snapshot detects changed bytes even while head and dirty flag remai
   assert.equal(before.dirty, true)
   assert.equal(after.dirty, true)
   assert.notEqual(before.digest, after.digest)
+})
+
+const createDmgDnsError =
+  "ERROR https://raw.githubusercontent.com/create-dmg/create-dmg/28867ba3563ddef62f55dcf130677103b4296c42/create-dmg: Dns Failed: resolve dns name 'raw.githubusercontent.com:443': failed to lookup address information\n"
+
+test('macOS packager retries transient create-dmg download DNS failures before DMG creation', t => {
+  const root = directory(t)
+  const calls = []
+  const delays = []
+  const output = []
+  const responses = [
+    { status: 1, stdout: '', stderr: createDmgDnsError },
+    { status: 0, stdout: 'packaged ok\n', stderr: '' },
+  ]
+  runPackager('cargo-packager', join(root, 'packager.json'), {
+    cwd: root,
+    output: root,
+    platform: 'darwin',
+    run: (...args) => {
+      calls.push(args)
+      return responses[Math.min(calls.length - 1, responses.length - 1)]
+    },
+    pause: ms => delays.push(ms),
+    stdout: text => output.push(text),
+    stderr: text => output.push(text),
+  })
+  assert.equal(calls.length, 2)
+  assert.deepEqual(delays, [2000])
+  assert.ok(output.includes(createDmgDnsError))
+  assert.ok(output.includes('packaged ok\n'))
+})
+
+test('macOS packager bounds create-dmg download retries and never retries non-transient or partial-DMG failures', t => {
+  const root = directory(t)
+  const exhaustedDelays = []
+  let exhaustedCalls = 0
+  assert.throws(
+    () =>
+      runPackager('cargo-packager', join(root, 'packager.json'), {
+        cwd: root,
+        output: root,
+        platform: 'darwin',
+        run: () => {
+          exhaustedCalls += 1
+          return { status: 1, stdout: '', stderr: createDmgDnsError }
+        },
+        pause: ms => exhaustedDelays.push(ms),
+        stdout: () => {},
+        stderr: () => {},
+      }),
+    /Command failed/
+  )
+  assert.equal(exhaustedCalls, 4)
+  assert.deepEqual(exhaustedDelays, [2000, 4000, 8000])
+
+  for (const [platform, result] of [
+    ['win32', { status: 1, stdout: '', stderr: createDmgDnsError }],
+    ['linux', { status: 1, stdout: '', stderr: createDmgDnsError }],
+    ['darwin', { status: 1, stdout: '', stderr: 'ERROR codesign failed\n' }],
+    ['darwin', { status: null, signal: 'SIGTERM', stdout: '', stderr: createDmgDnsError }],
+  ]) {
+    let calls = 0
+    assert.throws(
+      () =>
+        runPackager('cargo-packager', join(root, 'packager.json'), {
+          cwd: root,
+          output: root,
+          platform,
+          run: () => {
+            calls += 1
+            return result
+          },
+          pause: () => {},
+          stdout: () => {},
+          stderr: () => {},
+        }),
+      /Command failed/
+    )
+    assert.equal(calls, 1)
+  }
+
+  writeFileSync(join(root, 'partial.dmg'), 'koly')
+  let partialCalls = 0
+  assert.throws(
+    () =>
+      runPackager('cargo-packager', join(root, 'packager.json'), {
+        cwd: root,
+        output: root,
+        platform: 'darwin',
+        run: () => {
+          partialCalls += 1
+          return { status: 1, stdout: '', stderr: createDmgDnsError }
+        },
+        pause: () => {},
+        stdout: () => {},
+        stderr: () => {},
+      }),
+    /Command failed/
+  )
+  assert.equal(partialCalls, 1)
 })
