@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import console from 'node:console'
 import { createHash } from 'node:crypto'
 import {
@@ -169,6 +169,73 @@ export function inspectPackage(output, format) {
   }
 }
 
+const packagerAttempts = 4
+const packagerSleep = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+const transientCreateDmgPattern =
+  /^ERROR\s+https:\/\/raw\.githubusercontent\.com\/create-dmg\/create-dmg\/\S+:\s+(?:Dns Failed|Connection Failed|Network|Timed Out|status code 5\d\d)/im
+
+function hasPackagedDmg(output) {
+  return readdirSync(output, { withFileTypes: true }).some(
+    entry => entry.isFile() && entry.name.endsWith('.dmg')
+  )
+}
+
+function shouldRetryCreateDmgDownload({ platform, result, combined, output }) {
+  return (
+    platform === 'darwin' &&
+    !result.signal &&
+    Number.isInteger(result.status) &&
+    result.status !== 0 &&
+    transientCreateDmgPattern.test(combined) &&
+    !hasPackagedDmg(output)
+  )
+}
+
+// cargo-packager fetches create-dmg from raw.githubusercontent.com before
+// creating or mounting any disk image. Retry bounded transient network/DNS
+// failures only when no .dmg artifact exists yet so partial mounts cannot leak.
+export function runPackager(
+  tool,
+  configurationPath,
+  {
+    cwd = repository,
+    env = process.env,
+    platform = process.platform,
+    output,
+    run = spawnSync,
+    pause = packagerSleep,
+    stdout = text => process.stdout.write(text),
+    stderr = text => process.stderr.write(text),
+  }
+) {
+  const args = ['--config', configurationPath]
+  for (let attempt = 1; attempt <= packagerAttempts; attempt++) {
+    const result = run(tool, args, {
+      cwd,
+      env,
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 30 * 60_000,
+      maxBuffer: 32 * 1024 * 1024,
+      stdio: 'pipe',
+    })
+    if (result.stdout) stdout(result.stdout)
+    if (result.stderr) stderr(result.stderr)
+    if (result.error) throw result.error
+    if (!result.signal && result.status === 0) return
+    const combined = `${result.stdout || ''}\n${result.stderr || ''}`
+    if (attempt < packagerAttempts && shouldRetryCreateDmgDownload({ platform, result, combined, output })) {
+      const delay = 1000 * 2 ** attempt
+      stderr(
+        `create-dmg download failed transiently; retry ${attempt + 1}/${packagerAttempts} in ${delay / 1000}s\n`
+      )
+      pause(delay)
+      continue
+    }
+    throw new Error(`Command failed: ${tool} ${args.join(' ')}`)
+  }
+}
+
 export function packageNative(root = repository, development = false) {
   const run = (executable, args, options = {}) =>
     execFileSync(executable, args, {
@@ -254,9 +321,10 @@ export function packageNative(root = repository, development = false) {
   if (process.platform !== 'win32') chmodSync(stagedBinary, 0o755)
   const configurationPath = join(output, 'packager.json')
   writeFileSync(configurationPath, `${JSON.stringify(config, null, 2)}\n`)
-  run(tool, ['--config', configurationPath], {
-    timeout: 30 * 60_000,
-    stdio: 'inherit',
+  runPackager(tool, configurationPath, {
+    cwd: root,
+    output,
+    platform: options.platform,
     env:
       options.platform === 'darwin' ? { ...process.env, PATH: hdiutilPath(output) } : process.env,
   })
