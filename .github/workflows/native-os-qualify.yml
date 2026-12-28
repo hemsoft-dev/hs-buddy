@@ -771,6 +771,7 @@ jobs:
         shell: bash
         env:
           PACKAGE_DIRECTORY: ${{ steps.package-dir.outputs.directory }}
+          BUDDY_SETTINGS_FIXTURE: '1'
         run: |
           python3 scripts/native-smoke/macos-upgrade-lifecycle.py \
             --package-directory "$PACKAGE_DIRECTORY" \

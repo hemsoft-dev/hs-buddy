@@ -254,6 +254,10 @@ def assert_profile_preserved(profile, expected_size):
         raise RuntimeError(f"zoom-level.json changed unexpectedly: {zoom_state!r}")
 
 
+def expected_version_output(version):
+    return f"Buddy Native {version}"
+
+
 def qualify(package_directory, output):
     output = require_runner(output)
     output.mkdir(parents=True)
@@ -286,13 +290,15 @@ def qualify(package_directory, output):
             )
 
             app, executable = install_bundle_from_dmg(dmg, applications, version, expected_sha)
+            expected_version = expected_version_output(version)
             observed_version = subprocess.check_output([str(executable), "--version"], text=True, timeout=30).strip()
-            if observed_version != f"Buddy {version}":
-                raise RuntimeError(f"Unexpected pre-upgrade --version: {observed_version!r}")
+            if observed_version != expected_version:
+                raise RuntimeError(f"Unexpected pre-upgrade --version: {observed_version!r} != {expected_version!r}")
 
             target_size = (980, 700)
             pre_upgrade_bounds = launch_and_verify(executable, profile, backend.url, resize_to=target_size)
             assert_profile_preserved(profile, target_size)
+            pre_upgrade_window_state = read_json(profile / "window-state.json")
 
             # Stamp a marker inside the installed bundle so in-place replacement is provable.
             marker = app / "Contents/Resources/.pre-upgrade-bundle-marker"
@@ -303,11 +309,15 @@ def qualify(package_directory, output):
                 raise RuntimeError("In-place macOS bundle replacement left pre-upgrade bundle marker behind")
 
             post_version = subprocess.check_output([str(executable), "--version"], text=True, timeout=30).strip()
-            if post_version != f"Buddy {version}":
-                raise RuntimeError(f"Unexpected post-upgrade --version: {post_version!r}")
+            if post_version != expected_version:
+                raise RuntimeError(f"Unexpected post-upgrade --version: {post_version!r} != {expected_version!r}")
 
             post_upgrade_bounds = launch_and_verify(executable, profile, backend.url, expect_size=target_size)
             assert_profile_preserved(profile, target_size)
+            post_upgrade_window_state = read_json(profile / "window-state.json")
+            for key in ("x", "y", "width", "height"):
+                if abs(pre_upgrade_window_state[key] - post_upgrade_window_state[key]) > 4:
+                    raise RuntimeError(f"Saved macOS window-state.json {key} drifted across upgrade")
 
             accounts = backend.query("githubAccounts:list")
             bookmarks = backend.query("bookmarks:list")

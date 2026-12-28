@@ -230,13 +230,22 @@ try {
     if ($guiProcess.exitCode -ne 0) {
         throw "Upgraded native GUI exited with code $($guiProcess.exitCode)"
     }
+    $guiResize = Get-Content (Join-Path $guiOutDir 'resize.json') -Raw | ConvertFrom-Json
+    if ([Math]::Abs($guiResize.width - 980) -gt 2 -or [Math]::Abs($guiResize.height - 700) -gt 2) {
+        throw "Upgraded native GUI resize did not apply 980x700: $($guiResize | ConvertTo-Json -Compress)"
+    }
     $postGuiConfig = Get-Content $configPath -Raw | ConvertFrom-Json
     if (-not $postGuiConfig.electronRollbackSentinel.keep -or $postGuiConfig.github.accounts[0].username -ne 'cutover-fixture') {
         throw 'Upgraded native GUI launch lost seeded config.json fields or sentinel'
     }
     $postGuiWindow = Get-Content $windowStatePath -Raw | ConvertFrom-Json
-    if ($postGuiWindow.width -lt 800 -or $postGuiWindow.height -lt 600) {
-        throw "Upgraded native GUI wrote invalid window-state.json bounds: $($postGuiWindow | ConvertTo-Json -Compress)"
+    # Allow Windows outer-frame/client-area inset delta (<=24 px) while strictly rejecting unresized 1020x740.
+    if ([Math]::Abs($postGuiWindow.width - 980) -gt 24 -or [Math]::Abs($postGuiWindow.height - 700) -gt 24) {
+        throw "Upgraded native GUI did not persist resized 980x700 window-state.json bounds: $($postGuiWindow | ConvertTo-Json -Compress)"
+    }
+    $postGuiZoom = Get-Content $zoomLevelPath -Raw | ConvertFrom-Json
+    if ([Math]::Abs([double]$postGuiZoom.zoomFactor - 1.0) -gt 0.001) {
+        throw "Upgraded native GUI altered zoom-level.json unexpectedly: $($postGuiZoom | ConvertTo-Json -Compress)"
     }
     # Refresh baselines after native GUI persistence so rollback and uninstall prove zero further mutations.
     $seededSha256 = (Get-FileHash -LiteralPath $configPath -Algorithm SHA256).Hash.ToLowerInvariant()

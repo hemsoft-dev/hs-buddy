@@ -89,6 +89,17 @@ class MacosUpgradeLifecycleTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 LIFECYCLE.assert_profile_preserved(profile, (1020, 740))
 
+    def test_expected_version_and_workflow_fixture_env(self):
+        self.assertEqual(LIFECYCLE.expected_version_output("0.1.1698"), "Buddy Native 0.1.1698")
+        workflow = Path(__file__).resolve().parents[2] / ".github/workflows/native-os-qualify.yml"
+        step = (
+            workflow.read_text(encoding="utf-8")
+            .split("- name: Qualify macOS installed native upgrade lifecycle", 1)[1]
+            .split("\n      - name:", 1)[0]
+        )
+        self.assertIn("if: runner.os == 'macOS'", step)
+        self.assertIn("BUDDY_SETTINGS_FIXTURE: '1'", step)
+
 
 if __name__ == "__main__":
     unittest.main()
