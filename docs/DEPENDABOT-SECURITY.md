@@ -80,24 +80,17 @@ trusts that certificate without changing system trust or disabling TLS checks. R
 and supports a secure Fetch-based downloader upstream, then rerun these probes
 and the package-smoke matrix.
 
-## Lockfile repair trust boundary
+## Native Bun lockfile updates
 
-The `Dependabot Lockfile Fix` workflow uses `pull_request_target` so GitHub
-loads its code from the trusted base branch, then separates untrusted dependency
-execution from repository writes. Its first job checks out the exact
-same-repository Dependabot head without persisted credentials and grants the job
-only `contents: read`. That job may run PR-controlled package scripts, but it can
-publish only an artifact containing a regular `bun.lock` file after rejecting
-all other tracked, staged, or untracked changes.
+`.github/dependabot.yml` configures `package-ecosystem: bun`, so Dependabot
+updates the text-based `bun.lock` directly alongside `package.json` on each
+pull request and CI verifies the result with `bun install --frozen-lockfile`.
 
-The write-capable job never checks out or executes the PR tree. It downloads
-only the artifact from the same workflow run, checks its digest and shape, then
-re-reads the live pull request. The job requires a Dependabot-authored open
-same-repository pull request, the expected `dependabot/` branch, and the exact
-unchanged head SHA. It creates a Git tree that replaces only `bun.lock` and
-updates the branch without force. A stale head makes the update fail. CI is
-dispatched only after the pull request reports the newly created commit as its
-head.
+The legacy `Dependabot Lockfile Fix` workflow (`dependabot-lockfile.yml`) was
+retired after GitHub Actions began blocking `pull_request_target` by default on
+public repositories on December 2, 2026, which caused every pull request to
+record a zero-job `startup_failure` run. Do not reintroduce
+`pull_request_target` workflows in this repository.
 
 ## Safe tabletop verification
 
