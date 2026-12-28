@@ -260,3 +260,23 @@ describe('CI scope CLI', () => {
     }
   })
 })
+
+describe('CI scope native workflow routing', () => {
+  it('classifies native-performance-os.yml under smoke-guards instead of Electron packaging', () => {
+    const decision = scopePolicy(
+      'pull_request',
+      [],
+      changes(['.github/workflows/native-performance-os.yml'])
+    )
+    expect(decision.tier).toBe('pr')
+    expect(decision.rustSource).toBe('skip')
+    expect(decision.smokeGuards).toBe('run')
+    expect(scopePolicyMap(decision)).toEqual({
+      benchmarks: 'skip',
+      'test-electron-memory': 'skip',
+      'package-smoke': 'skip',
+      'package-smoke-macos': 'skip',
+      'rust-check': 'run',
+    })
+  })
+})
