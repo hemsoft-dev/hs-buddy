@@ -37,9 +37,7 @@ describe('Dependabot lockfile workflow retirement', () => {
     const workflowsDir = resolve(process.cwd(), '.github/workflows')
     expect(existsSync(resolve(workflowsDir, 'dependabot-lockfile.yml'))).toBe(false)
 
-    const workflowFiles = readdirSync(workflowsDir).filter(
-      name => name.endsWith('.yml') && !name.endsWith('.lock.yml')
-    )
+    const workflowFiles = readdirSync(workflowsDir).filter(name => /\.(?:yml|yaml)$/i.test(name))
     expect(workflowFiles.length).toBeGreaterThan(0)
     for (const file of workflowFiles) {
       const content = readRepositoryText(`.github/workflows/${file}`)
