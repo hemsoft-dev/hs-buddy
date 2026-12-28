@@ -72,7 +72,7 @@ def validate_manifest(package_directory, head, machine):
     return manifest, dmg
 
 
-def install_bundle_from_dmg(dmg, applications_dir, version, expected_binary_sha):
+def install_bundle_from_dmg(dmg, applications_dir, version, expected_signed_sha=None):
     mount_point = Path(tempfile.mkdtemp(prefix="buddy-macos-dmg-", dir=os.environ["RUNNER_TEMP"]))
     mounted = False
     try:
@@ -114,6 +114,10 @@ def install_bundle_from_dmg(dmg, applications_dir, version, expected_binary_sha)
         if actual != expected:
             raise RuntimeError(f"Unexpected {key}: {actual!r} != {expected!r}")
 
+    bundled_license = app / "Contents/Resources/LICENSE"
+    if not bundled_license.is_file() or bundled_license.read_bytes() != (ROOT / "LICENSE").read_bytes():
+        raise RuntimeError("Bundled macOS LICENSE file is missing or differs from repository LICENSE")
+
     subprocess.run(
         ["/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister", "-f", str(app)],
         check=True,
@@ -123,9 +127,13 @@ def install_bundle_from_dmg(dmg, applications_dir, version, expected_binary_sha)
     )
     subprocess.run(["codesign", "--verify", "--deep", "--strict", str(app)], check=True, capture_output=True, text=True, timeout=60)
     executable = app / "Contents/MacOS/buddy-native"
-    if digest(executable) != expected_binary_sha:
-        raise RuntimeError("Installed macOS binary SHA-256 does not match build.json")
-    return app, executable
+    # cargo-packager ad-hoc signs Buddy Native.app after build.json hashes the
+    # unsigned target/release/buddy binary, so the DMG SHA-256 and codesign
+    # authenticate the bundle while the signed binary SHA-256 must match across reinstall.
+    signed_sha = digest(executable)
+    if expected_signed_sha is not None and signed_sha != expected_signed_sha:
+        raise RuntimeError("Reinstalled macOS signed binary SHA-256 does not match initial DMG install")
+    return app, executable, signed_sha
 
 
 def app_environment(profile, backend_url):
@@ -289,7 +297,7 @@ def qualify(package_directory, output):
                 dict(jobId=job, name="macOS upgrade paused schedule", cron="0 12 * * *", timezone="UTC", enabled=False, missedPolicy="skip"),
             )
 
-            app, executable = install_bundle_from_dmg(dmg, applications, version, expected_sha)
+            app, executable, signed_sha = install_bundle_from_dmg(dmg, applications, version)
             expected_version = expected_version_output(version)
             observed_version = subprocess.check_output([str(executable), "--version"], text=True, timeout=30).strip()
             if observed_version != expected_version:
@@ -306,7 +314,9 @@ def qualify(package_directory, output):
             marker = app / "Contents/Resources/.pre-upgrade-bundle-marker"
             marker.write_text("pre-upgrade", encoding="utf-8")
 
-            app, executable = install_bundle_from_dmg(dmg, applications, version, expected_sha)
+            app, executable, post_signed_sha = install_bundle_from_dmg(
+                dmg, applications, version, expected_signed_sha=signed_sha
+            )
             if marker.exists():
                 raise RuntimeError("In-place macOS bundle replacement left pre-upgrade bundle marker behind")
 
@@ -341,6 +351,7 @@ def qualify(package_directory, output):
                 "version": version,
                 "sourceSha": head,
                 "binarySha256": expected_sha,
+                "signedBundleBinarySha256": post_signed_sha,
                 "bundleReplacedCleanly": True,
                 "preUpgradeWindow": pre_upgrade_bounds,
                 "postUpgradeWindow": post_upgrade_bounds,

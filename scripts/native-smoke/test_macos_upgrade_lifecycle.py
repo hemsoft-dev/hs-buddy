@@ -100,6 +100,47 @@ class MacosUpgradeLifecycleTests(unittest.TestCase):
         self.assertIn("if: runner.os == 'macOS'", step)
         self.assertIn("BUDDY_SETTINGS_FIXTURE: '1'", step)
 
+    def test_install_bundle_from_dmg_verifies_signed_sha_across_reinstall(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            apps = root / "apps"
+            apps.mkdir()
+            dmg = root / "Buddy Native_0.1.1698_aarch64.dmg"
+            dmg.write_bytes(b"dmg")
+            license_bytes = (LIFECYCLE.ROOT / "LICENSE").read_bytes()
+
+            def fake_run(args, **_kwargs):
+                if args[0] == "ditto":
+                    dest = Path(args[2])
+                    (dest / "Contents/MacOS").mkdir(parents=True, exist_ok=True)
+                    (dest / "Contents/Resources").mkdir(parents=True, exist_ok=True)
+                    (dest / "Contents/Info.plist").write_text("plist", encoding="utf-8")
+                    (dest / "Contents/Resources/LICENSE").write_bytes(license_bytes)
+                    (dest / "Contents/MacOS/buddy-native").write_bytes(b"ad-hoc-signed-macho")
+
+            plist_values = iter([
+                "com.hemsoft.buddy.native\n",
+                "0.1.1698\n",
+                "15.0\n",
+                "com.hemsoft.buddy.native\n",
+                "0.1.1698\n",
+                "15.0\n",
+                "com.hemsoft.buddy.native\n",
+                "0.1.1698\n",
+                "15.0\n",
+            ])
+
+            with patch.dict(LIFECYCLE.os.environ, {"RUNNER_TEMP": str(root)}, clear=True), \
+                    patch.object(LIFECYCLE.subprocess, "run", side_effect=fake_run), \
+                    patch.object(LIFECYCLE.subprocess, "check_output", side_effect=lambda *_, **__: next(plist_values)):
+                _, _, first_sha = LIFECYCLE.install_bundle_from_dmg(dmg, apps, "0.1.1698")
+                _, _, second_sha = LIFECYCLE.install_bundle_from_dmg(
+                    dmg, apps, "0.1.1698", expected_signed_sha=first_sha
+                )
+                self.assertEqual(first_sha, second_sha)
+                with self.assertRaisesRegex(RuntimeError, "signed binary SHA-256"):
+                    LIFECYCLE.install_bundle_from_dmg(dmg, apps, "0.1.1698", expected_signed_sha="0" * 64)
+
 
 if __name__ == "__main__":
     unittest.main()
