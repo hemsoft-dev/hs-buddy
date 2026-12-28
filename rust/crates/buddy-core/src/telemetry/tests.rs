@@ -240,6 +240,8 @@ fn default_tls_builder_works_without_telemetry() {
     // Native startup selects TLS before optional telemetry or any clients.
     crate::http::initialize_tls();
     assert!(!Telemetry::from_config(None).is_enabled());
-    // Convex's WebSocket transport uses this builder without a custom provider.
+    // Convex's WebSocket transport uses this builder without a custom provider;
+    // rustls 0.23.49 deprecated `builder()` in favor of `builder_with_provider()`.
+    #[allow(deprecated)]
     let _ = rustls::ClientConfig::builder();
 }
