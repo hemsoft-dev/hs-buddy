@@ -45,7 +45,7 @@ function Assert-ElectronRollbackAsar {
             throw "Invalid ASAR header JSON length ($headerStringLength) in $AsarPath"
         }
         $headerBytes = $reader.ReadBytes([int]$headerStringLength)
-        $header = [Text.Encoding]::UTF8.GetString($headerBytes) | ConvertFrom-Json -Depth 32
+        $header = [Text.Encoding]::UTF8.GetString($headerBytes) | ConvertFrom-Json -Depth 100
         $dataBaseOffset = 8L + [int64]$headerSize
 
         $readEntry = {
@@ -83,7 +83,7 @@ function Assert-ElectronRollbackAsar {
         if ($null -eq $rendererAssets) {
             throw 'Electron app.asar is missing dist/assets'
         }
-        $forbidden = @('http://127.0.0.1:9', 'http://127.0.0.1:3210', 'http://localhost:3210', 'https://placeholder-')
+        $forbiddenPattern = '(?i)(?:https?|wss?)://(?:127\.\d{1,3}\.\d{1,3}\.\d{1,3}|localhost|\[::1\]|0\.0\.0\.0|[a-z0-9.-]*placeholder[a-z0-9.-]*)(?::\d+)?'
         $rendererJsCount = 0
         $rendererHasExpected = $false
         foreach ($prop in $rendererAssets.PSObject.Properties) {
@@ -93,10 +93,9 @@ function Assert-ElectronRollbackAsar {
             if ($content.Contains($ExpectedConvexUrl)) {
                 $rendererHasExpected = $true
             }
-            foreach ($bad in $forbidden) {
-                if ($content.Contains($bad)) {
-                    throw "Electron rollback renderer bundle dist/assets/$($prop.Name) embeds forbidden Convex URL '$bad'"
-                }
+            $badMatch = [regex]::Match($content, $forbiddenPattern)
+            if ($badMatch.Success) {
+                throw "Electron rollback renderer bundle dist/assets/$($prop.Name) embeds forbidden URL '$($badMatch.Value)'"
             }
         }
         if ($rendererJsCount -eq 0) {
@@ -114,10 +113,9 @@ function Assert-ElectronRollbackAsar {
         foreach ($prop in $mainFiles.PSObject.Properties) {
             if (-not ($prop.Name.EndsWith('.js') -or $prop.Name.EndsWith('.mjs'))) { continue }
             $content = & $readEntry $prop.Value "dist-electron/$($prop.Name)"
-            foreach ($bad in $forbidden) {
-                if ($content.Contains($bad)) {
-                    throw "Electron rollback main bundle dist-electron/$($prop.Name) embeds forbidden Convex URL '$bad'"
-                }
+            $badMatch = [regex]::Match($content, $forbiddenPattern)
+            if ($badMatch.Success) {
+                throw "Electron rollback main bundle dist-electron/$($prop.Name) embeds forbidden URL '$($badMatch.Value)'"
             }
         }
 

@@ -87,9 +87,12 @@ try {
     }
 
     $cases = @(
-        @{ Name = 'loopback renderer'; Version = '0.1.1699'; Renderer = 'http://127.0.0.1:9'; Main = $expectedUrl },
+        @{ Name = 'loopback 127 renderer'; Version = '0.1.1699'; Renderer = "$expectedUrl http://127.0.0.1:8080"; Main = $expectedUrl },
+        @{ Name = 'localhost renderer'; Version = '0.1.1699'; Renderer = "$expectedUrl http://localhost:3000"; Main = $expectedUrl },
+        @{ Name = 'ipv6 loopback renderer'; Version = '0.1.1699'; Renderer = "$expectedUrl http://[::1]:3210"; Main = $expectedUrl },
         @{ Name = 'loopback main'; Version = '0.1.1699'; Renderer = $expectedUrl; Main = 'http://127.0.0.1:9' },
-        @{ Name = 'placeholder renderer'; Version = '0.1.1699'; Renderer = 'https://placeholder-ci.convex.cloud'; Main = $expectedUrl },
+        @{ Name = 'localhost main'; Version = '0.1.1699'; Renderer = $expectedUrl; Main = 'http://localhost:3210' },
+        @{ Name = 'placeholder subdomain renderer'; Version = '0.1.1699'; Renderer = "$expectedUrl https://ci-placeholder.example.com"; Main = $expectedUrl },
         @{ Name = 'missing hosted renderer'; Version = '0.1.1699'; Renderer = 'console.log("no url")'; Main = $expectedUrl },
         @{ Name = 'wrong version'; Version = '0.1.1698'; Renderer = $expectedUrl; Main = $expectedUrl }
     )
