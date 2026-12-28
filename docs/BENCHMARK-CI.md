@@ -36,15 +36,25 @@ An initial revision without a parent records advisory trend measurements.
 
 ## Measurements and decision
 
-Base and candidate run on the same GitHub-hosted Ubuntu runner, with Node 24.12.0
-and Bun 1.4.2. Each revision installs its own frozen dependencies. Results cached
-from another runner are never used as the gate baseline.
+The workflow separates policy classification, parallel round sampling, and
+final qualification into three jobs:
 
-The job collects three interleaved pairs, in this order:
+1. `policy` resolves the baseline SHA and runs `scripts/bench-policy.ts` before
+   any dependency installation.
+2. `benchmark-samples` fans out rounds `1`, `2`, and `3` in parallel on
+   GitHub-hosted Ubuntu runners with Node 24.12.0 and Bun 1.4.2. Within each
+   round, base and candidate run back-to-back on the exact same runner, each
+   installing its own frozen dependencies. Results cached from another runner
+   are never used as a round's baseline.
+3. `benchmarks` downloads `bench-policy.json` and all three round artifacts,
+   runs `scripts/bench-qualify.ts`, and uploads the combined `bench-results`
+   artifact.
 
-1. Base, candidate.
-2. Candidate, base.
-3. Base, candidate.
+The three parallel rounds preserve the alternating revision order:
+
+1. Round 1: base, candidate.
+2. Round 2: candidate, base.
+3. Round 3: base, candidate.
 
 `bench-qualify.ts` requires three compatible, nonempty samples per revision and
 builds per-benchmark medians using `bench-median.ts`. The established CI threshold
@@ -66,19 +76,21 @@ that noise only when all three of these hold:
    threshold. They average speed noise out, while every sample of a real
    slowdown shifts.
 
-These bounds do not account for every source of runner variance; interleaving
-and medians reduce order effects and single-sample noise. The local performance skill's five-run,
+These bounds do not account for every source of runner variance; interleaving,
+same-runner pairing within each round, and medians reduce order effects and
+single-sample noise. The local performance skill's five-run,
 5% baseline checks remain a separate, stricter investigation procedure.
 
-The job has a **35-minute timeout**, including setup, six benchmark invocations,
-comparison, and upload. Benchmark CLI calls use `--run` to disable watch mode.
-Timeouts fail the required gate. The Vitest 5 migration retains Tinybench 6's
-full 1,000 ms measurement window. Three interleaved pairs require six separate
-full benchmark invocations. Representative qualification run
+Each sampling round has a **20-minute timeout**, including setup, both revision
+installs, two benchmark invocations (baseline and candidate), and round upload;
+`policy` and `benchmarks` each have a 10-minute timeout. Benchmark CLI calls
+use `--run` to disable watch mode. Timeouts fail the required gate. The Vitest 5
+migration retains Tinybench 6's full 1,000 ms measurement window. Representative
+sequential qualification run
 [37280369901](https://github.com/hemsoft-dev/hs-buddy/actions/runs/37280369901)
-completed the benchmark job in 29m09s, above the previously documented 25-minute
-budget. The 35-minute budget covers this measured cost and setup, comparison,
-and upload while preserving all three pairs, the measurement window, regression
+completed six sequential invocations in 29m09s (~9 minutes per two-invocation
+round). The 20-minute per-round budget covers one paired round plus setup and
+upload while preserving all three pairs, the measurement window, regression
 threshold, and uncertainty qualification.
 
 Benchmark qualification is separate from fast lint, typecheck, and review

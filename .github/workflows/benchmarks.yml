@@ -14,9 +14,13 @@ permissions:
   actions: read
 
 jobs:
-  benchmarks:
+  policy:
+    name: Benchmark Policy
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 10
+    outputs:
+      mode: ${{ steps.policy.outputs.mode }}
+      base: ${{ steps.policy.outputs.base }}
     steps:
       - name: Checkout repository and comparison history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -59,8 +63,40 @@ jobs:
           BENCH_FULL_QUAL: ${{ inputs.full_qual == true }}
         run: bun scripts/bench-policy.ts
 
+      - name: Upload benchmark policy
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: bench-policy
+          path: bench-policy.json
+          if-no-files-found: error
+          retention-days: 1
+
+  benchmark-samples:
+    name: Benchmark Samples / round ${{ matrix.round }}
+    needs: [policy]
+    if: needs.policy.outputs.mode != 'skip'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        round: [1, 2, 3]
+    steps:
+      - name: Checkout repository and comparison history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.12.0
+
+      - name: Setup Bun
+        uses: ./.github/actions/setup-bun
+
       - name: Cache Bun dependencies
-        if: steps.policy.outputs.mode != 'skip'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v4
         with:
           path: ~/.bun/install/cache
@@ -69,53 +105,124 @@ jobs:
             ${{ runner.os }}-${{ runner.arch }}-bun-v2-
 
       - name: Install candidate dependencies
-        if: steps.policy.outputs.mode != 'skip'
         run: bun install --frozen-lockfile
 
       - name: Install comparison baseline
-        if: steps.policy.outputs.mode != 'skip'
         id: baseline
         shell: bash
         env:
-          BASE_SHA: ${{ steps.policy.outputs.base }}
-          MODE: ${{ steps.policy.outputs.mode }}
+          BASE_SHA: ${{ needs.policy.outputs.base }}
+          MODE: ${{ needs.policy.outputs.mode }}
+          ROUND: ${{ matrix.round }}
         run: |
           git worktree add --detach "$RUNNER_TEMP/bench-baseline" "$BASE_SHA"
           cd "$RUNNER_TEMP/bench-baseline"
           if ! bun install --frozen-lockfile; then
             if [[ "$MODE" == "advisory" ]]; then
-              echo "Benchmark comparison unavailable: baseline install failed. Advisory reasons are retained in bench-policy.json." | tee "$GITHUB_WORKSPACE/bench-summary.md" | tee -a "$GITHUB_STEP_SUMMARY"
+              echo "Benchmark comparison unavailable: baseline install failed. Advisory reasons are retained in bench-policy.json." | tee "$GITHUB_WORKSPACE/bench-unavailable-run-${ROUND}.txt" | tee -a "$GITHUB_STEP_SUMMARY"
               echo "unavailable=true" >> "$GITHUB_OUTPUT"
               exit 0
             fi
             exit 1
           fi
 
-      - name: Collect interleaved benchmark samples
-        if: steps.policy.outputs.mode != 'skip' && steps.baseline.outputs.unavailable != 'true'
+      - name: Collect interleaved benchmark sample
+        if: steps.baseline.outputs.unavailable != 'true'
         shell: bash
+        env:
+          ROUND: ${{ matrix.round }}
         run: |
-          for run in 1 2 3; do
-            if (( run % 2 == 1 )); then
-              order="baseline candidate"
+          run="$ROUND"
+          if (( run % 2 == 1 )); then
+            order="baseline candidate"
+          else
+            order="candidate baseline"
+          fi
+          for revision in $order; do
+            if [[ "$revision" == "baseline" ]]; then
+              directory="$RUNNER_TEMP/bench-baseline"
+              output="$GITHUB_WORKSPACE/bench-baseline-run-${run}.json"
             else
-              order="candidate baseline"
+              directory="$GITHUB_WORKSPACE"
+              output="$GITHUB_WORKSPACE/bench-results-run-${run}.json"
             fi
-            for revision in $order; do
-              if [[ "$revision" == "baseline" ]]; then
-                directory="$RUNNER_TEMP/bench-baseline"
-                output="$GITHUB_WORKSPACE/bench-baseline-run-${run}.json"
-              else
-                directory="$GITHUB_WORKSPACE"
-                output="$GITHUB_WORKSPACE/bench-results-run-${run}.json"
-              fi
-              echo "$revision sample ${run}/3"
-              bun "$GITHUB_WORKSPACE/scripts/bench-json.ts" --directory "$directory" --output "$output"
-            done
+            echo "$revision sample ${run}/3"
+            bun "$GITHUB_WORKSPACE/scripts/bench-json.ts" --directory "$directory" --output "$output"
           done
 
+      - name: Upload round sample artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: bench-samples-round-${{ matrix.round }}
+          path: |
+            bench-baseline-run-*.json
+            bench-results-run-*.json
+            bench-unavailable-run-*.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  benchmarks:
+    name: Benchmarks
+    needs: [policy, benchmark-samples]
+    if: ${{ !cancelled() && needs.policy.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.12.0
+
+      - name: Setup Bun
+        uses: ./.github/actions/setup-bun
+
+      - name: Download benchmark policy
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bench-policy
+          path: .
+
+      - name: Verify sample rounds succeeded
+        if: needs.policy.outputs.mode != 'skip' && needs.benchmark-samples.result != 'success'
+        shell: bash
+        run: |
+          echo "Benchmark sampling failed (benchmark-samples=${{ needs.benchmark-samples.result }})." | tee "$GITHUB_WORKSPACE/bench-summary.md" | tee -a "$GITHUB_STEP_SUMMARY"
+          exit 1
+
+      - name: Download benchmark round samples
+        if: needs.policy.outputs.mode != 'skip'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: bench-samples-round-*
+          merge-multiple: true
+          path: .
+
+      - name: Check advisory baseline availability
+        id: availability
+        if: needs.policy.outputs.mode != 'skip'
+        shell: bash
+        env:
+          MODE: ${{ needs.policy.outputs.mode }}
+        run: |
+          shopt -s nullglob
+          markers=(bench-unavailable-run-*.txt)
+          if (( ${#markers[@]} > 0 )); then
+            if [[ "$MODE" == "advisory" ]]; then
+              echo "Benchmark comparison unavailable: baseline install failed. Advisory reasons are retained in bench-policy.json." | tee "$GITHUB_WORKSPACE/bench-summary.md" | tee -a "$GITHUB_STEP_SUMMARY"
+              echo "unavailable=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "Baseline install unavailable in enforce mode." >&2
+            exit 1
+          fi
+
       - name: Qualify benchmark comparison
-        if: steps.policy.outputs.mode != 'skip' && steps.baseline.outputs.unavailable != 'true'
+        if: needs.policy.outputs.mode != 'skip' && steps.availability.outputs.unavailable != 'true'
         run: bun scripts/bench-qualify.ts
 
       - name: Upload benchmark evidence
