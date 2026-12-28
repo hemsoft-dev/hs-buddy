@@ -56,16 +56,19 @@ The three parallel rounds preserve the alternating revision order:
 2. Round 2: candidate, base.
 3. Round 3: base, candidate.
 
-`bench-qualify.ts` requires three compatible, nonempty samples per revision and
-builds per-benchmark medians using `bench-median.ts`. The established CI threshold
-remains a throughput drop **greater than 20%**. Qualification additionally
-requires nonoverlapping reported uncertainty bounds: duration-relative RME is
-converted to reciprocal throughput bounds before comparison. Some benchmarks
-settle at different speeds in different processes; for example,
-`JSON.stringify (cache write) > 1000 entries` has measured about 540 or about
-720 ops/s per process on identical code. A three-run median reports whichever
-speed two runs hit. A drop that crosses the threshold is therefore treated as
-that noise only when all three of these hold:
+`bench-qualify.ts` requires three compatible, nonempty samples per revision,
+retains per-benchmark medians in `bench-baseline.json` and `bench-results.json`
+via `bench-median.ts`, and qualifies each benchmark using the **median of the
+three same-runner paired ratios** (`candidate_i / baseline_i`) so runner-to-runner
+CPU speed variance across the three parallel runners cancels out. The established
+CI threshold remains a throughput drop **greater than 20%**. Qualification
+additionally requires nonoverlapping reported uncertainty bounds in the majority
+of paired rounds: duration-relative RME is converted to reciprocal throughput
+bounds before comparison. Some benchmarks settle at different speeds in different
+processes; for example, `JSON.stringify (cache write) > 1000 entries` has measured
+about 540 or about 720 ops/s per process on identical code. A three-run median
+reports whichever speed two runs hit. A drop that crosses the threshold is
+therefore treated as that noise only when all three of these hold:
 
 1. The baseline itself produced the candidate's median speed: the candidate
    median's upper bound reaches the slowest baseline sample's lower bound.
@@ -107,6 +110,10 @@ six samples, both median files, and `bench-summary.md` for 30 days. The same
 comparison is printed in the job log and Actions step summary, including the
 advisory reason when applicable. Skip-mode runs retain the policy file only;
 advisory baseline-install failures retain policy and an unavailable summary.
+Intermediate `bench-policy` and `bench-samples-round-*` artifacts expire after
+1 day; to collect fresh samples after a qualification failure, re-run all jobs
+(or the sampling matrix) rather than only failed jobs, because re-running only
+`benchmarks` re-evaluates the stored round artifacts.
 
 - Run `bun run test -- scripts/bench-policy.test.ts scripts/bench-qualify.test.ts
 scripts/benchmarks-workflow.test.ts scripts/ci-memory-workflow.test.ts` to check
