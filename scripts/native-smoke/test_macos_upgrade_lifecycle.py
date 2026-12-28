@@ -76,18 +76,18 @@ class MacosUpgradeLifecycleTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as raw:
             profile = Path(raw)
             LIFECYCLE.seed_profile(profile)
-            LIFECYCLE.assert_profile_preserved(profile, (1020, 740))
+            LIFECYCLE.assert_profile_preserved(profile, (920, 640))
 
             # Changing window-state beyond tolerance must fail.
             with self.assertRaises(RuntimeError):
-                LIFECYCLE.assert_profile_preserved(profile, (800, 600))
+                LIFECYCLE.assert_profile_preserved(profile, (880, 620))
 
             # Removing sentinel from config.json must fail.
             cfg = json.loads((profile / "config.json").read_text(encoding="utf-8"))
             cfg.pop("macosUpgradeSentinel")
             LIFECYCLE.write_json(profile / "config.json", cfg)
             with self.assertRaises(RuntimeError):
-                LIFECYCLE.assert_profile_preserved(profile, (1020, 740))
+                LIFECYCLE.assert_profile_preserved(profile, (920, 640))
 
     def test_expected_version_and_workflow_fixture_env(self):
         self.assertEqual(LIFECYCLE.expected_version_output("0.1.1698"), "Buddy Native 0.1.1698")

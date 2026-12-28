@@ -614,6 +614,8 @@ def qualify(native_package_directory, output):
             if any(digest(Path(path)) != sha for path, sha in launchers.items()):
                 raise RuntimeError("Native-to-native deb upgrade changed the existing Electron launcher")
             report["nativeToNativeUpgrade"] = native_pass(native_exe, profile, backend, output, "native-to-native-upgrade")
+            if read(profile / "zoom-level.json").get("zoomFactor") != 1.0:
+                raise RuntimeError("Native-to-native deb upgrade altered zoom-level.json")
             # Separate selected-section fixtures exercise actual restored rows;
             # they do not pretend the selection itself migrated from Electron.
             for section, actions in (("bookmarks", [("wait_content", "Lifecycle bookmark"), ("capture", "restored-bookmark")]),

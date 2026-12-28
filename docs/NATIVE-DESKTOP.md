@@ -163,9 +163,11 @@ macOS (`native-macos-arm.yml`) qualify independently through the shared
 `.github/workflows/native-os-qualify.yml` pipeline: debug validation and release
 packaging run in parallel, installed UI scenes fan out across 4 to 5 balanced
 shards defined in `scripts/native-smoke/scenes.json`, upgrade/rollback lifecycle
-runs in parallel across Windows, Linux, and macOS (including native-to-native
-upgrade persistence preserving `config.json`, `window-state.json`, `zoom-level.json`,
-and Convex-synced data), and a fail-closed `qualified` aggregator
+runs in parallel across Windows, Linux, and macOS (Windows verifies Electron
+upgrade/rollback, native-to-native upgrade, and hidden-desktop GUI persistence
+for `config.json`, `window-state.json`, and `zoom-level.json`; Linux and macOS
+also verify isolated Convex-synced accounts, bookmarks, jobs, and schedules
+across native-to-native upgrades), and a fail-closed `qualified` aggregator
 merges all shard receipts before publishing the canonical `buddy-native-<os>`
 bundle. `release-windows-gpui.yml` triggers directly from `Native Windows`
 without waiting on Linux, macOS, or performance benchmarks. Diagnostic scene

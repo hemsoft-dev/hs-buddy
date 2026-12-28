@@ -229,7 +229,7 @@ def seed_profile(profile):
         "native": {"activeSection": None},
         "macosUpgradeSentinel": {"keep": True},
     }
-    window_state = {"x": 120, "y": 90, "width": 1020, "height": 740, "isMaximized": False, "isFullScreen": False}
+    window_state = {"x": 60, "y": 40, "width": 920, "height": 640, "isMaximized": False, "isFullScreen": False}
     zoom_state = {"zoomFactor": 1.0}
     write_json(profile / "config.json", config)
     write_json(profile / "window-state.json", window_state)
@@ -295,7 +295,9 @@ def qualify(package_directory, output):
             if observed_version != expected_version:
                 raise RuntimeError(f"Unexpected pre-upgrade --version: {observed_version!r} != {expected_version!r}")
 
-            target_size = (980, 700)
+            # Fit comfortably within the default 1024x768 macos-15 work area (~684 pt height)
+            # while remaining above Buddy's 800x600 minimum window size and distinct from 920x640.
+            target_size = (880, 620)
             pre_upgrade_bounds = launch_and_verify(executable, profile, backend.url, resize_to=target_size)
             assert_profile_preserved(profile, target_size)
             pre_upgrade_window_state = read_json(profile / "window-state.json")
