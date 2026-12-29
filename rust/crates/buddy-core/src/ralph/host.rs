@@ -320,6 +320,11 @@ pub fn run_ralph_exec() -> i32 {
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    }
     match command.spawn() {
         Ok(mut child) => {
             let code = child

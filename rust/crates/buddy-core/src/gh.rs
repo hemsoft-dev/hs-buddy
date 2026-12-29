@@ -112,6 +112,8 @@ fn gh_command(args: &[&str]) -> Command {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
     let env = |key: &str| std::env::var(key).ok();
     for key in aspire_cert_env_removals(
         env("NODE_EXTRA_CA_CERTS").as_deref(),
