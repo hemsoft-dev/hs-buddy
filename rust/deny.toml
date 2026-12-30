@@ -14,13 +14,7 @@ yanked = "deny"
 # transitively (rustybuzz, ttf-parser, paste, instant, rustls-pemfile, chrono)
 # that only their upstreams can replace.
 unmaintained = "workspace"
-ignore = [
-  # rust/Cargo.lock is already updated to patched zbus 5.19.1
-  # (GHSA-pw6x-mf6v-82h4), which includes the RUSTSEC-2026-0724 fix.
-  # rustsec/advisory-db still lists only >= 6.9.0 until rustsec/advisory-db#3841
-  # adds ^5.19.1. Remove this ignore once advisory-db recognizes 5.19.1.
-  { id = "RUSTSEC-2026-0724", reason = "zbus already updated to patched 5.19.1 (GHSA-pw6x-mf6v-82h4); waiting for rustsec/advisory-db#3841 to add ^5.19.1" },
-]
+ignore = []
 
 [licenses]
 version = 2

@@ -408,6 +408,26 @@ class CachedFinance(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "did not show"):
                 wait_for_text(Window(), Path(temporary), STALE_NOTICE, timeout=0, locate=never)
 
+    def test_require_version_accepts_title_bar_v_prefix_and_rejects_partial_matches(self):
+        for good in (
+            f"{BODY} Version 0.1.1700",
+            f"BUDDY | v0.1.1700 {BODY}",
+            f"BUDDY | V0.1.1700 {BODY}",
+        ):
+            with self.subTest(good=good):
+                require_dashboard(good, "0.1.1700")
+        for bad in (
+            f"{BODY} Version 0.1.7700",
+            f"BUDDY | v0.11700 {BODY}",
+            f"BUDDY | av0.1.1700 {BODY}",
+            f"BUDDY | 10.1.1700 {BODY}",
+            f"BUDDY | v0.1.17001 {BODY}",
+            f"BUDDY | v0.1.1700.1 {BODY}",
+            f"BUDDY | v0.1.1699 {BODY}",
+        ):
+            with self.subTest(bad=bad), self.assertRaisesRegex(RuntimeError, "missing exact version"):
+                require_dashboard(bad, "0.1.1700")
+
 
 if __name__ == "__main__":
     unittest.main()
