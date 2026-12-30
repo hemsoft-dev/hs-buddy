@@ -48,7 +48,9 @@ def run(*args, **kwargs):
 
 
 def require_version(text, version):
-    if not re.search(rf"(?<![\w.]){re.escape(version)}(?![\w.])", text, re.IGNORECASE):
+    # Accept both bare "0.1.1700" (hero badge) and "v0.1.1700" (title bar)
+    # while rejecting partial versions like "10.1.1700", "av0.1.1700", or "0.1.17001".
+    if not re.search(rf"(?<![\w.])v?{re.escape(version)}(?![\w.])", text, re.IGNORECASE):
         raise RuntimeError(f"Screenshot is missing exact version {version!r}")
 
 
