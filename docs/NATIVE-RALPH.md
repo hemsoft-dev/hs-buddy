@@ -156,6 +156,13 @@ The form has the same inputs as Electron Buddy:
   runs as an account that can, so nothing stops it from doing so anyway; if
   the open-issue count rises during a dry run, the run stops with exit code 5.
 - **Prompt**. A template fills in its own prompt.
+- **Auto-approve & merge when clean (best-effort)**, on by default for fresh
+  Ralph PR launches and GitHub pull request handoffs (retried or edited runs
+  keep their recorded choice). When on, Ralph PR runs with `-Autopilot` and
+  `-AutoApprove` without `--admin`. Right before approving and merging,
+  `ralph-pr.ps1` applies the same review-completed, fix-agent, and pinned-head
+  checks described below and lets GitHub enforce all base-branch rules; if
+  branch protection blocks the merge, the run still finishes cleanly.
 - **Merge the PR when it is clean and branch protection allows it**, off by
   default, for Ralph PR and Ralph Loop. When on, `ralph-pr.ps1` merges a clean
   pull request with `gh pr merge --squash --delete-branch`, without `--admin`,
@@ -179,8 +186,9 @@ The form has the same inputs as Electron Buddy:
   has reported for the head yet, it neither approves nor merges. The merge is pinned to that head
   (`--match-head-commit`), so a commit pushed in the meantime is never merged
   unchecked.
-  Electron's "Auto-approve" option is on by default but never reached a Ralph
-  Loop's review phase; Buddy Native asks for this choice explicitly.
+  Both automated paths (`-AutoApprove` and `-RequireMerge`) enforce those
+  guards and omit `--admin`; only `-RequireMerge` fails the run when the merge
+  is blocked.
 
 Loops always run with `-NoAudio`. The scripts' status clips are not part of
 the repository, and their repository announcement needs `edge-tts` and saves
