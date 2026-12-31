@@ -18,7 +18,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme, Icon, h_flex, progress::ProgressCircle, v_flex};
 use gpui_kit::{
     AppContext as _, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
-    StatefulInteractiveElement, Styled, Window, div,
+    StatefulInteractiveElement, Styled, TestSupportExt as _, Window, div,
 };
 use jiff::Timestamp;
 
@@ -33,11 +33,16 @@ type RefreshReply = (
     Option<Result<(), String>>,
 );
 
+#[cfg(test)]
+type TestUsageFetcher =
+    std::sync::Arc<dyn Fn(&GitHubAccount, usize) -> CachedAccountUsage + Send + Sync>;
+
 #[derive(Clone)]
 struct CachedAccountUsage {
     pool: Option<UsagePool>,
     billing: Option<BillingSnapshot>,
     codex: Option<UsageSnapshot>,
+    error: Option<String>,
 }
 
 pub(super) struct UsageView {
@@ -57,9 +62,12 @@ pub(super) struct UsageView {
     year: Entity<InputState>,
     month: Entity<InputState>,
     busy: bool,
+    auto_loaded: bool,
     error: Option<String>,
     history_error: Option<String>,
     notice: Option<String>,
+    #[cfg(test)]
+    test_fetcher: Option<TestUsageFetcher>,
 }
 impl UsageView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -116,9 +124,12 @@ impl UsageView {
             year,
             month,
             busy: false,
+            auto_loaded: false,
             error: None,
             history_error: None,
             notice: None,
+            #[cfg(test)]
+            test_fetcher: None,
         }
     }
     pub fn activate(&mut self, cx: &mut Context<Self>) {
@@ -131,6 +142,20 @@ impl UsageView {
             self.selected = 0;
             self.account_snapshots.clear();
             self.clear();
+            self.auto_loaded = false;
+        }
+        self.enterprise
+            .update(cx, |enterprise, cx| enterprise.activate(cx));
+        if !self.config.accounts.is_empty()
+            && !self.auto_loaded
+            && self.account_snapshots.is_empty()
+            && self.pool.is_none()
+            && self.billing.is_none()
+            && self.codex.is_none()
+            && cx.has_global::<Runtime>()
+        {
+            self.auto_loaded = true;
+            self.refresh_all_internal(false, cx);
         }
     }
     fn clear(&mut self) {
@@ -145,17 +170,61 @@ impl UsageView {
         self.notice = None;
     }
 
+    fn select_account(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.busy || index >= self.config.accounts.len() || self.selected == index {
+            return;
+        }
+        self.selected = index;
+        self.history = None;
+        self.history_period = None;
+        self.history_error = None;
+        self.notice = None;
+        if let Some(cached) = self.account_snapshots.get(&index).cloned() {
+            self.pool = cached.pool;
+            self.billing = cached.billing;
+            self.codex = cached.codex;
+            self.error = cached.error;
+            cx.notify();
+        } else {
+            self.pool = None;
+            self.billing = None;
+            self.codex = None;
+            self.error = None;
+            self.refresh(cx);
+            cx.notify();
+        }
+    }
+
     fn refresh_all(&mut self, cx: &mut Context<Self>) {
+        self.refresh_all_internal(true, cx);
+    }
+
+    fn refresh_all_internal(&mut self, refresh_enterprise: bool, cx: &mut Context<Self>) {
         if self.busy || !cx.has_global::<Runtime>() || self.config.accounts.is_empty() {
             return;
         }
         let accounts = self.config.accounts.clone();
         let config = self.config.clone();
         let enterprise = Settings::global(cx).config.ui.enterprise_slug.clone();
+        self.auto_loaded = true;
         self.busy = true;
         self.error = None;
         self.notice = None;
+        if refresh_enterprise {
+            self.enterprise
+                .update(cx, |enterprise, cx| enterprise.refresh(cx));
+        }
+        #[cfg(test)]
+        let test_fetcher = self.test_fetcher.clone();
         let rx = Runtime::global(cx).spawn(async move {
+            #[cfg(test)]
+            if let Some(fetcher) = test_fetcher {
+                return accounts
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, account)| (index, fetcher(&account, index)))
+                    .collect();
+            }
             let now = Timestamp::now();
             let first_codex = accounts
                 .iter()
@@ -165,10 +234,16 @@ impl UsageView {
                 let is_codex =
                     config.effective_usage_provider(&account) == Some(UsageProvider::Codex);
                 if is_codex {
-                    let codex = if Some(index) == first_codex {
-                        codex_usage::fetch().await.ok()
+                    let (codex, error) = if Some(index) == first_codex {
+                        match codex_usage::fetch().await {
+                            Ok(data) => (Some(data), None),
+                            Err(err) => (None, Some(err.to_string())),
+                        }
                     } else {
-                        None
+                        (
+                            None,
+                            Some("The local Codex login is assigned to the first configured Codex usage account. Choose Copilot for this account in Settings.".into()),
+                        )
                     };
                     results.push((
                         index,
@@ -176,6 +251,7 @@ impl UsageView {
                             pool: None,
                             billing: None,
                             codex,
+                            error,
                         },
                     ));
                 } else {
@@ -183,12 +259,28 @@ impl UsageView {
                         copilot_usage::fetch_account_pool(&account, now),
                         copilot_usage::fetch_billing(&account, now, Some(&enterprise))
                     );
+                    let mut errors = Vec::new();
+                    let pool = match pool {
+                        Ok(data) => Some(data),
+                        Err(_) => {
+                            errors.push("Copilot allowance is unavailable for this account and organization.".to_string());
+                            None
+                        }
+                    };
+                    let billing = match billing {
+                        Ok(data) => Some(data),
+                        Err(err) => {
+                            errors.push(err);
+                            None
+                        }
+                    };
                     results.push((
                         index,
                         CachedAccountUsage {
-                            pool: pool.ok(),
-                            billing: billing.ok(),
+                            pool,
+                            billing,
                             codex: None,
+                            error: (!errors.is_empty()).then(|| errors.join(" ")),
                         },
                     ));
                 }
@@ -208,6 +300,7 @@ impl UsageView {
                             this.pool = cached.pool.clone();
                             this.billing = cached.billing.clone();
                             this.codex = cached.codex.clone();
+                            this.error = cached.error.clone();
                         }
                         this.account_snapshots.insert(idx, cached);
                     }
@@ -224,6 +317,11 @@ impl UsageView {
     fn account(&self) -> Option<GitHubAccount> {
         self.config.accounts.get(self.selected).cloned()
     }
+    fn selected_owns_codex_login(&self) -> bool {
+        self.config.accounts.iter().position(|account| {
+            self.config.effective_usage_provider(account) == Some(UsageProvider::Codex)
+        }) == Some(self.selected)
+    }
     fn refresh(&mut self, cx: &mut Context<Self>) {
         if self.busy || !cx.has_global::<Runtime>() {
             return;
@@ -232,11 +330,7 @@ impl UsageView {
             return;
         };
         let codex = self.config.effective_usage_provider(&account) == Some(UsageProvider::Codex);
-        if codex
-            && self.config.accounts.iter().position(|account| {
-                self.config.effective_usage_provider(account) == Some(UsageProvider::Codex)
-            }) != Some(self.selected)
-        {
+        if codex && !self.selected_owns_codex_login() {
             self.error=Some("The local Codex login is assigned to the first configured Codex usage account. Choose Copilot for this account in Settings.".into());
             cx.notify();
             return;
@@ -249,7 +343,19 @@ impl UsageView {
         self.notice = None;
         let backend = History::new(&buddy_core::convex_data::convex_url());
         let enterprise = Settings::global(cx).config.ui.enterprise_slug.clone();
+        #[cfg(test)]
+        let test_fetcher = self.test_fetcher.clone();
+        #[cfg(test)]
+        let selected_index = self.selected;
         let rx = Runtime::global(cx).spawn(async move {
+            #[cfg(test)]
+            if let Some(fetcher) = test_fetcher {
+                let cached = fetcher(&account, selected_index);
+                let codex_res = cached.codex.map(Ok);
+                let pool_res = cached.pool.map(Ok);
+                let billing_res = cached.billing.map(Ok);
+                return (codex_res, pool_res, billing_res, None);
+            }
             if codex {
                 return (Some(codex_usage::fetch().await), None, None, None);
             }
@@ -317,13 +423,19 @@ impl UsageView {
                         }
                     };
                 }
-                if self.pool.is_some() || self.billing.is_some() || self.codex.is_some() {
+                self.error = (!errors.is_empty()).then(|| errors.join(" "));
+                if self.pool.is_some()
+                    || self.billing.is_some()
+                    || self.codex.is_some()
+                    || self.error.is_some()
+                {
                     self.account_snapshots.insert(
                         self.selected,
                         CachedAccountUsage {
                             pool: self.pool.clone(),
                             billing: self.billing.clone(),
                             codex: self.codex.clone(),
+                            error: self.error.clone(),
                         },
                     );
                 }
@@ -333,7 +445,6 @@ impl UsageView {
                         Err(error) => error,
                     });
                 }
-                self.error = (!errors.is_empty()).then(|| errors.join(" "));
             }
             Err(_) => {
                 self.pool = None;
@@ -430,9 +541,7 @@ impl Render for UsageView {
                     .selected(self.selected == index)
                     .disabled(self.busy)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.selected = index;
-                        this.clear();
-                        cx.notify();
+                        this.select_account(index, cx);
                     })),
             );
         }
@@ -791,11 +900,16 @@ impl Render for UsageView {
                     ),
                 ),
             );
-        } else if let Some(stale) = &self.last_codex
+        } else if self.selected_owns_codex_login()
+            && let Some(stale) = &self.last_codex
             && self.error.is_some()
         {
             view = view.child(
                 div()
+                    .id("copilot-usage-codex-stale")
+                    .role(gpui_kit::Role::Status)
+                    .aria_label("Showing last successful Codex usage (refresh failed):")
+                    .test_support()
                     .text_color(theme.warning)
                     .child("Showing last successful Codex usage (refresh failed):"),
             );

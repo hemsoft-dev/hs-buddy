@@ -261,6 +261,25 @@ pub fn read(path: &Path) -> Result<Snapshot, &'static str> {
         return Err("Choose an absolute enterprise metrics JSON path.");
     }
     let file = std::fs::File::open(path).map_err(|_| ERROR)?;
+    read_file(file)
+}
+
+/// Reads an enterprise metrics file if it exists, returning `Ok(None)` when the
+/// path is relative or absent so automatic startup loads stay quiet on machines
+/// without a local CodexBar export.
+pub fn read_if_present(path: &Path) -> Result<Option<Snapshot>, &'static str> {
+    if !path.is_absolute() {
+        return Ok(None);
+    }
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(ERROR),
+    };
+    read_file(file).map(Some)
+}
+
+fn read_file(file: std::fs::File) -> Result<Snapshot, &'static str> {
     let metadata = file.metadata().map_err(|_| ERROR)?;
     if !metadata.is_file() || metadata.len() > MAX_BYTES as u64 {
         return Err(ERROR);
@@ -361,5 +380,19 @@ mod tests {
         std::fs::write(&path, b"{\"Users\":[]}").unwrap();
         assert!(read(&path).is_ok());
         assert!(read(Path::new("relative.json")).is_err());
+        assert!(
+            read_if_present(Path::new("relative.json"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            read_if_present(&temp.path().join("missing-metrics.json"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(read_if_present(&path).unwrap().is_some());
+        let invalid = temp.path().join("invalid-metrics.json");
+        std::fs::write(&invalid, b"not json").unwrap();
+        assert!(read_if_present(&invalid).is_err());
     }
 }

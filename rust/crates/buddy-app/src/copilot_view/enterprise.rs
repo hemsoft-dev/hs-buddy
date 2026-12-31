@@ -22,6 +22,7 @@ pub(super) struct EnterpriseView {
     selected: Option<usize>,
     page: usize,
     busy: bool,
+    auto_loaded: bool,
     error: Option<String>,
 }
 impl EnterpriseView {
@@ -53,8 +54,83 @@ impl EnterpriseView {
             selected: None,
             page: 0,
             busy: false,
+            auto_loaded: false,
             error: None,
         }
+    }
+    pub(super) fn activate(&mut self, cx: &mut Context<Self>) {
+        if self.busy || self.auto_loaded || self.snapshot.is_some() || !cx.has_global::<Runtime>() {
+            return;
+        }
+        let raw = self.path.read(cx).value().trim().to_string();
+        if raw.is_empty() {
+            return;
+        }
+        self.auto_loaded = true;
+        self.load_path(PathBuf::from(raw), false, cx);
+    }
+    pub(super) fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.busy || !cx.has_global::<Runtime>() {
+            return;
+        }
+        let raw = self.path.read(cx).value().trim().to_string();
+        if raw.is_empty() {
+            return;
+        }
+        self.auto_loaded = true;
+        let report_missing = self.loaded.is_some();
+        self.load_path(PathBuf::from(raw), report_missing, cx);
+    }
+    #[cfg(test)]
+    pub(super) fn set_test_path(
+        &mut self,
+        path: &std::path::Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.path.update(cx, |state, cx| {
+            state.set_value(path.display().to_string(), window, cx)
+        });
+        self.auto_loaded = false;
+        self.loaded = None;
+        self.snapshot = None;
+        self.error = None;
+    }
+    #[cfg(test)]
+    pub(super) fn user_logins(&self) -> Vec<String> {
+        self.snapshot
+            .as_ref()
+            .map(|snapshot| {
+                snapshot
+                    .users
+                    .iter()
+                    .map(|user| user.login.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    #[cfg(test)]
+    pub(super) fn is_busy(&self) -> bool {
+        self.busy
+    }
+    #[cfg(test)]
+    pub(super) fn error_text(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+    #[cfg(test)]
+    pub(super) fn select_user_for_test(&mut self, index: Option<usize>, page: usize) {
+        self.selected = index;
+        self.page = page;
+    }
+    #[cfg(test)]
+    pub(super) fn selected_login(&self) -> Option<&str> {
+        self.selected
+            .and_then(|index| self.snapshot.as_ref()?.users.get(index))
+            .map(|user| user.login.as_str())
+    }
+    #[cfg(test)]
+    pub(super) fn current_page(&self) -> usize {
+        self.page
     }
     fn choose(&mut self, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
@@ -85,25 +161,61 @@ impl EnterpriseView {
             return;
         }
         let path = PathBuf::from(self.path.read(cx).value().trim());
+        self.auto_loaded = true;
+        self.load_path(path, true, cx);
+    }
+    fn load_path(&mut self, path: PathBuf, report_missing: bool, cx: &mut Context<Self>) {
+        if self.busy || !cx.has_global::<Runtime>() {
+            return;
+        }
         self.busy = true;
         self.error = None;
         let rx = Runtime::global(cx).spawn(async move {
-            tokio::task::spawn_blocking(move || {
-                enterprise::read(&path).map(|snapshot| (path, snapshot))
-            })
-            .await
+            let read_fn = move || {
+                let result = if report_missing {
+                    enterprise::read(&path).map(Some)
+                } else {
+                    enterprise::read_if_present(&path)
+                };
+                result.map(|snapshot| (path, snapshot))
+            };
+            if tokio::runtime::Handle::try_current().is_ok() {
+                tokio::task::spawn_blocking(read_fn).await
+            } else {
+                Ok(read_fn())
+            }
         });
         cx.spawn(async move |this, cx| {
             let result = rx.await;
             this.update(cx, |this, cx| {
                 this.busy = false;
                 match result {
-                    Ok(Ok(Ok((path, snapshot)))) => {
+                    Ok(Ok(Ok((path, Some(snapshot))))) => {
+                        let same_file = this.loaded.as_ref() == Some(&path);
+                        let selected_login = if same_file {
+                            this.selected.and_then(|index| {
+                                this.snapshot
+                                    .as_ref()
+                                    .and_then(|prev| prev.users.get(index))
+                                    .map(|user| user.login.clone())
+                            })
+                        } else {
+                            None
+                        };
                         this.loaded = Some(path);
+                        if same_file {
+                            this.selected = selected_login.and_then(|login| {
+                                snapshot.users.iter().position(|user| user.login == login)
+                            });
+                            let max_page = snapshot.users.len().saturating_sub(1) / PAGE;
+                            this.page = this.page.min(max_page);
+                        } else {
+                            this.selected = None;
+                            this.page = 0;
+                        }
                         this.snapshot = Some(snapshot);
-                        this.selected = None;
-                        this.page = 0;
                     }
+                    Ok(Ok(Ok((_, None)))) => {}
                     Ok(Ok(Err(error))) => this.error = Some(error.into()),
                     _ => {
                         this.error =
