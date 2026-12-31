@@ -11,7 +11,10 @@ use gpui_kit::base::{Disableable as _, Selectable as _};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::Textarea;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
-use gpui_kit::{App, ClipboardItem, Context, IntoElement, ParentElement as _, Styled as _, div};
+use gpui_kit::{
+    App, ClipboardItem, Context, InteractiveElement as _, IntoElement, ParentElement as _,
+    Styled as _, div,
+};
 
 use super::GitHubView;
 use super::controls::{initials_badge, label_chip, pill_badge, short_date};
@@ -457,9 +460,8 @@ pub(super) fn render_markdown_with_suggestions(
     for (idx, segment) in segments.into_iter().enumerate() {
         match segment {
             BodySegment::Markdown(text) => {
-                container = container.child(crate::copilot_view::markdown::response(
-                    format!("{id_prefix}-md-{idx}"),
-                    text,
+                container = container.child(div().id(format!("{id_prefix}-wrap-{idx}")).child(
+                    crate::copilot_view::markdown::response(format!("{id_prefix}-md-{idx}"), text),
                 ));
             }
             BodySegment::Suggestion(code) => {
@@ -1523,8 +1525,33 @@ impl GitHubView {
         container
     }
 
-    /// PR Files Changed view: totals summary bar + expandable/collapsible
-    /// per-file diffs (expanded by default).
+    /// Issue detail description card rendered as Markdown (matching PR Overview).
+    pub(super) fn render_issue_body(
+        &self,
+        issue: &super::data::IssueHandoff,
+        cx: &App,
+    ) -> impl IntoElement + use<> {
+        if issue.body.trim().is_empty() {
+            div()
+                .text_size(zpx(12.0))
+                .text_color(cx.theme().muted_foreground)
+                .child("No description provided.")
+        } else {
+            div()
+                .p_3()
+                .rounded(zpx(6.0))
+                .border_1()
+                .border_color(cx.theme().border)
+                .child(render_markdown_with_suggestions(
+                    format!("github-issue-body-{}", self.route.key()),
+                    &issue.body,
+                    cx,
+                ))
+        }
+    }
+
+    /// Files Changed view (PR Files tab and Commit detail): totals summary bar +
+    /// expandable/collapsible per-file diffs (expanded by default).
     pub(super) fn render_pr_files(
         &self,
         files: &[FileDiff],
@@ -1551,8 +1578,13 @@ impl GitHubView {
         let changes: u64 = files.iter().map(|f| f.changes).sum();
         let all_names: Vec<String> = files.iter().map(|f| f.filename.clone()).collect();
 
+        let file_noun = if files.len() == 1 && !has_more {
+            "file"
+        } else {
+            "files"
+        };
         let summary_text = format!(
-            "{}{} files · +{additions} −{deletions} ({changes} changes)",
+            "{}{} {file_noun} · +{additions} −{deletions} ({changes} changes)",
             files.len(),
             if has_more { "+" } else { "" }
         );

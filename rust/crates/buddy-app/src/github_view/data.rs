@@ -396,7 +396,7 @@ pub struct PageData {
     pub pr_conversation: Option<super::pr_detail::PrConversationData>,
     /// Grouped PR Checks rollup (runs + statuses with counts) for `PullTab::Checks`.
     pub pr_checks: Option<buddy_core::github::CheckRollup>,
-    /// Typed PR changed files for expandable per-file diffs on `PullTab::Files`.
+    /// Typed changed files for expandable per-file diffs on `PullTab::Files` and `Route::Commit`.
     pub pr_files: Option<Vec<buddy_core::github::FileDiff>>,
     /// Organization overview metrics, top contributors, and member roster for `Route::Organization`.
     pub org_overview: Option<super::org_user::OrgOverviewMeta>,
@@ -1064,10 +1064,9 @@ pub async fn load_with_cache(
                 detail.deletions,
                 detail.commit.message
             ));
-            data.paged(
-                client.commit_files(&repo, &sha, after, force).await?,
-                file_row,
-            );
+            let page = client.commit_files(&repo, &sha, after, force).await?;
+            data.pr_files = Some(page.items.clone());
+            data.paged(page, file_row);
         }
         Route::User(login, tab) => {
             let profile = client.user_profile(&login, force).await?;
