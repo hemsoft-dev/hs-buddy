@@ -454,6 +454,7 @@ impl RalphView {
             pr_number: handoff.pr_number,
             branch: handoff.branch,
             prompt: handoff.prompt,
+            auto_approve: handoff.script == Script::Pr,
             account: handoff.account,
             github_binding: Some(handoff.binding),
             ..Launch::default()
