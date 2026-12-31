@@ -1887,23 +1887,24 @@ $tokCachedStr = ConvertTo-TokenString $totalTokensCached
 # --- Completion audio ---
 Invoke-Audio "ralph-pr-loop-completed.mp3"
 
-# A merge a caller requires (-RequireMerge, Buddy's merge option) needs a completed review:
-# without one the PR is neither approved nor merged, and the run fails below.
-if ($RequireMerge -and $script:ReviewUnavailable -and $prClean) {
+# Any automated merge (-RequireMerge or -Autopilot -AutoApprove) requires a completed review,
+# clean fix runs, a verified pinned head, and branch-protection-safe merging (no --admin).
+$strictMergeGuard = $RequireMerge -or ($Autopilot -and $AutoApprove)
+if ($strictMergeGuard -and $script:ReviewUnavailable -and $prClean) {
     Write-Host "No review completed, so PR #$PRNumber is neither approved nor merged." -ForegroundColor Yellow
     "[$logTag] No completed review; skipped approve and merge." | Out-File $logFile -Append -Encoding UTF8
     $prClean = $false
 }
-if ($RequireMerge -and $script:FixFailed -and $prClean) {
+if ($strictMergeGuard -and $script:FixFailed -and $prClean) {
     Write-Host "A fix agent failed during this run, so PR #$PRNumber is neither approved nor merged." -ForegroundColor Yellow
     "[$logTag] A fix agent failed; skipped approve and merge." | Out-File $logFile -Append -Encoding UTF8
     $prClean = $false
 }
 
-# A required merge (--admin) is checked once more, strictly, right before approve and merge,
+# Automated merges are checked once more, strictly, right before approve and merge,
 # and the merge is pinned to the head that passed.
 $script:MergeHead = $null
-if ($RequireMerge -and $prClean) {
+if ($strictMergeGuard -and $prClean) {
     if (-not (Sync-RalphBoundSlug)) {
         Write-Host "GitHub could not verify the bound repository before the final merge check, so PR #$PRNumber is neither approved nor merged." -ForegroundColor Yellow
         "[$logTag] Bound repository check failed before final merge check; skipped approve and merge." | Out-File $logFile -Append -Encoding UTF8
@@ -1994,9 +1995,9 @@ if ($prClean) {
         Set-Location $originalDir
 
         $pin = if ($script:MergeHead) { @('--match-head-commit', $script:MergeHead) } else { @() }
-        # A required merge (Buddy) never bypasses branch protection; GitHub refuses it when the
-        # base branch's rules are not met, and the run fails.
-        $admin = if ($RequireMerge) { @() } else { @('--admin') }
+        # Automated merges (-RequireMerge or -Autopilot -AutoApprove) never bypass branch
+        # protection; GitHub refuses the merge when the base branch's rules are not met.
+        $admin = if ($strictMergeGuard) { @() } else { @('--admin') }
         $mergeOutput = gh pr merge $PRNumber --repo $repoSlug --squash --delete-branch @admin @pin 2>&1
         $mergeExit = $LASTEXITCODE
         if (-not (Test-RalphBoundMode)) {
@@ -2040,9 +2041,9 @@ if ($prClean) {
                 "[$logTag] Deleted local branch: $prBranch" | Out-File $logFile -Append -Encoding UTF8
             }
 
-            # Update main. A -RequireMerge caller (Buddy) refreshes the checkout itself and
-            # never wants its branch switched.
-            if (-not $RequireMerge) {
+            # Update main only for interactive CLI runs; automated Buddy callers manage their
+            # own checkout and never want their active branch switched.
+            if (-not $strictMergeGuard) {
                 Write-Host "Updating main..." -ForegroundColor DarkGray
                 git -C $originalDir checkout main 2>$null
                 git -C $originalDir pull --ff-only 2>$null

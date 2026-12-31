@@ -328,6 +328,7 @@ impl Form {
         .detach();
         let agent = picker(agent_choices(catalog), &base.dev_agent, window, cx);
         let review_models = review_model_choices(catalog);
+        let default_auto_approve = script == Script::Pr;
         let mut form = Self {
             script,
             fields,
@@ -344,7 +345,8 @@ impl Form {
             review_models,
             dry_run: base.dry_run,
             merge: base.merge,
-            auto_approve: previous.is_some_and(|previous| previous.auto_approve),
+            auto_approve: default_auto_approve
+                && previous.is_none_or(|previous| previous.auto_approve),
             account: base.account.clone(),
             github_binding: base.github_binding.clone(),
             skip_review: base.skip_review,

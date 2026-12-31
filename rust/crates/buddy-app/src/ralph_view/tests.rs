@@ -1141,3 +1141,95 @@ fn clicking_selected_sidebar_script_preserves_unsaved_launch_draft(
     });
     assert_eq!(preserved_pr, "/pr/draft/repo");
 }
+
+#[gpui_kit::test]
+fn ralph_pr_auto_approve_defaults_on_for_fresh_and_handoff_and_preserves_retry(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let (window, view) = open(cx, 1200., 820.);
+    let mut visual = VisualTestContext::from_window(window, cx);
+    attach(&view, root.path(), &mut visual);
+
+    let repository = root.path().join("clone");
+    let binding = GitHubBinding::new(101, "hemsoft-dev/hs-buddy").unwrap();
+
+    visual.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            // 1. Fresh Ralph PR form defaults auto_approve to true and emits -AutoApprove.
+            view.new_form(Script::Pr, None, window, cx);
+            let form = view.form.as_ref().unwrap();
+            assert!(form.auto_approve);
+            form.fields["pr"].update(cx, |input, cx| input.set_value("42", window, cx));
+            let launch = form.launch(cx).unwrap();
+            assert!(launch.auto_approve);
+            let declared = std::collections::BTreeSet::from([
+                "Autopilot".to_string(),
+                "PRNumber".to_string(),
+                "NoAudio".to_string(),
+                "AutoApprove".to_string(),
+                "RequireMerge".to_string(),
+            ]);
+            let args = launch.arguments(&declared, None);
+            assert!(args.iter().any(|arg| arg == "-AutoApprove"));
+            assert!(!args.iter().any(|arg| arg == "-RequireMerge"));
+
+            // 2. Fresh GitHub PR handoff also defaults auto_approve to true.
+            view.open_handoff(
+                Handoff::pull_request(
+                    binding.clone(),
+                    42,
+                    Some(repository.clone()),
+                    Some("HemSoft".into()),
+                ),
+                window,
+                cx,
+            );
+            let handoff_form = view.form.as_ref().unwrap();
+            assert!(handoff_form.auto_approve);
+            assert!(handoff_form.launch(cx).unwrap().auto_approve);
+
+            // 3. Retrying a prior Ralph PR run preserves auto_approve = false.
+            let prior_off = Launch {
+                script: Script::Pr,
+                pr_number: Some(42),
+                auto_approve: false,
+                ..Launch::default()
+            };
+            view.new_form(Script::Pr, Some(&prior_off), window, cx);
+            let retry_off_form = view.form.as_ref().unwrap();
+            assert!(!retry_off_form.auto_approve);
+            assert!(!retry_off_form.launch(cx).unwrap().auto_approve);
+
+            // 4. Retrying a prior Ralph PR run preserves auto_approve = true.
+            let prior_on = Launch {
+                script: Script::Pr,
+                pr_number: Some(42),
+                auto_approve: true,
+                ..Launch::default()
+            };
+            view.new_form(Script::Pr, Some(&prior_on), window, cx);
+            let retry_on_form = view.form.as_ref().unwrap();
+            assert!(retry_on_form.auto_approve);
+            assert!(retry_on_form.launch(cx).unwrap().auto_approve);
+
+            // 5. Non-PR scripts keep auto_approve false even if previous had it true.
+            for script in [Script::Ralph, Script::Issues] {
+                view.new_form(script.clone(), None, window, cx);
+                let fresh = view.form.as_ref().unwrap();
+                assert!(!fresh.auto_approve);
+                assert!(!fresh.launch(cx).unwrap().auto_approve);
+
+                let stale_on = Launch {
+                    script: script.clone(),
+                    auto_approve: true,
+                    ..Launch::default()
+                };
+                view.new_form(script, Some(&stale_on), window, cx);
+                let retried = view.form.as_ref().unwrap();
+                assert!(!retried.auto_approve);
+                assert!(!retried.launch(cx).unwrap().auto_approve);
+            }
+        });
+    });
+}

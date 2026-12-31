@@ -484,25 +484,34 @@ mod tests {
             .count();
         let checked = pr.matches("Test-AgentExit $LASTEXITCODE").count();
         assert_eq!((invocations, checked), (4, 3));
-        // Any failed fix agent blocks a required merge: it may have resolved threads first.
+        // Any automated merge (-RequireMerge or -Autopilot -AutoApprove) blocks on
+        // unavailable reviews or failed fix agents and never bypasses branch protection.
         let exit = pr.find("function Test-AgentExit").unwrap();
         let body = &pr[exit..exit + pr[exit..].find("\nfunction ").unwrap()];
         assert!(body.contains("$script:FixFailed = $true"));
-        let guard = pr
-            .find("if ($RequireMerge -and $script:FixFailed -and $prClean) {")
+        let strict = pr
+            .find("$strictMergeGuard = $RequireMerge -or ($Autopilot -and $AutoApprove)")
             .unwrap();
+        let review_guard = pr
+            .find("if ($strictMergeGuard -and $script:ReviewUnavailable -and $prClean) {")
+            .unwrap();
+        let guard = pr
+            .find("if ($strictMergeGuard -and $script:FixFailed -and $prClean) {")
+            .unwrap();
+        assert!(strict < review_guard);
+        assert!(review_guard < guard);
         assert!(guard < pr.find("gh pr merge $PRNumber").unwrap());
         assert!(guard < pr.find("--approve").unwrap());
-        // A required merge is checked strictly, then pinned to the head that passed.
+        // Automated merges are checked strictly, then pinned to the head that passed.
         let gate = pr
             .find("$script:MergeHead = Get-VerifiedMergeHead")
             .unwrap();
         assert!(gate < pr.find("--approve").unwrap());
-        // It never bypasses branch protection: no --admin when a merge is required, so
-        // GitHub enforces the base branch's rules (required checks and their apps,
+        // Automated merges never bypass branch protection: no --admin when $strictMergeGuard
+        // holds, so GitHub enforces the base branch's rules (required checks and their apps,
         // approvals) itself.
         assert!(pr.contains("--squash --delete-branch @admin @pin"));
-        assert!(pr.contains("$admin = if ($RequireMerge) { @() } else { @('--admin') }"));
+        assert!(pr.contains("$admin = if ($strictMergeGuard) { @() } else { @('--admin') }"));
         assert!(pr.contains("@('--match-head-commit', $script:MergeHead)"));
         let verify = pr.find("function Get-VerifiedMergeHead").unwrap();
         let body = &pr[verify..verify + pr[verify..].find("\nfunction ").unwrap()];
