@@ -167,3 +167,256 @@ fn each_usage_card_opens_electrons_settings_link_only_with_its_data(
         assert_eq!(visual.opened_url().as_deref(), Some(url));
     }
 }
+
+fn account(username: &str, org: &str, provider: UsageProvider) -> GitHubAccount {
+    GitHubAccount {
+        username: username.into(),
+        org: org.into(),
+        repo_root: None,
+        usage_provider: Some(provider),
+        extra: Default::default(),
+    }
+}
+
+#[gpui_kit::test]
+fn switching_accounts_restores_cached_snapshots_without_clearing_and_fetches_uncached(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let view = setup(cx);
+    let mut config = buddy_core::config::AppConfig::default();
+    config.github.accounts = vec![
+        account("alice", "org-a", UsageProvider::Copilot),
+        account("bob", "org-b", UsageProvider::Copilot),
+        account("carol", "org-c", UsageProvider::Codex),
+    ];
+    cx.update(|cx| {
+        cx.set_global(Settings::new(config.clone()));
+        view.update(cx, |view, cx| {
+            view.config = config.github.clone();
+            view.selected = 0;
+            view.pool = Some(pool(12));
+            view.account_snapshots.insert(
+                0,
+                CachedAccountUsage {
+                    pool: Some(pool(12)),
+                    billing: None,
+                    codex: None,
+                    error: None,
+                },
+            );
+            view.account_snapshots.insert(
+                1,
+                CachedAccountUsage {
+                    pool: Some(pool(48)),
+                    billing: None,
+                    codex: None,
+                    error: Some("billing partial".into()),
+                },
+            );
+
+            // Switching to a cached account restores its snapshot immediately without wiping cache.
+            view.select_account(1, cx);
+            assert_eq!(view.selected, 1);
+            assert_eq!(view.pool.as_ref().map(|p| p.used), Some(48));
+            assert_eq!(view.error.as_deref(), Some("billing partial"));
+            assert_eq!(view.account_snapshots.len(), 2);
+            assert!(!view.busy);
+
+            // Switching back to account 0 restores its cached snapshot too.
+            view.select_account(0, cx);
+            assert_eq!(view.selected, 0);
+            assert_eq!(view.pool.as_ref().map(|p| p.used), Some(12));
+            assert!(view.error.is_none());
+
+            // Switching to an uncached account clears live values and would refresh when Runtime exists.
+            view.select_account(2, cx);
+            assert_eq!(view.selected, 2);
+            assert!(view.pool.is_none() && view.billing.is_none() && view.codex.is_none());
+            assert_eq!(view.account_snapshots.len(), 2);
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn activate_auto_loads_usage_and_enterprise_and_refresh_all_reloads_enterprise(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let metrics_path = temp.path().join("enterprise-metrics.json");
+    std::fs::write(
+        &metrics_path,
+        r#"{"Enterprise":"Acme","Organization":"org-a","Users":[{"User":"first-member","grossQuantity":10,"grossAmount":0.5,"netAmount":0.25,"topModel":"gpt-4.1"}]}"#,
+    )
+    .unwrap();
+
+    let mut config = buddy_core::config::AppConfig::default();
+    config.github.accounts = vec![
+        account("alice", "org-a", UsageProvider::Copilot),
+        account("bob", "org-b", UsageProvider::Copilot),
+    ];
+    let fetch_calls = Arc::new(AtomicUsize::new(0));
+    let fetch_calls_clone = fetch_calls.clone();
+
+    let (handle, view) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&config, cx);
+            cx.set_global(Settings::new(config.clone()));
+            cx.set_global(Runtime::for_test(cx.background_executor().clone()));
+            let path = metrics_path.clone();
+            let calls = fetch_calls_clone.clone();
+            gpui_kit::open_window(Default::default(), cx, move |window, cx| {
+                cx.new(|cx| {
+                    let mut view = UsageView::new(window, cx);
+                    view.test_fetcher = Some(Arc::new(move |_, index| {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        CachedAccountUsage {
+                            pool: Some(pool(((index + 1) * 15) as i64)),
+                            billing: None,
+                            codex: None,
+                            error: None,
+                        }
+                    }));
+                    view.enterprise.update(cx, |enterprise, cx| {
+                        enterprise.set_test_path(&path, window, cx);
+                    });
+                    view
+                })
+            })
+        }))
+        .unwrap();
+    let mut visual = gpui_kit::VisualTestContext::from_window(handle, cx);
+
+    // Initial activate auto-loads all configured accounts and enterprise metrics.
+    visual.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.activate(cx);
+            assert!(view.busy, "activate should auto-start usage refresh");
+            assert!(
+                view.enterprise.read(cx).is_busy(),
+                "activate should auto-start enterprise metrics load"
+            );
+        });
+    });
+    visual.run_until_parked();
+
+    visual.update(|_, cx| {
+        let u = view.read(cx);
+        assert!(!u.busy);
+        assert_eq!(fetch_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(u.account_snapshots.len(), 2);
+        assert_eq!(u.pool.as_ref().map(|p| p.used), Some(15));
+        assert_eq!(u.enterprise.read(cx).user_logins(), vec!["first-member"]);
+        assert!(u.enterprise.read(cx).error_text().is_none());
+    });
+
+    // Switching to cached account 1 restores its snapshot with zero additional fetch.
+    visual.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.select_account(1, cx);
+            assert_eq!(view.selected, 1);
+            assert_eq!(view.pool.as_ref().map(|p| p.used), Some(30));
+            assert!(!view.busy);
+        });
+    });
+    assert_eq!(fetch_calls.load(Ordering::SeqCst), 2);
+
+    // Re-entering activate while data is loaded does not wipe or restart fetches.
+    visual.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.activate(cx);
+            assert!(!view.busy);
+            assert_eq!(view.pool.as_ref().map(|p| p.used), Some(30));
+            assert_eq!(view.account_snapshots.len(), 2);
+        });
+    });
+    assert_eq!(fetch_calls.load(Ordering::SeqCst), 2);
+
+    // Removing account 0's cached snapshot and switching back triggers a targeted fetch for it.
+    visual.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.account_snapshots.remove(&0);
+            view.select_account(0, cx);
+            assert!(view.busy);
+        });
+    });
+    visual.run_until_parked();
+    assert_eq!(fetch_calls.load(Ordering::SeqCst), 3);
+    visual.update(|_, cx| {
+        let u = view.read(cx);
+        assert!(!u.busy);
+        assert_eq!(u.pool.as_ref().map(|p| p.used), Some(15));
+        assert_eq!(u.account_snapshots.len(), 2);
+    });
+
+    // Update the metrics file on disk and trigger Refresh all accounts.
+    std::fs::write(
+        &metrics_path,
+        r#"{"Enterprise":"Acme","Organization":"org-a","Users":[{"User":"updated-member","grossQuantity":25,"grossAmount":1.0,"netAmount":0.5,"topModel":"gpt-4.1"}]}"#,
+    )
+    .unwrap();
+
+    visual.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.refresh_all(cx);
+            assert!(view.busy);
+            assert!(view.enterprise.read(cx).is_busy());
+        });
+    });
+    visual.run_until_parked();
+
+    visual.update(|_, cx| {
+        let u = view.read(cx);
+        assert!(!u.busy);
+        assert_eq!(fetch_calls.load(Ordering::SeqCst), 5);
+        assert_eq!(u.enterprise.read(cx).user_logins(), vec!["updated-member"]);
+    });
+}
+
+#[gpui_kit::test]
+fn activate_stays_quiet_when_default_enterprise_metrics_file_is_absent(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let temp = tempfile::tempdir().unwrap();
+    let missing_path = temp.path().join("does-not-exist.json");
+    let config = buddy_core::config::AppConfig::default();
+
+    let (handle, view) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&config, cx);
+            cx.set_global(Settings::new(config.clone()));
+            cx.set_global(Runtime::for_test(cx.background_executor().clone()));
+            let path = missing_path.clone();
+            gpui_kit::open_window(Default::default(), cx, move |window, cx| {
+                cx.new(|cx| {
+                    let view = UsageView::new(window, cx);
+                    view.enterprise.update(cx, |enterprise, cx| {
+                        enterprise.set_test_path(&path, window, cx);
+                    });
+                    view
+                })
+            })
+        }))
+        .unwrap();
+    let mut visual = gpui_kit::VisualTestContext::from_window(handle, cx);
+
+    visual.update(|_, cx| {
+        view.update(cx, |view, cx| view.activate(cx));
+    });
+    visual.run_until_parked();
+    visual.update(|_, cx| {
+        let ent = view.read(cx).enterprise.read(cx);
+        assert!(ent.user_logins().is_empty());
+        assert!(ent.error_text().is_none());
+    });
+}
