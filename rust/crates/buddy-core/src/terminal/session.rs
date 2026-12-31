@@ -229,6 +229,7 @@ fn enqueue(
         state.input.cancel_unsent(id)?;
         return Err(InputError::Backpressure);
     }
+    state.screen.scroll_to_bottom();
     state.revision = state.revision.saturating_add(1);
     Ok(InputTicket {
         session: state.identity,
@@ -431,6 +432,18 @@ impl Session {
     pub fn scroll(&self, lines: i32) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.screen.scroll(lines);
+        state.revision = state.revision.saturating_add(1);
+    }
+
+    pub fn scroll_to_bottom(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.screen.scroll_to_bottom();
+        state.revision = state.revision.saturating_add(1);
+    }
+
+    pub fn scroll_to_offset(&self, offset: usize) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.screen.scroll_to_offset(offset);
         state.revision = state.revision.saturating_add(1);
     }
 
@@ -705,5 +718,58 @@ mod tests {
             state.lock().unwrap().screen.size(),
             TerminalSize::new(120, 40).unwrap()
         );
+    }
+
+    #[test]
+    fn typing_and_pasting_while_scrolled_up_returns_viewport_to_bottom() {
+        let initial = TerminalSize::new(40, 4).unwrap();
+        let mut screen = TerminalScreen::new(initial);
+        for line in 0..16 {
+            screen.feed(format!("line-{line}\r\n").as_bytes());
+        }
+        let state = Arc::new(Mutex::new(State {
+            identity: uuid::Uuid::new_v4(),
+            screen,
+            status: SessionStatus::Running,
+            input: InputBudget::default(),
+            shell_pid: Some(100),
+            revision: 0,
+            desired_size: initial,
+            resizing: None,
+        }));
+        let (commands, queue) = mpsc::sync_channel(8);
+
+        // Scroll up, then enqueue a key press: viewport snaps back to bottom.
+        state.lock().unwrap().screen.scroll(6);
+        assert_eq!(state.lock().unwrap().screen.snapshot().scroll_offset, 6);
+        enqueue(&state, &commands, |s| {
+            Ok(encode_key(
+                Key::Text("a"),
+                Modifiers::default(),
+                s.screen.input_modes().1,
+            ))
+        })
+        .unwrap();
+        assert_eq!(state.lock().unwrap().screen.snapshot().scroll_offset, 0);
+        assert!(matches!(queue.recv().unwrap(), Command::Input { .. }));
+
+        // Scroll up, then attempt an unconfirmed multiline paste: rejected paste does not jump.
+        state.lock().unwrap().screen.scroll(5);
+        assert_eq!(
+            enqueue(&state, &commands, |s| {
+                encode_paste("one\ntwo", s.screen.input_modes().0, false)
+            })
+            .unwrap_err(),
+            InputError::ConfirmMultiline
+        );
+        assert_eq!(state.lock().unwrap().screen.snapshot().scroll_offset, 5);
+
+        // Confirmed paste succeeds and returns viewport to bottom.
+        enqueue(&state, &commands, |s| {
+            encode_paste("one\ntwo", s.screen.input_modes().0, true)
+        })
+        .unwrap();
+        assert_eq!(state.lock().unwrap().screen.snapshot().scroll_offset, 0);
+        assert!(matches!(queue.recv().unwrap(), Command::Input { .. }));
     }
 }

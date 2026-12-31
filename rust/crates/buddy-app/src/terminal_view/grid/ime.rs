@@ -55,6 +55,7 @@ impl TerminalGrid {
             self.unsent_text = Some(text);
         }
         self.selection = None;
+        self.poll(cx);
         cx.notify();
     }
 }

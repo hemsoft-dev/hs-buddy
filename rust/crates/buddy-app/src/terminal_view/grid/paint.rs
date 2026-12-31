@@ -9,6 +9,10 @@ use gpui_kit::{
 
 use super::TerminalGrid;
 
+pub(super) const SCROLLBAR_WIDTH: f32 = 8.0;
+pub(super) const SCROLLBAR_INSET: f32 = 2.0;
+pub(super) const SCROLLBAR_HIT_WIDTH: f32 = 16.0;
+
 pub(super) struct GridElement {
     pub grid: Entity<TerminalGrid>,
 }
@@ -16,9 +20,30 @@ pub(super) struct GridElement {
 pub(super) struct Prepaint {
     lines: Vec<(ShapedLine, Point<Pixels>)>,
     backgrounds: Vec<PaintQuad>,
+    scrollbar: Vec<PaintQuad>,
     cursor: Option<PaintQuad>,
     height: Pixels,
     background: Hsla,
+}
+
+/// Computes `(thumb_top_offset, thumb_height)` within a `track_height`-pixel
+/// vertical scrollbar track for a terminal with `rows` visible rows,
+/// `history_size` scrollback rows, and `scroll_offset` lines scrolled up.
+pub(super) fn scrollbar_thumb_geometry(
+    track_height: f32,
+    rows: usize,
+    history_size: usize,
+    scroll_offset: usize,
+) -> Option<(f32, f32)> {
+    if history_size == 0 || rows == 0 || track_height <= 0.0 {
+        return None;
+    }
+    let total = (history_size + rows) as f32;
+    let thumb_height = ((rows as f32 / total) * track_height).clamp(20.0, track_height);
+    let clamped_offset = scroll_offset.min(history_size) as f32;
+    let fraction_from_top = 1.0 - (clamped_offset / history_size as f32);
+    let travel = (track_height - thumb_height).max(0.0);
+    Some((travel * fraction_from_top, thumb_height))
 }
 
 fn color(
@@ -99,6 +124,7 @@ impl Element for GridElement {
         let default_foreground = foreground;
         let background = theme.background;
         let selection_color = theme.primary;
+        let muted_foreground = theme.muted_foreground;
         let light = background.l > 0.5;
         let mut font = window.text_style().font();
         font.family = theme.mono_font_family.clone();
@@ -117,7 +143,13 @@ impl Element for GridElement {
             .shape_line("M".into(), font_size, std::slice::from_ref(&base), None)
             .width
             .max(px(1.0));
-        let columns = (bounds.size.width / width).floor().clamp(2.0, 240.0) as u16;
+        let scrollbar_reserve = if self.grid.read(cx).screen.history_size > 0 {
+            px(SCROLLBAR_WIDTH + SCROLLBAR_INSET * 2.0)
+        } else {
+            px(0.0)
+        };
+        let usable_width = (bounds.size.width - scrollbar_reserve).max(width);
+        let columns = (usable_width / width).floor().clamp(2.0, 240.0) as u16;
         let rows = (bounds.size.height / height).floor().clamp(2.0, 100.0) as u16;
         self.grid.update(cx, |grid, _| {
             grid.bounds = Some(bounds);
@@ -132,6 +164,7 @@ impl Element for GridElement {
         let mut result = Prepaint {
             lines: Vec::new(),
             backgrounds: Vec::new(),
+            scrollbar: Vec::new(),
             cursor: None,
             height,
             background,
@@ -241,6 +274,56 @@ impl Element for GridElement {
                 ));
             }
         }
+        let track_height = f32::from(bounds.size.height);
+        if let Some((thumb_offset, thumb_height)) = scrollbar_thumb_geometry(
+            track_height,
+            usize::from(screen.size.rows()),
+            screen.history_size,
+            screen.scroll_offset,
+        ) {
+            let track_x = bounds.right() - px(SCROLLBAR_WIDTH + SCROLLBAR_INSET);
+            let mut track_color = muted_foreground;
+            track_color.a = 0.12;
+            result.scrollbar.push(fill(
+                Bounds::new(
+                    point(track_x, bounds.top()),
+                    size(px(SCROLLBAR_WIDTH), bounds.size.height),
+                ),
+                track_color,
+            ));
+            let mut thumb_color = if screen.scroll_offset > 0 {
+                selection_color
+            } else {
+                muted_foreground
+            };
+            thumb_color.a = if screen.scroll_offset > 0 { 0.78 } else { 0.45 };
+            result.scrollbar.push(fill(
+                Bounds::new(
+                    point(track_x, bounds.top() + px(thumb_offset)),
+                    size(px(SCROLLBAR_WIDTH), px(thumb_height)),
+                ),
+                thumb_color,
+            ));
+        }
+        if grid
+            .bell_flash_until
+            .is_some_and(|until| std::time::Instant::now() < until)
+        {
+            let mut bell_color = selection_color;
+            bell_color.a = 0.55;
+            let edge = px(2.0);
+            result.scrollbar.push(fill(
+                Bounds::new(bounds.origin, size(bounds.size.width, edge)),
+                bell_color,
+            ));
+            result.scrollbar.push(fill(
+                Bounds::new(
+                    point(bounds.left(), bounds.bottom() - edge),
+                    size(bounds.size.width, edge),
+                ),
+                bell_color,
+            ));
+        }
         result
     }
 
@@ -270,6 +353,9 @@ impl Element for GridElement {
             }
             if let Some(cursor) = state.cursor.take() {
                 window.paint_quad(cursor);
+            }
+            for quad in state.scrollbar.drain(..) {
+                window.paint_quad(quad);
             }
         });
     }

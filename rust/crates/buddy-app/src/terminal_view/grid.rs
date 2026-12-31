@@ -11,11 +11,11 @@ use buddy_core::terminal::{
 };
 use gpui_kit::base::input::{Copy as MenuCopy, Paste as MenuPaste, SelectAll as MenuSelectAll};
 use gpui_kit::component::button::Button;
-use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     ClipboardItem, Context, EventEmitter, FocusHandle, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Point,
-    Render, Role, ScrollDelta, ScrollEvent, StatefulInteractiveElement, Styled, Window, div,
+    Render, Role, ScrollDelta, ScrollEvent, StatefulInteractiveElement, Styled, Window, div, px,
 };
 
 use crate::zoom::zpx;
@@ -42,6 +42,45 @@ pub(super) fn init(cx: &mut gpui_kit::App) {
 
 fn native_text(text: Option<&str>, control: bool, alt: bool, macos: bool) -> bool {
     text.is_some_and(|text| (!control || alt) && (!alt || macos || control || !text.is_ascii()))
+}
+
+const BELL_FLASH_DURATION: Duration = Duration::from_millis(250);
+
+/// Returns the local scrollback line delta for `Shift+PageUp` / `Shift+PageDown`,
+/// or `None` when the keystroke should continue to PTY key encoding.
+fn history_page_scroll_delta(
+    key: &str,
+    shift: bool,
+    control: bool,
+    alt: bool,
+    platform: bool,
+    rows: u16,
+) -> Option<i32> {
+    if !shift || control || alt || platform {
+        return None;
+    }
+    let page = i32::from(rows).saturating_sub(1).max(1);
+    match key {
+        "pageup" => Some(page),
+        "pagedown" => Some(-page),
+        _ => None,
+    }
+}
+
+/// Maps a pointer Y coordinate within a track `[top, top + height]` to a
+/// terminal `scroll_offset` (`history_size` at the top, `0` at the bottom).
+fn scrollbar_offset_for_pointer(
+    pointer_y: f32,
+    track_top: f32,
+    track_height: f32,
+    history_size: usize,
+) -> Option<usize> {
+    if history_size == 0 || track_height <= 0.0 {
+        return None;
+    }
+    let fraction_from_top = ((pointer_y - track_top) / track_height).clamp(0.0, 1.0);
+    let offset = ((1.0 - fraction_from_top) * history_size as f32).round() as usize;
+    Some(offset.min(history_size))
 }
 
 struct Paste {
@@ -115,7 +154,11 @@ pub struct TerminalGrid {
     cell_size: gpui_kit::Size<Pixels>,
     selection: Option<(usize, usize)>,
     dragging: bool,
+    dragging_scrollbar: bool,
     scroll_fraction: f32,
+    last_bell_count: u64,
+    bell_pending: bool,
+    bell_flash_until: Option<Instant>,
     composition: String,
     composition_selection: Range<usize>,
     confirmation: Option<Paste>,
@@ -152,6 +195,7 @@ impl TerminalGrid {
             }
         })
         .detach();
+        let last_bell_count = snapshot.screen.bell_count;
         Self {
             session,
             screen: Arc::new(snapshot.screen),
@@ -165,7 +209,11 @@ impl TerminalGrid {
             cell_size: gpui_kit::size(gpui_kit::px(8.0), gpui_kit::px(18.0)),
             selection: None,
             dragging: false,
+            dragging_scrollbar: false,
             scroll_fraction: 0.0,
+            last_bell_count,
+            bell_pending: false,
+            bell_flash_until: None,
             composition: String::new(),
             composition_selection: 0..0,
             confirmation: None,
@@ -201,6 +249,7 @@ impl TerminalGrid {
             }
             self.focus_confirmation = false;
             self.dragging = false;
+            self.dragging_scrollbar = false;
             if !self.composition.is_empty() {
                 self.unsent_text = Some(std::mem::take(&mut self.composition));
                 self.status = Some("Composition retained as unsent input.".into());
@@ -242,9 +291,21 @@ impl TerminalGrid {
             if self.session_status != snapshot.status {
                 cx.emit(GridEvent::StatusChanged);
             }
+            if snapshot.screen.bell_count > self.last_bell_count {
+                self.last_bell_count = snapshot.screen.bell_count;
+                self.bell_pending = true;
+                self.bell_flash_until = Some(Instant::now() + BELL_FLASH_DURATION);
+            }
             self.screen = Arc::new(snapshot.screen);
             self.session_status = snapshot.status;
             self.revision = snapshot.revision;
+            cx.notify();
+        }
+        if self
+            .bell_flash_until
+            .is_some_and(|until| Instant::now() >= until)
+        {
+            self.bell_flash_until = None;
             cx.notify();
         }
         if let Some(pending) = self.pending.as_ref() {
@@ -309,6 +370,7 @@ impl TerminalGrid {
                 self.resize_gate.hold_for_paste(now);
                 self.status = Some("Waiting for the terminal write acknowledgement…".into());
                 self.selection = None;
+                self.poll(cx);
             }
             Err(InputError::ConfirmMultiline) => {
                 self.confirmation = Some(paste);
@@ -332,6 +394,36 @@ impl TerminalGrid {
         if let Some(range) = self.selection_range() {
             cx.write_to_clipboard(ClipboardItem::new_string(self.screen.selected_text(range)));
         }
+    }
+
+    fn is_on_scrollbar(&self, position: Point<Pixels>) -> bool {
+        self.screen.history_size > 0
+            && self
+                .bounds
+                .is_some_and(|bounds| position.x >= bounds.right() - px(paint::SCROLLBAR_HIT_WIDTH))
+    }
+
+    fn scroll_scrollbar_to(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(bounds) = self.bounds else {
+            return;
+        };
+        if let Some(offset) = scrollbar_offset_for_pointer(
+            f32::from(position.y),
+            f32::from(bounds.top()),
+            f32::from(bounds.size.height),
+            self.screen.history_size,
+        ) {
+            self.session.scroll_to_offset(offset);
+            self.selection = None;
+            self.poll(cx);
+        }
+    }
+
+    fn scroll_to_bottom(&mut self, cx: &mut Context<Self>) {
+        self.session.scroll_to_bottom();
+        self.selection = None;
+        self.poll(cx);
+        cx.notify();
     }
 
     fn position(&self, position: Point<Pixels>) -> usize {
@@ -381,6 +473,20 @@ impl TerminalGrid {
             return;
         }
         if !self.composition.is_empty() || modifiers.platform {
+            return;
+        }
+        if let Some(delta) = history_page_scroll_delta(
+            stroke.key.as_str(),
+            modifiers.shift,
+            modifiers.control,
+            modifiers.alt,
+            modifiers.platform,
+            self.screen.size.rows(),
+        ) {
+            self.session.scroll(delta);
+            self.selection = None;
+            cx.stop_propagation();
+            self.poll(cx);
             return;
         }
         let key = match stroke.key.as_str() {
@@ -435,6 +541,7 @@ impl TerminalGrid {
             window.play_system_bell();
         }
         self.selection = None;
+        self.poll(cx);
         cx.stop_propagation();
         cx.notify();
     }
@@ -442,6 +549,10 @@ impl TerminalGrid {
 
 impl Render for TerminalGrid {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.bell_pending {
+            self.bell_pending = false;
+            window.play_system_bell();
+        }
         if self.focus_confirmation && self.confirmation.is_some() {
             window.focus(&self.confirmation_focus, cx);
             self.focus_confirmation = false;
@@ -469,8 +580,9 @@ impl Render for TerminalGrid {
                         if let Some(paste)=this.confirmation.take(){cx.emit(GridEvent::PasteNotSent{tag:paste.tag});} this.focus(window,cx);cx.notify();
                     })))));
         }
-        let body = div()
+        let mut body = div()
             .id("terminal-grid")
+            .relative()
             .flex_1()
             .min_h_0()
             .w_full()
@@ -515,6 +627,7 @@ impl Render for TerminalGrid {
                 {
                     this.status = Some(error.to_string());
                 }
+                this.poll(cx);
                 cx.stop_propagation();
                 cx.notify();
             }))
@@ -537,6 +650,7 @@ impl Render for TerminalGrid {
                 {
                     this.status = Some(error.to_string());
                 }
+                this.poll(cx);
                 cx.stop_propagation();
                 cx.notify();
             }))
@@ -554,15 +668,60 @@ impl Render for TerminalGrid {
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
                     this.focus(window, cx);
-                    let position = this.position(event.position);
-                    this.selection = Some((position, position));
-                    this.dragging = true;
                     cx.emit(GridEvent::Selected);
+                    if this.is_on_scrollbar(event.position) {
+                        this.dragging = false;
+                        this.dragging_scrollbar = true;
+                        this.scroll_scrollbar_to(event.position, cx);
+                        cx.notify();
+                        return;
+                    }
+                    let position = this.position(event.position);
+                    match event.click_count.saturating_sub(1) % 3 {
+                        0 => {
+                            this.selection = Some((position, position));
+                            this.dragging = true;
+                        }
+                        1 => {
+                            this.selection = this
+                                .screen
+                                .word_selection_at(position)
+                                .or(Some((position, position)));
+                            this.dragging = false;
+                        }
+                        _ => {
+                            this.selection = this
+                                .screen
+                                .logical_line_selection_at(position)
+                                .or(Some((position, position)));
+                            this.dragging = false;
+                        }
+                    }
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, window, cx| {
+                    this.focus(window, cx);
+                    cx.emit(GridEvent::Selected);
+                    if this.selection_range().is_some() {
+                        this.copy(cx);
+                        this.selection = None;
+                        this.status = Some("Selection copied to clipboard.".into());
+                    } else if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
+                    {
+                        this.paste(text, None, false, cx);
+                    }
+                    cx.stop_propagation();
                     cx.notify();
                 }),
             )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                if this.dragging
+                if this.dragging_scrollbar {
+                    this.scroll_scrollbar_to(event.position, cx);
+                    cx.notify();
+                } else if this.dragging
                     && let Some((start, _)) = this.selection
                 {
                     this.selection = Some((start, this.position(event.position)));
@@ -571,11 +730,17 @@ impl Render for TerminalGrid {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.dragging = false),
+                cx.listener(|this, _, _, _| {
+                    this.dragging = false;
+                    this.dragging_scrollbar = false;
+                }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.dragging = false),
+                cx.listener(|this, _, _, _| {
+                    this.dragging = false;
+                    this.dragging_scrollbar = false;
+                }),
             )
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
                 let lines = match event.delta {
@@ -591,6 +756,40 @@ impl Render for TerminalGrid {
                 this.poll(cx);
             }))
             .child(paint::GridElement { grid: cx.entity() });
+        if self.screen.scroll_offset > 0 {
+            let offset = self.screen.scroll_offset;
+            let history = self.screen.history_size.max(offset);
+            body = body.child(
+                h_flex()
+                    .absolute()
+                    .top_2()
+                    .right(zpx(18.0))
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded(zpx(6.0))
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().secondary)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .text_size(zpx(11.0))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("Scrollback {offset} / {history} lines")),
+                    )
+                    .child(
+                        Button::new("terminal-scroll-to-bottom")
+                            .small()
+                            .label("Jump to bottom")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.scroll_to_bottom(cx);
+                                this.focus(window, cx);
+                            })),
+                    ),
+            );
+        }
         root = root.child(body);
         match &self.session_status {
             SessionStatus::Exited(code) => {
@@ -688,5 +887,58 @@ mod tests {
         let settled = ack + PASTE_RESIZE_SETTLE;
         assert_eq!(gate.flush(false, settled), Some(final_size));
         assert_eq!(gate.flush(false, settled + Duration::from_millis(10)), None);
+    }
+
+    #[test]
+    fn shift_page_keys_scroll_history_without_capturing_plain_or_ctrl_page_keys() {
+        use super::history_page_scroll_delta;
+        assert_eq!(
+            history_page_scroll_delta("pageup", true, false, false, false, 24),
+            Some(23)
+        );
+        assert_eq!(
+            history_page_scroll_delta("pagedown", true, false, false, false, 24),
+            Some(-23)
+        );
+        assert_eq!(
+            history_page_scroll_delta("pageup", false, false, false, false, 24),
+            None
+        );
+        assert_eq!(
+            history_page_scroll_delta("pageup", true, true, false, false, 24),
+            None
+        );
+        assert_eq!(
+            history_page_scroll_delta("pagedown", true, false, true, false, 24),
+            None
+        );
+        assert_eq!(
+            history_page_scroll_delta("home", true, false, false, false, 24),
+            None
+        );
+    }
+
+    #[test]
+    fn scrollbar_geometry_and_pointer_mapping_span_bottom_to_top() {
+        use super::{paint::scrollbar_thumb_geometry, scrollbar_offset_for_pointer};
+        assert_eq!(scrollbar_thumb_geometry(200.0, 20, 0, 0), None);
+        let (bottom_top, thumb_h) = scrollbar_thumb_geometry(200.0, 20, 80, 0).unwrap();
+        assert!((thumb_h - 40.0).abs() < 0.01);
+        assert!((bottom_top - 160.0).abs() < 0.01);
+        let (top_top, _) = scrollbar_thumb_geometry(200.0, 20, 80, 80).unwrap();
+        assert!(top_top.abs() < 0.01);
+
+        assert_eq!(
+            scrollbar_offset_for_pointer(10.0, 10.0, 200.0, 80),
+            Some(80)
+        );
+        assert_eq!(
+            scrollbar_offset_for_pointer(210.0, 10.0, 200.0, 80),
+            Some(0)
+        );
+        assert_eq!(
+            scrollbar_offset_for_pointer(110.0, 10.0, 200.0, 80),
+            Some(40)
+        );
     }
 }
