@@ -18,7 +18,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme, Icon, h_flex, progress::ProgressCircle, v_flex};
 use gpui_kit::{
     AppContext as _, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
-    StatefulInteractiveElement, Styled, Window, div,
+    StatefulInteractiveElement, Styled, TestSupportExt as _, Window, div,
 };
 use jiff::Timestamp;
 
@@ -317,6 +317,11 @@ impl UsageView {
     fn account(&self) -> Option<GitHubAccount> {
         self.config.accounts.get(self.selected).cloned()
     }
+    fn selected_owns_codex_login(&self) -> bool {
+        self.config.accounts.iter().position(|account| {
+            self.config.effective_usage_provider(account) == Some(UsageProvider::Codex)
+        }) == Some(self.selected)
+    }
     fn refresh(&mut self, cx: &mut Context<Self>) {
         if self.busy || !cx.has_global::<Runtime>() {
             return;
@@ -325,11 +330,7 @@ impl UsageView {
             return;
         };
         let codex = self.config.effective_usage_provider(&account) == Some(UsageProvider::Codex);
-        if codex
-            && self.config.accounts.iter().position(|account| {
-                self.config.effective_usage_provider(account) == Some(UsageProvider::Codex)
-            }) != Some(self.selected)
-        {
+        if codex && !self.selected_owns_codex_login() {
             self.error=Some("The local Codex login is assigned to the first configured Codex usage account. Choose Copilot for this account in Settings.".into());
             cx.notify();
             return;
@@ -899,11 +900,16 @@ impl Render for UsageView {
                     ),
                 ),
             );
-        } else if let Some(stale) = &self.last_codex
+        } else if self.selected_owns_codex_login()
+            && let Some(stale) = &self.last_codex
             && self.error.is_some()
         {
             view = view.child(
                 div()
+                    .id("copilot-usage-codex-stale")
+                    .role(gpui_kit::Role::Status)
+                    .aria_label("Showing last successful Codex usage (refresh failed):")
+                    .test_support()
                     .text_color(theme.warning)
                     .child("Showing last successful Codex usage (refresh failed):"),
             );

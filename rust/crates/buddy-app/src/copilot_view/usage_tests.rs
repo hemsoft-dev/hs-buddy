@@ -420,3 +420,166 @@ fn activate_stays_quiet_when_default_enterprise_metrics_file_is_absent(
         assert!(ent.error_text().is_none());
     });
 }
+
+#[gpui_kit::test]
+fn stale_codex_fallback_shows_only_for_primary_codex_account(cx: &mut gpui_kit::TestAppContext) {
+    use gpui_kit::test::TestWindowExt as _;
+
+    let mut config = buddy_core::config::AppConfig::default();
+    config.github.accounts = vec![
+        account("copilot-user", "org-a", UsageProvider::Copilot),
+        account("primary-codex", "org-b", UsageProvider::Codex),
+        account("secondary-codex", "org-c", UsageProvider::Codex),
+    ];
+    let (handle, view) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&config, cx);
+            cx.set_global(Settings::new(config.clone()));
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| UsageView::new(window, cx))
+            })
+        }))
+        .unwrap();
+    let mut visual = gpui_kit::VisualTestContext::from_window(handle, cx);
+
+    visual.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.config = config.github.clone();
+            view.last_codex = Some(UsageSnapshot {
+                plan_type: Some("pro".into()),
+                windows: Vec::new(),
+                fetched_at: 1,
+            });
+            view.account_snapshots.insert(
+                0,
+                CachedAccountUsage {
+                    pool: None,
+                    billing: None,
+                    codex: None,
+                    error: Some("Copilot billing error".into()),
+                },
+            );
+            view.account_snapshots.insert(
+                1,
+                CachedAccountUsage {
+                    pool: None,
+                    billing: None,
+                    codex: None,
+                    error: Some("Codex refresh error".into()),
+                },
+            );
+            view.account_snapshots.insert(
+                2,
+                CachedAccountUsage {
+                    pool: None,
+                    billing: None,
+                    codex: None,
+                    error: Some("Secondary Codex error".into()),
+                },
+            );
+            view.selected = 0;
+            view.error = Some("Copilot billing error".into());
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(
+            window.try_find("copilot-usage-codex-stale").is_none(),
+            "Copilot account must not show stale Codex fallback"
+        );
+
+        view.update(cx, |view, cx| view.select_account(2, cx));
+        window.render_frame(cx);
+        assert!(
+            window.try_find("copilot-usage-codex-stale").is_none(),
+            "Secondary Codex account must not show primary Codex fallback"
+        );
+
+        view.update(cx, |view, cx| view.select_account(1, cx));
+        window.render_frame(cx);
+        assert!(
+            window.try_find("copilot-usage-codex-stale").is_some(),
+            "Primary Codex account should still show stale Codex fallback on error"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn enterprise_reload_preserves_selected_user_by_login_and_clamps_page(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let temp = tempfile::tempdir().unwrap();
+    let metrics_path = temp.path().join("enterprise-metrics.json");
+    let mut users: Vec<serde_json::Value> = (0..25)
+        .map(|i| {
+            serde_json::json!({
+                "User": format!("member-{i:02}"),
+                "grossQuantity": (100 - i) as f64,
+                "grossAmount": 1.0,
+                "netAmount": 0.5,
+                "topModel": "gpt-4.1"
+            })
+        })
+        .collect();
+    std::fs::write(
+        &metrics_path,
+        serde_json::json!({"Enterprise":"Acme","Organization":"org-a","Users": users}).to_string(),
+    )
+    .unwrap();
+
+    let config = buddy_core::config::AppConfig::default();
+    let (handle, view) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&config, cx);
+            cx.set_global(Settings::new(config.clone()));
+            cx.set_global(Runtime::for_test(cx.background_executor().clone()));
+            let path = metrics_path.clone();
+            gpui_kit::open_window(Default::default(), cx, move |window, cx| {
+                cx.new(|cx| {
+                    let view = UsageView::new(window, cx);
+                    view.enterprise.update(cx, |enterprise, cx| {
+                        enterprise.set_test_path(&path, window, cx);
+                    });
+                    view
+                })
+            })
+        }))
+        .unwrap();
+    let mut visual = gpui_kit::VisualTestContext::from_window(handle, cx);
+
+    visual.update(|_, cx| view.update(cx, |view, cx| view.activate(cx)));
+    visual.run_until_parked();
+
+    // Select member-01 (index 1) while on page 1.
+    visual.update(|_, cx| {
+        let enterprise = view.read(cx).enterprise.clone();
+        enterprise.update(cx, |ent, _| ent.select_user_for_test(Some(1), 1));
+        assert_eq!(enterprise.read(cx).selected_login(), Some("member-01"));
+    });
+
+    // Shrink the export to 3 users and promote member-01 to rank 0.
+    users.truncate(3);
+    users[1]["grossQuantity"] = serde_json::json!(500.0);
+    std::fs::write(
+        &metrics_path,
+        serde_json::json!({"Enterprise":"Acme","Organization":"org-a","Users": users}).to_string(),
+    )
+    .unwrap();
+
+    visual.update(|_, cx| {
+        let enterprise = view.read(cx).enterprise.clone();
+        enterprise.update(cx, |ent, cx| ent.refresh(cx));
+    });
+    visual.run_until_parked();
+
+    visual.update(|_, cx| {
+        let ent = view.read(cx).enterprise.read(cx);
+        assert_eq!(ent.selected_login(), Some("member-01"));
+        assert_eq!(ent.current_page(), 0);
+    });
+}

@@ -117,6 +117,21 @@ impl EnterpriseView {
     pub(super) fn error_text(&self) -> Option<&str> {
         self.error.as_deref()
     }
+    #[cfg(test)]
+    pub(super) fn select_user_for_test(&mut self, index: Option<usize>, page: usize) {
+        self.selected = index;
+        self.page = page;
+    }
+    #[cfg(test)]
+    pub(super) fn selected_login(&self) -> Option<&str> {
+        self.selected
+            .and_then(|index| self.snapshot.as_ref()?.users.get(index))
+            .map(|user| user.login.as_str())
+    }
+    #[cfg(test)]
+    pub(super) fn current_page(&self) -> usize {
+        self.page
+    }
     fn choose(&mut self, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -177,10 +192,23 @@ impl EnterpriseView {
                 match result {
                     Ok(Ok(Ok((path, Some(snapshot))))) => {
                         let same_file = this.loaded.as_ref() == Some(&path);
+                        let selected_login = if same_file {
+                            this.selected.and_then(|index| {
+                                this.snapshot
+                                    .as_ref()
+                                    .and_then(|prev| prev.users.get(index))
+                                    .map(|user| user.login.clone())
+                            })
+                        } else {
+                            None
+                        };
                         this.loaded = Some(path);
                         if same_file {
-                            this.selected =
-                                this.selected.filter(|&index| index < snapshot.users.len());
+                            this.selected = selected_login.and_then(|login| {
+                                snapshot.users.iter().position(|user| user.login == login)
+                            });
+                            let max_page = snapshot.users.len().saturating_sub(1) / PAGE;
+                            this.page = this.page.min(max_page);
                         } else {
                             this.selected = None;
                             this.page = 0;
