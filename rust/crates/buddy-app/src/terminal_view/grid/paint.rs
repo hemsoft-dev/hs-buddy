@@ -143,11 +143,9 @@ impl Element for GridElement {
             .shape_line("M".into(), font_size, std::slice::from_ref(&base), None)
             .width
             .max(px(1.0));
-        let scrollbar_reserve = if self.grid.read(cx).screen.history_size > 0 {
-            px(SCROLLBAR_WIDTH + SCROLLBAR_INSET * 2.0)
-        } else {
-            px(0.0)
-        };
+        // Reserve a constant scrollbar gutter so entering/leaving the alternate
+        // screen or crossing the first scrollback line never triggers a PTY resize.
+        let scrollbar_reserve = px(SCROLLBAR_WIDTH + SCROLLBAR_INSET * 2.0);
         let usable_width = (bounds.size.width - scrollbar_reserve).max(width);
         let columns = (usable_width / width).floor().clamp(2.0, 240.0) as u16;
         let rows = (bounds.size.height / height).floor().clamp(2.0, 100.0) as u16;

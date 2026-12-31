@@ -67,20 +67,43 @@ fn history_page_scroll_delta(
     }
 }
 
-/// Maps a pointer Y coordinate within a track `[top, top + height]` to a
-/// terminal `scroll_offset` (`history_size` at the top, `0` at the bottom).
+/// Maps a pointer Y coordinate within a track `[track_top, track_top + track_height]`
+/// to a terminal `scroll_offset` (`history_size` at the top, `0` at the bottom),
+/// accounting for the thumb height and an optional pointer grab offset inside the thumb.
 fn scrollbar_offset_for_pointer(
     pointer_y: f32,
     track_top: f32,
     track_height: f32,
+    rows: usize,
     history_size: usize,
+    grab_offset: Option<f32>,
 ) -> Option<usize> {
-    if history_size == 0 || track_height <= 0.0 {
-        return None;
+    let (_, thumb_height) = paint::scrollbar_thumb_geometry(track_height, rows, history_size, 0)?;
+    let travel = (track_height - thumb_height).max(0.0);
+    if travel <= 0.0 {
+        return Some(0);
     }
-    let fraction_from_top = ((pointer_y - track_top) / track_height).clamp(0.0, 1.0);
+    let anchor = grab_offset.unwrap_or(thumb_height * 0.5);
+    let desired_thumb_top = (pointer_y - track_top - anchor).clamp(0.0, travel);
+    let fraction_from_top = desired_thumb_top / travel;
     let offset = ((1.0 - fraction_from_top) * history_size as f32).round() as usize;
     Some(offset.min(history_size))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GridSelection {
+    start: usize,
+    end: usize,
+    /// True when the selection was created explicitly (double-click, triple-click,
+    /// Select All, or drag movement), so even a one-cell range `(x, x)` stays active.
+    explicit: bool,
+}
+
+impl GridSelection {
+    fn range(self) -> Option<Range<usize>> {
+        (self.explicit || self.start != self.end)
+            .then_some(self.start.min(self.end)..self.start.max(self.end).saturating_add(1))
+    }
 }
 
 struct Paste {
@@ -152,9 +175,10 @@ pub struct TerminalGrid {
     selected: bool,
     bounds: Option<gpui_kit::Bounds<Pixels>>,
     cell_size: gpui_kit::Size<Pixels>,
-    selection: Option<(usize, usize)>,
+    selection: Option<GridSelection>,
     dragging: bool,
     dragging_scrollbar: bool,
+    scrollbar_grab_offset: Option<f32>,
     scroll_fraction: f32,
     last_bell_count: u64,
     bell_pending: bool,
@@ -210,6 +234,7 @@ impl TerminalGrid {
             selection: None,
             dragging: false,
             dragging_scrollbar: false,
+            scrollbar_grab_offset: None,
             scroll_fraction: 0.0,
             last_bell_count,
             bell_pending: false,
@@ -250,6 +275,7 @@ impl TerminalGrid {
             self.focus_confirmation = false;
             self.dragging = false;
             self.dragging_scrollbar = false;
+            self.scrollbar_grab_offset = None;
             if !self.composition.is_empty() {
                 self.unsent_text = Some(std::mem::take(&mut self.composition));
                 self.status = Some("Composition retained as unsent input.".into());
@@ -386,8 +412,7 @@ impl TerminalGrid {
     }
 
     fn selection_range(&self) -> Option<Range<usize>> {
-        let (a, b) = self.selection?;
-        (a != b).then_some(a.min(b)..a.max(b).saturating_add(1))
+        self.selection?.range()
     }
 
     fn copy(&self, cx: &mut Context<Self>) {
@@ -403,6 +428,31 @@ impl TerminalGrid {
                 .is_some_and(|bounds| position.x >= bounds.right() - px(paint::SCROLLBAR_HIT_WIDTH))
     }
 
+    fn begin_scrollbar_drag(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(bounds) = self.bounds else {
+            return;
+        };
+        let track_top = f32::from(bounds.top());
+        let track_height = f32::from(bounds.size.height);
+        let pointer_y = f32::from(position.y);
+        let rows = usize::from(self.screen.size.rows());
+        if let Some((thumb_offset, thumb_height)) = paint::scrollbar_thumb_geometry(
+            track_height,
+            rows,
+            self.screen.history_size,
+            self.screen.scroll_offset,
+        ) {
+            let thumb_top = track_top + thumb_offset;
+            if pointer_y >= thumb_top && pointer_y <= thumb_top + thumb_height {
+                // Grabbed the thumb itself: record offset without jumping the viewport.
+                self.scrollbar_grab_offset = Some(pointer_y - thumb_top);
+                return;
+            }
+        }
+        self.scrollbar_grab_offset = None;
+        self.scroll_scrollbar_to(position, cx);
+    }
+
     fn scroll_scrollbar_to(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         let Some(bounds) = self.bounds else {
             return;
@@ -411,7 +461,9 @@ impl TerminalGrid {
             f32::from(position.y),
             f32::from(bounds.top()),
             f32::from(bounds.size.height),
+            usize::from(self.screen.size.rows()),
             self.screen.history_size,
+            self.scrollbar_grab_offset,
         ) {
             self.session.scroll_to_offset(offset);
             self.selection = None;
@@ -608,7 +660,11 @@ impl Render for TerminalGrid {
                 if this.visible && this.selected {
                     let cells = usize::from(this.screen.size.columns())
                         * usize::from(this.screen.size.rows());
-                    this.selection = Some((0, cells.saturating_sub(1)));
+                    this.selection = Some(GridSelection {
+                        start: 0,
+                        end: cells.saturating_sub(1),
+                        explicit: cells > 0,
+                    });
                     this.status = Some("Visible terminal output selected.".into());
                     cx.notify();
                 }
@@ -672,28 +728,42 @@ impl Render for TerminalGrid {
                     if this.is_on_scrollbar(event.position) {
                         this.dragging = false;
                         this.dragging_scrollbar = true;
-                        this.scroll_scrollbar_to(event.position, cx);
+                        this.begin_scrollbar_drag(event.position, cx);
                         cx.notify();
                         return;
                     }
                     let position = this.position(event.position);
                     match event.click_count.saturating_sub(1) % 3 {
                         0 => {
-                            this.selection = Some((position, position));
+                            this.selection = Some(GridSelection {
+                                start: position,
+                                end: position,
+                                explicit: false,
+                            });
                             this.dragging = true;
                         }
                         1 => {
-                            this.selection = this
+                            let (start, end) = this
                                 .screen
                                 .word_selection_at(position)
-                                .or(Some((position, position)));
+                                .unwrap_or((position, position));
+                            this.selection = Some(GridSelection {
+                                start,
+                                end,
+                                explicit: true,
+                            });
                             this.dragging = false;
                         }
                         _ => {
-                            this.selection = this
+                            let (start, end) = this
                                 .screen
                                 .logical_line_selection_at(position)
-                                .or(Some((position, position)));
+                                .unwrap_or((position, position));
+                            this.selection = Some(GridSelection {
+                                start,
+                                end,
+                                explicit: true,
+                            });
                             this.dragging = false;
                         }
                     }
@@ -704,6 +774,9 @@ impl Render for TerminalGrid {
                 MouseButton::Right,
                 cx.listener(|this, _, window, cx| {
                     this.focus(window, cx);
+                    if this.visible {
+                        this.selected = true;
+                    }
                     cx.emit(GridEvent::Selected);
                     if this.selection_range().is_some() {
                         this.copy(cx);
@@ -722,9 +795,14 @@ impl Render for TerminalGrid {
                     this.scroll_scrollbar_to(event.position, cx);
                     cx.notify();
                 } else if this.dragging
-                    && let Some((start, _)) = this.selection
+                    && let Some(sel) = this.selection
                 {
-                    this.selection = Some((start, this.position(event.position)));
+                    let end = this.position(event.position);
+                    this.selection = Some(GridSelection {
+                        start: sel.start,
+                        end,
+                        explicit: sel.explicit || sel.start != end,
+                    });
                     cx.notify();
                 }
             }))
@@ -733,6 +811,7 @@ impl Render for TerminalGrid {
                 cx.listener(|this, _, _, _| {
                     this.dragging = false;
                     this.dragging_scrollbar = false;
+                    this.scrollbar_grab_offset = None;
                 }),
             )
             .on_mouse_up_out(
@@ -740,6 +819,7 @@ impl Render for TerminalGrid {
                 cx.listener(|this, _, _, _| {
                     this.dragging = false;
                     this.dragging_scrollbar = false;
+                    this.scrollbar_grab_offset = None;
                 }),
             )
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
@@ -920,7 +1000,7 @@ mod tests {
 
     #[test]
     fn scrollbar_geometry_and_pointer_mapping_span_bottom_to_top() {
-        use super::{paint::scrollbar_thumb_geometry, scrollbar_offset_for_pointer};
+        use super::{GridSelection, paint::scrollbar_thumb_geometry, scrollbar_offset_for_pointer};
         assert_eq!(scrollbar_thumb_geometry(200.0, 20, 0, 0), None);
         let (bottom_top, thumb_h) = scrollbar_thumb_geometry(200.0, 20, 80, 0).unwrap();
         assert!((thumb_h - 40.0).abs() < 0.01);
@@ -928,17 +1008,45 @@ mod tests {
         let (top_top, _) = scrollbar_thumb_geometry(200.0, 20, 80, 80).unwrap();
         assert!(top_top.abs() < 0.01);
 
+        // Track click at top/bottom/center maps cleanly over thumb travel.
         assert_eq!(
-            scrollbar_offset_for_pointer(10.0, 10.0, 200.0, 80),
+            scrollbar_offset_for_pointer(10.0, 10.0, 200.0, 20, 80, None),
             Some(80)
         );
         assert_eq!(
-            scrollbar_offset_for_pointer(210.0, 10.0, 200.0, 80),
+            scrollbar_offset_for_pointer(190.0, 10.0, 200.0, 20, 80, None),
             Some(0)
         );
         assert_eq!(
-            scrollbar_offset_for_pointer(110.0, 10.0, 200.0, 80),
+            scrollbar_offset_for_pointer(110.0, 10.0, 200.0, 20, 80, None),
             Some(40)
+        );
+        // Grabbing the thumb center at bottom (pointer=190, thumb_top=170, grab=20)
+        // preserves offset 0 without jumping.
+        assert_eq!(
+            scrollbar_offset_for_pointer(190.0, 10.0, 200.0, 20, 80, Some(20.0)),
+            Some(0)
+        );
+
+        // Single-cell explicit selection (double-click on a 1-char token) stays active,
+        // while a plain single click without drag remains inactive.
+        assert_eq!(
+            GridSelection {
+                start: 7,
+                end: 7,
+                explicit: false,
+            }
+            .range(),
+            None
+        );
+        assert_eq!(
+            GridSelection {
+                start: 7,
+                end: 7,
+                explicit: true,
+            }
+            .range(),
+            Some(7..8)
         );
     }
 }

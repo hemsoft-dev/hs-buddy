@@ -2,13 +2,24 @@
 //! (`repoRoot`, org folder candidate mapping, standard `github`/`repos`/
 //! `projects`/`source/repos` roots, and git-remote-verified `~/.agents/<repo>`
 //! with `ssh -G` alias resolution).
+use std::collections::HashMap;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const SSH_CONFIG_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_SSH_CONFIG_BYTES: usize = 64 * 1024;
+const SSH_CACHE_TTL: Duration = Duration::from_secs(60);
+const SSH_CACHE_MAX_ENTRIES: usize = 128;
+
+type SshHostCache = HashMap<String, (Instant, Option<String>)>;
+
+fn ssh_host_cache() -> &'static Mutex<SshHostCache> {
+    static CACHE: OnceLock<Mutex<SshHostCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 /// Generates organization folder name candidates from `owner`, matching
 /// Electron's `getOrgCandidates` in `src/utils/terminalPathUtils.ts`.
@@ -134,6 +145,33 @@ fn resolve_ssh_hostname(host: &str) -> Option<String> {
     if !valid_ssh_host_alias(host) {
         return None;
     }
+    let key = host.to_ascii_lowercase();
+    let now = Instant::now();
+    {
+        let cache = ssh_host_cache()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some((cached_at, value)) = cache.get(&key)
+            && now.duration_since(*cached_at) < SSH_CACHE_TTL
+        {
+            return value.clone();
+        }
+    }
+    let resolved = query_ssh_hostname(host);
+    let mut cache = ssh_host_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if cache.len() >= SSH_CACHE_MAX_ENTRIES {
+        cache.retain(|_, (ts, _)| now.duration_since(*ts) < SSH_CACHE_TTL);
+        if cache.len() >= SSH_CACHE_MAX_ENTRIES {
+            cache.clear();
+        }
+    }
+    cache.insert(key, (now, resolved.clone()));
+    resolved
+}
+
+fn query_ssh_hostname(host: &str) -> Option<String> {
     let mut command = Command::new("ssh");
     command
         .arg("-G")
@@ -148,19 +186,28 @@ fn resolve_ssh_hostname(host: &str) -> Option<String> {
     }
     let mut child = command.spawn().ok()?;
     let stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = stdout
             .take(MAX_SSH_CONFIG_BYTES as u64)
             .read_to_end(&mut buf);
-        buf
+        let _ = tx.send(buf);
     });
-    let deadline = Instant::now() + SSH_CONFIG_TIMEOUT;
+    let output = match rx.recv_timeout(SSH_CONFIG_TIMEOUT) {
+        Ok(buf) => buf,
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+    };
+    let deadline = Instant::now() + Duration::from_millis(250);
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
             Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(15));
+                std::thread::sleep(Duration::from_millis(5));
             }
             _ => {
                 let _ = child.kill();
@@ -169,7 +216,6 @@ fn resolve_ssh_hostname(host: &str) -> Option<String> {
             }
         }
     };
-    let output = reader.join().ok()?;
     if !status.is_some_and(|s| s.success()) {
         return None;
     }

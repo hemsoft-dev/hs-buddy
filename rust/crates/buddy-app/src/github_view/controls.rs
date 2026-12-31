@@ -221,27 +221,11 @@ impl GitHubView {
             let disabled =
                 self.write_busy || self.must_reload || self.loading || self.pending.is_some();
             let view_weak = cx.entity().downgrade();
-            let ralph = pull
-                .repository_id
-                .and_then(|id| {
-                    buddy_core::ralph::binding::GitHubBinding::new(
-                        id,
-                        target.repository.full_name(),
-                    )
+            let ralph_binding = pull.repository_id.and_then(|id| {
+                buddy_core::ralph::binding::GitHubBinding::new(id, target.repository.full_name())
                     .ok()
-                })
-                .map(|binding| {
-                    crate::ralph_view::Handoff::pull_request(
-                        binding,
-                        target.number,
-                        self.local_repository(
-                            target.repository.owner(),
-                            target.repository.name(),
-                            cx,
-                        ),
-                        self.ralph_account(),
-                    )
-                });
+            });
+            let ralph_target = target.clone();
             let approve_for_menu = WriteAction::Approve {
                 pull: target.clone(),
                 head_sha: pull.head_sha.clone(),
@@ -315,10 +299,20 @@ impl GitHubView {
                 .child(
                     Button::new("github-start-ralph-pr")
                         .label("Start Ralph PR review…")
-                        .disabled(pull.state != "OPEN" || ralph.is_none())
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            if let Some(ralph) = &ralph {
-                                cx.emit(super::GitHubEvent::StartRalph(ralph.clone()));
+                        .disabled(pull.state != "OPEN" || ralph_binding.is_none())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(binding) = ralph_binding.clone() {
+                                let handoff = crate::ralph_view::Handoff::pull_request(
+                                    binding,
+                                    ralph_target.number,
+                                    this.local_repository(
+                                        ralph_target.repository.owner(),
+                                        ralph_target.repository.name(),
+                                        cx,
+                                    ),
+                                    this.ralph_account(),
+                                );
+                                cx.emit(super::GitHubEvent::StartRalph(handoff));
                             }
                         })),
                 );
@@ -608,23 +602,24 @@ impl GitHubView {
                         .on_click(move |_, _, cx| cx.open_url(&url)),
                 );
                 if let Some(issue) = self.data.as_ref().and_then(|data| data.issue.clone()) {
-                    let ralph = issue.binding.map(|binding| {
-                        crate::ralph_view::Handoff::issue(
-                            binding,
-                            *number,
-                            &issue.title,
-                            &issue.body,
-                            self.local_repository(repo.owner(), repo.name(), cx),
-                            self.ralph_account(),
-                        )
-                    });
+                    let has_binding = issue.binding.is_some();
+                    let repo = repo.clone();
+                    let number = *number;
                     row = row.child(
                         Button::new("github-start-ralph-issue")
                             .label("Start Ralph loop…")
-                            .disabled(ralph.is_none())
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                if let Some(ralph) = &ralph {
-                                    cx.emit(super::GitHubEvent::StartRalph(ralph.clone()));
+                            .disabled(!has_binding)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(binding) = issue.binding.clone() {
+                                    let handoff = crate::ralph_view::Handoff::issue(
+                                        binding,
+                                        number,
+                                        &issue.title,
+                                        &issue.body,
+                                        this.local_repository(repo.owner(), repo.name(), cx),
+                                        this.ralph_account(),
+                                    );
+                                    cx.emit(super::GitHubEvent::StartRalph(handoff));
                                 }
                             })),
                     );
