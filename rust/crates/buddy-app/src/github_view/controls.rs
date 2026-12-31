@@ -1215,11 +1215,13 @@ impl GitHubView {
         if let Some(body) = &row.body {
             if matches!(
                 self.route,
-                Route::Thread(_) | Route::Pull(_, PullTab::Reviews | PullTab::Threads)
+                Route::Thread(_)
+                    | Route::Issue(_, _)
+                    | Route::Pull(_, PullTab::Reviews | PullTab::Threads)
             ) && !body.trim().is_empty()
             {
                 item = item.child(super::pr_detail::render_markdown_with_suggestions(
-                    format!("github-row-body-{index}"),
+                    format!("github-row-body-{}-{index}", self.route.key()),
                     body,
                     cx,
                 ));
@@ -1242,7 +1244,7 @@ impl GitHubView {
                 || row.issue_meta.is_some()
                 || matches!(
                     self.route,
-                    Route::Thread(_) | Route::Pull(_, PullTab::Reviews)
+                    Route::Thread(_) | Route::Issue(_, _) | Route::Pull(_, PullTab::Reviews)
                 )
             {
                 links = links.child(initials_badge(author, cx));

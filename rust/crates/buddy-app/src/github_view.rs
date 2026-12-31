@@ -920,6 +920,7 @@ impl GitHubView {
         self.active_unseen = None;
         self.data = None;
         self.data_from_disk_cache = false;
+        self.reset_pr_detail_state();
         self.pending = None;
         self.pending_list = None;
         self.status = None;
@@ -2314,10 +2315,31 @@ impl Render for GitHubView {
             for warning in &data.warnings {
                 body = body.child(div().child(warning.clone()));
             }
-            if !matches!(self.route, Route::Pull(_, _))
+            if !matches!(self.route, Route::Pull(_, _) | Route::Issue(_, _))
                 && let Some(description) = &data.description
             {
                 body = body.child(div().whitespace_normal().child(description.clone()));
+            }
+            if matches!(self.route, Route::Issue(_, _))
+                && let Some(meta) = &data.issue_meta
+            {
+                body = body.child(
+                    h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(controls::pill_badge(
+                            meta.state.clone(),
+                            meta.state.eq_ignore_ascii_case("open"),
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .text_size(zpx(12.0))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!("@{}", meta.author)),
+                        ),
+                );
             }
             body = body.child(self.actions(cx));
             if let Some(reviews) = self.ai_reviews(cx) {
@@ -2327,6 +2349,11 @@ impl Render for GitHubView {
                 && let Some(pull) = &data.pull
             {
                 body = body.child(self.render_pr_overview(pull, cx));
+            }
+            if matches!(self.route, Route::Issue(_, _))
+                && let Some(issue) = &data.issue
+            {
+                body = body.child(self.render_issue_body(issue, cx));
             }
             if let Some(workbench) = self.workbench(cx) {
                 body = body.child(workbench);
@@ -2369,7 +2396,7 @@ impl Render for GitHubView {
                         false
                     }
                 }
-                Route::Pull(_, PullTab::Files) => {
+                Route::Pull(_, PullTab::Files) | Route::Commit(_, _) => {
                     if let Some(files) = &data.pr_files {
                         body = body.child(self.render_pr_files(
                             files,

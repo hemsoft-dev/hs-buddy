@@ -2762,3 +2762,381 @@ fn keyboard_shortcuts_prepare_comment_or_inline_reply_and_escape_cancels(
             .unwrap();
     });
 }
+
+#[gpui_kit::test]
+fn issue_detail_renders_markdown_body_and_comments_and_keeps_assistant_context(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+
+    struct IssueMarkdownFixture;
+    impl github::Transport for IssueMarkdownFixture {
+        fn request<'a>(
+            &'a self,
+            _: &'a AccountScope,
+            request: github::ApiRequest,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<github::ApiResponse, GitHubError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                let body = match request.path.as_str() {
+                    "/repos/team/demo/issues/42" => serde_json::json!({
+                        "id": 9042,
+                        "number": 42,
+                        "title": "Render issue markdown",
+                        "state": "open",
+                        "body": "## Summary\n\n- Check [docs](https://example.test/docs)\n\n```rust\nfn demo() {}\n```",
+                        "repository_url": "https://api.github.com/repos/team/demo",
+                        "user": {"login": "alice"},
+                        "created_at": "2026-10-15T12:00:00Z",
+                        "updated_at": "2026-10-15T12:05:00Z",
+                        "closed_at": null,
+                        "state_reason": null,
+                        "milestone": null,
+                        "labels": [{"name": "bug", "color": "d73a4a"}],
+                        "assignees": [],
+                        "comments": 1
+                    }),
+                    path if path.starts_with("/repos/team/demo/issues/42/comments") => {
+                        serde_json::json!([{
+                            "id": 5001,
+                            "body": "Follow-up note:\n\n```sh\necho ok\n```\n\nSee https://example.test/comment",
+                            "user": {"login": "bob"},
+                            "created_at": "2026-10-15T12:10:00Z",
+                            "updated_at": "2026-10-15T12:10:00Z",
+                            "html_url": "https://github.com/team/demo/issues/42#issuecomment-5001"
+                        }])
+                    }
+                    "/repos/team/demo/issues/43" => serde_json::json!({
+                        "id": 9043,
+                        "number": 43,
+                        "title": "Empty body issue",
+                        "state": "closed",
+                        "body": "",
+                        "repository_url": "https://api.github.com/repos/team/demo",
+                        "user": {"login": "alice"},
+                        "created_at": "2026-10-15T12:00:00Z",
+                        "updated_at": "2026-10-15T12:05:00Z",
+                        "closed_at": "2026-10-15T13:00:00Z",
+                        "state_reason": "completed",
+                        "milestone": null,
+                        "labels": [],
+                        "assignees": [],
+                        "comments": 0
+                    }),
+                    path if path.starts_with("/repos/team/demo/issues/43/comments") => {
+                        serde_json::json!([])
+                    }
+                    "/graphql" => serde_json::json!({
+                        "data": {
+                            "repository": {
+                                "databaseId": 101,
+                                "nameWithOwner": "team/demo",
+                                "issue": {"databaseId": 9042}
+                            }
+                        }
+                    }),
+                    other => panic!("unexpected GitHub request path: {other}"),
+                };
+                Ok(github::ApiResponse {
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    body,
+                })
+            })
+        }
+    }
+
+    let repo = RepositoryRef::parse("team/demo").unwrap();
+    let initial_repo = repo.clone();
+    let (handle, view) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            setup(cx);
+            cx.set_global(Runtime::for_test(cx.background_executor().clone()));
+            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("sentinel".into()));
+            gpui_kit::open_window(Default::default(), cx, move |window, cx| {
+                cx.new(|cx| {
+                    let mut view = GitHubView::new(window, cx);
+                    view.active = true;
+                    view.clients = GitHubClients::with_transport(Arc::new(IssueMarkdownFixture));
+                    view.change_account(Some(account("First")), cx);
+                    view.navigate(Route::Issue(initial_repo, 42), cx);
+                    view
+                })
+            })
+        }))
+        .unwrap();
+
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        // Both the issue body and the issue comment rendered fenced code blocks
+        // through the Markdown renderer with Copy code controls.
+        let copy_buttons = window.find_all_by_label("Copy code");
+        assert_eq!(
+            copy_buttons.len(),
+            2,
+            "expected Copy code controls for both issue body and issue comment"
+        );
+        let details = view.read(cx).assistant_context().details;
+        assert!(
+            details.contains("fn demo() {}"),
+            "assistant context must retain the issue body text"
+        );
+        assert!(
+            details.contains("echo ok"),
+            "assistant context must retain issue comment text"
+        );
+    })
+    .unwrap();
+
+    // Switching to an issue with an empty body renders no stale Markdown blocks.
+    cx.update(|cx| {
+        view.update(cx, |this, cx| {
+            this.navigate(Route::Issue(repo.clone(), 43), cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.find_all_by_label("Copy code").is_empty(),
+            "empty issue body and zero comments must not retain code blocks"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn commit_detail_renders_collapsible_colorized_file_diffs_and_paginates(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use gpui_kit::test::TestWindowExt as _;
+
+    let sha = "a".repeat(40);
+    let parent_sha = "b".repeat(40);
+    let sha_for_fixture = sha.clone();
+    let parent_for_fixture = parent_sha.clone();
+
+    struct CommitDiffFixture {
+        sha: String,
+        parent_sha: String,
+    }
+    impl github::Transport for CommitDiffFixture {
+        fn request<'a>(
+            &'a self,
+            _: &'a AccountScope,
+            request: github::ApiRequest,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<github::ApiResponse, GitHubError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            let sha = self.sha.clone();
+            let parent_sha = self.parent_sha.clone();
+            Box::pin(async move {
+                let mut headers = BTreeMap::new();
+                let body = if request.path == format!("/repos/team/demo/commits/{sha}")
+                    || request.path == format!("/repos/team/demo/commits/{sha}?per_page=1")
+                    || request.path == format!("/repos/team/demo/commits/{sha}?per_page=100")
+                    || request.path == format!("/repos/team/demo/commits/{sha}?per_page=100&page=1")
+                {
+                    if request.path.contains("per_page=100") {
+                        headers.insert(
+                            "link".into(),
+                            format!(
+                                "<https://api.github.com/repos/team/demo/commits/{sha}?per_page=100&page=2>; rel=\"next\""
+                            ),
+                        );
+                    }
+                    serde_json::json!({
+                        "sha": sha,
+                        "commit": {
+                            "message": "Colorize commit diffs\n\nDetailed body",
+                            "author": {"name": "Alice", "date": "2026-10-15T12:00:00Z"},
+                            "committer": {"date": "2026-10-15T12:00:00Z"}
+                        },
+                        "author": {"login": "alice"},
+                        "html_url": format!("https://github.com/team/demo/commit/{sha}"),
+                        "parents": [{"sha": parent_sha}],
+                        "stats": {"additions": 4, "deletions": 1, "total": 5},
+                        "files": [
+                            {
+                                "filename": "src/lib.rs",
+                                "status": "modified",
+                                "additions": 2,
+                                "deletions": 1,
+                                "changes": 3,
+                                "patch": "@@ -1,2 +1,3 @@\n fn main() {}\n-let old = 1;\n+let new = 2;\n+let extra = 3;",
+                                "blob_url": format!("https://github.com/team/demo/blob/{sha}/src/lib.rs")
+                            },
+                            {
+                                "filename": "assets/logo.png",
+                                "status": "added",
+                                "additions": 0,
+                                "deletions": 0,
+                                "changes": 0,
+                                "patch": null,
+                                "blob_url": format!("https://github.com/team/demo/blob/{sha}/assets/logo.png")
+                            }
+                        ]
+                    })
+                } else if request.path
+                    == format!("/repos/team/demo/commits/{sha}?per_page=100&page=2")
+                {
+                    serde_json::json!({
+                        "sha": sha,
+                        "files": [{
+                            "filename": "src/extra.rs",
+                            "status": "added",
+                            "additions": 2,
+                            "deletions": 0,
+                            "changes": 2,
+                            "patch": "@@ -0,0 +1,2 @@\n+pub fn extra() {}\n+// done",
+                            "blob_url": format!("https://github.com/team/demo/blob/{sha}/src/extra.rs")
+                        }]
+                    })
+                } else if request
+                    .path
+                    .starts_with(&format!("/repos/team/demo/commits/{parent_sha}"))
+                {
+                    serde_json::json!({
+                        "sha": parent_sha,
+                        "commit": {
+                            "message": "Parent commit",
+                            "author": {"name": "Alice", "date": "2026-10-14T12:00:00Z"},
+                            "committer": {"date": "2026-10-14T12:00:00Z"}
+                        },
+                        "author": {"login": "alice"},
+                        "html_url": format!("https://github.com/team/demo/commit/{parent_sha}"),
+                        "parents": [],
+                        "stats": {"additions": 1, "deletions": 0, "total": 1},
+                        "files": [{
+                            "filename": "src/lib.rs",
+                            "status": "added",
+                            "additions": 1,
+                            "deletions": 0,
+                            "changes": 1,
+                            "patch": "@@ -0,0 +1 @@\n+fn main() {}",
+                            "blob_url": format!("https://github.com/team/demo/blob/{parent_sha}/src/lib.rs")
+                        }]
+                    })
+                } else {
+                    panic!("unexpected GitHub request path: {}", request.path);
+                };
+                Ok(github::ApiResponse {
+                    status: 200,
+                    headers,
+                    body,
+                })
+            })
+        }
+    }
+
+    let repo = RepositoryRef::parse("team/demo").unwrap();
+    let initial_repo = repo.clone();
+    let initial_sha = sha.clone();
+    let (handle, view) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            setup(cx);
+            cx.set_global(Runtime::for_test(cx.background_executor().clone()));
+            gpui_kit::open_window(Default::default(), cx, move |window, cx| {
+                cx.new(|cx| {
+                    let mut view = GitHubView::new(window, cx);
+                    view.active = true;
+                    view.clients = GitHubClients::with_transport(Arc::new(CommitDiffFixture {
+                        sha: sha_for_fixture,
+                        parent_sha: parent_for_fixture,
+                    }));
+                    view.change_account(Some(account("First")), cx);
+                    view.navigate(Route::Commit(initial_repo, initial_sha), cx);
+                    view
+                })
+            })
+        }))
+        .unwrap();
+
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let pr_files = view
+            .read(cx)
+            .data
+            .as_ref()
+            .and_then(|d| d.pr_files.as_ref())
+            .expect("commit detail must populate structured diff files");
+        assert_eq!(pr_files.len(), 2);
+        assert!(view.read(cx).collapsed_files.is_empty());
+
+        // Collapse and re-expand an individual file card.
+        window.click("github-file-toggle-0", cx);
+        assert!(view.read(cx).collapsed_files.contains("src/lib.rs"));
+        assert!(!view.read(cx).collapsed_files.contains("assets/logo.png"));
+        window.render_frame(cx);
+        window.click("github-file-toggle-0", cx);
+        assert!(view.read(cx).collapsed_files.is_empty());
+
+        // Collapse all and expand all controls update all loaded commit files.
+        window.render_frame(cx);
+        window.click("github-files-collapse-all", cx);
+        assert_eq!(view.read(cx).collapsed_files.len(), 2);
+        window.render_frame(cx);
+        window.click("github-files-expand-all", cx);
+        assert!(view.read(cx).collapsed_files.is_empty());
+
+        // Load more appends the second page of commit files.
+        window.render_frame(cx);
+        window.click("github-load-more", cx);
+    })
+    .unwrap();
+
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let pr_files = view
+            .read(cx)
+            .data
+            .as_ref()
+            .and_then(|d| d.pr_files.as_ref())
+            .expect("paginated commit files must stay populated");
+        assert_eq!(pr_files.len(), 3);
+        assert_eq!(pr_files[2].filename, "src/extra.rs");
+        // Verify the third file card toggle rendered.
+        window.click("github-file-toggle-2", cx);
+        assert!(view.read(cx).collapsed_files.contains("src/extra.rs"));
+    })
+    .unwrap();
+
+    // Navigating to a parent commit resets collapsed_files.
+    cx.update(|cx| {
+        view.update(cx, |this, cx| {
+            this.navigate(Route::Commit(repo.clone(), parent_sha.clone()), cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            view.read(cx).collapsed_files.is_empty(),
+            "navigating to a parent commit must clear collapsed_files"
+        );
+        let pr_files = view
+            .read(cx)
+            .data
+            .as_ref()
+            .and_then(|d| d.pr_files.as_ref())
+            .expect("parent commit files must populate");
+        assert_eq!(pr_files.len(), 1);
+    })
+    .unwrap();
+}
