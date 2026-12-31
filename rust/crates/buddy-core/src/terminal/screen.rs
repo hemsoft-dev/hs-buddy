@@ -257,6 +257,21 @@ impl ScreenSnapshot {
                 cell_map[slot - line_start] = Some((start, end, class));
             }
         }
+        // A wide character that does not fit in the final column of a soft-wrapped
+        // row leaves a leading-spacer cell omitted from `self.cells`. Bridge that
+        // spacer to the wrapped wide character on the next row so word selection
+        // does not split across the soft wrap.
+        for row_idx in start_row..end_row {
+            let last_col = row_idx * columns + (columns - 1);
+            let next_row_start = (row_idx + 1) * columns;
+            if self.wrapped_rows.get(row_idx).copied().unwrap_or(false)
+                && cell_map[last_col - line_start].is_none()
+                && let Some((w_start, w_end, w_class)) = cell_map[next_row_start - line_start]
+                && w_end > w_start
+            {
+                cell_map[last_col - line_start] = Some((last_col, w_end, w_class));
+            }
+        }
         let target_offset = clamped - line_start;
         let (mut sel_start, mut sel_end, target_class) =
             cell_map[target_offset].unwrap_or((clamped, clamped, CharClass::Whitespace));
@@ -711,5 +726,14 @@ mod tests {
         // Triple-click on row 2 selects only `next line`.
         let (ls2, le2) = snapshot.logical_line_selection_at(2 * 12 + 1).unwrap();
         assert_eq!(snapshot.selected_text(ls2..le2 + 1), "next line");
+
+        // Double-click across a soft wrap triggered by a wide character at the margin.
+        let mut wide_screen = TerminalScreen::new(TerminalSize::new(6, 3).unwrap());
+        wide_screen.feed("abcde界fg".as_bytes());
+        let wide_snap = wide_screen.snapshot();
+        let (w_start, w_end) = wide_snap.word_selection_at(1).unwrap();
+        assert_eq!(wide_snap.selected_text(w_start..w_end + 1), "abcde界fg");
+        let (w_start2, w_end2) = wide_snap.word_selection_at(7).unwrap();
+        assert_eq!(wide_snap.selected_text(w_start2..w_end2 + 1), "abcde界fg");
     }
 }

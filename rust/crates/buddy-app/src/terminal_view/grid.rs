@@ -268,6 +268,7 @@ impl TerminalGrid {
     }
 
     pub fn set_visibility(&mut self, visible: bool, selected: bool, cx: &mut Context<Self>) {
+        let becoming_visible = !self.visible && visible;
         if !visible || !selected {
             if let Some(paste) = self.confirmation.take() {
                 cx.emit(GridEvent::PasteNotSent { tag: paste.tag });
@@ -281,6 +282,12 @@ impl TerminalGrid {
                 self.status = Some("Composition retained as unsent input.".into());
             }
             self.composition_selection = 0..0;
+        }
+        if becoming_visible {
+            // Avoid firing stale bells that occurred while this terminal was hidden.
+            self.last_bell_count = self.session.snapshot().screen.bell_count;
+            self.bell_pending = false;
+            self.bell_flash_until = None;
         }
         self.visible = visible;
         self.selected = selected;
@@ -1025,6 +1032,15 @@ mod tests {
         // preserves offset 0 without jumping.
         assert_eq!(
             scrollbar_offset_for_pointer(190.0, 10.0, 200.0, 20, 80, Some(20.0)),
+            Some(0)
+        );
+
+        // Short track (< 20 px) must not panic and caps thumb height to track height.
+        let (short_top, short_h) = scrollbar_thumb_geometry(10.0, 20, 80, 40).unwrap();
+        assert!((short_h - 10.0).abs() < 0.01);
+        assert!(short_top.abs() < 0.01);
+        assert_eq!(
+            scrollbar_offset_for_pointer(5.0, 0.0, 10.0, 20, 80, None),
             Some(0)
         );
 

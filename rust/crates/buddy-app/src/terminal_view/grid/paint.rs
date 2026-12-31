@@ -11,7 +11,7 @@ use super::TerminalGrid;
 
 pub(super) const SCROLLBAR_WIDTH: f32 = 8.0;
 pub(super) const SCROLLBAR_INSET: f32 = 2.0;
-pub(super) const SCROLLBAR_HIT_WIDTH: f32 = 16.0;
+pub(super) const SCROLLBAR_HIT_WIDTH: f32 = SCROLLBAR_WIDTH + SCROLLBAR_INSET * 2.0;
 
 pub(super) struct GridElement {
     pub grid: Entity<TerminalGrid>,
@@ -39,7 +39,9 @@ pub(super) fn scrollbar_thumb_geometry(
         return None;
     }
     let total = (history_size + rows) as f32;
-    let thumb_height = ((rows as f32 / total) * track_height).clamp(20.0, track_height);
+    let thumb_height = ((rows as f32 / total) * track_height)
+        .max(20.0)
+        .min(track_height);
     let clamped_offset = scroll_offset.min(history_size) as f32;
     let fraction_from_top = 1.0 - (clamped_offset / history_size as f32);
     let travel = (track_height - thumb_height).max(0.0);
