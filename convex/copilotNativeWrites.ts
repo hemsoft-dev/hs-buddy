@@ -178,11 +178,20 @@ async function rerunSource(ctx: MutationCtx, args: BeginArgs, sourceId: Id<'copi
   const saved = typeof raw === 'string' ? raw.trim() : ''
   if (saved !== '' && saved.toLowerCase() !== args.account.toLowerCase())
     throw new Error('Re-run this result with its saved account.')
+  const baseMetadata: Record<string, unknown> = isRecord(metadata)
+    ? { ...metadata, ghAccount: args.account }
+    : { ghAccount: args.account }
+  if (source.category === 'pr-review') {
+    // A saved PR review re-run does not re-capture the GitHub PR diff at the
+    // original head SHA, so strip reviewedHeadSha and mark unverifiedHead so
+    // it cannot be published as a head-verified review.
+    delete baseMetadata.reviewedHeadSha
+    baseMetadata.rerunFromResultId = sourceId
+    baseMetadata.unverifiedHead = true
+  }
   return {
     category: source.category,
-    metadata: isRecord(metadata)
-      ? { ...metadata, ghAccount: args.account }
-      : { ghAccount: args.account },
+    metadata: baseMetadata,
     // Do not insert a synthetic prReviewRuns row on re-run: head freshness
     // remains owned by PR capture flows.
   }

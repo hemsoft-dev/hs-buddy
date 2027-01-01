@@ -10,6 +10,7 @@ use async_trait::async_trait;
 use github_copilot_sdk::handler::{
     ApproveAllHandler, DenyAllHandler, PermissionHandler, PermissionResult,
 };
+use github_copilot_sdk::mode::ToolSet;
 use github_copilot_sdk::session::Session;
 use github_copilot_sdk::types::{
     PermissionRequestData, PermissionRequestKind, RequestId, SessionConfig, SessionEvent, SessionId,
@@ -110,13 +111,28 @@ impl ScopedRepoPermissionHandler {
     }
 
     pub fn evaluate(&self, data: &PermissionRequestData) -> PermissionResult {
-        if data.managed_approval_required == Some(true) {
+        let payload = serde_json::Value::from(data);
+        let flag = |key: &str| {
+            data.extra
+                .get(key)
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+                || payload
+                    .get(key)
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false)
+        };
+        if data.managed_approval_required == Some(true) || flag("managedApprovalRequired") {
             return PermissionResult::reject(Some(
                 "Managed policy requires explicit approval; request denied.".into(),
             ));
         }
+        if flag("requestSandboxBypass") {
+            return PermissionResult::reject(Some(
+                "Sandbox bypass denied by repository-scoped tool policy.".into(),
+            ));
+        }
         let kind = data.kind;
-        let payload = serde_json::Value::from(data);
         let paths = collect_request_paths(&payload);
         match kind {
             Some(PermissionRequestKind::Read) => {
@@ -148,23 +164,10 @@ impl ScopedRepoPermissionHandler {
                 }
                 PermissionResult::approve_once()
             }
-            Some(PermissionRequestKind::Shell) => {
-                if self.read_only {
-                    return PermissionResult::reject(Some(
-                        "Shell denied: session is scoped to read-only repository tools.".into(),
-                    ));
-                }
-                if !paths
-                    .iter()
-                    .all(|p| path_within_root(&self.canonical_root, p, false))
-                {
-                    return PermissionResult::reject(Some(
-                        "Shell denied: working directory or path is outside the scoped repository."
-                            .into(),
-                    ));
-                }
-                PermissionResult::approve_once()
-            }
+            Some(PermissionRequestKind::Shell) => PermissionResult::reject(Some(
+                "Shell denied: repository-scoped tool policy permits in-repo file tools only."
+                    .into(),
+            )),
             _ => PermissionResult::reject(Some(
                 "Tool permission denied by repository-scoped policy.".into(),
             )),
@@ -185,8 +188,13 @@ impl PermissionHandler for ScopedRepoPermissionHandler {
 }
 
 fn collect_request_paths(value: &serde_json::Value) -> Vec<String> {
-    const SINGLE_KEYS: [&str; 9] = [
+    // Covers SDK 1.0.35 wire fields (`PermissionRequestRead::path` / `resolvedPath`,
+    // `PermissionRequestWrite::fileName` / `resolvedPath`) plus fallback path keys.
+    const SINGLE_KEYS: [&str; 12] = [
         "path",
+        "resolvedPath",
+        "fileName",
+        "file_name",
         "filePath",
         "file_path",
         "file",
@@ -196,7 +204,7 @@ fn collect_request_paths(value: &serde_json::Value) -> Vec<String> {
         "workingDirectory",
         "directory",
     ];
-    const LIST_KEYS: [&str; 2] = ["paths", "files"];
+    const LIST_KEYS: [&str; 3] = ["paths", "files", "possiblePaths"];
     let mut out = Vec::new();
     let Some(obj) = value.as_object() else {
         return out;
@@ -610,7 +618,13 @@ pub fn session_config_with_policy(
         ToolPolicy::AllowAll => {
             let mut c =
                 SessionConfig::default().with_permission_handler(Arc::new(ApproveAllHandler));
-            c.available_tools = None;
+            let tools = ToolSet::new()
+                .add_builtin("*")
+                .and_then(|set| set.add_mcp("*"))
+                .and_then(|set| set.add_custom("*"))
+                .map_err(|_| Failure::InvalidContext)?
+                .into_vec();
+            c.available_tools = Some(tools);
             c
         }
         ToolPolicy::ScopedRepo {
@@ -626,7 +640,11 @@ pub fn session_config_with_policy(
                 ScopedRepoPermissionHandler::new(canonical.clone(), *read_only),
             ));
             c.working_directory = Some(canonical);
-            c.available_tools = None;
+            let tools = ToolSet::new()
+                .add_builtin("*")
+                .map_err(|_| Failure::InvalidContext)?
+                .into_vec();
+            c.available_tools = Some(tools);
             c
         }
     };
@@ -850,7 +868,17 @@ mod tests {
             cfg.working_directory,
             Some(std::fs::canonicalize(root.path()).unwrap())
         );
-        assert_eq!(cfg.available_tools, None);
+        // ClientMode::Empty requires an explicit source-qualified available_tools list.
+        assert_eq!(cfg.available_tools, Some(vec!["builtin:*".to_owned()]));
+        let allow_all_cfg = session_config_with_policy("gpt-4.1", &ToolPolicy::AllowAll).unwrap();
+        assert_eq!(
+            allow_all_cfg.available_tools,
+            Some(vec![
+                "builtin:*".to_owned(),
+                "mcp:*".to_owned(),
+                "custom:*".to_owned()
+            ])
+        );
 
         // Non-existent repo root is rejected.
         assert!(matches!(
@@ -883,10 +911,10 @@ mod tests {
             ..Default::default()
         };
 
-        // Read-only (PR review): allows in-repo read, denies out-of-repo, traversal, write, shell.
+        // Read-only (PR review): uses SDK PermissionRequestRead (`path`, `resolvedPath`).
         assert!(is_approved(ro.evaluate(&req(
             PermissionRequestKind::Read,
-            json!({"permissionRequest": {"path": "README.md"}})
+            json!({"permissionRequest": {"path": "README.md", "resolvedPath": in_file.to_string_lossy()}})
         ))));
         assert!(!is_approved(ro.evaluate(&req(
             PermissionRequestKind::Read,
@@ -898,36 +926,48 @@ mod tests {
         ))));
         assert!(!is_approved(ro.evaluate(&req(
             PermissionRequestKind::Write,
-            json!({"permissionRequest": {"path": "README.md"}})
+            json!({"permissionRequest": {"fileName": "README.md"}})
         ))));
         assert!(!is_approved(ro.evaluate(&req(
             PermissionRequestKind::Shell,
-            json!({"permissionRequest": {"cwd": root.path().to_string_lossy()}})
+            json!({"permissionRequest": {"fullCommandText": "git status", "possiblePaths": [], "possibleUrls": []}})
         ))));
-        // Managed policy always blocks auto-approval.
+        // Managed policy (top-level or nested) and sandbox bypass always block auto-approval.
         let mut managed = req(
             PermissionRequestKind::Read,
             json!({"permissionRequest": {"path": "README.md"}}),
         );
         managed.managed_approval_required = Some(true);
         assert!(!is_approved(ro.evaluate(&managed)));
+        assert!(!is_approved(ro.evaluate(&req(
+            PermissionRequestKind::Read,
+            json!({"permissionRequest": {"path": "README.md", "managedApprovalRequired": true}})
+        ))));
+        assert!(!is_approved(rw.evaluate(&req(
+            PermissionRequestKind::Write,
+            json!({"permissionRequest": {"fileName": "src/new.rs", "requestSandboxBypass": true}})
+        ))));
 
-        // Read-write (Crew): allows in-repo write (including new file) and shell, denies out-of-repo.
+        // Read-write (Crew): uses SDK PermissionRequestWrite (`fileName`, `resolvedPath`), denies Shell.
         assert!(is_approved(rw.evaluate(&req(
             PermissionRequestKind::Write,
-            json!({"permissionRequest": {"path": "src/new_file.rs"}})
+            json!({"permissionRequest": {"fileName": "src/new_file.rs"}})
         ))));
         assert!(is_approved(rw.evaluate(&req(
-            PermissionRequestKind::Shell,
-            json!({"permissionRequest": {"cwd": root.path().to_string_lossy()}})
+            PermissionRequestKind::Write,
+            json!({"permissionRequest": {"fileName": "README.md", "resolvedPath": in_file.to_string_lossy()}})
         ))));
         assert!(!is_approved(rw.evaluate(&req(
             PermissionRequestKind::Write,
-            json!({"permissionRequest": {"path": out_file.to_string_lossy()}})
+            json!({"permissionRequest": {"fileName": out_file.to_string_lossy()}})
+        ))));
+        assert!(!is_approved(rw.evaluate(&req(
+            PermissionRequestKind::Write,
+            json!({"permissionRequest": {"fileName": "README.md", "resolvedPath": out_file.to_string_lossy()}})
         ))));
         assert!(!is_approved(rw.evaluate(&req(
             PermissionRequestKind::Shell,
-            json!({"permissionRequest": {"cwd": outside.path().to_string_lossy()}})
+            json!({"permissionRequest": {"fullCommandText": "cat ~/.ssh/id_rsa", "possiblePaths": [], "possibleUrls": []}})
         ))));
     }
 

@@ -80,15 +80,19 @@ test('a PR review can be re-run from a saved result while keeping its metadata a
   // Two results exist, while prReviewRuns still records only the original captured review.
   expect(results).toHaveLength(2)
   expect(reviews).toHaveLength(1)
-  expect(results.find(row => row._id === rerun.id)).toMatchObject({
+  const storedRerun = results.find(row => row._id === rerun.id)
+  expect(storedRerun).toMatchObject({
     category: 'pr-review',
     metadata: {
       owner: review.owner,
       repo: review.repo,
       prNumber: review.prNumber,
       ghAccount: input.account,
+      rerunFromResultId: source.id,
+      unverifiedHead: true,
     },
   })
+  expect(storedRerun?.metadata).not.toHaveProperty('reviewedHeadSha')
   expect(await t.query(api.copilotResults.countActive, {})).toEqual({ pending: 2, running: 0 })
 })
 

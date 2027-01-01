@@ -548,6 +548,27 @@ impl CrewView {
         self.projects.iter().any(|project| project.id == id)
     }
 
+    /// Synchronize live replying badges across all open Crew project tabs
+    /// (including inactive tabs whose replies completed in the background).
+    pub(crate) fn refresh_tab_badges(&self, tabs: &mut crate::shell::navigation::Tabs) {
+        for tab in &mut tabs.items {
+            let Some(project_id) = tab.key.strip_prefix("crew:") else {
+                continue;
+            };
+            if project_id == "home" {
+                continue;
+            }
+            tab.badge = self
+                .replying(project_id)
+                .then(|| crate::shell::navigation::Badge {
+                    count: 1,
+                    unseen: 0,
+                    progress: None,
+                    tooltip: "Copilot is replying".into(),
+                });
+        }
+    }
+
     pub(super) fn tools_enabled(&self, project_id: &str) -> bool {
         self.allow_tools.get(project_id).copied().unwrap_or(false)
     }

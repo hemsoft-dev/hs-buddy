@@ -710,7 +710,11 @@ impl ResultsView {
                     "Configure a local repo root in Settings → Accounts to enable read-only repo tools.",
                 ));
             }
-            detail = detail.child(scope_row);
+            detail = detail.child(scope_row).child(
+                div().text_xs().text_color(muted).child(
+                    "Re-running a saved PR review uses the stored prompt (plus read-only local repo files if enabled) and does not re-fetch the live PR diff, so re-run outputs cannot be published directly to the PR.",
+                ),
+            );
         }
         detail = detail.children(self.rerun_status(cx));
         detail = detail.child(self.publication_controls(cx));

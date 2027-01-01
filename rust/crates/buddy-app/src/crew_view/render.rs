@@ -318,7 +318,7 @@ impl CrewView {
             .child(
                 Checkbox::new("crew-allow-tools")
                     .label(format!(
-                        "Allow repo tools (scoped to {})",
+                        "Allow repo file tools (scoped to {})",
                         project.display_name
                     ))
                     .checked(enabled)
@@ -333,7 +333,7 @@ impl CrewView {
                         .id("crew-tools-active-badge")
                         .role(gpui_kit::Role::Status)
                         .aria_label(format!(
-                            "Repo tools enabled, scoped to {}",
+                            "Repo file tools enabled, scoped to {}",
                             project.git_root.display()
                         ))
                         .test_support()
@@ -348,7 +348,7 @@ impl CrewView {
                         .text_xs()
                         .text_color(theme.warning)
                         .child(format!(
-                            "Repo tools enabled · {}",
+                            "Repo file tools enabled (shell denied) · {}",
                             project.git_root.display()
                         )),
                 )

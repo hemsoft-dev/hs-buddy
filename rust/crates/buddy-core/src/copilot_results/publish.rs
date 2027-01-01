@@ -32,6 +32,16 @@ impl Publication {
             .metadata
             .as_ref()
             .ok_or("This saved review has no PR destination.")?;
+        if metadata
+            .get("unverifiedHead")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+            || metadata.get("rerunFromResultId").is_some()
+        {
+            return Err(
+                "Re-run PR reviews cannot be published because they do not re-capture the live PR diff. Start a fresh review from the pull request to publish.",
+            );
+        }
         let owner = metadata["owner"]
             .as_str()
             .or_else(|| metadata["org"].as_str())
@@ -175,6 +185,8 @@ mod tests {
             json!({"metadata":{"org":"fixture-org","repo":"repo","prNumber":1.5}}),
             json!({"metadata":{"owner":"other","org":"fixture-org","repo":"repo","prNumber":7}}),
             json!({"metadata":{"org":"fixture-org","repo":"repo","prNumber":7,"ghAccount":"missing"}}),
+            json!({"metadata":{"owner":"fixture-org","repo":"native-demo","prNumber":7,"ghAccount":"fixture-user","unverifiedHead":true}}),
+            json!({"metadata":{"owner":"fixture-org","repo":"native-demo","prNumber":7,"ghAccount":"fixture-user","rerunFromResultId":"source-id"}}),
         ] {
             let mut value = serde_json::to_value(json!({"_id":"saved-review", "prompt":"prompt", "status":"completed", "result":"answer", "category":"pr-review", "createdAt":1, "metadata":{"org":"fixture-org","repo":"native-demo","prNumber":7}})).unwrap();
             for (key, value_patch) in patch.as_object().unwrap() {

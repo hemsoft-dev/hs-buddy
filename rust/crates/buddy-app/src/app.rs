@@ -1220,18 +1220,18 @@ impl BuddyApp {
         })
         .detach();
         cx.observe(&self.crew_view, |this, entity, cx| {
+            entity.read(cx).refresh_tab_badges(&mut this.tabs);
             if this.active_section == Some(Section::Crew)
                 && !this.folder_open
                 && this.tabs.active.is_some()
             {
-                let _ = entity;
                 let dest = this.destination(this.active_section, cx);
                 if dest.key != "crew:home" && this.tabs.active.as_deref() == Some("crew:home") {
                     this.tabs.close("crew:home");
                 }
                 this.tabs.open(dest);
-                cx.notify();
             }
+            cx.notify();
         })
         .detach();
         cx.observe(&self.browser_view, |this, entity, cx| {
