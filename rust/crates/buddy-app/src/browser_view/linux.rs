@@ -130,14 +130,17 @@ pub fn parent(raw: RawWindowHandle) -> Result<RawWindowHandle, Unavailable> {
         RawWindowHandle::Xcb(handle) => handle.window.get() as c_ulong,
         RawWindowHandle::Xlib(handle) => handle.window,
         RawWindowHandle::Wayland(_) => {
-            return Err(Unavailable(
-                "Web pages can't be embedded on Wayland yet.".into(),
-            ));
+            // Verified against wry 0.57 (`src/webkitgtk/mod.rs`): `InnerWebView::new_as_child`
+            // delegates unconditionally to X11 (`Self::new_x11`) and rejects Wayland handles
+            // with `Error::UnsupportedWindowHandle` because GTK3/WebKitGTK has no foreign-
+            // surface child-window embedding protocol equivalent to X11 `XReparentWindow`.
+            // Tracked upstream at https://github.com/tauri-apps/wry/issues/934.
+            return Err(Unavailable::wayland());
         }
         _ => return Err(no_window()),
     };
     if !gtk_ready() {
-        return Err(Unavailable("The web engine couldn't start.".into()));
+        return Err(Unavailable::new("The web engine couldn't start."));
     }
     // X window ids are server-wide, so GTK's own connection can parent to it.
     Ok(RawWindowHandle::Xlib(XlibWindowHandle::new(window)))
@@ -351,4 +354,24 @@ pub(super) fn page_pointer(window: &mut Window, position: Point<Pixels>, cx: &mu
         }),
         cx,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ptr::NonNull;
+
+    use raw_window_handle::{RawWindowHandle, WaylandWindowHandle};
+
+    use super::parent;
+    use crate::browser_view::host::{Unavailable, WAYLAND_TRACKING_URL};
+
+    #[test]
+    fn wayland_parent_returns_documented_automatic_fallback() {
+        let mut dummy = 0u8;
+        let handle = WaylandWindowHandle::new(NonNull::from(&mut dummy).cast());
+        let err = parent(RawWindowHandle::Wayland(handle)).unwrap_err();
+        assert_eq!(err, Unavailable::wayland());
+        assert!(err.auto_open_external);
+        assert!(err.message.contains(WAYLAND_TRACKING_URL));
+    }
 }

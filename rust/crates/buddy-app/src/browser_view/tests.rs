@@ -29,6 +29,7 @@ struct FakeHost {
     refuse: Option<Unavailable>,
     events: RefCell<Vec<mpsc::UnboundedSender<PageEvent>>>,
     checkers: RefCell<Vec<Arc<Checker>>>,
+    allowed_hosts: RefCell<Vec<Option<String>>>,
     /// Counts pumps when set; the engine then asks to be pumped, like GTK.
     pumps: Option<Cell<usize>>,
     /// What every page reports as its current address.
@@ -62,6 +63,12 @@ impl Page for FakePage {
     }
     fn reload(&self) {
         self.0.push("reload".into());
+    }
+    fn stop(&self) {
+        self.0.push("stop".into());
+    }
+    fn find(&self, query: &str, forward: bool) {
+        self.0.push(format!("find {query} {forward}"));
     }
     fn set_bounds(&self, bounds: Bounds<Pixels>) {
         self.0.push(format!(
@@ -104,6 +111,9 @@ impl Host for FakeHost {
         }
         self.events.borrow_mut().push(config.events);
         self.checkers.borrow_mut().push(config.checker);
+        self.allowed_hosts
+            .borrow_mut()
+            .push(config.allowed_internal_host);
         let own_zoom_error = Rc::new(RefCell::new(None));
         self.page_zoom_errors
             .borrow_mut()
@@ -140,7 +150,13 @@ impl FakeHost {
 
     /// The engine's own decision when the first page navigates by itself.
     fn navigate(&self, raw: &str) -> Step {
-        self.checkers.borrow()[0].navigation(raw)
+        self.navigate_page(0, raw)
+    }
+
+    /// The engine's own decision for a specific page index.
+    fn navigate_page(&self, page: usize, raw: &str) -> Step {
+        let allowed = self.allowed_hosts.borrow()[page].clone();
+        self.checkers.borrow()[page].navigation_for_tab(raw, allowed.as_deref())
     }
 
     fn pump_count(&self) -> usize {
@@ -717,8 +733,8 @@ fn a_disallowed_bookmark_opens_a_tab_that_explains(cx: &mut gpui_kit::TestAppCon
 #[gpui_kit::test]
 fn without_an_engine_the_tab_offers_the_system_browser(cx: &mut gpui_kit::TestAppContext) {
     let host = Rc::new(FakeHost {
-        refuse: Some(Unavailable(
-            "Web pages can't be embedded on Wayland yet.".into(),
+        refuse: Some(Unavailable::new(
+            "Web pages can't be embedded on Wayland yet.",
         )),
         ..FakeHost::default()
     });
@@ -807,11 +823,35 @@ fn toolbar_actions_reach_the_page(cx: &mut gpui_kit::TestAppContext) {
     let mut harness = open(cx, &host);
     shown(&mut harness);
     harness.update(|view, cx| view.open(PAGE, "", cx));
+    host.send(0, PageEvent::Loaded(PAGE.into()));
+    harness.visual.run_until_parked();
     host.log.take();
+
+    // Initially there is no back/forward history, so back() and forward() are no-ops.
+    assert!(!harness.read(|view| view.tabs[0].can_go_back()));
+    assert!(!harness.read(|view| view.tabs[0].can_go_forward()));
     harness.update(|view, cx| {
-        view.back();
-        view.forward();
+        view.back(cx);
+        view.forward(cx);
+    });
+    assert!(host.log.take().is_empty());
+
+    // Navigating to a second page enables Back, then going Back enables Forward.
+    host.send(0, PageEvent::Loaded(OTHER.into()));
+    harness.visual.run_until_parked();
+    assert!(harness.read(|view| view.tabs[0].can_go_back()));
+    assert!(!harness.read(|view| view.tabs[0].can_go_forward()));
+
+    harness.update(|view, cx| view.back(cx));
+    host.send(0, PageEvent::Loaded(PAGE.into()));
+    harness.visual.run_until_parked();
+    assert!(!harness.read(|view| view.tabs[0].can_go_back()));
+    assert!(harness.read(|view| view.tabs[0].can_go_forward()));
+
+    harness.update(|view, cx| {
+        view.forward(cx);
         view.reload(cx);
+        view.stop(cx);
         view.zoom_by(-10.0, cx);
     });
     assert_eq!(
@@ -820,6 +860,7 @@ fn toolbar_actions_reach_the_page(cx: &mut gpui_kit::TestAppContext) {
             "back",
             "forward",
             "reload",
+            "stop",
             &format!("zoom {}", browser::ZOOM_RANGE.0)
         ]
     );
@@ -1470,8 +1511,8 @@ fn alt_keys_pass_a_refused_tab_by(cx: &mut gpui_kit::TestAppContext) {
 #[gpui_kit::test]
 fn alt_keys_pass_a_tab_without_an_engine_by(cx: &mut gpui_kit::TestAppContext) {
     let host = Rc::new(FakeHost {
-        refuse: Some(Unavailable(
-            "Web pages can't be embedded on Wayland yet.".into(),
+        refuse: Some(Unavailable::new(
+            "Web pages can't be embedded on Wayland yet.",
         )),
         ..FakeHost::default()
     });
@@ -1580,4 +1621,198 @@ fn active_tab_context_sanitizes_credentials_and_query_params(cx: &mut gpui_kit::
         h.read(|view| view.active_tab_context()),
         Some((None, "Blocked".into()))
     );
+}
+
+#[gpui_kit::test]
+fn stop_and_reload_toggle_and_native_history_overrides_stack(cx: &mut gpui_kit::TestAppContext) {
+    let host = Rc::new(FakeHost::default());
+    let mut harness = open(cx, &host);
+    shown(&mut harness);
+    harness.update(|view, cx| view.open(PAGE, "Home", cx));
+
+    // While loading a live page, Stop replaces Reload.
+    assert!(harness.read(|view| view.tabs[0].loading));
+    assert!(harness.visual.debug_bounds("browser-stop").is_some());
+    assert!(harness.visual.debug_bounds("browser-reload").is_none());
+
+    // Stopping cancels loading, invokes page.stop(), and restores Reload.
+    host.log.take();
+    harness.update(|view, cx| view.stop(cx));
+    assert_eq!(host.log.take(), ["stop"]);
+    assert!(!harness.read(|view| view.tabs[0].loading));
+    assert!(harness.visual.debug_bounds("browser-stop").is_none());
+    assert!(harness.visual.debug_bounds("browser-reload").is_some());
+
+    // Reload transitions back to loading (Stop button).
+    harness.update(|view, cx| view.reload(cx));
+    assert!(harness.read(|view| view.tabs[0].loading));
+    assert!(harness.visual.debug_bounds("browser-stop").is_some());
+
+    // Loaded clears loading back to Reload.
+    host.send(0, PageEvent::Loaded(PAGE.into()));
+    harness.visual.run_until_parked();
+    assert!(!harness.read(|view| view.tabs[0].loading));
+    assert!(harness.visual.debug_bounds("browser-reload").is_some());
+
+    // Native engine history events authoritatively drive can_go_back/can_go_forward.
+    host.send(
+        0,
+        PageEvent::History {
+            can_go_back: true,
+            can_go_forward: true,
+        },
+    );
+    harness.visual.run_until_parked();
+    assert!(harness.read(|view| view.tabs[0].can_go_back() && view.tabs[0].can_go_forward()));
+    host.send(
+        0,
+        PageEvent::History {
+            can_go_back: false,
+            can_go_forward: false,
+        },
+    );
+    harness.visual.run_until_parked();
+    assert!(harness.read(|view| !view.tabs[0].can_go_back() && !view.tabs[0].can_go_forward()));
+}
+
+#[gpui_kit::test]
+fn find_bar_opens_searches_page_and_closes_cleanly(cx: &mut gpui_kit::TestAppContext) {
+    let host = Rc::new(FakeHost::default());
+    let mut harness = open(cx, &host);
+    shown(&mut harness);
+    harness.update(|view, cx| view.open(PAGE, "Docs", cx));
+    host.send(0, PageEvent::Loaded(PAGE.into()));
+    harness.visual.run_until_parked();
+    host.log.take();
+
+    assert!(harness.visual.debug_bounds("browser-find-bar").is_none());
+    let view = harness.view.clone();
+    harness.visual.update(|window, cx| {
+        view.update(cx, |this, cx| this.open_find_bar(window, cx));
+    });
+    harness.visual.run_until_parked();
+    assert!(harness.visual.debug_bounds("browser-find-bar").is_some());
+    assert!(
+        host.log
+            .take()
+            .iter()
+            .any(|entry| entry.starts_with("bounds "))
+    );
+
+    harness.visual.update(|window, cx| {
+        view.update(cx, |this, cx| {
+            this.find_input
+                .update(cx, |input, cx| input.set_value("fixture", window, cx));
+            this.find_in_page(true, cx);
+            this.find_in_page(false, cx);
+        });
+    });
+    harness.visual.run_until_parked();
+    assert_eq!(host.log.take(), ["find fixture true", "find fixture false"]);
+
+    harness.visual.update(|window, cx| {
+        view.update(cx, |this, cx| this.close_find_bar(window, cx));
+    });
+    harness.visual.run_until_parked();
+    assert!(harness.visual.debug_bounds("browser-find-bar").is_none());
+    let close_log = host.log.take();
+    assert!(
+        close_log.iter().any(|entry| entry == "find  true"),
+        "{close_log:?}"
+    );
+    assert!(
+        close_log.iter().any(|entry| entry.starts_with("bounds ")),
+        "{close_log:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn internal_host_opt_in_is_tab_scoped_reversible_and_never_offered_on_redirects(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let host = Rc::new(FakeHost::default());
+    let mut harness = open(cx, &host);
+    shown(&mut harness);
+
+    // 1. Direct open of an untrusted localhost dashboard is blocked and offers opt-in trust.
+    harness.update(|view, cx| view.open("http://127.0.0.1:4310/", "Local Dash", cx));
+    let notice = harness.read(|view| view.tabs[0].notice.clone()).unwrap();
+    assert_eq!(notice.text, Blocked::Internal.to_string());
+    assert_eq!(notice.trust_host.as_deref(), Some("127.0.0.1"));
+    assert!(
+        harness
+            .visual
+            .debug_bounds("browser-notice-trust")
+            .is_some()
+    );
+    assert!(host.log.take().is_empty());
+
+    // 2. Trusting the host persists it, starts the page scoped to 127.0.0.1 ONLY,
+    // and keeps lateral internal pivots blocked.
+    harness.update(|view, cx| view.trust_active_host(cx));
+    assert_eq!(harness.saved().trusted_hosts, vec!["127.0.0.1".to_owned()]);
+    assert!(host.log.has("create http://127.0.0.1:4310/"));
+    assert_eq!(
+        host.navigate_page(0, "http://127.0.0.1:4310/api"),
+        Step::Allow
+    );
+    assert_eq!(
+        host.navigate_page(0, "http://192.168.1.10/"),
+        Step::Block(Blocked::Internal)
+    );
+    assert_eq!(
+        host.navigate_page(0, "http://169.254.169.254/latest/meta-data"),
+        Step::Block(Blocked::Internal)
+    );
+
+    // 3. A public tab NEVER inherits global trusted_hosts and NEVER offers a trust button on redirect.
+    harness.update(|view, cx| view.open(PAGE, "Public", cx));
+    assert_eq!(
+        host.navigate_page(1, "http://127.0.0.1:4310/"),
+        Step::Block(Blocked::Internal)
+    );
+    host.send(
+        1,
+        PageEvent::Blocked {
+            raw: "http://127.0.0.1:4310/".into(),
+            reason: Blocked::Internal,
+        },
+    );
+    harness.visual.run_until_parked();
+    let public_notice = harness.read(|view| view.tabs[1].notice.clone()).unwrap();
+    assert_eq!(public_notice.trust_host, None);
+
+    // 4. Revoking trust tears down the local tab's page and removes the host from Session.
+    harness.update(|view, cx| {
+        view.select(Some(0), cx);
+        view.revoke_active_host_trust(cx);
+    });
+    assert!(harness.saved().trusted_hosts.is_empty());
+    assert!(harness.read(|view| view.tabs[0].page.is_none()));
+    assert_eq!(
+        harness.read(|view| view.tabs[0]
+            .notice
+            .as_ref()
+            .and_then(|n| n.trust_host.clone())),
+        Some("127.0.0.1".into())
+    );
+}
+
+#[gpui_kit::test]
+fn wayland_unavailable_automatically_falls_back_to_external_browser_with_tracking_link(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let host = Rc::new(FakeHost {
+        refuse: Some(Unavailable::wayland()),
+        ..FakeHost::default()
+    });
+    let mut harness = open(cx, &host);
+    shown(&mut harness);
+    harness.update(|view, cx| view.open(PAGE, "Docs", cx));
+
+    assert_eq!(harness.visual.opened_url().as_deref(), Some(PAGE));
+    let notice = harness.read(|view| view.tabs[0].notice.clone()).unwrap();
+    assert!(notice.text.contains("Opened in your external browser."));
+    assert!(notice.text.contains(host::WAYLAND_TRACKING_URL));
+    assert_eq!(notice.offer.as_ref().map(Url::as_str), Some(PAGE));
 }

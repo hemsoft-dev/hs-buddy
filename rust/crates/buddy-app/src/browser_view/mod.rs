@@ -27,9 +27,10 @@ use buddy_core::browser::{
 };
 use futures::StreamExt as _;
 use futures::channel::mpsc;
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
-    AnyView, AnyWindowHandle, App, Bounds, Context, Entity, FocusHandle, Global, Pixels, Window,
-    actions,
+    AnyView, AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, FocusHandle, Global,
+    Pixels, Window, actions,
 };
 use raw_window_handle::HasWindowHandle;
 
@@ -58,7 +59,15 @@ pub(super) const CONTEXT: &str = "BuddyBrowser";
 
 actions!(
     browser,
-    [NextTab, PreviousTab, CloseTab, ZoomPageIn, ZoomPageOut]
+    [
+        NextTab,
+        PreviousTab,
+        CloseTab,
+        ZoomPageIn,
+        ZoomPageOut,
+        FindInPage,
+        CloseFindBar
+    ]
 );
 
 /// Electron's `handleZoomKeydown` (`BrowserTabView.tsx`): Alt+= or Alt++ zooms
@@ -73,6 +82,8 @@ pub fn init(cx: &mut App) {
         gpui_kit::KeyBinding::new("alt-+", ZoomPageIn, context),
         gpui_kit::KeyBinding::new("alt-shift-=", ZoomPageIn, context),
         gpui_kit::KeyBinding::new("alt--", ZoomPageOut, context),
+        crate::key_binding::binding("secondary-f", FindInPage, context, cx),
+        gpui_kit::KeyBinding::new("escape", CloseFindBar, Some(CONTEXT)),
     ]);
 }
 
@@ -104,6 +115,15 @@ impl Overlays {
 pub(super) struct Notice {
     pub text: String,
     pub offer: Option<Url>,
+    /// Canonical internal host offered for explicit opt-in trust ONLY when the
+    /// user directly opened that internal URL (never on cross-origin redirects).
+    pub trust_host: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HistoryStep {
+    Back,
+    Forward,
 }
 
 pub(super) struct Tab {
@@ -122,6 +142,16 @@ pub(super) struct Tab {
     starting: bool,
     pub(super) bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     visible: bool,
+    /// Single internal host explicitly trusted for this tab, if any.
+    pub(super) allowed_internal_host: Option<String>,
+    /// Prevents repeating an automatic external fallback on the same tab.
+    auto_opened_external: bool,
+    /// Observed navigation stack for platforms without native history events.
+    history: Vec<String>,
+    history_index: usize,
+    pending_history_step: Option<HistoryStep>,
+    /// Authoritative `(can_go_back, can_go_forward)` reported by the engine.
+    native_history: Option<(bool, bool)>,
     /// The zoom the page's engine last took (`ENGINE_ZOOM` until it takes
     /// one). While it differs from the saved zoom, the page is given the
     /// saved zoom each time its tab is shown; see `catch_up_zoom`.
@@ -139,6 +169,64 @@ impl Tab {
             &self.title
         }
     }
+
+    pub(super) fn can_go_back(&self) -> bool {
+        if self.page.is_none() {
+            return false;
+        }
+        if let Some((back, _)) = self.native_history {
+            return back;
+        }
+        self.history_index > 0
+    }
+
+    pub(super) fn can_go_forward(&self) -> bool {
+        if self.page.is_none() {
+            return false;
+        }
+        if let Some((_, forward)) = self.native_history {
+            return forward;
+        }
+        self.history_index + 1 < self.history.len()
+    }
+
+    fn record_navigation(&mut self, url: &str) {
+        if self.history.is_empty() {
+            self.history.push(url.to_owned());
+            self.history_index = 0;
+            self.pending_history_step = None;
+            return;
+        }
+        match self.pending_history_step.take() {
+            Some(HistoryStep::Back) if self.history_index > 0 => {
+                self.history_index -= 1;
+                self.history[self.history_index] = url.to_owned();
+                return;
+            }
+            Some(HistoryStep::Forward) if self.history_index + 1 < self.history.len() => {
+                self.history_index += 1;
+                self.history[self.history_index] = url.to_owned();
+                return;
+            }
+            _ => {}
+        }
+        if self.history.get(self.history_index).map(String::as_str) == Some(url) {
+            return;
+        }
+        if self.history_index > 0
+            && self.history.get(self.history_index - 1).map(String::as_str) == Some(url)
+        {
+            self.history_index -= 1;
+            return;
+        }
+        if self.history.get(self.history_index + 1).map(String::as_str) == Some(url) {
+            self.history_index += 1;
+            return;
+        }
+        self.history.truncate(self.history_index + 1);
+        self.history.push(url.to_owned());
+        self.history_index = self.history.len() - 1;
+    }
 }
 
 pub struct BrowserView {
@@ -153,6 +241,8 @@ pub struct BrowserView {
     /// The saved zoom: what the zoom keys and buttons set and the session
     /// keeps. Each page records the zoom it has (`Tab::applied_zoom`).
     pub(super) zoom: f64,
+    /// Explicitly trusted localhost, LAN, or Tailscale hosts persisted in session.
+    pub(super) trusted_hosts: Vec<String>,
     fixture: Option<FixtureOrigin>,
     audit: Option<PathBuf>,
     window: AnyWindowHandle,
@@ -162,6 +252,9 @@ pub struct BrowserView {
     following: bool,
     /// The last open was refused because `MAX_TABS` tabs are open.
     pub(super) full: bool,
+    /// Cross-platform in-page Find bar state.
+    pub(super) find_open: bool,
+    pub(super) find_input: Entity<InputState>,
     next_id: u64,
     /// The tab shortcuts need the keyboard inside the browser. Buttons don't
     /// take focus on a click, so clicking a tab gives it to the browser.
@@ -196,6 +289,13 @@ impl BrowserView {
         let fixture = checker.fixture().cloned();
         let isolated = std::env::var_os(buddy_core::config::CONFIG_PATH_ENV).is_some();
         let session = Session::load(&Settings::global(cx).config, fixture.as_ref());
+        let find_input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in page…"));
+        cx.subscribe(&find_input, |this, _, event: &InputEvent, cx| match event {
+            InputEvent::Change => this.find_in_page(true, cx),
+            InputEvent::PressEnter { shift, .. } => this.find_in_page(!*shift, cx),
+            _ => {}
+        })
+        .detach();
         cx.observe_global::<Overlays>(|this, cx| this.sync(cx))
             .detach();
         let mut view = Self {
@@ -207,6 +307,7 @@ impl BrowserView {
             shown: false,
             global_tabs: false,
             zoom: session.zoom,
+            trusted_hosts: session.trusted_hosts,
             fixture,
             audit: isolated
                 .then(|| std::env::var_os(AUDIT_FILE_ENV).map(PathBuf::from))
@@ -216,13 +317,18 @@ impl BrowserView {
             pumping: false,
             following: false,
             full: false,
+            find_open: false,
+            find_input,
             next_id: 0,
             focus: cx.focus_handle(),
             showed_home: false,
         };
         for saved in session.tabs {
             let origin = saved.origin_url.unwrap_or_else(|| saved.url.clone());
-            let tab = view.tab(origin, saved.url, saved.title, cx);
+            let allowed = view
+                .trusted_host_for_direct_open(&origin)
+                .or_else(|| view.trusted_host_for_direct_open(&saved.url));
+            let tab = view.tab(origin, saved.url, saved.title, allowed, cx);
             view.tabs.push(tab);
         }
         view.active = session.active;
@@ -240,9 +346,16 @@ impl BrowserView {
         self.sync(cx);
     }
 
+    fn trusted_host_for_direct_open(&self, raw: &str) -> Option<String> {
+        let url = Url::parse(raw.trim()).ok()?;
+        let host = browser::host_key(&url)?;
+        self.trusted_hosts.contains(&host).then_some(host)
+    }
+
     /// Opens `raw` in a new tab, or hands a `mailto:` link to the system.
     pub fn open(&mut self, raw: &str, title: &str, cx: &mut Context<Self>) {
-        let target = browser::classify(raw, self.fixture.as_ref());
+        let allowed = self.trusted_host_for_direct_open(raw);
+        let target = browser::classify_for_tab(raw, self.fixture.as_ref(), allowed.as_deref());
         if let Ok(Target::Web(url)) = &target
             && let Some(index) = self
                 .tabs
@@ -268,16 +381,26 @@ impl BrowserView {
             Ok(Target::Blank) => {}
             Ok(Target::Web(url)) => {
                 let url = url.to_string();
-                let tab = self.tab(url.clone(), url, title.to_string(), cx);
+                let tab = self.tab(url.clone(), url, title.to_string(), allowed, cx);
                 self.tabs.push(tab);
                 self.select(Some(self.tabs.len() - 1), cx);
             }
             Err(reason) => {
                 self.record(raw, &reason);
-                let mut tab = self.tab(raw.to_string(), raw.to_string(), title.to_string(), cx);
+                let trust_host = matches!(reason, Blocked::Internal)
+                    .then(|| browser::trustable_internal_host(raw))
+                    .flatten();
+                let mut tab = self.tab(
+                    raw.to_string(),
+                    raw.to_string(),
+                    title.to_string(),
+                    None,
+                    cx,
+                );
                 tab.notice = Some(Notice {
                     text: reason.to_string(),
                     offer: None,
+                    trust_host,
                 });
                 self.tabs.push(tab);
                 self.select(Some(self.tabs.len() - 1), cx);
@@ -291,6 +414,7 @@ impl BrowserView {
         origin_url: String,
         url: String,
         title: String,
+        allowed_internal_host: Option<String>,
         cx: &mut Context<Self>,
     ) -> Tab {
         self.next_id += 1;
@@ -349,6 +473,12 @@ impl BrowserView {
             starting: false,
             bounds: Rc::default(),
             visible: false,
+            allowed_internal_host,
+            auto_opened_external: false,
+            history: Vec::new(),
+            history_index: 0,
+            pending_history_step: None,
+            native_history: None,
             applied_zoom: ENGINE_ZOOM,
             zoom_error: None,
         }
@@ -356,6 +486,9 @@ impl BrowserView {
 
     pub(super) fn select(&mut self, active: Option<usize>, cx: &mut Context<Self>) {
         self.active = active.filter(|index| *index < self.tabs.len());
+        if self.active.is_none() {
+            self.find_open = false;
+        }
         self.save(cx);
         self.sync(cx);
     }
@@ -417,7 +550,11 @@ impl BrowserView {
             // tab's first layout (a frame): before it, a new tab has no area,
             // so its page was still created hidden, and stayed black (#875).
             && (tab.bounds.get().is_some() || !self.host.shows_at_creation())
-            && let Ok(Target::Web(url)) = browser::classify(&tab.url, self.fixture.as_ref())
+            && let Ok(Target::Web(url)) = browser::classify_for_tab(
+                &tab.url,
+                self.fixture.as_ref(),
+                tab.allowed_internal_host.as_deref(),
+            )
         {
             let id = tab.id;
             self.check(id, url, cx);
@@ -434,12 +571,13 @@ impl BrowserView {
         let tab = &mut self.tabs[index];
         tab.starting = tab.page.is_none();
         tab.loading = true;
+        let allowed = tab.allowed_internal_host.clone();
         self.watch_load(id, cx);
         let checker = self.checker.clone();
         let target = url.clone();
         let result = cx
             .background_executor()
-            .spawn(async move { checker.check(&target) });
+            .spawn(async move { checker.check_for_tab(&target, allowed.as_deref()) });
         cx.spawn(async move |this, cx| {
             let result = result.await;
             let _ = this.update(cx, |this, cx| this.checked(id, url, result, cx));
@@ -506,6 +644,7 @@ impl BrowserView {
             url,
             bounds: tab.bounds.get().unwrap_or_default(),
             checker: self.checker.clone(),
+            allowed_internal_host: tab.allowed_internal_host.clone(),
             events: tab.events.clone(),
             visible,
             shortcuts: keys::claimed(cx),
@@ -538,14 +677,36 @@ impl BrowserView {
                 tab.page = Some(page);
                 tab.applied_zoom = ENGINE_ZOOM;
                 tab.zoom_error = None;
+                let initial = tab.url.clone();
+                tab.record_navigation(&initial);
                 self.start_pump(cx);
                 self.start_following(cx);
             }
             Err(unavailable) => {
+                let offer = match browser::classify_for_tab(
+                    &tab.url,
+                    self.fixture.as_ref(),
+                    tab.allowed_internal_host.as_deref(),
+                ) {
+                    Ok(Target::Web(url)) => Some(url),
+                    _ => None,
+                };
                 tab.loading = false;
+                let text = if unavailable.auto_open_external {
+                    if let Some(url) = &offer
+                        && !tab.auto_opened_external
+                    {
+                        tab.auto_opened_external = true;
+                        cx.open_url(url.as_str());
+                    }
+                    format!("Opened in your external browser. {unavailable}")
+                } else {
+                    format!("{unavailable} Open it externally instead.")
+                };
                 tab.notice = Some(Notice {
-                    text: format!("{unavailable} Open it externally instead."),
-                    offer: Url::parse(&tab.url).ok(),
+                    text,
+                    offer,
+                    trust_host: None,
                 });
             }
         }
@@ -603,6 +764,7 @@ impl BrowserView {
                     tab.notice = Some(Notice {
                         text: STALLED.into(),
                         offer: Url::parse(&tab.url).ok(),
+                        trust_host: None,
                     });
                     cx.notify();
                 }
@@ -643,10 +805,15 @@ impl BrowserView {
             };
             if current != tab.url
                 && matches!(
-                    browser::classify(&current, self.fixture.as_ref()),
+                    browser::classify_for_tab(
+                        &current,
+                        self.fixture.as_ref(),
+                        tab.allowed_internal_host.as_deref()
+                    ),
                     Ok(Target::Web(_))
                 )
             {
+                tab.record_navigation(&current);
                 tab.url = current;
                 changed = true;
             }
@@ -667,7 +834,11 @@ impl BrowserView {
                 let tab = &mut self.tabs[index];
                 tab.loading = true;
                 if matches!(
-                    browser::classify(&raw, self.fixture.as_ref()),
+                    browser::classify_for_tab(
+                        &raw,
+                        self.fixture.as_ref(),
+                        tab.allowed_internal_host.as_deref()
+                    ),
                     Ok(Target::Web(_))
                 ) {
                     tab.url = raw;
@@ -684,9 +855,14 @@ impl BrowserView {
                     tab.notice = None;
                 }
                 if matches!(
-                    browser::classify(&raw, self.fixture.as_ref()),
+                    browser::classify_for_tab(
+                        &raw,
+                        self.fixture.as_ref(),
+                        tab.allowed_internal_host.as_deref()
+                    ),
                     Ok(Target::Web(_))
                 ) {
+                    tab.record_navigation(&raw);
                     tab.url = raw;
                 }
                 self.save(cx);
@@ -694,6 +870,12 @@ impl BrowserView {
             PageEvent::Title(title) => {
                 self.tabs[index].title = title;
                 self.save(cx);
+            }
+            PageEvent::History {
+                can_go_back,
+                can_go_forward,
+            } => {
+                self.tabs[index].native_history = Some((can_go_back, can_go_forward));
             }
             PageEvent::Blocked { raw, reason } => self.refuse(id, &raw, reason, cx),
             PageEvent::External(url) => self.offer(id, url, cx),
@@ -707,24 +889,47 @@ impl BrowserView {
         if let Some(index) = self.index_of(id) {
             // The notice offers what its text asks for: the page for a
             // download, the pop-up's own address for a pop-up. Only a web
-            // address the policy admits is offered.
+            // address the tab's policy admits is offered.
             let offer = match reason {
-                Blocked::Download => self.web(&self.tabs[index].url),
-                Blocked::Popup => self.web(raw),
+                Blocked::Download => {
+                    let tab = &self.tabs[index];
+                    self.web_for_tab(tab, &tab.url)
+                }
+                Blocked::Popup => {
+                    let tab = &self.tabs[index];
+                    self.web_for_tab(tab, raw)
+                }
                 _ => None,
             };
             let tab = &mut self.tabs[index];
+            // Offer explicit internal-host trust ONLY on the tab's own initial
+            // direct open (never on cross-origin redirects or subframes from a
+            // live page).
+            let trust_host = if matches!(reason, Blocked::Internal) && tab.page.is_none() {
+                let origin_host = Url::parse(&tab.origin_url)
+                    .ok()
+                    .and_then(|url| browser::host_key(&url));
+                let candidate = browser::trustable_internal_host(raw);
+                candidate.filter(|host| origin_host.as_deref() == Some(host.as_str()))
+            } else {
+                None
+            };
             tab.loading = false;
             tab.notice = Some(Notice {
                 text: reason.to_string(),
                 offer,
+                trust_host,
             });
         }
         cx.notify();
     }
 
-    fn web(&self, raw: &str) -> Option<Url> {
-        match browser::classify(raw, self.fixture.as_ref()) {
+    fn web_for_tab(&self, tab: &Tab, raw: &str) -> Option<Url> {
+        match browser::classify_for_tab(
+            raw,
+            self.fixture.as_ref(),
+            tab.allowed_internal_host.as_deref(),
+        ) {
             Ok(Target::Web(url)) => Some(url),
             _ => None,
         }
@@ -735,6 +940,7 @@ impl BrowserView {
             self.tabs[index].notice = Some(Notice {
                 text: "This link opens in another app.".into(),
                 offer: Some(url),
+                trust_host: None,
             });
         }
         cx.notify();
@@ -773,16 +979,49 @@ impl BrowserView {
         cx.notify();
     }
 
-    pub(super) fn back(&mut self) {
-        if let Some(page) = self.active_tab().and_then(|tab| tab.page.as_ref()) {
+    pub(super) fn back(&mut self, cx: &mut Context<Self>) {
+        let Some(index) = self.active else {
+            return;
+        };
+        let tab = &mut self.tabs[index];
+        if !tab.can_go_back() {
+            return;
+        }
+        if let Some(page) = &tab.page {
+            tab.pending_history_step = Some(HistoryStep::Back);
             page.back();
+            cx.notify();
         }
     }
 
-    pub(super) fn forward(&mut self) {
-        if let Some(page) = self.active_tab().and_then(|tab| tab.page.as_ref()) {
-            page.forward();
+    pub(super) fn forward(&mut self, cx: &mut Context<Self>) {
+        let Some(index) = self.active else {
+            return;
+        };
+        let tab = &mut self.tabs[index];
+        if !tab.can_go_forward() {
+            return;
         }
+        if let Some(page) = &tab.page {
+            tab.pending_history_step = Some(HistoryStep::Forward);
+            page.forward();
+            cx.notify();
+        }
+    }
+
+    /// Stops an in-flight load and cancels its stall timer.
+    pub(super) fn stop(&mut self, cx: &mut Context<Self>) {
+        let Some(index) = self.active else {
+            return;
+        };
+        let tab = &mut self.tabs[index];
+        if let Some(page) = &tab.page {
+            page.stop();
+        }
+        tab.loading = false;
+        tab.load += 1;
+        tab.pending_history_step = None;
+        cx.notify();
     }
 
     /// Reload, or retry a tab that never started.
@@ -795,17 +1034,124 @@ impl BrowserView {
         if tab.starting {
             return;
         }
+        let id = tab.id;
         tab.notice = None;
-        match &tab.page {
-            Some(page) => page.reload(),
+        match tab.page.clone() {
+            Some(page) => {
+                tab.loading = true;
+                self.watch_load(id, cx);
+                page.reload();
+            }
             None => {
-                if let Ok(Target::Web(url)) = browser::classify(&tab.url, self.fixture.as_ref()) {
-                    let id = tab.id;
+                if let Ok(Target::Web(url)) = browser::classify_for_tab(
+                    &tab.url,
+                    self.fixture.as_ref(),
+                    tab.allowed_internal_host.as_deref(),
+                ) {
                     self.check(id, url, cx);
                 }
             }
         }
         cx.notify();
+    }
+
+    pub(crate) fn find_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let handled = self.shown && self.active_tab().is_some_and(|tab| tab.page.is_some());
+        if handled {
+            self.open_find_bar(window, cx);
+        }
+        handled
+    }
+
+    pub(super) fn open_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_tab().is_none_or(|tab| tab.page.is_none()) {
+            return;
+        }
+        self.find_open = true;
+        self.find_input
+            .update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    pub(super) fn close_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.find_open {
+            return;
+        }
+        self.find_open = false;
+        if let Some(page) = self.active_tab().and_then(|tab| tab.page.as_ref()) {
+            page.find("", true);
+        }
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    pub(super) fn find_in_page(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let query = self.find_input.read(cx).value().to_string();
+        if let Some(page) = self.active_tab().and_then(|tab| tab.page.as_ref()) {
+            page.find(&query, forward);
+        }
+    }
+
+    /// Explicitly trusts the active tab's directly opened internal host and loads it.
+    pub(super) fn trust_active_host(&mut self, cx: &mut Context<Self>) {
+        let Some(index) = self.active else {
+            return;
+        };
+        let Some(host) = self.tabs[index]
+            .notice
+            .as_ref()
+            .and_then(|notice| notice.trust_host.clone())
+            .and_then(|host| browser::normalize_trusted_host(&host))
+        else {
+            return;
+        };
+        if self.tabs[index].page.is_some() {
+            return;
+        }
+        self.trusted_hosts.push(host.clone());
+        self.trusted_hosts = browser::sanitize_trusted_hosts(&self.trusted_hosts);
+        if !self.trusted_hosts.contains(&host) {
+            return;
+        }
+        self.tabs[index].allowed_internal_host = Some(host);
+        self.tabs[index].notice = None;
+        self.save(cx);
+        self.sync(cx);
+    }
+
+    /// Revokes explicit trust for the active tab's internal host and tears down
+    /// any live tabs scoped to that host.
+    pub(super) fn revoke_active_host_trust(&mut self, cx: &mut Context<Self>) {
+        let Some(host) = self
+            .active_tab()
+            .and_then(|tab| tab.allowed_internal_host.clone())
+        else {
+            return;
+        };
+        self.trusted_hosts.retain(|entry| entry != &host);
+        for tab in &mut self.tabs {
+            if tab.allowed_internal_host.as_deref() == Some(host.as_str()) {
+                tab.allowed_internal_host = None;
+                if let Some(page) = tab.page.take() {
+                    page.focus_parent();
+                    page.set_visible(false);
+                }
+                tab.visible = false;
+                tab.loading = false;
+                tab.starting = false;
+                tab.history.clear();
+                tab.history_index = 0;
+                tab.native_history = None;
+                tab.notice = Some(Notice {
+                    text: Blocked::Internal.to_string(),
+                    offer: None,
+                    trust_host: browser::trustable_internal_host(&tab.origin_url),
+                });
+            }
+        }
+        self.find_open = false;
+        self.save(cx);
+        self.sync(cx);
     }
 
     /// Ctrl+Tab and Ctrl+Shift+Tab: the next or previous tab, the bookmark
@@ -889,7 +1235,9 @@ impl BrowserView {
 
     /// The toolbar's Open externally: always the page the tab shows.
     pub(super) fn open_externally(&mut self, cx: &mut Context<Self>) {
-        let url = self.active_tab().and_then(|tab| self.web(&tab.url));
+        let url = self
+            .active_tab()
+            .and_then(|tab| self.web_for_tab(tab, &tab.url));
         if let Some(url) = url {
             cx.open_url(url.as_str());
         }
@@ -933,7 +1281,11 @@ impl BrowserView {
             .enumerate()
             .filter(|(_, tab)| {
                 matches!(
-                    browser::classify(&tab.url, self.fixture.as_ref()),
+                    browser::classify_for_tab(
+                        &tab.url,
+                        self.fixture.as_ref(),
+                        tab.allowed_internal_host.as_deref(),
+                    ),
                     Ok(Target::Web(_))
                 )
             })
@@ -951,6 +1303,7 @@ impl BrowserView {
                 })
                 .collect(),
             zoom: self.zoom,
+            trusted_hosts: self.trusted_hosts.clone(),
         };
         let Some(path) = &self.config_file else {
             return;

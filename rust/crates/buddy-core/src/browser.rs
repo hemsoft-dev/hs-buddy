@@ -109,6 +109,89 @@ impl FixtureOrigin {
 
 /// The scheme and host check every request passes first.
 pub fn classify(raw: &str, fixture: Option<&FixtureOrigin>) -> Result<Target, Blocked> {
+    classify_for_tab(raw, fixture, None)
+}
+
+/// Canonical lowercase host key for a parsed URL, matching `normalize_trusted_host`.
+pub fn host_key(url: &Url) -> Option<String> {
+    url.host().and_then(|host| canonical_host(&host))
+}
+
+/// Normalizes a bare host into a canonical trusted-host entry. Rejects schemes,
+/// ports, paths, wildcards, public IP literals, and non-trustable internal ranges
+/// (link-local / cloud metadata, unspecified, broadcast, multicast).
+pub fn normalize_trusted_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        || trimmed.contains(['/', '?', '#', '@', '*'])
+    {
+        return None;
+    }
+    let candidate = if trimmed.parse::<Ipv6Addr>().is_ok() {
+        format!("[{trimmed}]")
+    } else if !trimmed.starts_with('[') {
+        trimmed.trim_end_matches('.').to_owned()
+    } else {
+        trimmed.to_owned()
+    };
+    if candidate.is_empty() {
+        return None;
+    }
+    let host = Host::parse(&candidate).ok()?;
+    match &host {
+        Host::Ipv4(ip) => trustable_internal_ip(IpAddr::V4(*ip)).then(|| ip.to_string()),
+        Host::Ipv6(ip) => trustable_internal_ip(IpAddr::V6(*ip)).then(|| format!("[{ip}]")),
+        Host::Domain(name) => {
+            let clean = name.trim_end_matches('.').to_ascii_lowercase();
+            (!clean.is_empty()).then_some(clean)
+        }
+    }
+}
+
+/// Returns the trustable canonical host for a direct user-opened `http`/`https`
+/// URL if that host is eligible for explicit internal-host opt-in.
+pub fn trustable_internal_host(raw: &str) -> Option<String> {
+    let url = Url::parse(raw.trim()).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    match url.host()? {
+        Host::Ipv4(ip) => trustable_internal_ip(IpAddr::V4(ip)).then(|| ip.to_string()),
+        Host::Ipv6(ip) => trustable_internal_ip(IpAddr::V6(ip)).then(|| format!("[{ip}]")),
+        Host::Domain(name) => normalize_trusted_host(name),
+    }
+}
+
+/// Deduplicates, normalizes, and caps a list of trusted internal hosts.
+pub fn sanitize_trusted_hosts(hosts: &[String]) -> Vec<String> {
+    let mut clean = Vec::new();
+    for raw in hosts {
+        if let Some(host) = normalize_trusted_host(raw)
+            && !clean.contains(&host)
+        {
+            clean.push(host);
+            if clean.len() >= MAX_TRUSTED_HOSTS {
+                break;
+            }
+        }
+    }
+    clean
+}
+
+/// Scheme and host check scoped to one tab. When `allowed_internal_host` is
+/// `Some(host)`, ONLY that exact normalized internal host is permitted for the
+/// tab; all other internal hosts remain blocked.
+pub fn classify_for_tab(
+    raw: &str,
+    fixture: Option<&FixtureOrigin>,
+    allowed_internal_host: Option<&str>,
+) -> Result<Target, Blocked> {
     let url = Url::parse(raw.trim()).map_err(|_| Blocked::Invalid)?;
     match url.scheme() {
         "about" if matches!(url.path(), "blank" | "srcdoc") => Ok(Target::Blank),
@@ -122,11 +205,57 @@ pub fn classify(raw: &str, fixture: Option<&FixtureOrigin>) -> Result<Target, Bl
             }
             match url.host() {
                 None => Err(Blocked::Invalid),
-                Some(host) if internal_host(&host) => Err(Blocked::Internal),
+                Some(host) if internal_host(&host) => {
+                    if host_matches_allowed(&host, allowed_internal_host) {
+                        Ok(Target::Web(url))
+                    } else {
+                        Err(Blocked::Internal)
+                    }
+                }
                 Some(_) => Ok(Target::Web(url)),
             }
         }
         scheme => Err(Blocked::Scheme(scheme.to_owned())),
+    }
+}
+
+fn canonical_host(host: &Host<&str>) -> Option<String> {
+    match host {
+        Host::Ipv4(ip) => Some(ip.to_string()),
+        Host::Ipv6(ip) => Some(format!("[{ip}]")),
+        Host::Domain(name) => {
+            let trimmed = name.trim_end_matches('.').to_ascii_lowercase();
+            (!trimmed.is_empty()).then_some(trimmed)
+        }
+    }
+}
+
+fn host_matches_allowed(host: &Host<&str>, allowed_internal_host: Option<&str>) -> bool {
+    let Some(allowed) = allowed_internal_host.and_then(normalize_trusted_host) else {
+        return false;
+    };
+    let ip_ok = match host {
+        Host::Ipv4(ip) => trustable_internal_ip(IpAddr::V4(*ip)),
+        Host::Ipv6(ip) => trustable_internal_ip(IpAddr::V6(*ip)),
+        Host::Domain(_) => true,
+    };
+    ip_ok && canonical_host(host).as_deref() == Some(allowed.as_str())
+}
+
+/// Loopback, RFC1918/ULA private LAN, and Tailscale/CGNAT addresses that a user
+/// may explicitly opt into trusting. Cloud metadata / link-local (`169.254/16`,
+/// `fe80::/10`), unspecified (`0.0.0.0`, `::`), broadcast, and multicast are
+/// never trustable.
+pub fn trustable_internal_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_loopback() || v4.is_private() || (a == 100 && (64..128).contains(&b))
+        }
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => trustable_internal_ip(IpAddr::V4(v4)),
+            None => v6.is_loopback() || (v6.segments()[0] & 0xfe00 == 0xfc00),
+        },
     }
 }
 
@@ -210,7 +339,7 @@ impl Lookup for SystemLookup {
 pub const LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 pub const VERDICT_TTL: Duration = Duration::from_secs(60);
 
-type Verdicts = HashMap<(String, u16), (Instant, Result<(), Blocked>)>;
+type Verdicts = HashMap<(String, u16, bool), (Instant, Result<(), Blocked>)>;
 
 /// Decides every navigation before the engine sends any request. The engine
 /// asks synchronously and, on WebKit, for subframes too without saying which
@@ -250,11 +379,17 @@ impl Checker {
 
     /// The scheme and host check, then the name check.
     pub fn navigation(&self, raw: &str) -> Step {
-        match classify(raw, self.fixture.as_ref()) {
+        self.navigation_for_tab(raw, None)
+    }
+
+    /// The scheme and host check, then the name check, scoped to one tab's
+    /// optional trusted internal host.
+    pub fn navigation_for_tab(&self, raw: &str, allowed_internal_host: Option<&str>) -> Step {
+        match classify_for_tab(raw, self.fixture.as_ref(), allowed_internal_host) {
             Err(reason) => Step::Block(reason),
             Ok(Target::Blank) => Step::Allow,
             Ok(Target::External(url)) => Step::External(url),
-            Ok(Target::Web(url)) => match self.check(&url) {
+            Ok(Target::Web(url)) => match self.check_for_tab(&url, allowed_internal_host) {
                 Ok(()) => Step::Allow,
                 Err(reason) => Step::Block(reason),
             },
@@ -263,6 +398,16 @@ impl Checker {
 
     /// Resolves the page's name, or reuses a verdict younger than the TTL.
     pub fn check(&self, url: &Url) -> Result<(), Blocked> {
+        self.check_for_tab(url, None)
+    }
+
+    /// Resolves the page's name for one tab, permitting loopback/LAN/Tailscale
+    /// addresses ONLY when the URL's own host matches `allowed_internal_host`.
+    pub fn check_for_tab(
+        &self,
+        url: &Url,
+        allowed_internal_host: Option<&str>,
+    ) -> Result<(), Blocked> {
         if self
             .fixture
             .as_ref()
@@ -270,13 +415,27 @@ impl Checker {
         {
             return Ok(());
         }
-        let Some(Host::Domain(name)) = url.host() else {
-            // IP literals were already checked by `classify`.
-            return Ok(());
+        let name = match url.host() {
+            Some(Host::Domain(name)) => name,
+            Some(host @ (Host::Ipv4(_) | Host::Ipv6(_))) => {
+                return if !internal_host(&host)
+                    || host_matches_allowed(&host, allowed_internal_host)
+                {
+                    Ok(())
+                } else {
+                    Err(Blocked::Internal)
+                };
+            }
+            None => return Err(Blocked::Invalid),
         };
+        let canonical = name.trim_end_matches('.').to_ascii_lowercase();
+        let allow_internal = allowed_internal_host
+            .and_then(normalize_trusted_host)
+            .is_some_and(|allowed| allowed == canonical);
         let key = (
-            name.to_ascii_lowercase(),
+            canonical,
             url.port_or_known_default().unwrap_or(443),
+            allow_internal,
         );
         let now = Instant::now();
         if let Some((at, verdict)) = self.verdicts().get(&key)
@@ -287,6 +446,17 @@ impl Checker {
         let verdict = match self.lookup.lookup(&key.0, key.1) {
             Err(_) => Err(Blocked::Unresolved),
             Ok(addresses) if addresses.is_empty() => Err(Blocked::Unresolved),
+            Ok(addresses) if allow_internal => {
+                if addresses
+                    .iter()
+                    .copied()
+                    .all(|ip| !private_ip(ip) || trustable_internal_ip(ip))
+                {
+                    Ok(())
+                } else {
+                    Err(Blocked::Internal)
+                }
+            }
             Ok(addresses) if addresses.iter().copied().any(private_ip) => Err(Blocked::Internal),
             Ok(_) => Ok(()),
         };
@@ -360,6 +530,10 @@ pub struct Session {
     pub active: Option<usize>,
     #[serde(default = "default_zoom")]
     pub zoom: f64,
+    /// Explicitly trusted localhost, LAN, or Tailscale hosts opted into by the
+    /// user for bookmarked internal dashboards. Public tabs never inherit these.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_hosts: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -374,11 +548,21 @@ pub struct Tab {
 }
 
 pub const MAX_TABS: usize = 20;
+pub const MAX_TRUSTED_HOSTS: usize = 100;
 pub const ZOOM_RANGE: (f64, f64) = (0.5, 3.0);
 const SESSION_KEY: &str = "browser";
 
 fn default_zoom() -> f64 {
     1.0
+}
+
+fn allowed_for_url<'a>(raw: &str, trusted_hosts: &'a [String]) -> Option<&'a str> {
+    let url = Url::parse(raw.trim()).ok()?;
+    let host = host_key(&url)?;
+    trusted_hosts
+        .iter()
+        .find(|entry| entry.as_str() == host)
+        .map(String::as_str)
 }
 
 impl Session {
@@ -394,14 +578,24 @@ impl Session {
                 zoom: default_zoom(),
                 ..Session::default()
             });
-        session
-            .tabs
-            .retain(|tab| matches!(classify(&tab.url, fixture), Ok(Target::Web(_))));
+        session.trusted_hosts = sanitize_trusted_hosts(&session.trusted_hosts);
+        let trusted = &session.trusted_hosts;
+        session.tabs.retain(|tab| {
+            let allowed = allowed_for_url(&tab.url, trusted);
+            matches!(
+                classify_for_tab(&tab.url, fixture, allowed),
+                Ok(Target::Web(_))
+            )
+        });
         for tab in &mut session.tabs {
-            if let Some(origin) = &tab.origin_url
-                && !matches!(classify(origin, fixture), Ok(Target::Web(_)))
-            {
-                tab.origin_url = None;
+            if let Some(origin) = &tab.origin_url {
+                let allowed = allowed_for_url(origin, trusted);
+                if !matches!(
+                    classify_for_tab(origin, fixture, allowed),
+                    Ok(Target::Web(_))
+                ) {
+                    tab.origin_url = None;
+                }
             }
         }
         session.tabs.truncate(MAX_TABS);

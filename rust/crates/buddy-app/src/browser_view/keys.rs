@@ -69,6 +69,28 @@ pub fn matched_stroke(claimed: &[Keystroke], pressed: &Pressed) -> Option<Keystr
     })
 }
 
+/// Browser-only accelerators that must be suppressed when WebView2 browser
+/// accelerator keys are enabled (DevTools, Save As, View Source, Print, New
+/// Window/Tab, Downloads/History), while allowing copy/paste/cut/select-all
+/// and `Ctrl+F` / `F3` find-in-page through to the page.
+#[cfg(any(windows, test))]
+pub fn is_blocked_browser_shortcut(pressed: &Pressed) -> bool {
+    let key = key_name(pressed.name);
+    if !pressed.control && !pressed.alt && !pressed.platform && key == "f12" {
+        return true;
+    }
+    if pressed.control && !pressed.alt && !pressed.platform {
+        if pressed.shift {
+            return matches!(key.as_str(), "i" | "j" | "c" | "n" | "t");
+        }
+        return matches!(
+            key.as_str(),
+            "u" | "s" | "o" | "p" | "n" | "t" | "h" | "j" | "w"
+        );
+    }
+    false
+}
+
 /// GPUI's name for a platform key name (GDK or normalized OS name).
 fn key_name(name: &str) -> String {
     match name {
@@ -295,5 +317,34 @@ mod tests {
             matched_stroke(&mac_claimed, &mac_ctrl_f4).map(|s| s.key),
             Some("f4".into())
         );
+    }
+
+    #[test]
+    fn blocked_browser_shortcuts_stop_devtools_and_save_while_allowing_find_and_clipboard() {
+        assert!(is_blocked_browser_shortcut(&Pressed {
+            name: "f12",
+            ..Pressed::default()
+        }));
+        for name in ["i", "j", "c", "n", "t"] {
+            assert!(
+                is_blocked_browser_shortcut(&Pressed {
+                    control: true,
+                    shift: true,
+                    name,
+                    ..Pressed::default()
+                }),
+                "Ctrl+Shift+{name}"
+            );
+        }
+        for name in ["u", "s", "o", "p", "n", "t", "h", "j", "w"] {
+            assert!(is_blocked_browser_shortcut(&ctrl(name)), "Ctrl+{name}");
+        }
+        for name in ["f", "c", "v", "x", "a", "z", "y", "r"] {
+            assert!(!is_blocked_browser_shortcut(&ctrl(name)), "Ctrl+{name}");
+        }
+        assert!(!is_blocked_browser_shortcut(&Pressed {
+            name: "f3",
+            ..Pressed::default()
+        }));
     }
 }

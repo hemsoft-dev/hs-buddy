@@ -25,12 +25,20 @@ pub enum PageEvent {
     /// (WebView2 `AcceleratorKeyPressed` on Windows, local AppKit monitor on macOS).
     #[cfg_attr(target_os = "linux", allow(dead_code))]
     Shortcut(Keystroke),
+    /// Native engine history navigation capability update (e.g. WebView2 `HistoryChanged`).
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    History {
+        can_go_back: bool,
+        can_go_forward: bool,
+    },
 }
 
 pub struct PageConfig {
     pub url: Url,
     pub bounds: Bounds<Pixels>,
     pub checker: Arc<Checker>,
+    /// Single internal host explicitly trusted for this tab, if any.
+    pub allowed_internal_host: Option<String>,
     pub events: UnboundedSender<PageEvent>,
     /// Create the page already on screen. Set only when the engine asks for
     /// it (`Host::shows_at_creation`) and the tab is showing right then.
@@ -47,6 +55,8 @@ pub trait Page {
     fn back(&self);
     fn forward(&self);
     fn reload(&self);
+    fn stop(&self);
+    fn find(&self, query: &str, forward: bool);
     fn set_bounds(&self, bounds: Bounds<Pixels>);
     fn set_visible(&self, visible: bool);
     fn focus_parent(&self);
@@ -59,13 +69,43 @@ pub trait Page {
     fn url(&self) -> Option<String>;
 }
 
+/// Upstream tracking issue for wry/WebKitGTK Wayland child-view embedding.
+pub const WAYLAND_TRACKING_URL: &str = "https://github.com/tauri-apps/wry/issues/934";
+
 /// Why this window can't embed pages. `Display` is the text the tab shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Unavailable(pub String);
+pub struct Unavailable {
+    pub message: String,
+    /// When true, Buddy automatically falls back to opening the validated page
+    /// in the system browser once and keeps the tab notice visible.
+    pub auto_open_external: bool,
+}
+
+impl Unavailable {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            auto_open_external: false,
+        }
+    }
+
+    /// Wayland child-view embedding is unsupported upstream in `wry 0.57`
+    /// (`webkitgtk::InnerWebView::new_as_child` requires X11; tracked at
+    /// `https://github.com/tauri-apps/wry/issues/934`).
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    pub fn wayland() -> Self {
+        Self {
+            message: format!(
+                "Embedded web pages require X11 because wry/WebKitGTK does not yet support Wayland child views ({WAYLAND_TRACKING_URL})."
+            ),
+            auto_open_external: true,
+        }
+    }
+}
 
 impl std::fmt::Display for Unavailable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
@@ -94,5 +134,5 @@ pub trait Host {
 }
 
 pub fn no_window() -> Unavailable {
-    Unavailable("This window can't host web pages.".into())
+    Unavailable::new("This window can't host web pages.")
 }

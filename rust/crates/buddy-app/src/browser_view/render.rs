@@ -2,6 +2,7 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::base::Disableable;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::Input;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -10,7 +11,8 @@ use gpui_kit::{
 };
 
 use super::{
-    BrowserView, CONTEXT, CloseTab, NextTab, Notice, PreviousTab, ZOOM_DELTA, ZOOM_FAILED,
+    BrowserView, CONTEXT, CloseFindBar, CloseTab, FindInPage, NextTab, Notice, PreviousTab,
+    ZOOM_DELTA, ZOOM_FAILED,
 };
 use crate::zoom::zpx;
 
@@ -37,6 +39,12 @@ impl Render for BrowserView {
             .on_action(cx.listener(|this, _: &NextTab, _, cx| this.cycle(true, cx)))
             .on_action(cx.listener(|this, _: &PreviousTab, _, cx| this.cycle(false, cx)))
             .on_action(cx.listener(|this, _: &CloseTab, _, cx| this.close_active(cx)))
+            .on_action(cx.listener(|this, _: &FindInPage, window, cx| {
+                this.open_find_bar(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CloseFindBar, window, cx| {
+                this.close_find_bar(window, cx);
+            }))
             .debug_selector(|| "browser-view".into())
             .children((!self.global_tabs).then(|| self.render_strip(cx)))
             .when(self.full, |this| {
@@ -47,6 +55,7 @@ impl Render for BrowserView {
                             buddy_core::browser::MAX_TABS
                         ),
                         offer: None,
+                        trust_host: None,
                     },
                     NoticeKind::Tab,
                     false,
@@ -162,6 +171,9 @@ impl BrowserView {
             .flex_1()
             .min_h_0()
             .child(self.render_toolbar(index, cx))
+            .when(self.find_open && tab.page.is_some(), |this| {
+                this.child(self.render_find_bar(cx))
+            })
             .when_some(tab.notice.clone(), |this, notice| {
                 this.child(self.render_notice(notice, NoticeKind::Tab, tab.page.is_some(), cx))
             })
@@ -171,6 +183,7 @@ impl BrowserView {
                     Notice {
                         text: format!("{ZOOM_FAILED} {error}"),
                         offer: None,
+                        trust_host: None,
                     },
                     NoticeKind::Zoom,
                     true,
@@ -181,13 +194,65 @@ impl BrowserView {
             .into_any_element()
     }
 
+    fn render_find_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        h_flex()
+            .id("browser-find-bar")
+            .debug_selector(|| "browser-find-bar".into())
+            .w_full()
+            .flex_shrink_0()
+            .items_center()
+            .gap(zpx(6.))
+            .px(zpx(8.))
+            .py(zpx(4.))
+            .bg(theme.tab_bar)
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                div().w(zpx(260.)).child(
+                    Input::new(&self.find_input)
+                        .small()
+                        .aria_label("Find in page"),
+                ),
+            )
+            .child(
+                Button::new("browser-find-prev")
+                    .icon(IconName::ChevronUp)
+                    .ghost()
+                    .small()
+                    .tooltip("Previous match (Shift+Enter)")
+                    .on_click(cx.listener(|this, _, _, cx| this.find_in_page(false, cx))),
+            )
+            .child(
+                Button::new("browser-find-next")
+                    .icon(IconName::ChevronDown)
+                    .ghost()
+                    .small()
+                    .tooltip("Next match (Enter)")
+                    .on_click(cx.listener(|this, _, _, cx| this.find_in_page(true, cx))),
+            )
+            .child(div().flex_1())
+            .child(
+                Button::new("browser-find-close")
+                    .icon(IconName::X)
+                    .ghost()
+                    .small()
+                    .tooltip("Close find bar (Esc)")
+                    .on_click(cx.listener(|this, _, window, cx| this.close_find_bar(window, cx))),
+            )
+    }
+
     fn render_toolbar(&self, index: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let tab = &self.tabs[index];
         let live = tab.page.is_some();
+        let can_back = tab.can_go_back();
+        let can_forward = tab.can_go_forward();
+        let trusted_host = tab.allowed_internal_host.clone();
         let theme = cx.theme();
         h_flex()
             .w_full()
             .flex_shrink_0()
+            .items_center()
             .gap(zpx(4.))
             .px(zpx(8.))
             .py(zpx(4.))
@@ -196,30 +261,43 @@ impl BrowserView {
             .border_color(theme.border)
             .child(
                 Button::new("browser-back")
+                    .debug_selector(|| "browser-back".into())
                     .icon(IconName::ArrowLeft)
                     .ghost()
                     .small()
                     .tooltip("Back")
-                    .disabled(!live)
-                    .on_click(cx.listener(|this, _, _, _| this.back())),
+                    .disabled(!can_back)
+                    .on_click(cx.listener(|this, _, _, cx| this.back(cx))),
             )
             .child(
                 Button::new("browser-forward")
+                    .debug_selector(|| "browser-forward".into())
                     .icon(IconName::ArrowRight)
                     .ghost()
                     .small()
                     .tooltip("Forward")
-                    .disabled(!live)
-                    .on_click(cx.listener(|this, _, _, _| this.forward())),
+                    .disabled(!can_forward)
+                    .on_click(cx.listener(|this, _, _, cx| this.forward(cx))),
             )
-            .child(
+            .child(if tab.loading && live {
+                Button::new("browser-stop")
+                    .debug_selector(|| "browser-stop".into())
+                    .icon(IconName::X)
+                    .ghost()
+                    .small()
+                    .tooltip("Stop loading")
+                    .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
+                    .into_any_element()
+            } else {
                 Button::new("browser-reload")
+                    .debug_selector(|| "browser-reload".into())
                     .icon(IconName::RefreshCw)
                     .ghost()
                     .small()
                     .tooltip(if live { "Reload" } else { "Try again" })
-                    .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
-            )
+                    .on_click(cx.listener(|this, _, _, cx| this.reload(cx)))
+                    .into_any_element()
+            })
             .child(
                 h_flex()
                     .flex_1()
@@ -247,6 +325,33 @@ impl BrowserView {
                             .truncate()
                             .child(SharedString::from(tab.url.clone())),
                     ),
+            )
+            .when_some(trusted_host, |this, host| {
+                this.child(
+                    Button::new("browser-revoke-trust")
+                        .debug_selector(|| "browser-revoke-trust".into())
+                        .label("Trusted local")
+                        .ghost()
+                        .xsmall()
+                        .tooltip(format!("Revoke local trust for {host}"))
+                        .on_click(cx.listener(|this, _, _, cx| this.revoke_active_host_trust(cx))),
+                )
+            })
+            .child(
+                Button::new("browser-find")
+                    .debug_selector(|| "browser-find".into())
+                    .icon(IconName::Search)
+                    .ghost()
+                    .small()
+                    .tooltip("Find in page")
+                    .disabled(!live)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.find_open {
+                            this.close_find_bar(window, cx);
+                        } else {
+                            this.open_find_bar(window, cx);
+                        }
+                    })),
             )
             .child(
                 Button::new("browser-zoom-out")
@@ -324,6 +429,15 @@ impl BrowserView {
                     .text_size(zpx(13.0))
                     .child(SharedString::from(notice.text)),
             )
+            .when_some(notice.trust_host, |this, host| {
+                this.child(
+                    Button::new("browser-notice-trust")
+                        .debug_selector(|| "browser-notice-trust".into())
+                        .label(format!("Trust {host} & open"))
+                        .small()
+                        .on_click(cx.listener(|this, _, _, cx| this.trust_active_host(cx))),
+                )
+            })
             .when(notice.offer.is_some(), |this| {
                 this.child(
                     Button::new("browser-notice-open")

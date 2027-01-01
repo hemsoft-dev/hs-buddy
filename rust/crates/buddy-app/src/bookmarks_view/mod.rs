@@ -49,6 +49,13 @@ pub struct OpenInTab {
 
 impl gpui_kit::EventEmitter<OpenInTab> for BookmarksView {}
 
+/// Signals that the user picked "All bookmarks" or a category from the sidebar,
+/// returning from any active browser tab to the bookmark list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CategorySelected;
+
+impl gpui_kit::EventEmitter<CategorySelected> for BookmarksView {}
+
 pub fn init(cx: &mut App) {
     // Inputs bind the same keys in their own, deeper context, so they still paste text.
     cx.bind_keys([crate::key_binding::binding(
@@ -356,6 +363,7 @@ impl BookmarksView {
     pub(super) fn choose_category(&mut self, category: Option<String>, cx: &mut Context<Self>) {
         Runtime::global(cx).spawn_detached(self.service.record_tab_open());
         self.select_category(category, cx);
+        cx.emit(CategorySelected);
     }
 
     /// Shows a category's bookmarks, including its subcategories', and expands it in
