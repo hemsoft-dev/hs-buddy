@@ -40,9 +40,13 @@ use crate::zoom::zpx;
 use buddy_core::stats::github_activity::GitHubOpen;
 use data::{PageData, PullTab, RepoTab, Route, UserTab};
 
-/// The counter an explicit open records, as the Electron equivalent does.
 /// The key of a PR's write lock: one per account and PR, shared by the PR
 /// page and the PR list rows.
+fn write_lock_key(account: &AccountScope, pull: &PullRef) -> String {
+    format!("{}:{}", account.key(), pull.key())
+}
+
+/// Update a loaded comment's reaction groups in place after a confirmed write.
 fn toggle_reaction_groups(
     groups: &mut Vec<github::ReactionGroup>,
     reaction: github::Reaction,
@@ -66,10 +70,6 @@ fn toggle_reaction_groups(
             viewer_has_reacted: true,
         });
     }
-}
-
-fn write_lock_key(account: &AccountScope, pull: &PullRef) -> String {
-    format!("{}:{}", account.key(), pull.key())
 }
 
 fn format_filter_badge_label(active_filter: &str) -> String {

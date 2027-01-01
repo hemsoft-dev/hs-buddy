@@ -414,25 +414,102 @@ pub(crate) fn safe_remote_image_url(raw: &str) -> Option<String> {
     (parsed.username().is_empty() && parsed.password().is_none()).then(|| parsed.to_string())
 }
 
+/// Count `<details` and `</details` tag occurrences on `line` outside inline
+/// code spans (including multiline spans) and inline HTML comments.
+fn count_details_tags_outside_code(
+    line: &str,
+    line_idx: usize,
+    para_last_ticks: &HashMap<usize, (usize, usize)>,
+    in_code_ticks: &mut Option<usize>,
+) -> (usize, usize) {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut opens = 0;
+    let mut closes = 0;
+    while i < bytes.len() {
+        if let Some(target) = *in_code_ticks {
+            if bytes[i] == b'`' {
+                let run = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+                if run == target {
+                    *in_code_ticks = None;
+                }
+                i += run;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'`' && !is_backslash_escaped(bytes, i) {
+            let run = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            if para_last_ticks
+                .get(&run)
+                .is_some_and(|&(last_line, last_pos)| (last_line, last_pos) > (line_idx, i))
+            {
+                *in_code_ticks = Some(run);
+            }
+            i += run;
+            continue;
+        }
+        if bytes[i..].starts_with(b"<!--") && !is_backslash_escaped(bytes, i) {
+            if let Some(close_rel) = find_subslice(&bytes[i + 4..], b"-->") {
+                i = i + 4 + close_rel + 3;
+            } else {
+                break;
+            }
+            continue;
+        }
+        if bytes[i] == b'<' && !is_backslash_escaped(bytes, i) {
+            let rem = &bytes[i..];
+            if rem.len() > 8
+                && rem[..8].eq_ignore_ascii_case(b"<details")
+                && matches!(rem[8], b'>' | b' ' | b'\t' | b'\r' | b'\n')
+            {
+                opens += 1;
+                i += 8;
+                continue;
+            }
+            if rem.len() > 9
+                && rem[..9].eq_ignore_ascii_case(b"</details")
+                && matches!(rem[9], b'>' | b' ' | b'\t' | b'\r' | b'\n')
+            {
+                closes += 1;
+                i += 9;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    (opens, closes)
+}
+
 /// Linear-time O(N) stack matcher mapping each top-level `<details ...>` opener
 /// line index to its matching closing line index (inclusive), ignoring fenced
-/// code blocks (including inside blockquotes) and HTML comments.
+/// code blocks (including inside blockquotes/lists), indented code blocks,
+/// inline code spans, and HTML comments.
 fn match_details_ranges(lines: &[&str]) -> HashMap<usize, usize> {
     let mut ranges = HashMap::new();
     let mut stack: Vec<usize> = Vec::new();
     let mut in_fence: Option<(char, usize)> = None;
     let mut in_html_comment = false;
+    let mut in_code_ticks: Option<usize> = None;
+    let mut para_end_line: usize = 0;
+    let mut para_last_ticks: HashMap<usize, (usize, usize)> = HashMap::new();
+    let mut prev_blank_or_indented_code = true;
 
     for (idx, &line) in lines.iter().enumerate() {
+        let unquoted = strip_blockquote_prefix(line);
         let fence_line = strip_container_prefixes(line);
         if let Some((fc, fl)) = in_fence {
             if is_closing_fence(fence_line, fc, fl) {
                 in_fence = None;
+                prev_blank_or_indented_code = false;
             }
             continue;
         }
         if let Some(opened) = opening_fence(fence_line) {
             in_fence = Some(opened);
+            in_code_ticks = None;
+            prev_blank_or_indented_code = false;
             continue;
         }
         let bytes = line.as_bytes();
@@ -440,18 +517,34 @@ fn match_details_ranges(lines: &[&str]) -> HashMap<usize, usize> {
             if let Some(end_pos) = find_subslice(bytes, b"-->") {
                 in_html_comment = has_unclosed_html_comment(&bytes[end_pos + 3..]);
             }
+            prev_blank_or_indented_code = false;
             continue;
         }
-        if has_unclosed_html_comment(bytes) {
+        if unquoted.trim().is_empty() {
+            in_code_ticks = None;
+            prev_blank_or_indented_code = true;
+            continue;
+        }
+        if prev_blank_or_indented_code && (line.starts_with("    ") || line.starts_with('\t')) {
+            in_code_ticks = None;
+            prev_blank_or_indented_code = true;
+            continue;
+        }
+        prev_blank_or_indented_code = false;
+        if idx >= para_end_line && (in_code_ticks.is_some() || line.contains('`')) {
+            let (end_line, runs) = scan_paragraph_tick_runs(lines, idx);
+            para_end_line = end_line;
+            para_last_ticks = runs;
+        }
+        if in_code_ticks.is_none() && has_unclosed_html_comment(bytes) {
             in_html_comment = true;
             continue;
         }
-        let lower = line.to_ascii_lowercase();
-        let opens = count_tag_occurrences(&lower, "<details");
+        let (opens, closes) =
+            count_details_tags_outside_code(line, idx, &para_last_ticks, &mut in_code_ticks);
         for _ in 0..opens {
             stack.push(idx);
         }
-        let closes = count_tag_occurrences(&lower, "</details");
         for _ in 0..closes {
             if let Some(open_idx) = stack.pop()
                 && stack.is_empty()
@@ -461,6 +554,30 @@ fn match_details_ranges(lines: &[&str]) -> HashMap<usize, usize> {
         }
     }
     ranges
+}
+
+/// Detect a GFM table delimiter row such as `| --- | :---: | ---: |`.
+fn is_gfm_table_delimiter(line: &str) -> bool {
+    let trimmed = strip_blockquote_prefix(line).trim();
+    if trimmed.is_empty() || !trimmed.contains('-') || !trimmed.contains('|') {
+        return false;
+    }
+    let inner = trimmed
+        .strip_prefix('|')
+        .unwrap_or(trimmed)
+        .strip_suffix('|')
+        .unwrap_or(trimmed);
+    let mut cell_count = 0usize;
+    for cell in inner.split('|') {
+        let c = cell.trim();
+        let c = c.strip_prefix(':').unwrap_or(c);
+        let c = c.strip_suffix(':').unwrap_or(c);
+        if c.is_empty() || !c.bytes().all(|b| b == b'-') {
+            return false;
+        }
+        cell_count += 1;
+    }
+    cell_count > 0
 }
 
 /// Scan the current paragraph (lines starting at `start_line` until a blank line
@@ -534,11 +651,20 @@ fn advance_inline_code_ticks(
     }
 }
 
-/// Collect CommonMark link reference definitions (`[label]: url ...`) outside
-/// fenced code blocks, indented code blocks, and HTML comments so split
-/// `TextView` fragments keep resolving reference-style links.
-fn collect_link_reference_definitions(lines: &[&str]) -> String {
-    let mut defs = String::new();
+fn normalize_ref_label(label: &str) -> String {
+    label
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+/// Collect CommonMark link reference definitions (`[label]: url ...`) keyed by
+/// normalized label outside fenced code blocks, indented code blocks, and HTML
+/// comments so only definitions actually referenced by a split fragment are
+/// attached to it (bounded linear work).
+fn collect_link_reference_definitions(lines: &[&str]) -> HashMap<String, String> {
+    let mut defs = HashMap::new();
     let mut in_fence: Option<(char, usize)> = None;
     let mut in_html_comment = false;
     let mut prev_blank_or_indented_code = true;
@@ -586,17 +712,57 @@ fn collect_link_reference_definitions(lines: &[&str]) -> String {
             idx += 1;
             continue;
         }
-        if let Some((def_text, consumed)) = parse_link_ref_def_at(lines, idx) {
-            if !defs.is_empty() {
-                defs.push('\n');
-            }
-            defs.push_str(&def_text);
+        if let Some((norm_label, def_text, consumed)) = parse_link_ref_def_at(lines, idx) {
+            // CommonMark: first definition for a label wins.
+            defs.entry(norm_label).or_insert(def_text);
             idx += consumed;
             continue;
         }
         idx += 1;
     }
     defs
+}
+
+/// Find normalized reference labels that appear inside `[...]` in `text` and
+/// exist in `known_defs`, preserving order without duplicates.
+fn find_referenced_labels(text: &str, known_defs: &HashMap<String, String>) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut found = Vec::new();
+    let mut seen = HashSet::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'[' && !is_backslash_escaped(bytes, i) {
+            let start = i + 1;
+            let limit = bytes.len().min(start + 999);
+            let mut j = start;
+            let mut close = None;
+            while j < limit {
+                match bytes[j] {
+                    b'\\' if j + 1 < limit => j += 2,
+                    b'[' => break,
+                    b']' => {
+                        close = Some(j);
+                        break;
+                    }
+                    _ => j += 1,
+                }
+            }
+            if let Some(end) = close {
+                // Skip if this `[label]:` is already a definition in this fragment.
+                let is_def_here = bytes.get(end + 1) == Some(&b':');
+                if !is_def_here {
+                    let norm = normalize_ref_label(&text[start..end]);
+                    if known_defs.contains_key(&norm) && seen.insert(norm.clone()) {
+                        found.push(norm);
+                    }
+                }
+                i = end + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    found
 }
 
 /// Verify that `rest` is a valid CommonMark link destination followed only by
@@ -699,7 +865,7 @@ fn is_valid_ref_dest_and_title(rest: &str) -> bool {
     i == bytes.len()
 }
 
-fn parse_link_ref_def_at(lines: &[&str], idx: usize) -> Option<(String, usize)> {
+fn parse_link_ref_def_at(lines: &[&str], idx: usize) -> Option<(String, String, usize)> {
     let line = lines[idx];
     let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
     if leading_spaces > 3 {
@@ -729,14 +895,16 @@ fn parse_link_ref_def_at(lines: &[&str], idx: usize) -> Option<(String, usize)> 
     if label.trim().is_empty() {
         return None;
     }
+    let norm_label = normalize_ref_label(label);
     let after_colon = after_open[close + 2..].trim_start_matches([' ', '\t']);
     if !after_colon.is_empty() {
-        return is_valid_ref_dest_and_title(after_colon).then(|| (trimmed.to_string(), 1));
+        return is_valid_ref_dest_and_title(after_colon)
+            .then(|| (norm_label, trimmed.to_string(), 1));
     }
     // CommonMark allows the destination on the immediately following line.
     let next_line = lines.get(idx + 1)?.trim();
     if is_valid_ref_dest_and_title(next_line) {
-        return Some((format!("{trimmed}\n{next_line}"), 2));
+        return Some((norm_label, format!("{trimmed}\n{next_line}"), 2));
     }
     None
 }
@@ -751,6 +919,7 @@ pub(crate) fn parse_rich_blocks(source: &str, allow_remote_images: bool) -> Vec<
     let mut md_buf = String::new();
     let mut in_fence: Option<(char, usize)> = None;
     let mut in_html_comment = false;
+    let mut in_table = false;
     let mut in_code_ticks: Option<usize> = None;
     let mut para_end_line: usize = 0;
     let mut para_last_ticks: HashMap<usize, (usize, usize)> = HashMap::new();
@@ -796,6 +965,7 @@ pub(crate) fn parse_rich_blocks(source: &str, allow_remote_images: bool) -> Vec<
 
         if unquoted.trim().is_empty() {
             md_buf.push_str(line);
+            in_table = false;
             in_code_ticks = None;
             prev_blank_or_indented_code = true;
             idx += 1;
@@ -804,6 +974,7 @@ pub(crate) fn parse_rich_blocks(source: &str, allow_remote_images: bool) -> Vec<
 
         if prev_blank_or_indented_code && (line.starts_with("    ") || line.starts_with('\t')) {
             md_buf.push_str(line);
+            in_table = false;
             in_code_ticks = None;
             prev_blank_or_indented_code = true;
             idx += 1;
@@ -815,6 +986,33 @@ pub(crate) fn parse_rich_blocks(source: &str, allow_remote_images: bool) -> Vec<
             let (end_line, runs) = scan_paragraph_tick_runs(&lines, idx);
             para_end_line = end_line;
             para_last_ticks = runs;
+        }
+
+        // Keep GFM tables contiguous in a single Markdown block so images inside
+        // table cells render as `Image: alt` without shattering the table rows.
+        if in_table {
+            if unquoted.contains('|') {
+                if in_code_ticks.is_some() || line.contains('`') {
+                    advance_inline_code_ticks(line, idx, &para_last_ticks, &mut in_code_ticks);
+                }
+                md_buf.push_str(line);
+                idx += 1;
+                continue;
+            }
+            in_table = false;
+        } else if in_code_ticks.is_none()
+            && unquoted.contains('|')
+            && lines
+                .get(idx + 1)
+                .is_some_and(|next| is_gfm_table_delimiter(next))
+        {
+            in_table = true;
+            if line.contains('`') {
+                advance_inline_code_ticks(line, idx, &para_last_ticks, &mut in_code_ticks);
+            }
+            md_buf.push_str(line);
+            idx += 1;
+            continue;
         }
 
         // If this line opens an unclosed multiline HTML comment outside any
@@ -857,7 +1055,7 @@ pub(crate) fn parse_rich_blocks(source: &str, allow_remote_images: bool) -> Vec<
         if in_code_ticks.is_none()
             && let Some(default_open) = parse_details_open_tag(trimmed)
             && let Some(&end_idx) = details_ranges.get(&idx)
-            && let Some((summary, body)) = extract_details_range(&lines[idx..=end_idx])
+            && let Some((summary, body, trailing)) = extract_details_range(&lines[idx..=end_idx])
         {
             flush_markdown(&mut md_buf, &mut blocks);
             blocks.push(RichBlock::Details {
@@ -865,6 +1063,21 @@ pub(crate) fn parse_rich_blocks(source: &str, allow_remote_images: bool) -> Vec<
                 body,
                 default_open,
             });
+            if !trailing.trim().is_empty() {
+                let (_, trailing_runs) = scan_paragraph_tick_runs(&[trailing.as_str()], 0);
+                if !allow_remote_images
+                    || !split_safe_images_in_line(
+                        &trailing,
+                        0,
+                        &trailing_runs,
+                        &mut in_code_ticks,
+                        &mut md_buf,
+                        &mut blocks,
+                    )
+                {
+                    md_buf.push_str(&trailing);
+                }
+            }
             idx = end_idx + 1;
             continue;
         }
@@ -891,23 +1104,42 @@ pub(crate) fn parse_rich_blocks(source: &str, allow_remote_images: bool) -> Vec<
 
     flush_markdown(&mut md_buf, &mut blocks);
 
-    // Preserve CommonMark link reference definitions across split Markdown
-    // fragments and `<details>` bodies so screenshots or disclosures never break
-    // `[text][ref]` links whose `[ref]: url` definition lives in another fragment.
+    // Selectively attach only the CommonMark link reference definitions that are
+    // actually referenced in each split fragment, capped linearly in `source.len()`
+    // so adversarial inputs can never trigger quadratic expansion.
     if blocks.len() > 1 {
         let ref_defs = collect_link_reference_definitions(&lines);
         if !ref_defs.is_empty() {
+            let max_ref_bytes = source.len().min(65_536);
+            let mut appended_bytes = 0usize;
             for block in &mut blocks {
-                match block {
-                    RichBlock::Markdown(md) => {
-                        md.push_str("\n\n");
-                        md.push_str(&ref_defs);
+                if appended_bytes >= max_ref_bytes {
+                    break;
+                }
+                let target = match block {
+                    RichBlock::Markdown(md) => Some(md),
+                    RichBlock::Details { body, .. } if !body.trim().is_empty() => Some(body),
+                    _ => None,
+                };
+                if let Some(text) = target {
+                    let labels = find_referenced_labels(text, &ref_defs);
+                    if !labels.is_empty() {
+                        let mut suffix = String::new();
+                        for label in labels {
+                            if let Some(def) = ref_defs.get(&label) {
+                                let needed = def.len() + 2;
+                                if appended_bytes + needed > max_ref_bytes {
+                                    break;
+                                }
+                                suffix.push_str("\n\n");
+                                suffix.push_str(def);
+                                appended_bytes += needed;
+                            }
+                        }
+                        if !suffix.is_empty() {
+                            text.push_str(&suffix);
+                        }
                     }
-                    RichBlock::Details { body, .. } if !body.trim().is_empty() => {
-                        body.push_str("\n\n");
-                        body.push_str(&ref_defs);
-                    }
-                    _ => {}
                 }
             }
         }
@@ -958,7 +1190,7 @@ fn has_unclosed_html_comment(bytes: &[u8]) -> bool {
     in_comment
 }
 
-fn extract_details_range(slice: &[&str]) -> Option<(String, String)> {
+fn extract_details_range(slice: &[&str]) -> Option<(String, String, String)> {
     let mut raw = String::new();
     for line in slice {
         raw.push_str(line);
@@ -969,8 +1201,11 @@ fn extract_details_range(slice: &[&str]) -> Option<(String, String)> {
     if close_start < open_end {
         return None;
     }
+    let close_gt = raw[close_start..].find('>')?;
+    let trailing = raw[close_start + close_gt + 1..].to_string();
     let inner = raw[open_end..close_start].trim();
-    Some(extract_summary_and_body(inner))
+    let (summary, body) = extract_summary_and_body(inner);
+    Some((summary, body, trailing))
 }
 
 fn skip_inline_code_span(bytes: &[u8], start: usize) -> usize {
@@ -1014,23 +1249,6 @@ fn parse_details_open_tag(trimmed: &str) -> Option<bool> {
         .split(|c: char| !c.is_ascii_alphanumeric())
         .any(|tok| tok == "open");
     Some(default_open)
-}
-
-fn count_tag_occurrences(lower: &str, prefix: &str) -> usize {
-    let mut count = 0;
-    let mut rest = lower;
-    while let Some(pos) = rest.find(prefix) {
-        let after = &rest[pos + prefix.len()..];
-        if after
-            .as_bytes()
-            .first()
-            .is_some_and(|b| matches!(b, b'>' | b' ' | b'\t' | b'\r' | b'\n'))
-        {
-            count += 1;
-        }
-        rest = after;
-    }
-    count
 }
 
 fn extract_summary_and_body(inner: &str) -> (String, String) {
@@ -1370,8 +1588,37 @@ fn parse_html_img_at(line: &str, start: usize) -> Option<(String, String, usize)
 
 fn parse_markdown_image_at(line: &str, start: usize) -> Option<(String, String, usize)> {
     let rest = line.get(start + 2..)?;
-    let alt_window = rest.len().min(MAX_MD_ALT_SCAN);
-    let bracket_end = find_subslice(&rest.as_bytes()[..alt_window], b"](")?;
+    let bytes = rest.as_bytes();
+    let alt_window = bytes.len().min(MAX_MD_ALT_SCAN);
+    // Find the matching closing `]` for the alt text while respecting escaped
+    // brackets and balanced nested `[...]`, then require `(` immediately after
+    // so reference-style images like `![Build][badge] [Docs](...)` never swallow
+    // a following link.
+    let mut i = 0;
+    let mut bracket_depth = 0usize;
+    let mut bracket_end = None;
+    while i < alt_window {
+        match bytes[i] {
+            b'\\' if i + 1 < alt_window => i += 2,
+            b'[' => {
+                bracket_depth += 1;
+                i += 1;
+            }
+            b']' => {
+                if bracket_depth == 0 {
+                    if bytes.get(i + 1) == Some(&b'(') {
+                        bracket_end = Some(i);
+                    }
+                    break;
+                }
+                bracket_depth -= 1;
+                i += 1;
+            }
+            b'\n' | b'\r' => return None,
+            _ => i += 1,
+        }
+    }
+    let bracket_end = bracket_end?;
     let alt = rest[..bracket_end].trim();
     let after_open = &rest[bracket_end + 2..];
     let paren_end = find_markdown_destination_end(after_open)?;
@@ -1404,9 +1651,18 @@ fn extract_html_attr(tag: &str, attr_name: &str) -> Option<String> {
                     }
                 } else {
                     let end = rest
-                        .find(|c: char| c.is_whitespace() || c == '>' || c == '/')
+                        .find(|c: char| {
+                            c.is_whitespace() || matches!(c, '>' | '"' | '\'' | '=' | '<' | '`')
+                        })
                         .unwrap_or(rest.len());
-                    return Some(rest[..end].to_string());
+                    let raw_val = &rest[..end];
+                    // Strip trailing `/` only when it forms a self-closing `/>`.
+                    let cleaned = if rest.as_bytes().get(end) == Some(&b'>') {
+                        raw_val.strip_suffix('/').unwrap_or(raw_val)
+                    } else {
+                        raw_val
+                    };
+                    return Some(cleaned.to_string());
                 }
             }
         }
@@ -2339,6 +2595,76 @@ mod tests {
             parse_rich_blocks(&many_md, true)
                 .iter()
                 .all(|b| !matches!(b, RichBlock::Image { .. }))
+        );
+    }
+
+    #[test]
+    fn gfm_tables_selective_ref_defs_inline_details_and_unquoted_img_attrs_work() {
+        // Images inside GFM tables stay inside the single table block so pipes do not shatter.
+        let table = concat!(
+            "| Col | Shot | Note |\n",
+            "| --- | :---: | --- |\n",
+            "| A | ![x](https://example.com/x.png) | ok |\n",
+            "| B | none | still table |\n"
+        );
+        let table_blocks = parse_rich_blocks(table, true);
+        assert_eq!(table_blocks.len(), 1);
+        assert!(matches!(&table_blocks[0], RichBlock::Markdown(md) if md.contains("| B | none |")));
+
+        // Reference definitions are selectively attached and bounded linearly (never quadratic).
+        let mut big = String::new();
+        for i in 0..500 {
+            big.push_str(&format!("a![i](https://example.com/{i}.png)"));
+        }
+        big.push_str("\n\n");
+        for i in 0..200 {
+            big.push_str(&format!("[unused-{i}]: https://example.com/u/{i}\n"));
+        }
+        let big_blocks = parse_rich_blocks(&big, true);
+        let total_md_len: usize = big_blocks
+            .iter()
+            .map(|b| match b {
+                RichBlock::Markdown(m) => m.len(),
+                _ => 0,
+            })
+            .sum();
+        assert!(total_md_len < big.len() * 2);
+
+        // Reference-style image does not swallow a following ordinary link.
+        let ref_img_then_link = "![Build][badge] [Docs](https://example.com/docs)";
+        assert!(
+            parse_rich_blocks(ref_img_then_link, true)
+                .iter()
+                .all(|b| !matches!(b, RichBlock::Image { .. }))
+        );
+
+        // Unquoted HTML `<img src=https://...>` preserves the full URL including slashes.
+        let unquoted_img = "<img src=https://example.com/a/b.png alt=Demo/>";
+        assert_eq!(
+            parse_rich_blocks(unquoted_img, true),
+            vec![RichBlock::Image {
+                url: "https://example.com/a/b.png".into(),
+                alt: "Demo".into(),
+                link_url: None,
+            }]
+        );
+
+        // Inline-code `<details>` mention does not break a later real disclosure,
+        // and trailing text after `</details>` on the same line is preserved.
+        let details_md = concat!(
+            "Use `<details>` in prose.\n\n",
+            "<details>\n<summary>Real</summary>\n\nInside\n</details> Follow-up note.\n"
+        );
+        let d_blocks = parse_rich_blocks(details_md, true);
+        assert!(
+            d_blocks
+                .iter()
+                .any(|b| matches!(b, RichBlock::Details { summary, .. } if summary == "Real"))
+        );
+        assert!(
+            d_blocks
+                .iter()
+                .any(|b| matches!(b, RichBlock::Markdown(m) if m.contains("Follow-up note.")))
         );
     }
 
