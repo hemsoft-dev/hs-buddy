@@ -897,6 +897,7 @@ pub async fn load_with_cache(
                             ),
                         );
                         row.author = Some(review.author);
+                        row.avatar_url = review.author_avatar_url;
                         row.body = Some(review.body);
                         row.url = review.url;
                         row

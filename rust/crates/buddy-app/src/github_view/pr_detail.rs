@@ -461,7 +461,10 @@ pub(super) fn render_markdown_with_suggestions(
         match segment {
             BodySegment::Markdown(text) => {
                 container = container.child(div().id(format!("{id_prefix}-wrap-{idx}")).child(
-                    crate::copilot_view::markdown::response(format!("{id_prefix}-md-{idx}"), text),
+                    crate::copilot_view::markdown::github_response(
+                        format!("{id_prefix}-md-{idx}"),
+                        text,
+                    ),
                 ));
             }
             BodySegment::Suggestion(code) => {

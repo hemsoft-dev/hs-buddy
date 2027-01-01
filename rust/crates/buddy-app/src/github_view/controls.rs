@@ -319,6 +319,7 @@ impl GitHubView {
             } else {
                 "Approve…"
             };
+            let more_refresh_disabled = self.write_busy || self.loading;
             let mut primary_row = h_flex()
                 .flex_wrap()
                 .gap_2()
@@ -351,10 +352,17 @@ impl GitHubView {
                             let approve_action = approve_for_menu.clone();
                             let copy_url = more_copy_url.clone();
                             let open_url = more_open_url.clone();
-                            menu.item(PopupMenuItem::new("Refresh").on_click(move |_, _, cx| {
-                                let _ =
-                                    refresh_view.update(cx, |this, cx| this.load(true, false, cx));
-                            }))
+                            menu.item(
+                                PopupMenuItem::new("Refresh")
+                                    .disabled(more_refresh_disabled)
+                                    .on_click(move |_, _, cx| {
+                                        let _ = refresh_view.update(cx, |this, cx| {
+                                            if !this.write_busy {
+                                                this.load(true, false, cx);
+                                            }
+                                        });
+                                    }),
+                            )
                             .item(
                                 PopupMenuItem::new(approve_label)
                                     .disabled(approve_disabled)

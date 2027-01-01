@@ -1448,6 +1448,9 @@ impl GitHubView {
         } else {
             self.overview.reset(None);
         }
+        if !more {
+            crate::copilot_view::markdown::advance_media_epoch(cx);
+        }
         let (abort, registration) = AbortHandle::new_pair();
         self.read_abort = Some(abort);
         self.loading = true;
@@ -2048,6 +2051,9 @@ impl GitHubView {
                             } = &action
                             && this.apply_reaction_toggle_in_place(comment.id(), *reaction, *remove)
                         {
+                            // Cancel any in-flight read started before or during the reaction
+                            // write so a stale response cannot overwrite the acknowledged toggle.
+                            this.cancel_read(cx);
                             this.write_locks.remove(&write_key);
                             this.update_write_guard();
                             this.status = Some(format!(

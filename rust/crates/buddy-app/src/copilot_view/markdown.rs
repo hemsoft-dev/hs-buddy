@@ -185,9 +185,28 @@ pub(crate) fn lookup_emoji_shortcode(name: &str) -> Option<&'static str> {
         .map(|idx| EMOJI_SHORTCODES[idx].1)
 }
 
+fn strip_blockquote_prefix(line: &str) -> &str {
+    let mut rest = line;
+    loop {
+        let trimmed = rest.trim_start_matches([' ', '\t']);
+        if let Some(after) = trimmed.strip_prefix('>') {
+            rest = after;
+        } else {
+            return trimmed;
+        }
+    }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
 /// Replace `:shortcode:` emoji tokens in Markdown prose without altering fenced
-/// code blocks, 4-space/tab indented code blocks, inline code spans, Rust `::`
-/// paths, or `http(s)://` URLs.
+/// code blocks (including inside blockquotes), 4-space/tab indented code blocks,
+/// inline code spans, Rust `::` paths, or `http(s)://` URLs.
 pub(crate) fn expand_emoji_shortcodes(source: &str) -> String {
     if !source.contains(':') {
         return source.to_string();
@@ -196,22 +215,22 @@ pub(crate) fn expand_emoji_shortcodes(source: &str) -> String {
     let mut in_fence: Option<(char, usize)> = None;
     let mut prev_blank_or_indented_code = true;
     for chunk in source.split_inclusive('\n') {
-        let trimmed = chunk.trim_start_matches([' ', '\t']);
+        let unquoted = strip_blockquote_prefix(chunk);
         if let Some((fence_ch, fence_len)) = in_fence {
             out.push_str(chunk);
-            if is_closing_fence(trimmed, fence_ch, fence_len) {
+            if is_closing_fence(unquoted, fence_ch, fence_len) {
                 in_fence = None;
                 prev_blank_or_indented_code = false;
             }
             continue;
         }
-        if let Some(opened) = opening_fence(trimmed) {
+        if let Some(opened) = opening_fence(unquoted) {
             in_fence = Some(opened);
             prev_blank_or_indented_code = false;
             out.push_str(chunk);
             continue;
         }
-        if chunk.trim().is_empty() {
+        if unquoted.trim().is_empty() {
             out.push_str(chunk);
             prev_blank_or_indented_code = true;
             continue;
@@ -332,6 +351,7 @@ pub(crate) enum RichBlock {
     Image {
         url: String,
         alt: String,
+        link_url: Option<String>,
     },
     Details {
         summary: String,
@@ -347,32 +367,85 @@ pub(crate) fn safe_remote_image_url(raw: &str) -> Option<String> {
     (parsed.username().is_empty() && parsed.password().is_none()).then(|| parsed.to_string())
 }
 
-/// Parse top-level collapsible `<details>/<summary>` blocks and safe remote images
-/// (`![alt](https://...)` or safe `<img src="https://...">`) outside fenced code
-/// blocks, 4-space indented code blocks, and HTML comments (`<!-- ... -->`).
-pub(crate) fn parse_rich_blocks(source: &str) -> Vec<RichBlock> {
+/// Linear-time O(N) stack matcher mapping each top-level `<details ...>` opener
+/// line index to its matching closing line index (inclusive), ignoring fenced
+/// code blocks (including inside blockquotes) and HTML comments.
+fn match_details_ranges(lines: &[&str]) -> HashMap<usize, usize> {
+    let mut ranges = HashMap::new();
+    let mut stack: Vec<usize> = Vec::new();
+    let mut in_fence: Option<(char, usize)> = None;
+    let mut in_html_comment = false;
+
+    for (idx, &line) in lines.iter().enumerate() {
+        let unquoted = strip_blockquote_prefix(line);
+        if let Some((fc, fl)) = in_fence {
+            if is_closing_fence(unquoted, fc, fl) {
+                in_fence = None;
+            }
+            continue;
+        }
+        if let Some(opened) = opening_fence(unquoted) {
+            in_fence = Some(opened);
+            continue;
+        }
+        let bytes = line.as_bytes();
+        if in_html_comment {
+            if let Some(end_pos) = find_subslice(bytes, b"-->") {
+                in_html_comment = has_unclosed_html_comment(&bytes[end_pos + 3..]);
+            }
+            continue;
+        }
+        if has_unclosed_html_comment(bytes) {
+            in_html_comment = true;
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        let opens = count_tag_occurrences(&lower, "<details");
+        for _ in 0..opens {
+            stack.push(idx);
+        }
+        let closes = count_tag_occurrences(&lower, "</details");
+        for _ in 0..closes {
+            if let Some(open_idx) = stack.pop()
+                && stack.is_empty()
+            {
+                ranges.insert(open_idx, idx);
+            }
+        }
+    }
+    ranges
+}
+
+/// Parse top-level collapsible `<details>/<summary>` blocks and (when
+/// `allow_remote_images` is true) safe remote images (`![alt](https://...)`,
+/// linked `[![alt](img)](link)`, or safe `<img src="https://...">`) outside
+/// fenced code blocks (including quoted fences), 4-space indented code blocks,
+/// and HTML comments (`<!-- ... -->`).
+pub(crate) fn parse_rich_blocks(source: &str, allow_remote_images: bool) -> Vec<RichBlock> {
     let mut blocks = Vec::new();
     let mut md_buf = String::new();
     let mut in_fence: Option<(char, usize)> = None;
     let mut in_html_comment = false;
     let mut prev_blank_or_indented_code = true;
     let lines: Vec<&str> = source.split_inclusive('\n').collect();
+    let details_ranges = match_details_ranges(&lines);
     let mut idx = 0;
 
     while idx < lines.len() {
         let line = lines[idx];
         let trimmed = line.trim_start_matches([' ', '\t']);
+        let unquoted = strip_blockquote_prefix(line);
 
         if let Some((fence_ch, fence_len)) = in_fence {
             md_buf.push_str(line);
-            if is_closing_fence(trimmed, fence_ch, fence_len) {
+            if is_closing_fence(unquoted, fence_ch, fence_len) {
                 in_fence = None;
                 prev_blank_or_indented_code = false;
             }
             idx += 1;
             continue;
         }
-        if let Some(opened) = opening_fence(trimmed) {
+        if let Some(opened) = opening_fence(unquoted) {
             in_fence = Some(opened);
             prev_blank_or_indented_code = false;
             md_buf.push_str(line);
@@ -380,18 +453,18 @@ pub(crate) fn parse_rich_blocks(source: &str) -> Vec<RichBlock> {
             continue;
         }
 
+        let bytes = line.as_bytes();
         if in_html_comment {
             md_buf.push_str(line);
-            if let Some(end_pos) = line.find("-->") {
-                let after = &line[end_pos + 3..];
-                in_html_comment = has_unclosed_html_comment(after);
+            if let Some(end_pos) = find_subslice(bytes, b"-->") {
+                in_html_comment = has_unclosed_html_comment(&bytes[end_pos + 3..]);
             }
             prev_blank_or_indented_code = false;
             idx += 1;
             continue;
         }
 
-        if line.trim().is_empty() {
+        if unquoted.trim().is_empty() {
             md_buf.push_str(line);
             prev_blank_or_indented_code = true;
             idx += 1;
@@ -408,10 +481,12 @@ pub(crate) fn parse_rich_blocks(source: &str) -> Vec<RichBlock> {
 
         // If this line opens an unclosed multiline HTML comment, keep it inside Markdown
         // (and suppress media extraction until the closing `-->`).
-        if has_unclosed_html_comment(line) {
-            if let Some(open_pos) = find_html_comment_start_outside_code(line) {
+        if has_unclosed_html_comment(bytes) {
+            if let Some(open_pos) = find_html_comment_start_outside_code(bytes) {
                 let before = &line[..open_pos];
-                if !split_safe_images_in_line(before, &mut md_buf, &mut blocks) {
+                if !allow_remote_images
+                    || !split_safe_images_in_line(before, &mut md_buf, &mut blocks)
+                {
                     md_buf.push_str(before);
                 }
                 md_buf.push_str(&line[open_pos..]);
@@ -423,9 +498,10 @@ pub(crate) fn parse_rich_blocks(source: &str) -> Vec<RichBlock> {
             continue;
         }
 
-        // Match `<details ...> ... </details>` block.
+        // Match `<details ...> ... </details>` block in O(1) lookup via precomputed ranges.
         if let Some(default_open) = parse_details_open_tag(trimmed)
-            && let Some((summary, body, next_idx)) = consume_details_block(&lines, idx)
+            && let Some(&end_idx) = details_ranges.get(&idx)
+            && let Some((summary, body)) = extract_details_range(&lines[idx..=end_idx])
         {
             flush_markdown(&mut md_buf, &mut blocks);
             blocks.push(RichBlock::Details {
@@ -433,12 +509,12 @@ pub(crate) fn parse_rich_blocks(source: &str) -> Vec<RichBlock> {
                 body,
                 default_open,
             });
-            idx = next_idx;
+            idx = end_idx + 1;
             continue;
         }
 
-        // Match one or more safe Markdown images `![alt](url)` or safe `<img ...>` in this line.
-        if !split_safe_images_in_line(line, &mut md_buf, &mut blocks) {
+        // Match safe Markdown/HTML images only when enabled (GitHub views).
+        if !allow_remote_images || !split_safe_images_in_line(line, &mut md_buf, &mut blocks) {
             md_buf.push_str(line);
         }
         idx += 1;
@@ -448,15 +524,14 @@ pub(crate) fn parse_rich_blocks(source: &str) -> Vec<RichBlock> {
     blocks
 }
 
-fn find_html_comment_start_outside_code(line: &str) -> Option<usize> {
-    let bytes = line.as_bytes();
+fn find_html_comment_start_outside_code(bytes: &[u8]) -> Option<usize> {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'`' {
             i = skip_inline_code_span(bytes, i);
             continue;
         }
-        if line[i..].starts_with("<!--") {
+        if bytes[i..].starts_with(b"<!--") {
             return Some(i);
         }
         i += 1;
@@ -464,13 +539,12 @@ fn find_html_comment_start_outside_code(line: &str) -> Option<usize> {
     None
 }
 
-fn has_unclosed_html_comment(line: &str) -> bool {
-    let bytes = line.as_bytes();
+fn has_unclosed_html_comment(bytes: &[u8]) -> bool {
     let mut i = 0;
     let mut in_comment = false;
     while i < bytes.len() {
         if in_comment {
-            if line[i..].starts_with("-->") {
+            if bytes[i..].starts_with(b"-->") {
                 in_comment = false;
                 i += 3;
             } else {
@@ -482,7 +556,7 @@ fn has_unclosed_html_comment(line: &str) -> bool {
             i = skip_inline_code_span(bytes, i);
             continue;
         }
-        if line[i..].starts_with("<!--") {
+        if bytes[i..].starts_with(b"<!--") {
             in_comment = true;
             i += 4;
             continue;
@@ -490,6 +564,21 @@ fn has_unclosed_html_comment(line: &str) -> bool {
         i += 1;
     }
     in_comment
+}
+
+fn extract_details_range(slice: &[&str]) -> Option<(String, String)> {
+    let mut raw = String::new();
+    for line in slice {
+        raw.push_str(line);
+    }
+    let open_end = raw.find('>')? + 1;
+    let lower_raw = raw.to_ascii_lowercase();
+    let close_start = lower_raw.rfind("</details")?;
+    if close_start < open_end {
+        return None;
+    }
+    let inner = raw[open_end..close_start].trim();
+    Some(extract_summary_and_body(inner))
 }
 
 fn skip_inline_code_span(bytes: &[u8], start: usize) -> usize {
@@ -533,49 +622,6 @@ fn parse_details_open_tag(trimmed: &str) -> Option<bool> {
         .split(|c: char| !c.is_ascii_alphanumeric())
         .any(|tok| tok == "open");
     Some(default_open)
-}
-
-fn consume_details_block(lines: &[&str], start: usize) -> Option<(String, String, usize)> {
-    let mut raw = String::new();
-    let mut depth: usize = 0;
-    let mut in_fence: Option<(char, usize)> = None;
-    let mut end_idx = None;
-
-    for (idx, &line) in lines.iter().enumerate().skip(start) {
-        let trimmed = line.trim_start_matches([' ', '\t']);
-        if let Some((fc, fl)) = in_fence {
-            if is_closing_fence(trimmed, fc, fl) {
-                in_fence = None;
-            }
-            raw.push_str(line);
-            continue;
-        }
-        if let Some(opened) = opening_fence(trimmed) {
-            in_fence = Some(opened);
-            raw.push_str(line);
-            continue;
-        }
-        let lower = line.to_ascii_lowercase();
-        depth += count_tag_occurrences(&lower, "<details");
-        let closes = count_tag_occurrences(&lower, "</details");
-        depth = depth.saturating_sub(closes);
-        raw.push_str(line);
-        if depth == 0 {
-            end_idx = Some(idx + 1);
-            break;
-        }
-    }
-
-    let next_idx = end_idx?;
-    let open_end = raw.find('>')? + 1;
-    let lower_raw = raw.to_ascii_lowercase();
-    let close_start = lower_raw.rfind("</details")?;
-    if close_start < open_end {
-        return None;
-    }
-    let inner = raw[open_end..close_start].trim();
-    let (summary, body) = extract_summary_and_body(inner);
-    Some((summary, body, next_idx))
 }
 
 fn count_tag_occurrences(lower: &str, prefix: &str) -> usize {
@@ -646,9 +692,10 @@ fn strip_inline_html_tags(raw: &str) -> String {
         .replace("&#39;", "'")
 }
 
-/// Extract standalone or inline safe Markdown images (`![alt](https://...)`)
-/// and safe inline HTML `<img src="https://...">` tags outside inline code spans
-/// and HTML comments (`<!-- ... -->`), preserving surrounding Markdown text.
+/// Extract standalone or inline safe Markdown images (`![alt](https://...)`),
+/// linked images (`[![alt](img)](link)` / `[<img ...>](link)`), and safe inline
+/// HTML `<img src="https://...">` tags outside inline code spans and HTML
+/// comments (`<!-- ... -->`), preserving surrounding Markdown text.
 /// Returns `true` if at least one safe image was extracted.
 fn split_safe_images_in_line(line: &str, md_buf: &mut String, blocks: &mut Vec<RichBlock>) -> bool {
     let lower_line = line.to_ascii_lowercase();
@@ -665,13 +712,27 @@ fn split_safe_images_in_line(line: &str, md_buf: &mut String, blocks: &mut Vec<R
             i = skip_inline_code_span(bytes, i);
             continue;
         }
-        // Skip inline HTML comments `<!-- ... -->` verbatim so hidden images never fetch.
-        if line[i..].starts_with("<!--") {
-            if let Some(close_rel) = line[i + 4..].find("-->") {
+        // Skip inline HTML comments `<!-- ... -->` verbatim (byte-safe on UTF-8).
+        if bytes[i..].starts_with(b"<!--") {
+            if let Some(close_rel) = find_subslice(&bytes[i + 4..], b"-->") {
                 i = i + 4 + close_rel + 3;
             } else {
                 break;
             }
+            continue;
+        }
+        // Linked image: `[![alt](img_url)](link_url)` or `[<img ...>](link_url)`.
+        if bytes[i] == b'['
+            && let Some((alt, url, link_url, end_idx)) = parse_linked_image_at(line, i)
+        {
+            if i > seg_start {
+                md_buf.push_str(&line[seg_start..i]);
+            }
+            flush_markdown(md_buf, blocks);
+            blocks.push(RichBlock::Image { url, alt, link_url });
+            found = true;
+            i = end_idx;
+            seg_start = end_idx;
             continue;
         }
         if bytes[i] == b'!'
@@ -683,7 +744,11 @@ fn split_safe_images_in_line(line: &str, md_buf: &mut String, blocks: &mut Vec<R
                 md_buf.push_str(&line[seg_start..i]);
             }
             flush_markdown(md_buf, blocks);
-            blocks.push(RichBlock::Image { url, alt });
+            blocks.push(RichBlock::Image {
+                url,
+                alt,
+                link_url: None,
+            });
             found = true;
             i = end_idx;
             seg_start = end_idx;
@@ -696,7 +761,11 @@ fn split_safe_images_in_line(line: &str, md_buf: &mut String, blocks: &mut Vec<R
                 md_buf.push_str(&line[seg_start..i]);
             }
             flush_markdown(md_buf, blocks);
-            blocks.push(RichBlock::Image { url, alt });
+            blocks.push(RichBlock::Image {
+                url,
+                alt,
+                link_url: None,
+            });
             found = true;
             i = end_idx;
             seg_start = end_idx;
@@ -711,6 +780,32 @@ fn split_safe_images_in_line(line: &str, md_buf: &mut String, blocks: &mut Vec<R
         return true;
     }
     false
+}
+
+fn parse_linked_image_at(
+    line: &str,
+    start: usize,
+) -> Option<(String, String, Option<String>, usize)> {
+    let bytes = line.as_bytes();
+    let (alt, img_url, inner_end) =
+        if bytes.get(start + 1) == Some(&b'!') && bytes.get(start + 2) == Some(&b'[') {
+            parse_markdown_image_at(line, start + 1)?
+        } else if bytes.get(start + 1) == Some(&b'<') {
+            parse_html_img_at(line, start + 1)?
+        } else {
+            return None;
+        };
+    let tail = line.get(inner_end..)?;
+    let after_link_open = tail.strip_prefix("](")?;
+    let close_paren = after_link_open.find(')')?;
+    let inside = after_link_open[..close_paren].trim();
+    let raw_link = inside
+        .strip_prefix('<')
+        .and_then(|s| s.split('>').next())
+        .unwrap_or_else(|| inside.split_whitespace().next().unwrap_or(""));
+    let link_url = web_link(raw_link);
+    let end_idx = inner_end + 2 + close_paren + 1;
+    Some((alt, img_url, link_url, end_idx))
 }
 
 fn parse_html_img_at(line: &str, start: usize) -> Option<(String, String, usize)> {
@@ -806,9 +901,10 @@ enum ImageState {
     Loading,
     Ready(CachedImage),
     Failed,
-    /// Evicted to stay within `MAX_CACHED_IMAGES`; retains no pixels and will not
-    /// re-trigger fetches on window refresh.
-    Evicted,
+    /// Evicted at `navigation_epoch` to stay within `MAX_CACHED_IMAGES`; holds no
+    /// pixels and will not refetch within the same epoch, but becomes fetchable
+    /// again once navigation or refresh advances the epoch.
+    Evicted(u64),
 }
 
 #[derive(Default)]
@@ -819,11 +915,16 @@ pub(crate) struct MarkdownMediaState {
     queue: VecDeque<String>,
     running: usize,
     scheduled_urls: HashSet<String>,
+    navigation_epoch: u64,
 }
 
 impl Global for MarkdownMediaState {}
 
 impl MarkdownMediaState {
+    fn advance_epoch(&mut self) {
+        self.navigation_epoch = self.navigation_epoch.wrapping_add(1);
+    }
+
     fn is_details_open(&self, key: &str, default_open: bool) -> bool {
         self.details_open.get(key).copied().unwrap_or(default_open)
     }
@@ -844,18 +945,26 @@ impl MarkdownMediaState {
     }
 
     fn is_failed(&self, url: &str) -> bool {
-        matches!(
-            self.images.get(url),
-            Some(ImageState::Failed | ImageState::Evicted)
-        )
+        match self.images.get(url) {
+            Some(ImageState::Failed) => true,
+            Some(ImageState::Evicted(epoch)) => *epoch == self.navigation_epoch,
+            _ => false,
+        }
     }
 
     fn needs_fetch(&self, url: &str) -> bool {
-        !self.images.contains_key(url) && !self.scheduled_urls.contains(url)
+        if self.scheduled_urls.contains(url) {
+            return false;
+        }
+        match self.images.get(url) {
+            None => true,
+            Some(ImageState::Evicted(epoch)) => *epoch != self.navigation_epoch,
+            _ => false,
+        }
     }
 
     fn mark_scheduled(&mut self, url: &str) -> bool {
-        if self.images.contains_key(url) {
+        if !self.needs_fetch(url) {
             return false;
         }
         self.scheduled_urls.insert(url.to_string())
@@ -863,7 +972,12 @@ impl MarkdownMediaState {
 
     fn want(&mut self, url: &str) -> Vec<String> {
         self.scheduled_urls.remove(url);
-        if !self.images.contains_key(url) && safe_remote_image_url(url).is_some() {
+        let can_queue = match self.images.get(url) {
+            None => true,
+            Some(ImageState::Evicted(epoch)) => *epoch != self.navigation_epoch,
+            _ => false,
+        };
+        if can_queue && safe_remote_image_url(url).is_some() {
             self.images.insert(url.to_string(), ImageState::Waiting);
             self.queue.push_back(url.to_string());
         }
@@ -907,11 +1021,12 @@ impl MarkdownMediaState {
     }
 
     fn evict_excess(&mut self) {
+        let epoch = self.navigation_epoch;
         while self.order.len() > MAX_CACHED_IMAGES {
             if let Some(oldest) = self.order.pop_front()
                 && matches!(self.images.get(&oldest), Some(ImageState::Ready(_)))
             {
-                self.images.insert(oldest, ImageState::Evicted);
+                self.images.insert(oldest, ImageState::Evicted(epoch));
             }
         }
     }
@@ -1119,15 +1234,39 @@ fn base_markdown_view(id: impl Into<ElementId>, source: String) -> impl IntoElem
         })
 }
 
-/// Render Markdown with `:emoji:` shortcodes, safe remote images, and interactive
-/// collapsible `<details>/<summary>` sections.
+/// Advance the media epoch on navigation or explicit refresh so images evicted
+/// to cap RAM on another view can be loaded again when revisited.
+pub(crate) fn advance_media_epoch(cx: &mut App) {
+    if cx.has_global::<MarkdownMediaState>() {
+        cx.global_mut::<MarkdownMediaState>().advance_epoch();
+    }
+}
+
+/// Render assistant Markdown (Copilot, Crew, Saved Results): expands `:emoji:`
+/// shortcodes and renders safe collapsible `<details>/<summary>` sections while
+/// strictly suppressing automatic remote image requests (per `NATIVE-COPILOT.md`).
 pub(crate) fn response(id: impl Into<ElementId>, source: String) -> AnyElement {
+    render_markdown_document(id, source, false)
+}
+
+/// Render GitHub Markdown (PR bodies, comments, reviews, issues): expands
+/// `:emoji:` shortcodes, renders collapsible `<details>/<summary>` sections, and
+/// loads validated public remote images through the SSRF-hardened decoder.
+pub(crate) fn github_response(id: impl Into<ElementId>, source: String) -> AnyElement {
+    render_markdown_document(id, source, true)
+}
+
+fn render_markdown_document(
+    id: impl Into<ElementId>,
+    source: String,
+    allow_remote_images: bool,
+) -> AnyElement {
     let element_id: ElementId = id.into();
     let id_key = match &element_id {
         ElementId::Name(name) => name.to_string(),
         other => format!("{other:?}"),
     };
-    let blocks = parse_rich_blocks(&source);
+    let blocks = parse_rich_blocks(&source, allow_remote_images);
     if blocks.len() == 1
         && let RichBlock::Markdown(md) = &blocks[0]
     {
@@ -1136,10 +1275,15 @@ pub(crate) fn response(id: impl Into<ElementId>, source: String) -> AnyElement {
     if blocks.is_empty() {
         return base_markdown_view(element_id, expand_emoji_shortcodes(&source)).into_any_element();
     }
-    render_rich_blocks(id_key, blocks, 0)
+    render_rich_blocks(id_key, blocks, 0, allow_remote_images)
 }
 
-fn render_rich_blocks(id_key: String, blocks: Vec<RichBlock>, depth: usize) -> AnyElement {
+fn render_rich_blocks(
+    id_key: String,
+    blocks: Vec<RichBlock>,
+    depth: usize,
+    allow_remote_images: bool,
+) -> AnyElement {
     let mut container = v_flex().gap_2();
     for (idx, block) in blocks.into_iter().enumerate() {
         match block {
@@ -1149,11 +1293,12 @@ fn render_rich_blocks(id_key: String, blocks: Vec<RichBlock>, depth: usize) -> A
                     expand_emoji_shortcodes(&md),
                 ));
             }
-            RichBlock::Image { url, alt } => {
+            RichBlock::Image { url, alt, link_url } => {
                 container = container.child(render_safe_image(
                     format!("{id_key}-img-{depth}-{idx}"),
                     url,
                     alt,
+                    link_url,
                 ));
             }
             RichBlock::Details {
@@ -1169,6 +1314,7 @@ fn render_rich_blocks(id_key: String, blocks: Vec<RichBlock>, depth: usize) -> A
                     body,
                     default_open,
                     depth,
+                    allow_remote_images,
                 ));
             }
         }
@@ -1176,8 +1322,14 @@ fn render_rich_blocks(id_key: String, blocks: Vec<RichBlock>, depth: usize) -> A
     container.into_any_element()
 }
 
-fn render_safe_image(id: String, url: String, alt: String) -> AnyElement {
-    SafeMarkdownImage { id, url, alt }.into_any_element()
+fn render_safe_image(id: String, url: String, alt: String, link_url: Option<String>) -> AnyElement {
+    SafeMarkdownImage {
+        id,
+        url,
+        alt,
+        link_url,
+    }
+    .into_any_element()
 }
 
 #[derive(gpui_kit::IntoElement)]
@@ -1185,6 +1337,7 @@ struct SafeMarkdownImage {
     id: String,
     url: String,
     alt: String,
+    link_url: Option<String>,
 }
 
 impl gpui_kit::RenderOnce for SafeMarkdownImage {
@@ -1192,8 +1345,14 @@ impl gpui_kit::RenderOnce for SafeMarkdownImage {
         let ready = cx
             .try_global::<MarkdownMediaState>()
             .and_then(|s| s.image(&self.url));
+        let open_target = self.link_url.clone().unwrap_or_else(|| self.url.clone());
+        let open_label = if self.link_url.is_some() {
+            "Open link"
+        } else {
+            "Open image"
+        };
         if let Some((render_image, w, h)) = ready {
-            let open_url = self.url.clone();
+            let show_footer = !self.alt.is_empty() || self.link_url.is_some();
             return v_flex()
                 .gap_1()
                 .child(
@@ -1205,21 +1364,21 @@ impl gpui_kit::RenderOnce for SafeMarkdownImage {
                         .border_1()
                         .border_color(cx.theme().border),
                 )
-                .children((!self.alt.is_empty()).then(|| {
+                .children(show_footer.then(|| {
                     h_flex()
                         .items_center()
                         .gap_2()
-                        .child(
+                        .children((!self.alt.is_empty()).then(|| {
                             div()
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
-                                .child(self.alt.clone()),
-                        )
+                                .child(self.alt.clone())
+                        }))
                         .child(
                             Button::new(format!("{}-open", self.id))
                                 .xsmall()
-                                .label("Open image")
-                                .on_click(move |_, _, cx| cx.open_url(&open_url)),
+                                .label(open_label)
+                                .on_click(move |_, _, cx| cx.open_url(&open_target)),
                         )
                 }))
                 .into_any_element();
@@ -1236,7 +1395,6 @@ impl gpui_kit::RenderOnce for SafeMarkdownImage {
             schedule_remote_image(self.url.clone(), cx);
         }
 
-        let open_url = self.url.clone();
         let label = if self.alt.is_empty() {
             if failed {
                 "Image unavailable".to_string()
@@ -1266,8 +1424,12 @@ impl gpui_kit::RenderOnce for SafeMarkdownImage {
             .child(
                 Button::new(format!("{}-open-fallback", self.id))
                     .xsmall()
-                    .label("Open")
-                    .on_click(move |_, _, cx| cx.open_url(&open_url)),
+                    .label(if self.link_url.is_some() {
+                        "Open link"
+                    } else {
+                        "Open"
+                    })
+                    .on_click(move |_, _, cx| cx.open_url(&open_target)),
             )
             .into_any_element()
     }
@@ -1280,6 +1442,7 @@ fn render_details_block(
     body: String,
     default_open: bool,
     depth: usize,
+    allow_remote_images: bool,
 ) -> AnyElement {
     DetailsBlockElement {
         id,
@@ -1288,6 +1451,7 @@ fn render_details_block(
         body,
         default_open,
         depth,
+        allow_remote_images,
     }
     .into_any_element()
 }
@@ -1300,6 +1464,7 @@ struct DetailsBlockElement {
     body: String,
     default_open: bool,
     depth: usize,
+    allow_remote_images: bool,
 }
 
 impl gpui_kit::RenderOnce for DetailsBlockElement {
@@ -1333,14 +1498,19 @@ impl gpui_kit::RenderOnce for DetailsBlockElement {
             );
         if open && !self.body.trim().is_empty() {
             let body_el = if self.depth < MAX_DETAILS_DEPTH {
-                let inner_blocks = parse_rich_blocks(&self.body);
+                let inner_blocks = parse_rich_blocks(&self.body, self.allow_remote_images);
                 if inner_blocks.len() == 1
                     && let RichBlock::Markdown(md) = &inner_blocks[0]
                 {
                     base_markdown_view(format!("{}-body", self.id), expand_emoji_shortcodes(md))
                         .into_any_element()
                 } else if !inner_blocks.is_empty() {
-                    render_rich_blocks(format!("{}-inner", self.id), inner_blocks, self.depth + 1)
+                    render_rich_blocks(
+                        format!("{}-inner", self.id),
+                        inner_blocks,
+                        self.depth + 1,
+                        self.allow_remote_images,
+                    )
                 } else {
                     base_markdown_view(
                         format!("{}-body", self.id),
@@ -1391,16 +1561,21 @@ mod tests {
 
     #[test]
     fn html_comments_never_extract_images_and_inline_safe_img_tags_preserve_text() {
-        let commented = "Before\n<!--\n![tracker](https://example.com/pixel.png)\n<img src=\"https://example.com/pixel2.png\">\n-->\nInline <!-- ![hidden](https://example.com/hidden.png) --> See <img src=\"https://example.com/badge.png\" alt=\"Badge\"> after.";
-        let blocks = parse_rich_blocks(commented);
+        let commented = "Café 界 🚀\n<!--\n![tracker](https://example.com/pixel.png)\n<img src=\"https://example.com/pixel2.png\">\n-->\nInline <!-- ![hidden](https://example.com/hidden.png) --> See <img src=\"https://example.com/badge.png\" alt=\"Badge\"> after.";
+        let blocks = parse_rich_blocks(commented, true);
         let images: Vec<_> = blocks
             .iter()
             .filter_map(|b| match b {
-                RichBlock::Image { url, alt } => Some((url.as_str(), alt.as_str())),
+                RichBlock::Image { url, alt, link_url } => {
+                    Some((url.as_str(), alt.as_str(), link_url.as_deref()))
+                }
                 _ => None,
             })
             .collect();
-        assert_eq!(images, vec![("https://example.com/badge.png", "Badge")]);
+        assert_eq!(
+            images,
+            vec![("https://example.com/badge.png", "Badge", None)]
+        );
         assert!(
             blocks
                 .iter()
@@ -1414,7 +1589,51 @@ mod tests {
     }
 
     #[test]
-    fn evicted_markdown_images_stay_marked_and_do_not_refetch() {
+    fn quoted_code_fences_linked_images_copilot_suppression_and_unclosed_details() {
+        // Quoted fenced code blocks suppress both image extraction and emoji expansion.
+        let quoted = "> ```md\n> ![example](https://example.com/quoted.png)\n> :rocket:\n> ```\n";
+        assert!(
+            parse_rich_blocks(quoted, true)
+                .iter()
+                .all(|b| !matches!(b, RichBlock::Image { .. }))
+        );
+        assert!(expand_emoji_shortcodes(quoted).contains(":rocket:"));
+
+        // Linked images preserve their enclosing link URL without splitting `[` / `](...)`.
+        let linked = "Status: [![CI](https://example.com/ci.png)](https://ci.example.com/run/9) ok";
+        let blocks = parse_rich_blocks(linked, true);
+        assert_eq!(
+            blocks,
+            vec![
+                RichBlock::Markdown("Status: ".into()),
+                RichBlock::Image {
+                    url: "https://example.com/ci.png".into(),
+                    alt: "CI".into(),
+                    link_url: Some("https://ci.example.com/run/9".into()),
+                },
+                RichBlock::Markdown(" ok".into()),
+            ]
+        );
+
+        // Copilot mode (`allow_remote_images = false`) never extracts remote images.
+        assert!(
+            parse_rich_blocks("![shot](https://example.com/a.png)", false)
+                .iter()
+                .all(|b| !matches!(b, RichBlock::Image { .. }))
+        );
+
+        // Many unclosed `<details>` tags finish in linear time without creating Details blocks.
+        let unclosed = "<details>\n".repeat(400);
+        let unclosed_blocks = parse_rich_blocks(&unclosed, true);
+        assert!(
+            unclosed_blocks
+                .iter()
+                .all(|b| !matches!(b, RichBlock::Details { .. }))
+        );
+    }
+
+    #[test]
+    fn evicted_markdown_images_stay_marked_in_same_epoch_and_reload_after_navigation() {
         use buddy_core::bookmarks::favicon::Format;
         let mut state = MarkdownMediaState::default();
         let make_icon = || Favicon {
@@ -1427,10 +1646,17 @@ mod tests {
             state.finished(&url, Some(make_icon()));
         }
         let evicted = "https://example.com/img-0.png";
+        // Same epoch: does not refetch in a loop.
         assert!(state.image(evicted).is_none());
         assert!(!state.needs_fetch(evicted));
         assert!(state.is_failed(evicted));
         assert!(state.want(evicted).is_empty());
+
+        // After navigation/refresh advances epoch: evicted image becomes fetchable again.
+        state.advance_epoch();
+        assert!(state.needs_fetch(evicted));
+        assert!(!state.is_failed(evicted));
+        assert_eq!(state.want(evicted), vec![evicted.to_string()]);
     }
 
     #[test]
@@ -1476,7 +1702,7 @@ mod tests {
     #[test]
     fn parse_rich_blocks_extracts_details_and_safe_images_while_keeping_unsafe_html_suppressed() {
         let md = "Intro :rocket:\n\n![Screenshot](https://example.com/shot.png)\n\n![Bad](javascript:alert(1))\n\n<details>\n<summary><strong>1 open issue</strong></summary>\n\n- Fixed item\n</details>\n\n<script>alert(1)</script>";
-        let blocks = parse_rich_blocks(md);
+        let blocks = parse_rich_blocks(md, true);
         assert_eq!(blocks.len(), 5);
         assert!(matches!(&blocks[0], RichBlock::Markdown(t) if t.contains("Intro :rocket:")));
         assert_eq!(
@@ -1484,6 +1710,7 @@ mod tests {
             RichBlock::Image {
                 url: "https://example.com/shot.png".into(),
                 alt: "Screenshot".into(),
+                link_url: None,
             }
         );
         // Unsafe image stays inside Markdown so SuppressedMedia replaces it safely.
@@ -1549,7 +1776,7 @@ mod tests {
                                 _: &mut Window,
                                 _: &mut gpui_kit::Context<Self>,
                             ) -> impl IntoElement {
-                                response("md-rich-test", self.0.clone())
+                                github_response("md-rich-test", self.0.clone())
                             }
                         }
                         Host(source.to_string())
