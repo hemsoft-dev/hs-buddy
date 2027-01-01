@@ -43,6 +43,31 @@ use data::{PageData, PullTab, RepoTab, Route, UserTab};
 /// The counter an explicit open records, as the Electron equivalent does.
 /// The key of a PR's write lock: one per account and PR, shared by the PR
 /// page and the PR list rows.
+fn toggle_reaction_groups(
+    groups: &mut Vec<github::ReactionGroup>,
+    reaction: github::Reaction,
+    remove: bool,
+) {
+    let key = reaction.graphql();
+    if let Some(group) = groups.iter_mut().find(|g| g.content == key) {
+        if remove {
+            if group.viewer_has_reacted {
+                group.count = group.count.saturating_sub(1);
+                group.viewer_has_reacted = false;
+            }
+        } else if !group.viewer_has_reacted {
+            group.count = group.count.saturating_add(1);
+            group.viewer_has_reacted = true;
+        }
+    } else if !remove {
+        groups.push(github::ReactionGroup {
+            content: key.to_string(),
+            count: 1,
+            viewer_has_reacted: true,
+        });
+    }
+}
+
 fn write_lock_key(account: &AccountScope, pull: &PullRef) -> String {
     format!("{}:{}", account.key(), pull.key())
 }
@@ -1942,7 +1967,6 @@ impl GitHubView {
                 | WriteAction::Reply { .. }
                 | WriteAction::Approve { .. }
                 | WriteAction::Resolve { .. }
-                | WriteAction::React { .. }
         );
         let action = pending.action().clone();
         let confirmed = match origin {
@@ -2016,7 +2040,23 @@ impl GitHubView {
                                 this.clear_draft = submitted_draft;
                             }
                         }
-                        if same_pr && auto_reload_after_write && this.active {
+                        if same_pr
+                            && let WriteAction::React {
+                                comment,
+                                reaction,
+                                remove,
+                            } = &action
+                            && this.apply_reaction_toggle_in_place(comment.id(), *reaction, *remove)
+                        {
+                            this.write_locks.remove(&write_key);
+                            this.update_write_guard();
+                            this.status = Some(format!(
+                                "{} · {} #{}.",
+                                receipt.label,
+                                resource.repository.full_name(),
+                                resource.number
+                            ));
+                        } else if same_pr && auto_reload_after_write && this.active {
                             this.write_locks
                                 .insert(write_key.clone(), this.route.clone());
                             this.status = Some(format!(
@@ -2085,6 +2125,43 @@ impl GitHubView {
         self.must_reload = self
             .current_pull()
             .is_some_and(|pull| self.write_locked(pull));
+    }
+
+    /// Apply an acknowledged reaction add/remove directly to the loaded
+    /// conversation or thread rows so paginated `Load more` pages stay intact.
+    fn apply_reaction_toggle_in_place(
+        &mut self,
+        comment_id: &str,
+        reaction: github::Reaction,
+        remove: bool,
+    ) -> bool {
+        let Some(data) = &mut self.data else {
+            return false;
+        };
+        let mut updated = false;
+        if let Some(conv) = &mut data.pr_conversation {
+            for comment in &mut conv.comments {
+                if comment.reference.id() == comment_id {
+                    toggle_reaction_groups(&mut comment.reactions, reaction, remove);
+                    updated = true;
+                }
+            }
+            for thread in &mut conv.threads {
+                for comment in &mut thread.comments.items {
+                    if comment.reference.id() == comment_id {
+                        toggle_reaction_groups(&mut comment.reactions, reaction, remove);
+                        updated = true;
+                    }
+                }
+            }
+        }
+        for row in &mut data.rows {
+            if row.comment.as_ref().is_some_and(|c| c.id() == comment_id) {
+                toggle_reaction_groups(&mut row.reactions, reaction, remove);
+                updated = true;
+            }
+        }
+        updated
     }
 
     fn pull_list_header(&self, mode: PrMode, cx: &mut Context<Self>) -> gpui_kit::AnyElement {

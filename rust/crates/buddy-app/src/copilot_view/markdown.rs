@@ -186,27 +186,44 @@ pub(crate) fn lookup_emoji_shortcode(name: &str) -> Option<&'static str> {
 }
 
 /// Replace `:shortcode:` emoji tokens in Markdown prose without altering fenced
-/// code blocks, inline code spans, Rust `::` paths, or `http(s)://` URLs.
+/// code blocks, 4-space/tab indented code blocks, inline code spans, Rust `::`
+/// paths, or `http(s)://` URLs.
 pub(crate) fn expand_emoji_shortcodes(source: &str) -> String {
     if !source.contains(':') {
         return source.to_string();
     }
     let mut out = String::with_capacity(source.len());
     let mut in_fence: Option<(char, usize)> = None;
+    let mut prev_blank_or_indented_code = true;
     for chunk in source.split_inclusive('\n') {
         let trimmed = chunk.trim_start_matches([' ', '\t']);
         if let Some((fence_ch, fence_len)) = in_fence {
             out.push_str(chunk);
             if is_closing_fence(trimmed, fence_ch, fence_len) {
                 in_fence = None;
+                prev_blank_or_indented_code = false;
             }
             continue;
         }
         if let Some(opened) = opening_fence(trimmed) {
             in_fence = Some(opened);
+            prev_blank_or_indented_code = false;
             out.push_str(chunk);
             continue;
         }
+        if chunk.trim().is_empty() {
+            out.push_str(chunk);
+            prev_blank_or_indented_code = true;
+            continue;
+        }
+        let is_indented_code =
+            prev_blank_or_indented_code && (chunk.starts_with("    ") || chunk.starts_with('\t'));
+        if is_indented_code {
+            out.push_str(chunk);
+            prev_blank_or_indented_code = true;
+            continue;
+        }
+        prev_blank_or_indented_code = false;
         expand_emoji_in_line(chunk, &mut out);
     }
     out
@@ -331,11 +348,14 @@ pub(crate) fn safe_remote_image_url(raw: &str) -> Option<String> {
 }
 
 /// Parse top-level collapsible `<details>/<summary>` blocks and safe remote images
-/// (`![alt](https://...)` or safe `<img src="https://...">`) outside fenced code blocks.
+/// (`![alt](https://...)` or safe `<img src="https://...">`) outside fenced code
+/// blocks, 4-space indented code blocks, and HTML comments (`<!-- ... -->`).
 pub(crate) fn parse_rich_blocks(source: &str) -> Vec<RichBlock> {
     let mut blocks = Vec::new();
     let mut md_buf = String::new();
     let mut in_fence: Option<(char, usize)> = None;
+    let mut in_html_comment = false;
+    let mut prev_blank_or_indented_code = true;
     let lines: Vec<&str> = source.split_inclusive('\n').collect();
     let mut idx = 0;
 
@@ -347,13 +367,58 @@ pub(crate) fn parse_rich_blocks(source: &str) -> Vec<RichBlock> {
             md_buf.push_str(line);
             if is_closing_fence(trimmed, fence_ch, fence_len) {
                 in_fence = None;
+                prev_blank_or_indented_code = false;
             }
             idx += 1;
             continue;
         }
         if let Some(opened) = opening_fence(trimmed) {
             in_fence = Some(opened);
+            prev_blank_or_indented_code = false;
             md_buf.push_str(line);
+            idx += 1;
+            continue;
+        }
+
+        if in_html_comment {
+            md_buf.push_str(line);
+            if let Some(end_pos) = line.find("-->") {
+                let after = &line[end_pos + 3..];
+                in_html_comment = has_unclosed_html_comment(after);
+            }
+            prev_blank_or_indented_code = false;
+            idx += 1;
+            continue;
+        }
+
+        if line.trim().is_empty() {
+            md_buf.push_str(line);
+            prev_blank_or_indented_code = true;
+            idx += 1;
+            continue;
+        }
+
+        if prev_blank_or_indented_code && (line.starts_with("    ") || line.starts_with('\t')) {
+            md_buf.push_str(line);
+            prev_blank_or_indented_code = true;
+            idx += 1;
+            continue;
+        }
+        prev_blank_or_indented_code = false;
+
+        // If this line opens an unclosed multiline HTML comment, keep it inside Markdown
+        // (and suppress media extraction until the closing `-->`).
+        if has_unclosed_html_comment(line) {
+            if let Some(open_pos) = find_html_comment_start_outside_code(line) {
+                let before = &line[..open_pos];
+                if !split_safe_images_in_line(before, &mut md_buf, &mut blocks) {
+                    md_buf.push_str(before);
+                }
+                md_buf.push_str(&line[open_pos..]);
+            } else {
+                md_buf.push_str(line);
+            }
+            in_html_comment = true;
             idx += 1;
             continue;
         }
@@ -381,6 +446,67 @@ pub(crate) fn parse_rich_blocks(source: &str) -> Vec<RichBlock> {
 
     flush_markdown(&mut md_buf, &mut blocks);
     blocks
+}
+
+fn find_html_comment_start_outside_code(line: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            i = skip_inline_code_span(bytes, i);
+            continue;
+        }
+        if line[i..].starts_with("<!--") {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn has_unclosed_html_comment(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut in_comment = false;
+    while i < bytes.len() {
+        if in_comment {
+            if line[i..].starts_with("-->") {
+                in_comment = false;
+                i += 3;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'`' {
+            i = skip_inline_code_span(bytes, i);
+            continue;
+        }
+        if line[i..].starts_with("<!--") {
+            in_comment = true;
+            i += 4;
+            continue;
+        }
+        i += 1;
+    }
+    in_comment
+}
+
+fn skip_inline_code_span(bytes: &[u8], start: usize) -> usize {
+    let ticks = bytes[start..].iter().take_while(|&&b| b == b'`').count();
+    let mut scan = start + ticks;
+    while scan < bytes.len() {
+        if bytes[scan] == b'`' {
+            let run = bytes[scan..].iter().take_while(|&&b| b == b'`').count();
+            if run == ticks {
+                return scan + run;
+            }
+            scan += run;
+        } else {
+            scan += 1;
+        }
+    }
+    start + ticks
 }
 
 fn flush_markdown(buf: &mut String, blocks: &mut Vec<RichBlock>) {
@@ -521,28 +647,12 @@ fn strip_inline_html_tags(raw: &str) -> String {
 }
 
 /// Extract standalone or inline safe Markdown images (`![alt](https://...)`)
-/// and safe single-line `<img src="https://...">` tags outside inline code spans.
+/// and safe inline HTML `<img src="https://...">` tags outside inline code spans
+/// and HTML comments (`<!-- ... -->`), preserving surrounding Markdown text.
 /// Returns `true` if at least one safe image was extracted.
 fn split_safe_images_in_line(line: &str, md_buf: &mut String, blocks: &mut Vec<RichBlock>) -> bool {
-    let trimmed = line.trim();
-    // Safe single-line `<img ...>`
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("<img")
-        && trimmed.ends_with('>')
-        && let Some(src) = extract_html_attr(trimmed, "src")
-        && let Some(url) = safe_remote_image_url(&src)
-    {
-        let alt = extract_html_attr(trimmed, "alt")
-            .unwrap_or_default()
-            .chars()
-            .take(200)
-            .collect();
-        flush_markdown(md_buf, blocks);
-        blocks.push(RichBlock::Image { url, alt });
-        return true;
-    }
-
-    if !line.contains("![") {
+    let lower_line = line.to_ascii_lowercase();
+    if !line.contains("![") && !lower_line.contains("<img") {
         return false;
     }
 
@@ -552,24 +662,15 @@ fn split_safe_images_in_line(line: &str, md_buf: &mut String, blocks: &mut Vec<R
     let mut found = false;
     while i < bytes.len() {
         if bytes[i] == b'`' {
-            let ticks = bytes[i..].iter().take_while(|&&b| b == b'`').count();
-            i += ticks;
-            let mut scan = i;
-            let mut closed = None;
-            while scan < bytes.len() {
-                if bytes[scan] == b'`' {
-                    let run = bytes[scan..].iter().take_while(|&&b| b == b'`').count();
-                    if run == ticks {
-                        closed = Some(scan + run);
-                        break;
-                    }
-                    scan += run;
-                } else {
-                    scan += 1;
-                }
-            }
-            if let Some(end) = closed {
-                i = end;
+            i = skip_inline_code_span(bytes, i);
+            continue;
+        }
+        // Skip inline HTML comments `<!-- ... -->` verbatim so hidden images never fetch.
+        if line[i..].starts_with("<!--") {
+            if let Some(close_rel) = line[i + 4..].find("-->") {
+                i = i + 4 + close_rel + 3;
+            } else {
+                break;
             }
             continue;
         }
@@ -577,6 +678,19 @@ fn split_safe_images_in_line(line: &str, md_buf: &mut String, blocks: &mut Vec<R
             && i + 1 < bytes.len()
             && bytes[i + 1] == b'['
             && let Some((alt, url, end_idx)) = parse_markdown_image_at(line, i)
+        {
+            if i > seg_start {
+                md_buf.push_str(&line[seg_start..i]);
+            }
+            flush_markdown(md_buf, blocks);
+            blocks.push(RichBlock::Image { url, alt });
+            found = true;
+            i = end_idx;
+            seg_start = end_idx;
+            continue;
+        }
+        if bytes[i] == b'<'
+            && let Some((alt, url, end_idx)) = parse_html_img_at(line, i)
         {
             if i > seg_start {
                 md_buf.push_str(&line[seg_start..i]);
@@ -597,6 +711,42 @@ fn split_safe_images_in_line(line: &str, md_buf: &mut String, blocks: &mut Vec<R
         return true;
     }
     false
+}
+
+fn parse_html_img_at(line: &str, start: usize) -> Option<(String, String, usize)> {
+    let rest = line.get(start..)?;
+    if rest.len() < 5 || !rest[..4].eq_ignore_ascii_case("<img") {
+        return None;
+    }
+    let boundary = rest.as_bytes()[4];
+    if !matches!(boundary, b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>') {
+        return None;
+    }
+    // Locate closing `>` respecting quoted attribute values.
+    let mut quote: Option<u8> = None;
+    let mut end_rel = None;
+    for (offset, &b) in rest.as_bytes().iter().enumerate().skip(4) {
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            end_rel = Some(offset);
+            break;
+        }
+    }
+    let tag_end = end_rel?;
+    let tag = &rest[..=tag_end];
+    let src = extract_html_attr(tag, "src")?;
+    let url = safe_remote_image_url(&src)?;
+    let alt = extract_html_attr(tag, "alt")
+        .unwrap_or_default()
+        .chars()
+        .take(200)
+        .collect();
+    Some((alt, url, start + tag_end + 1))
 }
 
 fn parse_markdown_image_at(line: &str, start: usize) -> Option<(String, String, usize)> {
@@ -656,6 +806,9 @@ enum ImageState {
     Loading,
     Ready(CachedImage),
     Failed,
+    /// Evicted to stay within `MAX_CACHED_IMAGES`; retains no pixels and will not
+    /// re-trigger fetches on window refresh.
+    Evicted,
 }
 
 #[derive(Default)]
@@ -691,7 +844,10 @@ impl MarkdownMediaState {
     }
 
     fn is_failed(&self, url: &str) -> bool {
-        matches!(self.images.get(url), Some(ImageState::Failed))
+        matches!(
+            self.images.get(url),
+            Some(ImageState::Failed | ImageState::Evicted)
+        )
     }
 
     fn needs_fetch(&self, url: &str) -> bool {
@@ -753,9 +909,9 @@ impl MarkdownMediaState {
     fn evict_excess(&mut self) {
         while self.order.len() > MAX_CACHED_IMAGES {
             if let Some(oldest) = self.order.pop_front()
-                && !matches!(self.images.get(&oldest), Some(ImageState::Loading))
+                && matches!(self.images.get(&oldest), Some(ImageState::Ready(_)))
             {
-                self.images.remove(&oldest);
+                self.images.insert(oldest, ImageState::Evicted);
             }
         }
     }
@@ -1223,13 +1379,58 @@ mod tests {
 
     #[test]
     fn emoji_shortcodes_expand_in_prose_but_not_code_paths_or_urls() {
-        let input = "Ship it :rocket: :white_check_mark: (`:rocket:` stays) std::fmt::Display https://example.com:8080/a:rocket:b\n```rust\nlet s = \":rocket:\";\n```\nDone :tada:";
+        let input = "Ship it :rocket: :white_check_mark: (`:rocket:` stays) std::fmt::Display https://example.com:8080/a:rocket:b\n```rust\nlet s = \":rocket:\";\n```\n\n    let indented = \":rocket:\";\n\nDone :tada:";
         let expanded = expand_emoji_shortcodes(input);
         assert!(expanded.contains("Ship it 🚀 ✅ (`:rocket:` stays)"));
         assert!(expanded.contains("std::fmt::Display"));
         assert!(expanded.contains("https://example.com:8080/a:rocket:b"));
         assert!(expanded.contains("let s = \":rocket:\";"));
+        assert!(expanded.contains("    let indented = \":rocket:\";"));
         assert!(expanded.ends_with("Done 🎉"));
+    }
+
+    #[test]
+    fn html_comments_never_extract_images_and_inline_safe_img_tags_preserve_text() {
+        let commented = "Before\n<!--\n![tracker](https://example.com/pixel.png)\n<img src=\"https://example.com/pixel2.png\">\n-->\nInline <!-- ![hidden](https://example.com/hidden.png) --> See <img src=\"https://example.com/badge.png\" alt=\"Badge\"> after.";
+        let blocks = parse_rich_blocks(commented);
+        let images: Vec<_> = blocks
+            .iter()
+            .filter_map(|b| match b {
+                RichBlock::Image { url, alt } => Some((url.as_str(), alt.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(images, vec![("https://example.com/badge.png", "Badge")]);
+        assert!(
+            blocks
+                .iter()
+                .any(|b| matches!(b, RichBlock::Markdown(t) if t.contains("See ")))
+        );
+        assert!(
+            blocks
+                .iter()
+                .any(|b| matches!(b, RichBlock::Markdown(t) if t.contains(" after.")))
+        );
+    }
+
+    #[test]
+    fn evicted_markdown_images_stay_marked_and_do_not_refetch() {
+        use buddy_core::bookmarks::favicon::Format;
+        let mut state = MarkdownMediaState::default();
+        let make_icon = || Favicon {
+            format: Format::Png,
+            image: image::RgbaImage::from_pixel(2, 2, image::Rgba([1, 2, 3, 255])),
+        };
+        for i in 0..=MAX_CACHED_IMAGES {
+            let url = format!("https://example.com/img-{i}.png");
+            state.want(&url);
+            state.finished(&url, Some(make_icon()));
+        }
+        let evicted = "https://example.com/img-0.png";
+        assert!(state.image(evicted).is_none());
+        assert!(!state.needs_fetch(evicted));
+        assert!(state.is_failed(evicted));
+        assert!(state.want(evicted).is_empty());
     }
 
     #[test]

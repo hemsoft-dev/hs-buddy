@@ -179,15 +179,20 @@ impl Commit {
     ) -> Result<Self, GitHubError> {
         let sha = text(value, "sha")?;
         valid_sha(sha)?;
+        let author_login = value["author"]["login"].as_str().map(str::to_string);
         Ok(Self {
             repository: repository.clone(),
             sha: sha.into(),
             message: text(&value["commit"], "message")?.into(),
-            author: value["author"]["login"]
-                .as_str()
-                .or_else(|| value["commit"]["author"]["name"].as_str())
-                .unwrap_or("Unknown author")
-                .into(),
+            author: author_login
+                .clone()
+                .or_else(|| {
+                    value["commit"]["author"]["name"]
+                        .as_str()
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| "Unknown author".into()),
+            author_login,
             author_avatar_url: web_url(&value["author"]["avatar_url"]),
             date: text(&value["commit"]["committer"], "date")?.into(),
             url: web_url(&value["html_url"]),

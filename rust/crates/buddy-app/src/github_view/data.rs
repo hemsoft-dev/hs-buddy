@@ -532,7 +532,9 @@ fn commit_row(commit: Commit) -> Row {
         message.next().unwrap_or("").to_string(),
         format!("{} · {} · {}", commit.sha, commit.author, commit.date),
     );
-    row.author = Some(commit.author);
+    // Only populate `row.author` when GitHub linked a verified login so raw Git
+    // display names never become profile links or unrelated avatar lookups.
+    row.author = commit.author_login;
     row.avatar_url = commit.author_avatar_url;
     let body = message.collect::<Vec<_>>().join("\n");
     if !body.trim().is_empty() {
@@ -1275,10 +1277,12 @@ mod tests {
                 sha: "a".repeat(40),
                 message: message.into(),
                 author: "fixture-author".into(),
+                author_login: None,
                 author_avatar_url: None,
                 date: "2026-10-15T12:00:00Z".into(),
                 url: Some("https://github.com/fixture-org/native-demo/commit/example".into()),
             });
+            assert_eq!(row.author, None);
             assert_eq!(row.title, "Improve native navigation");
             assert_eq!(row.body.as_deref(), expected_body);
             assert_eq!(

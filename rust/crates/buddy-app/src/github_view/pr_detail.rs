@@ -1812,6 +1812,7 @@ impl GitHubView {
                                     conv.threads_next = p.next;
                                 }
                             }
+                            this.prefetch_visible_avatars(cx);
                         }
                     }
                     Ok(Err(error)) => {

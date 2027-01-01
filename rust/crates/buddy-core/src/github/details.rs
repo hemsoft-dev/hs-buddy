@@ -92,6 +92,9 @@ pub struct Commit {
     pub sha: String,
     pub message: String,
     pub author: String,
+    /// Verified GitHub login when the commit is linked to a GitHub user; `None`
+    /// when `author` fell back to a raw Git display name.
+    pub author_login: Option<String>,
     pub author_avatar_url: Option<String>,
     pub date: String,
     pub url: Option<String>,
@@ -315,16 +318,19 @@ impl GitHubClient {
             let commit = &value["commit"];
             let sha = text(commit, "oid")?;
             valid_sha(sha)?;
+            let author_login = commit["author"]["user"]["login"]
+                .as_str()
+                .map(str::to_string);
             Ok(Commit {
                 repository: pull.repository.clone(),
                 sha: sha.into(),
                 message: text(commit, "message")?.into(),
                 date: text(commit, "committedDate")?.into(),
-                author: commit["author"]["user"]["login"]
-                    .as_str()
-                    .or_else(|| commit["author"]["name"].as_str())
-                    .unwrap_or("Unknown author")
-                    .into(),
+                author: author_login
+                    .clone()
+                    .or_else(|| commit["author"]["name"].as_str().map(str::to_string))
+                    .unwrap_or_else(|| "Unknown author".into()),
+                author_login,
                 author_avatar_url: web_url(&commit["author"]["user"]["avatarUrl"])
                     .or_else(|| web_url(&commit["author"]["avatarUrl"])),
                 url: web_url(&commit["url"]),
