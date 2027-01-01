@@ -15,7 +15,7 @@ use wry::{
     NewWindowResponse, PageLoadEvent, PermissionResponse, Rect, WebContext, WebView, WebViewBuilder,
 };
 
-use super::host::{Host, Page, PageConfig, PageEvent, Unavailable, no_window};
+use super::host::{FindMode, Host, Page, PageConfig, PageEvent, Unavailable, no_window};
 
 #[cfg(target_os = "linux")]
 use super::linux as platform;
@@ -84,8 +84,8 @@ fn parent(raw: RawWindowHandle) -> Result<Parent, Unavailable> {
     return platform::parent(raw).map(Parent);
     #[cfg(windows)]
     if wry::webview_version().is_err() {
-        return Err(Unavailable(
-            "Web pages need the Microsoft Edge WebView2 Runtime, which isn't installed.".into(),
+        return Err(Unavailable::new(
+            "Web pages need the Microsoft Edge WebView2 Runtime, which isn't installed.",
         ));
     }
     #[cfg(not(target_os = "linux"))]
@@ -121,6 +121,7 @@ impl Host for WryHost {
             url,
             bounds,
             checker,
+            allowed_internal,
             events,
             visible,
             shortcuts,
@@ -131,7 +132,9 @@ impl Host for WryHost {
         };
 
         #[cfg(windows)]
-        let frames = (checker.clone(), events.clone());
+        let frames = (checker.clone(), allowed_internal.clone(), events.clone());
+        #[cfg(windows)]
+        let history_events = events.clone();
         #[cfg(any(windows, target_os = "macos"))]
         let shortcut_events = events.clone();
         let nav = events.clone();
@@ -147,11 +150,16 @@ impl Host for WryHost {
             .with_bounds(rect(bounds))
             .with_visible(visible)
             .with_focused(false)
+            // Keep script-initiated clipboard reads disabled on every platform
+            // (`wry` maps `true` to ungated DOM paste on WebKitGTK and an
+            // allow-all CLIPBOARD_READ handler on WebView2). Standard user
+            // copy/cut/paste continues to work via keyboard shortcuts and the
+            // filtered right-click context menu.
             .with_clipboard(false)
             .with_devtools(false)
             .with_back_forward_navigation_gestures(false)
             .with_navigation_handler(move |raw| {
-                let step = checker.navigation(&raw);
+                let step = checker.navigation_for_tab(&raw, allowed_internal.as_ref());
                 match step {
                     Step::Allow => {
                         requests.record(&raw, &nav);
@@ -211,8 +219,8 @@ impl Host for WryHost {
         let builder = {
             use wry::WebViewBuilderExtWindows as _;
             builder
-                .with_browser_accelerator_keys(false)
-                .with_default_context_menus(false)
+                .with_browser_accelerator_keys(true)
+                .with_default_context_menus(true)
         };
         #[cfg(target_os = "macos")]
         let builder = {
@@ -223,17 +231,26 @@ impl Host for WryHost {
         };
         let webview = builder.build_as_child(&parent).map_err(|err| {
             log::warn!("browser: page creation failed: {err}");
-            Unavailable("The web engine couldn't start.".into())
+            Unavailable::new("The web engine couldn't start.")
         })?;
         #[cfg(target_os = "linux")]
-        platform::hand_back(parent.0, shortcuts);
+        let linux_webview = platform::hand_back(parent.0, shortcuts);
         // Without the frame guard a frame could reach the network unchecked, so
         // no page is shown at all.
         #[cfg(windows)]
-        guard_frames(&webview, frames.0, frames.1).map_err(|err| {
+        guard_frames(&webview, frames.0, frames.1, frames.2).map_err(|err| {
             log::warn!("browser: frame guard failed: {err}");
-            Unavailable("The web engine couldn't start.".into())
+            Unavailable::new("The web engine couldn't start.")
         })?;
+        #[cfg(windows)]
+        if let Err(err) = observe_history(&webview, history_events) {
+            log::warn!("browser: history observer failed: {err}");
+        }
+        #[cfg(windows)]
+        if let Err(err) = filter_context_menu(&webview) {
+            log::warn!("browser: context menu filter failed, disabling default menu: {err}");
+            disable_default_context_menus(&webview);
+        }
         #[cfg(windows)]
         if let Err(err) = forward_shortcuts(&webview, shortcuts, shortcut_events) {
             log::warn!("browser: shortcut forwarding failed: {err}");
@@ -244,6 +261,8 @@ impl Host for WryHost {
             webview,
             #[cfg(target_os = "macos")]
             _monitor: monitor,
+            #[cfg(target_os = "linux")]
+            linux_webview,
         }))
     }
 
@@ -271,6 +290,7 @@ impl Host for WryHost {
 fn guard_frames(
     webview: &WebView,
     checker: std::sync::Arc<buddy_core::browser::Checker>,
+    allowed_internal: Option<buddy_core::browser::TrustedHost>,
     events: futures::channel::mpsc::UnboundedSender<PageEvent>,
 ) -> windows::core::Result<()> {
     use webview2_com::{NavigationStartingEventHandler, take_pwstr};
@@ -288,7 +308,7 @@ fn guard_frames(
             args.Uri(&mut uri)?;
             take_pwstr(uri)
         };
-        let step = checker.navigation(&raw);
+        let step = checker.navigation_for_tab(&raw, allowed_internal.as_ref());
         if step != Step::Allow {
             // SAFETY: a plain COM call on the live event arguments.
             unsafe { args.SetCancel(true)? };
@@ -304,6 +324,160 @@ fn guard_frames(
         webview
             .webview()
             .add_FrameNavigationStarting(&handler, &mut token)
+    }
+}
+
+/// Reports native WebView2 Back/Forward availability whenever history changes.
+#[cfg(windows)]
+fn observe_history(
+    webview: &WebView,
+    events: futures::channel::mpsc::UnboundedSender<PageEvent>,
+) -> windows::core::Result<()> {
+    use webview2_com::HistoryChangedEventHandler;
+    use windows::core::BOOL;
+    use wry::WebViewExtWindows as _;
+
+    let handler = HistoryChangedEventHandler::create(Box::new(move |sender, _| {
+        let Some(sender) = sender else {
+            return Ok(());
+        };
+        let mut can_back = BOOL::default();
+        let mut can_forward = BOOL::default();
+        // SAFETY: plain COM getters on the live ICoreWebView2 sender.
+        unsafe {
+            sender.CanGoBack(&mut can_back)?;
+            sender.CanGoForward(&mut can_forward)?;
+        }
+        let _ = events.unbounded_send(PageEvent::History {
+            can_go_back: can_back.as_bool(),
+            can_go_forward: can_forward.as_bool(),
+        });
+        Ok(())
+    }));
+    let mut token = 0i64;
+    // SAFETY: the WebView2 object keeps the handler for as long as it lives.
+    unsafe { webview.webview().add_HistoryChanged(&handler, &mut token) }
+}
+
+/// Allowlist of safe WebView2 default context-menu commands (clipboard,
+/// editing, and in-tab navigation). DevTools, Save As, View Source, Print,
+/// Share, and Open in New Window/Tab are stripped.
+#[cfg(any(windows, test))]
+pub(super) fn is_allowed_context_menu_item(name: &str) -> bool {
+    matches!(
+        name,
+        "back"
+            | "forward"
+            | "reload"
+            | "copy"
+            | "cut"
+            | "paste"
+            | "pasteAndMatchStyle"
+            | "selectAll"
+            | "undo"
+            | "redo"
+            | "delete"
+            | "copyLinkLocation"
+            | "copyImage"
+            | "copyImageLocation"
+    )
+}
+
+/// Returns indices of leading, trailing, or consecutive duplicate separators
+/// to remove (in descending order) after filtering menu items.
+#[cfg(any(windows, test))]
+pub(super) fn redundant_separator_indices(is_separator: &[bool]) -> Vec<usize> {
+    let mut remove = Vec::new();
+    let mut prev_was_separator = true;
+    for (index, &sep) in is_separator.iter().enumerate() {
+        if sep {
+            if prev_was_separator {
+                remove.push(index);
+            }
+            prev_was_separator = true;
+        } else {
+            prev_was_separator = false;
+        }
+    }
+    if let Some(last) = is_separator.len().checked_sub(1)
+        && is_separator[last]
+        && !remove.contains(&last)
+    {
+        remove.push(last);
+    }
+    remove.sort_unstable_by(|a, b| b.cmp(a));
+    remove
+}
+
+/// Filters WebView2's right-click menu down to safe clipboard and navigation items.
+#[cfg(windows)]
+fn filter_context_menu(webview: &WebView) -> windows::core::Result<()> {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
+        COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR, ICoreWebView2_11,
+    };
+    use webview2_com::{ContextMenuRequestedEventHandler, take_pwstr};
+    use windows::core::{Interface as _, PWSTR};
+    use wry::WebViewExtWindows as _;
+
+    let webview11: ICoreWebView2_11 = webview.webview().cast()?;
+    let handler = ContextMenuRequestedEventHandler::create(Box::new(move |_, args| {
+        let Some(args) = args else {
+            return Ok(());
+        };
+        // SAFETY: plain COM calls on live context-menu event arguments.
+        unsafe {
+            let items = args.MenuItems()?;
+            let mut count = 0u32;
+            items.Count(&mut count)?;
+            for index in (0..count).rev() {
+                let item = items.GetValueAtIndex(index)?;
+                let mut kind = COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND::default();
+                item.Kind(&mut kind)?;
+                if kind == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR {
+                    continue;
+                }
+                let keep = if kind == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND {
+                    let mut raw_name = PWSTR::null();
+                    item.Name(&mut raw_name)?;
+                    let name = take_pwstr(raw_name);
+                    is_allowed_context_menu_item(&name)
+                } else {
+                    false
+                };
+                if !keep {
+                    items.RemoveValueAtIndex(index)?;
+                }
+            }
+            let mut remaining = 0u32;
+            items.Count(&mut remaining)?;
+            let mut seps = Vec::with_capacity(remaining as usize);
+            for index in 0..remaining {
+                let item = items.GetValueAtIndex(index)?;
+                let mut kind = COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND::default();
+                item.Kind(&mut kind)?;
+                seps.push(kind == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR);
+            }
+            for index in redundant_separator_indices(&seps) {
+                items.RemoveValueAtIndex(index as u32)?;
+            }
+        }
+        Ok(())
+    }));
+    let mut token = 0i64;
+    // SAFETY: the WebView2 object keeps the handler for as long as it lives.
+    unsafe { webview11.add_ContextMenuRequested(&handler, &mut token) }
+}
+
+/// Fail-closed fallback if `ICoreWebView2_11` context-menu filtering cannot attach.
+#[cfg(windows)]
+fn disable_default_context_menus(webview: &WebView) {
+    use wry::WebViewExtWindows as _;
+    // SAFETY: plain COM calls on the live WebView2 settings object.
+    unsafe {
+        if let Ok(settings) = webview.webview().Settings() {
+            let _ = settings.SetAreDefaultContextMenusEnabled(false);
+        }
     }
 }
 
@@ -364,6 +538,9 @@ fn forward_shortcuts(
             // SAFETY: plain COM setter on the live event arguments.
             unsafe { args.SetHandled(true)? };
             let _ = events.unbounded_send(PageEvent::Shortcut(stroke));
+        } else if super::keys::is_blocked_browser_shortcut(&pressed) {
+            // SAFETY: plain COM setter on the live event arguments.
+            unsafe { args.SetHandled(true)? };
         }
         Ok(())
     }));
@@ -472,6 +649,8 @@ struct WryPage {
     webview: WebView,
     #[cfg(target_os = "macos")]
     _monitor: Option<MacShortcutMonitor>,
+    #[cfg(target_os = "linux")]
+    linux_webview: Option<platform::LinuxWebView>,
 }
 
 fn logged(action: &str, result: wry::Result<()>) {
@@ -486,15 +665,68 @@ impl Page for WryPage {
     }
 
     fn back(&self) {
-        logged("back", self.webview.evaluate_script("history.back()"));
+        logged("back", self.webview.go_back());
     }
 
     fn forward(&self) {
-        logged("forward", self.webview.evaluate_script("history.forward()"));
+        logged("forward", self.webview.go_forward());
     }
 
     fn reload(&self) {
         logged("reload", self.webview.reload());
+    }
+
+    fn stop(&self) {
+        #[cfg(windows)]
+        {
+            use wry::WebViewExtWindows as _;
+            // SAFETY: plain COM call on the live WebView2 object.
+            if let Err(err) = unsafe { self.webview.webview().Stop() } {
+                log::warn!("browser: stop failed: {err}");
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use wry::WebViewExtMacOS as _;
+            // SAFETY: `stopLoading` is a standard no-arg selector on `WKWebView`.
+            unsafe {
+                let _: () = objc2::msg_send![&*self.webview.webview(), stopLoading];
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(webview) = &self.linux_webview {
+            webview.stop_loading();
+        } else {
+            logged("stop", self.webview.evaluate_script("window.stop()"));
+        }
+    }
+
+    fn find(&self, query: &str, mode: FindMode) {
+        let script = if query.is_empty() {
+            "window.getSelection && window.getSelection().removeAllRanges()".to_owned()
+        } else if let Ok(encoded) = serde_json::to_string(query) {
+            match mode {
+                FindMode::Incremental => format!(
+                    "(function(){{var s=window.getSelection&&window.getSelection();if(s&&s.rangeCount){{s.collapseToStart();}}window.find({encoded},false,false,true,false,false,false);}})()"
+                ),
+                FindMode::Next => {
+                    format!("window.find({encoded}, false, false, true, false, false, false)")
+                }
+                FindMode::Previous => {
+                    format!("window.find({encoded}, false, true, true, false, false, false)")
+                }
+            }
+        } else {
+            return;
+        };
+        logged("find", self.webview.evaluate_script(&script));
+    }
+
+    fn nav_state(&self) -> Option<(bool, bool)> {
+        Some((
+            self.webview.can_go_back().ok()?,
+            self.webview.can_go_forward().ok()?,
+        ))
     }
 
     fn set_bounds(&self, bounds: Bounds<Pixels>) {
@@ -554,6 +786,50 @@ mod tests {
             requests
                 .requester(&format!("https://example.com/{}", Requests::KEPT))
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn context_menu_allowlist_and_separator_pruning_strip_unsafe_items() {
+        for safe in [
+            "back",
+            "forward",
+            "reload",
+            "copy",
+            "cut",
+            "paste",
+            "selectAll",
+        ] {
+            assert!(super::is_allowed_context_menu_item(safe), "{safe}");
+        }
+        for unsafe_item in [
+            "inspectElement",
+            "saveAs",
+            "saveImageAs",
+            "openLinkInNewWindow",
+            "openLinkInNewTab",
+            "viewSource",
+            "print",
+            "share",
+            "webCapture",
+        ] {
+            assert!(
+                !super::is_allowed_context_menu_item(unsafe_item),
+                "{unsafe_item}"
+            );
+        }
+        // Leading, duplicate, and trailing separators are removed cleanly.
+        assert_eq!(
+            super::redundant_separator_indices(&[true, false, true, true, false, true]),
+            vec![5, 3, 0]
+        );
+        assert_eq!(
+            super::redundant_separator_indices(&[false, true, false]),
+            Vec::<usize>::new()
+        );
+        assert_eq!(
+            super::redundant_separator_indices(&[true, true]),
+            vec![1, 0]
         );
     }
 }

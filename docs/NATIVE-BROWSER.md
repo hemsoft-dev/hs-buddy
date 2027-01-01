@@ -8,10 +8,14 @@ WebView2 on Windows, WKWebView on macOS, and WebKitGTK on Linux under X11.
 ## Tabs
 
 The tab strip starts with Bookmarks (the list) followed by one tab per open page.
-A tab's toolbar has Back, Forward, Reload, the page address, zoom out, the zoom
-level, zoom in, and Open externally. Closing a tab selects its neighbor;
-closing the last one returns to the list. Up to 20 tabs can be open, as many as a
-restart restores; opening another asks you to close one first.
+The Bookmarks sidebar remains visible and toggleable alongside active browser tabs so you
+can open another bookmark or jump back to a category without leaving the tab strip.
+A tab's toolbar has history-aware Back and Forward buttons, a Stop/Reload toggle
+(Stop loading while a load is active, Reload or Try again otherwise), the page address,
+a Find in page toggle (`Ctrl+F` / `Cmd+F`), zoom out, the zoom level, zoom in, and Open
+externally. Closing a tab selects its neighbor; closing the last one returns to the list.
+Up to 20 tabs can be open, as many as a restart restores; opening another asks you to close
+one first.
 
 Open tabs, their titles, the selected tab (or the list) and the zoom level are saved in the
 configuration (`native.browser`) and restored at the next start. A tab follows its page's
@@ -62,9 +66,19 @@ window. They live in `rust/crates/buddy-core/src/browser.rs`:
 - Only `http` and `https` pages load. `file:`, `data:`, `javascript:`, custom
   schemes and `about:` pages other than `blank`/`srcdoc` are refused. A `mailto:`
   link is offered to the mail app with a button; it never opens by itself.
-- Local and private addresses are refused: `localhost`, `.local`, `.internal`,
-  `.home.arpa`, single-label names, loopback, private, link-local and carrier-grade
-  NAT ranges (which includes Tailscale), multicast, and IPv4 written as IPv6.
+- Local and private addresses are refused by default: `localhost`, `.local`,
+  `.internal`, `.home.arpa`, single-label names, loopback, private, link-local
+  and carrier-grade NAT ranges (which includes Tailscale), multicast, and IPv4
+  written as IPv6. When you directly open a bookmarked localhost, private LAN,
+  or Tailscale host, Buddy offers an explicit **Trust `<host>` & open** opt-in
+  button, pins that host to its approved IP addresses, and persists the entry in
+  `native.browser.trusted_hosts` (reversible from the toolbar's **Trusted local**
+  control). Trust is scoped strictly to the single tab opened on that host:
+  untrusted public tabs can never navigate, redirect, or iframe to a trusted
+  internal host, trusted tabs cannot pivot to any other internal host or rebind
+  to a different private IP, and link-local / cloud metadata ranges
+  (`169.254.0.0/16`, `fd00:ec2::254`, `fe80::/10`, `0.0.0.0`, multicast) are
+  never trustable.
 - Every navigation, in the page or in a frame, including a link click or a
   redirect, is decided before the engine sends any request: the scheme and host
   check, then a DNS lookup. If any address the name resolves to is internal, the
@@ -85,10 +99,20 @@ window. They live in `rust/crates/buddy-core/src/browser.rs`:
   Downloads have no Electron equivalent; the download notice's Open externally
   button (or the toolbar's) is the way to download. A refused pop-up's notice
   offers its address the same way, when the policy admits it.
-- Pages get no bridge to the app: no IPC handler, no injected scripts, no
-  developer tools, no clipboard reads, and (on Windows) no browser accelerator
-  keys or default context menus. Credentials stay in the app process; the engines
-  run their pages in their own sandboxed processes.
+- Pages get no bridge to the app: no IPC handler, no preload or startup scripts
+  injected into documents, no developer tools, and no script-initiated clipboard
+  reads (`with_clipboard(false)` stays off on every platform). User-initiated
+  copy/cut/paste, safe right-click context menu commands (Back, Forward, Reload,
+  Copy, Cut, Paste, Select All, Copy Link, Copy Image; DevTools, Save As, View
+  Source, Print, Share, and Open in New Window/Tab are stripped on WebView2),
+  and in-page `Ctrl+F` / `Cmd+F` search are enabled while Buddy's claimed
+  tab/window shortcuts stay forwarded to Buddy and unsafe browser shortcuts
+  (`F12`, `Ctrl+Shift+I/J/C`, `Ctrl+U/S/O/P/N/T/W`) are suppressed. Buddy's
+  `Find in page` bar invokes `window.find` in the page's main world with the
+  JSON-encoded query text only when the user explicitly searches, so a page that
+  overrides `window.find` could observe or alter find queries. Credentials stay
+  in the app process; the engines run their pages in their own sandboxed
+  processes.
 
 ## Platform notes
 
@@ -104,8 +128,15 @@ window. They live in `rust/crates/buddy-core/src/browser.rs`:
 - **Linux.** Pages are embedded only under X11. Buddy initializes GTK itself and
   drives its event loop from the app. A page is created already visible when
   its tab is showing: WebKitGTK pages created hidden and shown later could stay
-  black. On Wayland a tab explains that pages can't be embedded yet and offers
-  the system browser. The `.deb` depends on `libwebkit2gtk-4.1-0`,
+  black. On Wayland, `wry 0.57` (`webkitgtk::InnerWebView::new_as_child`)
+  delegates unconditionally to X11 and rejects `RawWindowHandle::Wayland` with
+  `Error::UnsupportedWindowHandle` because GTK3/WebKitGTK has no cross-process
+  Wayland child-surface embedding protocol equivalent to X11 `XReparentWindow`
+  (tracked upstream at <https://github.com/tauri-apps/wry/issues/1197>). Buddy
+  automatically opens validated pages in the system browser once per tab opened
+  in the current session on Wayland (restored tabs from previous sessions wait
+  for a manual click) and shows a clear notice with the tracking link and an
+  Open externally button. The `.deb` depends on `libwebkit2gtk-4.1-0`,
   `libjavascriptcoregtk-4.1-0`, `libsoup-3.0-0` and `libgtk-3-0t64`; building
   needs `libwebkit2gtk-4.1-dev` and `libgtk-3-dev`.
   When the pointer enters a page, a capture-phase GTK motion controller queues a GPUI pointer update

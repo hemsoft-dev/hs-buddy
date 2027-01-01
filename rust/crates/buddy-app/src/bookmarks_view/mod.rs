@@ -49,6 +49,14 @@ pub struct OpenInTab {
 
 impl gpui_kit::EventEmitter<OpenInTab> for BookmarksView {}
 
+/// Signals that the bookmark list should be shown (for example, choosing "All
+/// bookmarks" or a category, or invoking Edit/Delete from the sidebar),
+/// returning from any active browser tab to the bookmark list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CategorySelected;
+
+impl gpui_kit::EventEmitter<CategorySelected> for BookmarksView {}
+
 pub fn init(cx: &mut App) {
     // Inputs bind the same keys in their own, deeper context, so they still paste text.
     cx.bind_keys([crate::key_binding::binding(
@@ -356,6 +364,7 @@ impl BookmarksView {
     pub(super) fn choose_category(&mut self, category: Option<String>, cx: &mut Context<Self>) {
         Runtime::global(cx).spawn_detached(self.service.record_tab_open());
         self.select_category(category, cx);
+        cx.emit(CategorySelected);
     }
 
     /// Shows a category's bookmarks, including its subcategories', and expands it in
@@ -414,7 +423,7 @@ impl BookmarksView {
             return;
         };
         self.error = None;
-        if bookmarks::url::validate_url(&address).is_ok() {
+        if bookmarks::url::validate_bookmark_url(&address).is_ok() {
             self.record_visit(id, cx);
         }
         // Electron counts the explicit browser-view open before tab reuse or
@@ -427,19 +436,22 @@ impl BookmarksView {
         cx.notify();
     }
 
-    /// Opens a bookmark in the system browser, only after the URL check, and
-    /// records the visit.
+    /// Opens a bookmark in the system browser, only after the bookmark URL
+    /// check, and records the visit.
     pub(super) fn open_externally(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(address) = self.find(id).map(|bookmark| bookmark.url.clone()) else {
             return;
         };
-        match bookmarks::url::validate_url(&address) {
+        match bookmarks::url::validate_bookmark_url(&address) {
             Ok(url) => {
                 self.error = None;
                 cx.open_url(url.as_str());
                 self.record_visit(id, cx);
             }
-            Err(error) => self.error = Some(format!("Buddy will not open this bookmark. {error}.")),
+            Err(error) => {
+                self.error = Some(format!("Buddy will not open this bookmark. {error}."));
+                cx.emit(CategorySelected);
+            }
         }
         cx.notify();
     }
@@ -466,6 +478,7 @@ impl BookmarksView {
     pub(super) fn edit(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(bookmark) = self.find(id) {
             let form = Form::of(bookmark);
+            cx.emit(CategorySelected);
             self.open_editor(form, Some(id.to_string()), None, window, cx);
         }
     }
@@ -724,6 +737,7 @@ impl BookmarksView {
             self.delete_error = None;
             // An earlier "Bookmark added." doesn't describe this delete.
             self.notice = None;
+            cx.emit(CategorySelected);
             cx.notify();
         }
     }

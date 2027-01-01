@@ -392,9 +392,25 @@ fn the_editor_checks_fields_in_electrons_order() {
         "Only http and https URLs are allowed"
     );
     assert_eq!(
-        error(|form| form.url = "http://192.168.0.1".into()),
+        error(|form| form.url = "http://169.254.169.254/latest/meta-data".into()),
         "Internal or private network URLs are not allowed"
     );
+    assert_eq!(
+        error(|form| form.url = "http://[fd00:ec2::254]/latest/meta-data".into()),
+        "Internal or private network URLs are not allowed"
+    );
+    // Trustable localhost, private LAN, and Tailscale bookmarks can be saved
+    // so users can reach the embedded browser's explicit opt-in trust flow.
+    for internal in [
+        "http://localhost:3000",
+        "http://192.168.0.1",
+        "http://100.101.102.103:8443",
+        "http://nas.local",
+    ] {
+        let mut form = valid.clone();
+        form.url = internal.into();
+        assert!(form.validate().is_ok(), "{internal} should save");
+    }
     assert_eq!(
         error(|form| form.url = "not a url".into()),
         "Please enter a valid URL (e.g., https://example.com)"

@@ -325,6 +325,7 @@ fn session_round_trips_and_drops_disallowed_tabs() {
         ],
         active: Some(1),
         zoom: 1.25,
+        trusted_hosts: Vec::new(),
     };
     session.store(&mut config);
     assert_eq!(Session::load(&config, None), session);
@@ -365,6 +366,7 @@ fn fixture_tabs_survive_only_with_the_fixture() {
         }],
         active: Some(0),
         zoom: 1.0,
+        trusted_hosts: Vec::new(),
     }
     .store(&mut config);
     assert_eq!(Session::load(&config, Some(&fixture())).tabs.len(), 1);
@@ -403,6 +405,7 @@ fn many_tabs_are_capped() {
         tabs,
         active: Some(29),
         zoom: 1.0,
+        trusted_hosts: Vec::new(),
     }
     .store(&mut config);
     let loaded = Session::load(&config, None);
@@ -439,6 +442,7 @@ fn the_bookmark_list_selection_survives_a_restart() {
         }],
         active: None,
         zoom: 1.0,
+        trusted_hosts: Vec::new(),
     }
     .store(&mut config);
     assert_eq!(Session::load(&config, None).active, None);
@@ -448,4 +452,181 @@ fn the_bookmark_list_selection_survives_a_restart() {
         serde_json::json!({"tabs": [{"url": "https://example.com/"}], "active": 0}),
     );
     assert_eq!(Session::load(&config, None).active, Some(0));
+}
+
+#[test]
+fn trusted_host_opt_in_is_pinned_scoped_per_tab_and_blocks_ssrf_and_metadata() {
+    let lookup = FakeLookup::new(vec![
+        ("public.example", Ok(vec![ip("93.184.215.14")])),
+        ("rebind.example", Ok(vec![ip("127.0.0.1")])),
+        ("herdr.tailnet.ts.net", Ok(vec![ip("100.101.102.103")])),
+        ("lan-box.local", Ok(vec![ip("192.168.1.25")])),
+        ("metadata-alias.local", Ok(vec![ip("169.254.169.254")])),
+        ("aws-v6-meta.local", Ok(vec![ip("fd00:ec2::254")])),
+        ("localhost", Ok(vec![ip("127.0.0.1")])),
+    ]);
+    let checker = Checker::new(lookup.clone(), None);
+
+    // Default-deny for untrusted public tabs even for Tailscale/LAN/localhost.
+    for target in [
+        "http://localhost:3000/",
+        "http://127.0.0.1:8080/",
+        "http://192.168.1.25/",
+        "http://100.101.102.103:8443/",
+        "https://herdr.tailnet.ts.net/",
+        "http://lan-box.local/",
+    ] {
+        assert_eq!(
+            checker.navigation_for_tab(target, None),
+            Step::Block(Blocked::Internal),
+            "untrusted tab must block {target}"
+        );
+    }
+
+    let herdr = checker
+        .resolve_for_trust("https://herdr.tailnet.ts.net/dashboard")
+        .unwrap();
+    let local = checker
+        .resolve_for_trust("http://LOCALHOST.:3000/")
+        .unwrap();
+    let tail_ip = checker
+        .resolve_for_trust("http://100.101.102.103:8443/")
+        .unwrap();
+    let v6_loopback = checker.resolve_for_trust("http://[::1]:4000/").unwrap();
+    let lan_box = checker.resolve_for_trust("http://lan-box.local/").unwrap();
+
+    // Explicitly trusted tab allows ONLY its own host + pinned IP set.
+    assert_eq!(
+        checker.navigation_for_tab("https://herdr.tailnet.ts.net/dashboard", Some(&herdr)),
+        Step::Allow
+    );
+    assert_eq!(
+        checker.navigation_for_tab("http://localhost:3000/app", Some(&local)),
+        Step::Allow
+    );
+    assert_eq!(
+        checker.navigation_for_tab("http://100.101.102.103:8443/", Some(&tail_ip)),
+        Step::Allow
+    );
+    assert_eq!(
+        checker.navigation_for_tab("http://[::1]:4000/", Some(&v6_loopback)),
+        Step::Allow
+    );
+    assert_eq!(
+        checker.navigation_for_tab("http://lan-box.local/", Some(&lan_box)),
+        Step::Allow
+    );
+
+    // If a previously trusted hostname later resolves to a DIFFERENT private IP,
+    // pinning blocks the rebind immediately.
+    let rebound_lookup =
+        FakeLookup::new(vec![("herdr.tailnet.ts.net", Ok(vec![ip("192.168.1.99")]))]);
+    let rebound_checker = Checker::new(rebound_lookup, None);
+    assert_eq!(
+        rebound_checker.navigation_for_tab("https://herdr.tailnet.ts.net/", Some(&herdr)),
+        Step::Block(Blocked::Internal)
+    );
+
+    // Lateral pivot to a different internal host is blocked.
+    assert_eq!(
+        checker.navigation_for_tab("http://127.0.0.1:8080/", Some(&herdr)),
+        Step::Block(Blocked::Internal)
+    );
+    assert_eq!(
+        checker.navigation_for_tab("http://192.168.1.25/", Some(&local)),
+        Step::Block(Blocked::Internal)
+    );
+    // DNS rebinding from another hostname is blocked even inside a trusted tab.
+    assert_eq!(
+        checker.navigation_for_tab("https://rebind.example/", Some(&local)),
+        Step::Block(Blocked::Internal)
+    );
+    // Cloud metadata (IPv4 169.254.169.254 AND AWS IPv6 fd00:ec2::254) is NEVER trustable.
+    assert_eq!(
+        checker.resolve_for_trust("http://169.254.169.254/latest/meta-data"),
+        Err(Blocked::Internal)
+    );
+    assert_eq!(
+        checker.resolve_for_trust("http://[fd00:ec2::254]/latest/meta-data"),
+        Err(Blocked::Internal)
+    );
+    assert_eq!(
+        checker.resolve_for_trust("http://metadata-alias.local/"),
+        Err(Blocked::Internal)
+    );
+    assert_eq!(
+        checker.resolve_for_trust("http://aws-v6-meta.local/"),
+        Err(Blocked::Internal)
+    );
+    assert_eq!(
+        checker.resolve_for_trust("http://0.0.0.0/"),
+        Err(Blocked::Internal)
+    );
+    // Cached verdict from a trusted tab never leaks to an untrusted tab.
+    assert_eq!(
+        checker.navigation_for_tab("https://herdr.tailnet.ts.net/", None),
+        Step::Block(Blocked::Internal)
+    );
+}
+
+#[test]
+fn trusted_hosts_sanitize_and_round_trip_in_session() {
+    assert_eq!(
+        normalize_trusted_host("LOCALHOST."),
+        Some("localhost".into())
+    );
+    assert_eq!(normalize_trusted_host("::1"), Some("[::1]".into()));
+    assert_eq!(
+        normalize_trusted_host("0x7f000001"),
+        Some("127.0.0.1".into())
+    );
+    assert_eq!(
+        normalize_trusted_host("100.101.102.103"),
+        Some("100.101.102.103".into())
+    );
+    for bad in [
+        "",
+        "*.ts.net",
+        "http://localhost",
+        "localhost:3000",
+        "169.254.169.254",
+        "fd00:ec2::254",
+        "[fd00:ec2::254]",
+        "fe80::1",
+        "0.0.0.0",
+        "224.0.0.1",
+        "93.184.215.14",
+    ] {
+        assert_eq!(normalize_trusted_host(bad), None, "{bad}");
+    }
+
+    let mut config = AppConfig::default();
+    config.native.extra.insert(
+        "browser".into(),
+        serde_json::json!({
+            "tabs": [
+                {"url": "http://localhost:3000/", "title": "Local Dev"},
+                {"url": "http://192.168.1.99/", "title": "Untrusted LAN"},
+                {"url": "http://169.254.169.254/", "title": "Metadata"}
+            ],
+            "active": 0,
+            "zoom": 1.0,
+            "trusted_hosts": [
+                {"host": "LOCALHOST.", "pinned_ips": ["127.0.0.1"]},
+                {"host": "unpinned.local", "pinned_ips": []},
+                {"host": "169.254.169.254", "pinned_ips": ["169.254.169.254"]},
+                {"host": "fd00:ec2::254", "pinned_ips": ["fd00:ec2::254"]}
+            ]
+        }),
+    );
+    let loaded = Session::load(&config, None);
+    assert_eq!(
+        loaded.trusted_hosts,
+        vec![TrustedHost {
+            host: "localhost".into(),
+            pinned_ips: vec![ip("127.0.0.1")],
+        }]
+    );
+    assert_eq!(loaded.tabs.len(), 1);
+    assert_eq!(loaded.tabs[0].url, "http://localhost:3000/");
 }

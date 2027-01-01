@@ -36,6 +36,8 @@ unsafe extern "C" {
     fn gtk_event_controller_motion_new(widget: *mut c_void) -> *mut c_void;
     fn gtk_event_controller_set_propagation_phase(controller: *mut c_void, phase: c_int);
     fn gtk_window_list_toplevels() -> *mut GList;
+    fn gtk_bin_get_child(bin: *mut c_void) -> *mut c_void;
+    fn gtk_container_get_children(container: *mut c_void) -> *mut GList;
 }
 
 #[link(name = "glib-2.0")]
@@ -45,7 +47,9 @@ unsafe extern "C" {
 
 #[link(name = "gobject-2.0")]
 unsafe extern "C" {
+    fn g_object_ref(object: *mut c_void) -> *mut c_void;
     fn g_object_unref(object: *mut c_void);
+    fn g_type_check_instance_is_a(instance: *mut c_void, iface_type: usize) -> c_int;
     fn g_object_set_data_full(
         object: *mut c_void,
         key: *const c_char,
@@ -62,6 +66,31 @@ unsafe extern "C" {
         destroy: *const c_void,
         flags: c_int,
     ) -> c_ulong;
+}
+
+#[link(name = "webkit2gtk-4.1")]
+unsafe extern "C" {
+    fn webkit_web_view_get_type() -> usize;
+    fn webkit_web_view_stop_loading(web_view: *mut c_void);
+}
+
+/// Owned reference to a WebKitGTK `WebKitWebView` widget so Stop loading calls
+/// native `webkit_web_view_stop_loading` immediately, even during a first load
+/// before `LoadEvent::Committed` when `evaluate_script` would be queued.
+pub struct LinuxWebView(*mut c_void);
+
+impl LinuxWebView {
+    pub fn stop_loading(&self) {
+        // SAFETY: `self.0` holds a live `g_object_ref`'d `WebKitWebView` on the GTK main thread.
+        unsafe { webkit_web_view_stop_loading(self.0) };
+    }
+}
+
+impl Drop for LinuxWebView {
+    fn drop(&mut self) {
+        // SAFETY: balances the `g_object_ref` taken in `find_webkit_webview`.
+        unsafe { g_object_unref(self.0) };
+    }
 }
 
 #[repr(C)]
@@ -130,14 +159,17 @@ pub fn parent(raw: RawWindowHandle) -> Result<RawWindowHandle, Unavailable> {
         RawWindowHandle::Xcb(handle) => handle.window.get() as c_ulong,
         RawWindowHandle::Xlib(handle) => handle.window,
         RawWindowHandle::Wayland(_) => {
-            return Err(Unavailable(
-                "Web pages can't be embedded on Wayland yet.".into(),
-            ));
+            // Verified against wry 0.57 (`src/webkitgtk/mod.rs`): `InnerWebView::new_as_child`
+            // delegates unconditionally to X11 (`Self::new_x11`) and rejects Wayland handles
+            // with `Error::UnsupportedWindowHandle` because GTK3/WebKitGTK has no foreign-
+            // surface child-window embedding protocol equivalent to X11 `XReparentWindow`.
+            // Tracked upstream at https://github.com/tauri-apps/wry/issues/1197.
+            return Err(Unavailable::wayland());
         }
         _ => return Err(no_window()),
     };
     if !gtk_ready() {
-        return Err(Unavailable("The web engine couldn't start.".into()));
+        return Err(Unavailable::new("The web engine couldn't start."));
     }
     // X window ids are server-wide, so GTK's own connection can parent to it.
     Ok(RawWindowHandle::Xlib(XlibWindowHandle::new(window)))
@@ -147,11 +179,12 @@ pub fn parent(raw: RawWindowHandle) -> Result<RawWindowHandle, Unavailable> {
 /// rests over a page Buddy's shortcuts reach the page's GTK window (#880).
 /// Each page window hands those back to the GPUI window it sits in; every
 /// other key stays with the page.
-pub fn hand_back(parent: RawWindowHandle, shortcuts: Vec<Keystroke>) {
+pub fn hand_back(parent: RawWindowHandle, shortcuts: Vec<Keystroke>) -> Option<LinuxWebView> {
     let RawWindowHandle::Xlib(handle) = parent else {
-        return;
+        return None;
     };
     CLAIMED.replace(shortcuts);
+    let mut attached_webview = None;
     // SAFETY: on the GPUI main thread with GTK initialized (`gtk_ready`). The
     // list is GTK's own and freed here; its windows aren't referenced past
     // this call, and the handler gets GTK's key event for these signals.
@@ -161,6 +194,9 @@ pub fn hand_back(parent: RawWindowHandle, shortcuts: Vec<Keystroke>) {
         while !node.is_null() {
             let window = (*node).data;
             if g_object_get_data(window, PARENT.as_ptr()).is_null() {
+                if attached_webview.is_none() {
+                    attached_webview = find_webkit_webview(window);
+                }
                 g_object_set_data(
                     window,
                     PARENT.as_ptr(),
@@ -203,6 +239,32 @@ pub fn hand_back(parent: RawWindowHandle, shortcuts: Vec<Keystroke>) {
         }
         g_list_free(list);
     }
+    attached_webview
+}
+
+/// Locates the `WebKitWebView` child inside `wry`'s GTK window (`GtkWindow -> GtkBox -> WebKitWebView`).
+unsafe fn find_webkit_webview(gtk_window: *mut c_void) -> Option<LinuxWebView> {
+    let webview_type = unsafe { webkit_web_view_get_type() };
+    let container = unsafe { gtk_bin_get_child(gtk_window) };
+    if container.is_null() {
+        return None;
+    }
+    if unsafe { g_type_check_instance_is_a(container, webview_type) } != 0 {
+        return Some(LinuxWebView(unsafe { g_object_ref(container) }));
+    }
+    let children = unsafe { gtk_container_get_children(container) };
+    let mut found = None;
+    let mut node = children;
+    while !node.is_null() {
+        let child = unsafe { (*node).data };
+        if !child.is_null() && unsafe { g_type_check_instance_is_a(child, webview_type) } != 0 {
+            found = Some(LinuxWebView(unsafe { g_object_ref(child) }));
+            break;
+        }
+        node = unsafe { (*node).next };
+    }
+    unsafe { g_list_free(children) };
+    found
 }
 
 /// Runs before GTK hands the key to the page. Returns true when the key went
@@ -351,4 +413,24 @@ pub(super) fn page_pointer(window: &mut Window, position: Point<Pixels>, cx: &mu
         }),
         cx,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ptr::NonNull;
+
+    use raw_window_handle::{RawWindowHandle, WaylandWindowHandle};
+
+    use super::parent;
+    use crate::browser_view::host::{Unavailable, WAYLAND_TRACKING_URL};
+
+    #[test]
+    fn wayland_parent_returns_documented_automatic_fallback() {
+        let mut dummy = 0u8;
+        let handle = WaylandWindowHandle::new(NonNull::from(&mut dummy).cast());
+        let err = parent(RawWindowHandle::Wayland(handle)).unwrap_err();
+        assert_eq!(err, Unavailable::wayland());
+        assert!(err.auto_open_external);
+        assert!(err.message.contains(WAYLAND_TRACKING_URL));
+    }
 }

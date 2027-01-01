@@ -13,7 +13,7 @@ use gpui_kit::{
 };
 
 use crate::automation_view::AutomationView;
-use crate::bookmarks_view::{BookmarksView, OpenInTab};
+use crate::bookmarks_view::{BookmarksView, CategorySelected, OpenInTab};
 use crate::browser_view::BrowserView;
 use crate::copilot_view::CopilotView;
 use crate::crew_view::CrewView;
@@ -999,6 +999,20 @@ impl BuddyApp {
                 .update(cx, |view, cx| view.open(&event.url, &event.title, cx));
         })
         .detach();
+        cx.subscribe(&bookmarks_view, |this, entity, _: &CategorySelected, cx| {
+            if !this.browser_view.read(cx).is_home() {
+                this.browser_view
+                    .update(cx, |view, cx| view.select(None, cx));
+            }
+            if this.active_section == Some(Section::Bookmarks)
+                && !this.folder_open
+                && this.tabs.active.is_some()
+            {
+                this.tabs.open(entity.read(cx).destination(entity.clone()));
+                cx.notify();
+            }
+        })
+        .detach();
         cx.subscribe(&settings_view, |this, settings, event, cx| match event {
             SettingsEvent::ClearCache => {
                 let data_cleared = crate::data_cache::clear(cx);
@@ -1303,7 +1317,7 @@ impl BuddyApp {
             }
             Section::Ralph => return Some(self.ralph_view.update(cx, |view, cx| view.sidebar(cx))),
             Section::Crew => return Some(self.crew_view.update(cx, |view, cx| view.sidebar(cx))),
-            Section::Bookmarks if self.browser_view.read(cx).is_home() => {
+            Section::Bookmarks => {
                 return Some(self.bookmarks_view.update(cx, |view, cx| view.sidebar(cx)));
             }
             Section::Settings => {
@@ -1851,6 +1865,16 @@ impl Render for BuddyApp {
                         if !this
                             .browser_view
                             .update(cx, |view, cx| view.zoom_shortcut(false, cx))
+                        {
+                            cx.propagate();
+                        }
+                    }),
+                )
+                .on_action(
+                    cx.listener(|this, _: &crate::browser_view::FindInPage, window, cx| {
+                        if !this
+                            .browser_view
+                            .update(cx, |view, cx| view.find_shortcut(window, cx))
                         {
                             cx.propagate();
                         }
@@ -3759,6 +3783,13 @@ mod tests {
             assert_eq!(
                 shell.read(cx).assistant_context(cx).summary,
                 "Viewing: browser:https://example.com/docs|Docs"
+            );
+            // Bookmarks sidebar stays available while an embedded browser tab is active.
+            assert!(!shell.read(cx).browser_view.read(cx).is_home());
+            let has_sidebar = shell.update(cx, |shell, cx| shell.render_navigation(cx).is_some());
+            assert!(
+                has_sidebar,
+                "Bookmarks sidebar must stay visible alongside an active browser tab"
             );
             shell.update(cx, |shell, cx| {
                 shell.active_section = Some(Section::Insights);
