@@ -766,7 +766,7 @@ impl GitHubView {
                         .border_1()
                         .border_color(cx.theme().border)
                         .child(render_markdown_with_suggestions(
-                            format!("github-pr-body-{}", pull.target.number),
+                            format!("github-pr-body-{}", pull.target.key()),
                             body,
                             cx,
                         )),
@@ -1134,7 +1134,11 @@ impl GitHubView {
 
         if !comment.body.trim().is_empty() {
             card = card.child(render_markdown_with_suggestions(
-                format!("{id_prefix}-body"),
+                format!(
+                    "github-comment-{}-{}",
+                    self.route.key(),
+                    comment.reference.id()
+                ),
                 &comment.body,
                 cx,
             ));
@@ -1205,7 +1209,7 @@ impl GitHubView {
             .child(header);
         if !review.body.trim().is_empty() {
             card = card.child(render_markdown_with_suggestions(
-                format!("{id_prefix}-body"),
+                format!("github-review-{}-{}", self.route.key(), review.id),
                 &review.body,
                 cx,
             ));
@@ -1378,7 +1382,12 @@ impl GitHubView {
                 );
             if !comment.body.trim().is_empty() {
                 c_box = c_box.child(render_markdown_with_suggestions(
-                    format!("{id_prefix}-c-{c_idx}"),
+                    format!(
+                        "github-thread-{}-{}-{}",
+                        self.route.key(),
+                        thread.reference.id(),
+                        comment.reference.id()
+                    ),
                     &comment.body,
                     cx,
                 ));

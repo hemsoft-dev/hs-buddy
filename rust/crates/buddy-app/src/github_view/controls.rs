@@ -1306,8 +1306,14 @@ impl GitHubView {
                     | Route::Pull(_, PullTab::Reviews | PullTab::Threads)
             ) && !body.trim().is_empty()
             {
+                let stable_row_id = row
+                    .comment
+                    .as_ref()
+                    .map(|r| r.id().to_string())
+                    .or_else(|| row.url.clone())
+                    .unwrap_or_else(|| index.to_string());
                 item = item.child(super::pr_detail::render_markdown_with_suggestions(
-                    format!("github-row-body-{}-{index}", self.route.key()),
+                    format!("github-row-body-{}-{stable_row_id}", self.route.key()),
                     body,
                     cx,
                 ));

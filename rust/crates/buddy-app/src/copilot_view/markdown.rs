@@ -197,6 +197,48 @@ fn strip_blockquote_prefix(line: &str) -> &str {
     }
 }
 
+/// Strip leading blockquote (`>`) and list markers (`- `, `* `, `+ `, `1. `,
+/// `1) `) so fenced code blocks inside blockquotes or list items are recognized
+/// accurately by `opening_fence` / `is_closing_fence`.
+fn strip_container_prefixes(line: &str) -> &str {
+    let mut rest = line;
+    loop {
+        let trimmed = rest.trim_start_matches([' ', '\t']);
+        if let Some(after) = trimmed.strip_prefix('>') {
+            rest = after;
+            continue;
+        }
+        let bytes = trimmed.as_bytes();
+        if bytes.len() >= 2
+            && matches!(bytes[0], b'-' | b'*' | b'+')
+            && matches!(bytes[1], b' ' | b'\t')
+        {
+            rest = &trimmed[2..];
+            continue;
+        }
+        let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+        if (1..=9).contains(&digits)
+            && bytes.len() >= digits + 2
+            && matches!(bytes[digits], b'.' | b')')
+            && matches!(bytes[digits + 1], b' ' | b'\t')
+        {
+            rest = &trimmed[digits + 2..];
+            continue;
+        }
+        return trimmed;
+    }
+}
+
+fn is_backslash_escaped(bytes: &[u8], pos: usize) -> bool {
+    let mut count = 0usize;
+    let mut idx = pos;
+    while idx > 0 && bytes[idx - 1] == b'\\' {
+        count += 1;
+        idx -= 1;
+    }
+    count % 2 == 1
+}
+
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || needle.len() > haystack.len() {
         return None;
@@ -216,15 +258,16 @@ pub(crate) fn expand_emoji_shortcodes(source: &str) -> String {
     let mut prev_blank_or_indented_code = true;
     for chunk in source.split_inclusive('\n') {
         let unquoted = strip_blockquote_prefix(chunk);
+        let fence_line = strip_container_prefixes(chunk);
         if let Some((fence_ch, fence_len)) = in_fence {
             out.push_str(chunk);
-            if is_closing_fence(unquoted, fence_ch, fence_len) {
+            if is_closing_fence(fence_line, fence_ch, fence_len) {
                 in_fence = None;
                 prev_blank_or_indented_code = false;
             }
             continue;
         }
-        if let Some(opened) = opening_fence(unquoted) {
+        if let Some(opened) = opening_fence(fence_line) {
             in_fence = Some(opened);
             prev_blank_or_indented_code = false;
             out.push_str(chunk);
@@ -377,14 +420,14 @@ fn match_details_ranges(lines: &[&str]) -> HashMap<usize, usize> {
     let mut in_html_comment = false;
 
     for (idx, &line) in lines.iter().enumerate() {
-        let unquoted = strip_blockquote_prefix(line);
+        let fence_line = strip_container_prefixes(line);
         if let Some((fc, fl)) = in_fence {
-            if is_closing_fence(unquoted, fc, fl) {
+            if is_closing_fence(fence_line, fc, fl) {
                 in_fence = None;
             }
             continue;
         }
-        if let Some(opened) = opening_fence(unquoted) {
+        if let Some(opened) = opening_fence(fence_line) {
             in_fence = Some(opened);
             continue;
         }
@@ -435,17 +478,18 @@ pub(crate) fn parse_rich_blocks(source: &str, allow_remote_images: bool) -> Vec<
         let line = lines[idx];
         let trimmed = line.trim_start_matches([' ', '\t']);
         let unquoted = strip_blockquote_prefix(line);
+        let fence_line = strip_container_prefixes(line);
 
         if let Some((fence_ch, fence_len)) = in_fence {
             md_buf.push_str(line);
-            if is_closing_fence(unquoted, fence_ch, fence_len) {
+            if is_closing_fence(fence_line, fence_ch, fence_len) {
                 in_fence = None;
                 prev_blank_or_indented_code = false;
             }
             idx += 1;
             continue;
         }
-        if let Some(opened) = opening_fence(unquoted) {
+        if let Some(opened) = opening_fence(fence_line) {
             in_fence = Some(opened);
             prev_blank_or_indented_code = false;
             md_buf.push_str(line);
@@ -708,12 +752,12 @@ fn split_safe_images_in_line(line: &str, md_buf: &mut String, blocks: &mut Vec<R
     let mut seg_start = 0;
     let mut found = false;
     while i < bytes.len() {
-        if bytes[i] == b'`' {
+        if bytes[i] == b'`' && !is_backslash_escaped(bytes, i) {
             i = skip_inline_code_span(bytes, i);
             continue;
         }
         // Skip inline HTML comments `<!-- ... -->` verbatim (byte-safe on UTF-8).
-        if bytes[i..].starts_with(b"<!--") {
+        if bytes[i..].starts_with(b"<!--") && !is_backslash_escaped(bytes, i) {
             if let Some(close_rel) = find_subslice(&bytes[i + 4..], b"-->") {
                 i = i + 4 + close_rel + 3;
             } else {
@@ -723,6 +767,7 @@ fn split_safe_images_in_line(line: &str, md_buf: &mut String, blocks: &mut Vec<R
         }
         // Linked image: `[![alt](img_url)](link_url)` or `[<img ...>](link_url)`.
         if bytes[i] == b'['
+            && !is_backslash_escaped(bytes, i)
             && let Some((alt, url, link_url, end_idx)) = parse_linked_image_at(line, i)
         {
             if i > seg_start {
@@ -736,6 +781,7 @@ fn split_safe_images_in_line(line: &str, md_buf: &mut String, blocks: &mut Vec<R
             continue;
         }
         if bytes[i] == b'!'
+            && !is_backslash_escaped(bytes, i)
             && i + 1 < bytes.len()
             && bytes[i + 1] == b'['
             && let Some((alt, url, end_idx)) = parse_markdown_image_at(line, i)
@@ -755,6 +801,7 @@ fn split_safe_images_in_line(line: &str, md_buf: &mut String, blocks: &mut Vec<R
             continue;
         }
         if bytes[i] == b'<'
+            && !is_backslash_escaped(bytes, i)
             && let Some((alt, url, end_idx)) = parse_html_img_at(line, i)
         {
             if i > seg_start {
@@ -782,6 +829,89 @@ fn split_safe_images_in_line(line: &str, md_buf: &mut String, blocks: &mut Vec<R
     false
 }
 
+/// Locate the closing `)` of a Markdown link/image destination (`(dest "title")`)
+/// while respecting balanced nested parentheses, `<...>` destinations, backslash
+/// escapes, and optional quoted titles.
+fn find_markdown_destination_end(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    if bytes.get(i) == Some(&b'<') {
+        i += 1;
+        let mut closed = false;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' if i + 1 < bytes.len() => i += 2,
+                b'>' => {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                b'\n' | b'\r' | b'<' => return None,
+                _ => i += 1,
+            }
+        }
+        if !closed {
+            return None;
+        }
+    } else {
+        let mut paren_depth = 0usize;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' if i + 1 < bytes.len() => i += 2,
+                b'(' => {
+                    paren_depth += 1;
+                    i += 1;
+                }
+                b')' => {
+                    if paren_depth == 0 {
+                        return Some(i);
+                    }
+                    paren_depth -= 1;
+                    i += 1;
+                }
+                b' ' | b'\t' => break,
+                b'\n' | b'\r' => return None,
+                _ => i += 1,
+            }
+        }
+        if paren_depth != 0 {
+            return None;
+        }
+    }
+    // Optional whitespace and optional quoted/parenthesized title before `)`.
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    if bytes.get(i) == Some(&b')') {
+        return Some(i);
+    }
+    let title_close = match bytes.get(i).copied() {
+        Some(b'"') => b'"',
+        Some(b'\'') => b'\'',
+        Some(b'(') => b')',
+        _ => return None,
+    };
+    i += 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if i + 1 < bytes.len() => i += 2,
+            b if b == title_close => {
+                i += 1;
+                break;
+            }
+            b'\n' | b'\r' => return None,
+            _ => i += 1,
+        }
+    }
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    (bytes.get(i) == Some(&b')')).then_some(i)
+}
+
 fn parse_linked_image_at(
     line: &str,
     start: usize,
@@ -797,7 +927,7 @@ fn parse_linked_image_at(
         };
     let tail = line.get(inner_end..)?;
     let after_link_open = tail.strip_prefix("](")?;
-    let close_paren = after_link_open.find(')')?;
+    let close_paren = find_markdown_destination_end(after_link_open)?;
     let inside = after_link_open[..close_paren].trim();
     let raw_link = inside
         .strip_prefix('<')
@@ -810,17 +940,18 @@ fn parse_linked_image_at(
 
 fn parse_html_img_at(line: &str, start: usize) -> Option<(String, String, usize)> {
     let rest = line.get(start..)?;
-    if rest.len() < 5 || !rest[..4].eq_ignore_ascii_case("<img") {
+    let bytes = rest.as_bytes();
+    if bytes.len() < 5 || !bytes[..4].eq_ignore_ascii_case(b"<img") {
         return None;
     }
-    let boundary = rest.as_bytes()[4];
+    let boundary = bytes[4];
     if !matches!(boundary, b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>') {
         return None;
     }
     // Locate closing `>` respecting quoted attribute values.
     let mut quote: Option<u8> = None;
     let mut end_rel = None;
-    for (offset, &b) in rest.as_bytes().iter().enumerate().skip(4) {
+    for (offset, &b) in bytes.iter().enumerate().skip(4) {
         if let Some(q) = quote {
             if b == q {
                 quote = None;
@@ -849,7 +980,7 @@ fn parse_markdown_image_at(line: &str, start: usize) -> Option<(String, String, 
     let bracket_end = rest.find("](")?;
     let alt = rest[..bracket_end].trim();
     let after_open = &rest[bracket_end + 2..];
-    let paren_end = after_open.find(')')?;
+    let paren_end = find_markdown_destination_end(after_open)?;
     let inside = after_open[..paren_end].trim();
     let raw_url = inside
         .strip_prefix('<')
@@ -900,7 +1031,9 @@ enum ImageState {
     Waiting,
     Loading,
     Ready(CachedImage),
-    Failed,
+    /// Failed at `navigation_epoch`; stays failed within the same epoch to avoid
+    /// render-loop retries, and becomes retryable after navigation or refresh.
+    Failed(u64),
     /// Evicted at `navigation_epoch` to stay within `MAX_CACHED_IMAGES`; holds no
     /// pixels and will not refetch within the same epoch, but becomes fetchable
     /// again once navigation or refresh advances the epoch.
@@ -923,6 +1056,14 @@ impl Global for MarkdownMediaState {}
 impl MarkdownMediaState {
     fn advance_epoch(&mut self) {
         self.navigation_epoch = self.navigation_epoch.wrapping_add(1);
+        // Drop unstarted queued URLs from the previous view so the new view's
+        // images do not wait behind a stale backlog.
+        for stale_url in self.queue.drain(..) {
+            if matches!(self.images.get(&stale_url), Some(ImageState::Waiting)) {
+                self.images.remove(&stale_url);
+            }
+        }
+        self.scheduled_urls.clear();
     }
 
     fn is_details_open(&self, key: &str, default_open: bool) -> bool {
@@ -946,8 +1087,9 @@ impl MarkdownMediaState {
 
     fn is_failed(&self, url: &str) -> bool {
         match self.images.get(url) {
-            Some(ImageState::Failed) => true,
-            Some(ImageState::Evicted(epoch)) => *epoch == self.navigation_epoch,
+            Some(ImageState::Failed(epoch) | ImageState::Evicted(epoch)) => {
+                *epoch == self.navigation_epoch
+            }
             _ => false,
         }
     }
@@ -958,23 +1100,29 @@ impl MarkdownMediaState {
         }
         match self.images.get(url) {
             None => true,
-            Some(ImageState::Evicted(epoch)) => *epoch != self.navigation_epoch,
+            Some(ImageState::Failed(epoch) | ImageState::Evicted(epoch)) => {
+                *epoch != self.navigation_epoch
+            }
             _ => false,
         }
     }
 
-    fn mark_scheduled(&mut self, url: &str) -> bool {
+    fn mark_scheduled(&mut self, url: &str) -> Option<u64> {
         if !self.needs_fetch(url) {
-            return false;
+            return None;
         }
-        self.scheduled_urls.insert(url.to_string())
+        self.scheduled_urls.insert(url.to_string());
+        Some(self.navigation_epoch)
     }
 
-    fn want(&mut self, url: &str) -> Vec<String> {
+    fn want(&mut self, url: &str, epoch: u64) -> Vec<(String, u64)> {
+        if epoch != self.navigation_epoch {
+            return Vec::new();
+        }
         self.scheduled_urls.remove(url);
         let can_queue = match self.images.get(url) {
             None => true,
-            Some(ImageState::Evicted(epoch)) => *epoch != self.navigation_epoch,
+            Some(ImageState::Failed(e) | ImageState::Evicted(e)) => *e != self.navigation_epoch,
             _ => false,
         };
         if can_queue && safe_remote_image_url(url).is_some() {
@@ -984,7 +1132,12 @@ impl MarkdownMediaState {
         self.start_pending()
     }
 
-    fn finished(&mut self, url: &str, decoded: Option<Favicon>) -> Vec<String> {
+    fn finished(
+        &mut self,
+        url: &str,
+        fetch_epoch: u64,
+        decoded: Option<Favicon>,
+    ) -> Vec<(String, u64)> {
         self.running = self.running.saturating_sub(1);
         match decoded {
             Some(favicon) => {
@@ -1002,20 +1155,24 @@ impl MarkdownMediaState {
                 self.evict_excess();
             }
             None => {
-                self.images.insert(url.to_string(), ImageState::Failed);
+                if matches!(self.images.get(url), Some(ImageState::Loading)) {
+                    self.images
+                        .insert(url.to_string(), ImageState::Failed(fetch_epoch));
+                }
             }
         }
         self.start_pending()
     }
 
-    fn start_pending(&mut self) -> Vec<String> {
+    fn start_pending(&mut self) -> Vec<(String, u64)> {
         let mut started = Vec::new();
+        let epoch = self.navigation_epoch;
         while self.running < MAX_IN_FLIGHT_IMAGES
             && let Some(url) = self.queue.pop_front()
         {
             self.images.insert(url.clone(), ImageState::Loading);
             self.running += 1;
-            started.push(url);
+            started.push((url, epoch));
         }
         started
     }
@@ -1069,14 +1226,14 @@ fn fit_dimensions(width: u32, height: u32) -> (f32, f32) {
     (w.max(1.0), h.max(1.0))
 }
 
-fn spawn_image_fetches(urls: Vec<String>, cx: &mut App) {
+fn spawn_image_fetches(urls: Vec<(String, u64)>, cx: &mut App) {
     if !cx
         .try_global::<crate::runtime::Runtime>()
         .is_some_and(crate::runtime::Runtime::has_io_reactor)
     {
         return;
     }
-    for url in urls {
+    for (url, fetch_epoch) in urls {
         let fetch_url = url.clone();
         let rx = crate::runtime::Runtime::global(cx).spawn(async move {
             fetch_image_with_limits(&fetch_url, None, ImageLimits::MARKDOWN)
@@ -1086,9 +1243,9 @@ fn spawn_image_fetches(urls: Vec<String>, cx: &mut App) {
         cx.spawn(async move |cx| {
             let decoded = rx.await.ok().flatten();
             cx.update(|cx| {
-                let next = cx
-                    .default_global::<MarkdownMediaState>()
-                    .finished(&url, decoded);
+                let next =
+                    cx.default_global::<MarkdownMediaState>()
+                        .finished(&url, fetch_epoch, decoded);
                 spawn_image_fetches(next, cx);
                 cx.refresh_windows();
             });
@@ -1105,11 +1262,11 @@ fn schedule_remote_image(url: String, cx: &mut App) {
         return;
     }
     let state = cx.default_global::<MarkdownMediaState>();
-    if !state.mark_scheduled(&url) {
+    let Some(epoch) = state.mark_scheduled(&url) else {
         return;
-    }
+    };
     cx.defer(move |cx| {
-        let started = cx.default_global::<MarkdownMediaState>().want(&url);
+        let started = cx.default_global::<MarkdownMediaState>().want(&url, epoch);
         spawn_image_fetches(started, cx);
     });
 }
@@ -1642,21 +1799,98 @@ mod tests {
         };
         for i in 0..=MAX_CACHED_IMAGES {
             let url = format!("https://example.com/img-{i}.png");
-            state.want(&url);
-            state.finished(&url, Some(make_icon()));
+            let epoch = state.navigation_epoch;
+            state.want(&url, epoch);
+            state.finished(&url, epoch, Some(make_icon()));
         }
         let evicted = "https://example.com/img-0.png";
+        let epoch0 = state.navigation_epoch;
         // Same epoch: does not refetch in a loop.
         assert!(state.image(evicted).is_none());
         assert!(!state.needs_fetch(evicted));
         assert!(state.is_failed(evicted));
-        assert!(state.want(evicted).is_empty());
+        assert!(state.want(evicted, epoch0).is_empty());
 
-        // After navigation/refresh advances epoch: evicted image becomes fetchable again.
+        // Transient failure stays failed in the same epoch and retries after navigation/refresh.
+        let flaky = "https://example.com/flaky.png";
+        assert_eq!(state.want(flaky, epoch0), vec![(flaky.to_string(), epoch0)]);
+        state.finished(flaky, epoch0, None);
+        assert!(state.is_failed(flaky));
+        assert!(!state.needs_fetch(flaky));
+
+        // Fill in-flight slots + queue extra URLs from the old view.
+        for i in 0..(MAX_IN_FLIGHT_IMAGES + 3) {
+            let url = format!("https://example.com/old-{i}.png");
+            state.want(&url, epoch0);
+        }
+        assert_eq!(state.queue.len(), 3);
+
+        // After navigation/refresh advances epoch: stale queue is dropped, stale deferred
+        // requests are ignored, and both evicted and failed images become retryable.
         state.advance_epoch();
+        let epoch1 = state.navigation_epoch;
+        assert!(state.queue.is_empty());
+        assert!(
+            state
+                .want("https://example.com/stale.png", epoch0)
+                .is_empty()
+        );
         assert!(state.needs_fetch(evicted));
         assert!(!state.is_failed(evicted));
-        assert_eq!(state.want(evicted), vec![evicted.to_string()]);
+        assert!(state.needs_fetch(flaky));
+        assert!(!state.is_failed(flaky));
+
+        // Finishing an old in-flight fetch starts the new view's queued image, not old ones.
+        state.want(evicted, epoch1);
+        let next = state.finished("https://example.com/old-0.png", epoch0, None);
+        assert_eq!(next, vec![(evicted.to_string(), epoch1)]);
+        // Old-epoch failure does not mark the URL failed in the new epoch.
+        assert!(!state.is_failed("https://example.com/old-0.png"));
+    }
+
+    #[test]
+    fn unicode_angle_brackets_escaped_markers_list_fences_and_balanced_parens_work_safely() {
+        // Multibyte UTF-8 immediately after `<` on a line with an image marker must not panic.
+        let unicode_line = "See <界> and <🎉> plus ![ok](https://example.com/a_(1).png)";
+        let blocks = parse_rich_blocks(unicode_line, true);
+        assert_eq!(
+            blocks,
+            vec![
+                RichBlock::Markdown("See <界> and <🎉> plus ".into()),
+                RichBlock::Image {
+                    url: "https://example.com/a_(1).png".into(),
+                    alt: "ok".into(),
+                    link_url: None,
+                },
+            ]
+        );
+
+        // Balanced parentheses in linked image destinations stay intact.
+        let linked = "[![wiki](https://example.com/Rust_(lang).png)](https://example.com/page_(2))";
+        assert_eq!(
+            parse_rich_blocks(linked, true),
+            vec![RichBlock::Image {
+                url: "https://example.com/Rust_(lang).png".into(),
+                alt: "wiki".into(),
+                link_url: Some("https://example.com/page_(2)".into()),
+            }]
+        );
+
+        // Backslash-escaped image markers and list-item fenced code blocks stay literal.
+        let literal = concat!(
+            "Escaped \\![not-img](https://example.com/esc1.png) and \\<img src=\"https://example.com/esc2.png\">\n",
+            "- ```markdown\n",
+            "  ![in-list-fence](https://example.com/list.png)\n",
+            "  ```\n",
+            "1. ```html\n",
+            "   <img src=\"https://example.com/ordered.png\">\n",
+            "   ```\n"
+        );
+        assert!(
+            parse_rich_blocks(literal, true)
+                .iter()
+                .all(|b| !matches!(b, RichBlock::Image { .. }))
+        );
     }
 
     #[test]
