@@ -4,6 +4,7 @@ pub(crate) mod chat;
 mod contrast_tests;
 mod enterprise;
 pub(crate) mod markdown;
+pub(crate) mod model_picker;
 mod palette;
 mod premium_badge;
 mod recent;

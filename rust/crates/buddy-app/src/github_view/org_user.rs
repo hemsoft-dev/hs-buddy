@@ -3,15 +3,22 @@
 //! (hero, metric cards, active repositories, and Copilot seat / premium usage).
 use std::collections::{BTreeMap, HashSet};
 
+use buddy_core::codex_usage::{self, UsageSnapshot as CodexUsageSnapshot};
+use buddy_core::config::UsageProvider;
+use buddy_core::copilot_usage::{self, BillingSnapshot, UsagePool};
 use buddy_core::github::{
     CommitActivityCoverage, OrganizationInsights, RepositoryRef, UserCopilotSeat, UserCopilotUsage,
     UserSummary,
 };
+use gpui_kit::FontWeight;
+use gpui_kit::assets::IconName;
 use gpui_kit::base::{Disableable as _, Selectable as _};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::Input;
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::progress::ProgressCircle;
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{App, Context, IntoElement, ParentElement as _, Styled as _, div};
+use jiff::Timestamp;
 
 use super::GitHubView;
 use super::controls::{pill_badge, short_date};
@@ -98,11 +105,26 @@ pub(super) fn compute_roster_counts(
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct OrgAccountUsageSummary {
+    pub username: String,
+    pub provider: UsageProvider,
+    pub pool: Option<UsagePool>,
+    pub billing: Option<BillingSnapshot>,
+    pub codex: Option<CodexUsageSnapshot>,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct OrgOverviewMeta {
     pub repo_count: usize,
     pub stars: u64,
     pub insights: OrganizationInsights,
+    pub copilot_pool: Option<UsagePool>,
+    pub copilot_billing: Option<BillingSnapshot>,
+    pub codex_usage: Option<CodexUsageSnapshot>,
+    pub configured_account_usage: Vec<OrgAccountUsageSummary>,
+    pub usage_loading: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -117,6 +139,323 @@ pub struct UserOverviewMeta {
     pub active_repos: Vec<RepositoryRef>,
     pub copilot_seat: Option<UserCopilotSeat>,
     pub copilot_usage: Option<UserCopilotUsage>,
+}
+
+fn render_org_copilot_pulse(meta: &OrgOverviewMeta, cx: &App) -> gpui_kit::Div {
+    let theme = cx.theme();
+    let muted = theme.muted_foreground;
+    let danger = theme.danger;
+    let now = Timestamp::now();
+    let fetched_label = meta
+        .copilot_billing
+        .as_ref()
+        .map(|b| format!("Updated {}", b.fetched_at.strftime("%H:%M UTC")));
+    let plan_label = meta
+        .copilot_billing
+        .as_ref()
+        .and_then(|b| match b.usage.seat_plan.as_str() {
+            "enterprise" => Some("Enterprise"),
+            "business" => Some("Business"),
+            _ => None,
+        });
+
+    let mut card = v_flex()
+        .gap_2()
+        .p_3()
+        .rounded(zpx(8.0))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.secondary)
+        .child(
+            h_flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Icon::new(IconName::Zap)
+                                .size(zpx(15.0))
+                                .text_color(theme.info),
+                        )
+                        .child(
+                            div()
+                                .text_size(zpx(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("Copilot Pulse"),
+                        )
+                        .children(plan_label.map(|p| pill_badge(p, true, cx))),
+                )
+                .children(
+                    fetched_label.map(|ts| div().text_size(zpx(11.0)).text_color(muted).child(ts)),
+                ),
+        );
+
+    if let Some(pool) = &meta.copilot_pool {
+        let metrics = copilot_usage::compute_pool_metrics(pool, now);
+        let used_color = if metrics.used_percent >= 90.0 {
+            danger
+        } else if metrics.used_percent >= 70.0 {
+            theme.warning
+        } else {
+            theme.success
+        };
+        let used_ring = ProgressCircle::new("org-copilot-used-ring")
+            .size(zpx(76.0))
+            .color(used_color)
+            .value(metrics.used_percent.clamp(0.0, 100.0) as f32)
+            .accessibility_label(format!(
+                "Organization Copilot used {:.1}%",
+                metrics.used_percent
+            ))
+            .text_color(used_color)
+            .child(
+                v_flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .font_family(theme.mono_font_family.clone())
+                            .font_weight(FontWeight::BOLD)
+                            .text_size(zpx(13.0))
+                            .child(format!("{:.0}%", metrics.used_percent)),
+                    )
+                    .child(div().text_size(zpx(9.0)).text_color(muted).child("USED")),
+            );
+        let proj_ring = metrics.projected_percent.map(|proj_pct| {
+            let proj_color = if proj_pct >= 100.0 {
+                danger
+            } else if proj_pct >= 80.0 {
+                theme.warning
+            } else {
+                theme.info
+            };
+            ProgressCircle::new("org-copilot-proj-ring")
+                .size(zpx(76.0))
+                .color(proj_color)
+                .value(proj_pct.clamp(0.0, 100.0) as f32)
+                .accessibility_label(format!("Organization Copilot projected {proj_pct:.1}%"))
+                .text_color(proj_color)
+                .child(
+                    v_flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .font_family(theme.mono_font_family.clone())
+                                .font_weight(FontWeight::BOLD)
+                                .text_size(zpx(13.0))
+                                .child(format!("{proj_pct:.0}%")),
+                        )
+                        .child(div().text_size(zpx(9.0)).text_color(muted).child("PROJ.")),
+                )
+        });
+        let burn_label = metrics
+            .daily_burn_rate
+            .map(|r| format!("{r:.1} / day"))
+            .unwrap_or_else(|| "—".into());
+        card = card.child(
+            h_flex()
+                .flex_wrap()
+                .items_center()
+                .gap_3()
+                .child(used_ring)
+                .children(proj_ring)
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(zpx(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(format!(
+                                    "Org Pool: {} / {} credits ({} remaining)",
+                                    metrics.used, metrics.allotment, metrics.remaining
+                                )),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_wrap()
+                                .gap_3()
+                                .text_size(zpx(11.0))
+                                .text_color(muted)
+                                .child(format!("Burn: {burn_label}"))
+                                .child(format!("Reset: {}d", metrics.days_until_reset))
+                                .child(format!("Overage: ${:.2}", metrics.overage_cost)),
+                        )
+                        .children(metrics.projected_total.map(|proj_total| {
+                            div().text_size(zpx(11.0)).text_color(muted).child(format!(
+                                "Projected: {proj_total} credits · Est. overage: ${:.2}",
+                                metrics.projected_overage_cost.unwrap_or(0.0)
+                            ))
+                        })),
+                ),
+        );
+    }
+
+    if let Some(billing) = &meta.copilot_billing {
+        let proj_spend = copilot_usage::budget::projected_spend(
+            billing.usage.net_cost,
+            billing.year,
+            billing.month,
+            billing.fetched_at,
+        );
+        card =
+            card.child(
+                v_flex()
+                    .gap_1()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .gap_3()
+                            .text_size(zpx(11.0))
+                            .child(format!(
+                                "Period {}-{:02} · Net ${:.2} · {:.0} seats",
+                                billing.year,
+                                billing.month,
+                                billing.usage.net_cost,
+                                billing.usage.business_seats + 0.0
+                            ))
+                            .children(proj_spend.map(|p| {
+                                div()
+                                    .text_color(muted)
+                                    .child(format!("Proj. spend: ${p:.2}"))
+                            }))
+                            .children(billing.budget_amount.map(|b| {
+                                div().text_color(muted).child(format!("Budget: ${b:.2}"))
+                            })),
+                    )
+                    .children(billing.budget_amount.filter(|&b| b > 0.0).map(|budget| {
+                        let pct = ((billing.usage.net_cost / budget) * 100.0).clamp(0.0, 100.0);
+                        div()
+                            .w_full()
+                            .h(zpx(6.0))
+                            .rounded_sm()
+                            .bg(theme.muted)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(gpui_kit::relative((pct / 100.0) as f32))
+                                    .bg(if pct >= 90.0 { danger } else { theme.info }),
+                            )
+                    })),
+            );
+    }
+
+    if meta.copilot_pool.is_none() && meta.copilot_billing.is_none() && meta.usage_loading {
+        card = card.child(
+            div()
+                .text_size(zpx(11.0))
+                .text_color(muted)
+                .child("Loading organization Copilot usage…"),
+        );
+    }
+    card
+}
+
+fn render_org_codex_pulse(codex: &CodexUsageSnapshot, cx: &App) -> gpui_kit::Div {
+    let theme = cx.theme();
+    let muted = theme.muted_foreground;
+    let danger = theme.danger;
+    let fetched_label = (codex.fetched_at > 0)
+        .then(|| Timestamp::from_millisecond(codex.fetched_at).ok())
+        .flatten()
+        .map(|ts| format!("Updated {}", ts.strftime("%H:%M UTC")));
+    let mut windows_row = h_flex().flex_wrap().gap_3();
+    for (idx, window) in codex.windows.iter().enumerate() {
+        let color = if window.used_percent >= 85.0 {
+            danger
+        } else {
+            theme.success
+        };
+        windows_row = windows_row.child(
+            h_flex()
+                .items_center()
+                .gap_2()
+                .p_2()
+                .rounded(zpx(6.0))
+                .bg(theme.primary.opacity(0.08))
+                .border_1()
+                .border_color(theme.primary.opacity(0.24))
+                .child(
+                    ProgressCircle::new(("org-codex-ring", idx))
+                        .size(zpx(64.0))
+                        .color(color)
+                        .value(window.used_percent.clamp(0.0, 100.0) as f32)
+                        .accessibility_label(format!(
+                            "Codex {} used {:.1}%",
+                            window.label, window.used_percent
+                        ))
+                        .text_color(color)
+                        .child(
+                            div()
+                                .font_family(theme.mono_font_family.clone())
+                                .font_weight(FontWeight::BOLD)
+                                .text_size(zpx(12.0))
+                                .child(format!("{:.0}%", window.used_percent)),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .gap(zpx(1.0))
+                        .child(
+                            div()
+                                .text_size(zpx(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(window.label.clone()),
+                        )
+                        .child(div().text_size(zpx(11.0)).text_color(muted).child(format!(
+                            "{:.1}% left · Proj. {:.1}%",
+                            window.remaining_percent, window.projected_percent
+                        )))
+                        .child(
+                            div()
+                                .text_size(zpx(10.0))
+                                .text_color(muted)
+                                .child(format!("Resets {}", window.reset_at)),
+                        ),
+                ),
+        );
+    }
+    v_flex()
+        .gap_2()
+        .p_3()
+        .rounded(zpx(8.0))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.secondary)
+        .child(
+            h_flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Icon::new(IconName::Sparkles)
+                                .size(zpx(15.0))
+                                .text_color(theme.primary),
+                        )
+                        .child(
+                            div()
+                                .text_size(zpx(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("Codex Allowance"),
+                        )
+                        .children(codex.plan_type.as_deref().map(|p| pill_badge(p, false, cx))),
+                )
+                .children(
+                    fetched_label.map(|ts| div().text_size(zpx(11.0)).text_color(muted).child(ts)),
+                ),
+        )
+        .child(windows_row)
 }
 
 fn stat_card(label: &str, value: impl Into<String>, cx: &App) -> gpui_kit::Div {
@@ -245,7 +584,7 @@ impl GitHubView {
             return;
         };
         let client = self.clients.for_account(account.clone());
-        let expected_account = account;
+        let expected_account = account.clone();
         let rx = crate::runtime::Runtime::global(cx)
             .spawn(async move { client.organization_insights(&repositories, force).await });
         cx.spawn(async move |this, cx| {
@@ -264,6 +603,135 @@ impl GitHubView {
             }
         })
         .detach();
+
+        // Non-blocking organization Copilot & Codex pulse fetch for configured
+        // accounts belonging to this organization (live IO runtime only).
+        if cx
+            .try_global::<crate::runtime::Runtime>()
+            .is_some_and(crate::runtime::Runtime::has_io_reactor)
+            && cx.has_global::<Settings>()
+        {
+            let gh_config = Settings::global(cx).config.github.clone();
+            let enterprise = Settings::global(cx).config.ui.enterprise_slug.clone();
+            let org_name = account.organization().to_string();
+            let first_codex_idx = gh_config
+                .accounts
+                .iter()
+                .position(|a| gh_config.effective_usage_provider(a) == Some(UsageProvider::Codex));
+            let matching_accounts: Vec<(usize, buddy_core::config::GitHubAccount)> = gh_config
+                .accounts
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| a.org.eq_ignore_ascii_case(&org_name))
+                .map(|(i, a)| (i, a.clone()))
+                .collect();
+            if !matching_accounts.is_empty() {
+                if let Some(data) = &mut self.data
+                    && let Some(meta) = &mut data.org_overview
+                {
+                    meta.usage_loading = true;
+                }
+                let expected_usage_account = account;
+                let usage_rx = crate::runtime::Runtime::global(cx).spawn(async move {
+                    let now = Timestamp::now();
+                    let mut summaries = Vec::new();
+                    let mut org_pool: Option<UsagePool> = None;
+                    let mut org_billing: Option<BillingSnapshot> = None;
+                    let mut org_codex: Option<CodexUsageSnapshot> = None;
+                    for (idx, acct) in matching_accounts {
+                        let provider = gh_config
+                            .effective_usage_provider(&acct)
+                            .unwrap_or(UsageProvider::Copilot);
+                        if provider == UsageProvider::Codex {
+                            let (codex, error) = if Some(idx) == first_codex_idx {
+                                match codex_usage::fetch().await {
+                                    Ok(data) => {
+                                        if org_codex.is_none() {
+                                            org_codex = Some(data.clone());
+                                        }
+                                        (Some(data), None)
+                                    }
+                                    Err(err) => (None, Some(err.to_string())),
+                                }
+                            } else {
+                                (
+                                    None,
+                                    Some(
+                                        "Local Codex login is assigned to another account.".into(),
+                                    ),
+                                )
+                            };
+                            summaries.push(OrgAccountUsageSummary {
+                                username: acct.username,
+                                provider,
+                                pool: None,
+                                billing: None,
+                                codex,
+                                error,
+                            });
+                        } else {
+                            let (pool_res, billing_res) = futures::join!(
+                                copilot_usage::fetch_account_pool(&acct, now),
+                                copilot_usage::fetch_billing(&acct, now, Some(&enterprise))
+                            );
+                            let mut errors = Vec::new();
+                            let pool = match pool_res {
+                                Ok(data) => {
+                                    if org_pool.is_none() {
+                                        org_pool = Some(data.clone());
+                                    }
+                                    Some(data)
+                                }
+                                Err(_) => {
+                                    errors.push("Copilot allowance unavailable.".to_string());
+                                    None
+                                }
+                            };
+                            let billing = match billing_res {
+                                Ok(data) => {
+                                    if org_billing.is_none() {
+                                        org_billing = Some(data.clone());
+                                    }
+                                    Some(data)
+                                }
+                                Err(err) => {
+                                    errors.push(err);
+                                    None
+                                }
+                            };
+                            summaries.push(OrgAccountUsageSummary {
+                                username: acct.username,
+                                provider,
+                                pool,
+                                billing,
+                                codex: None,
+                                error: (!errors.is_empty()).then(|| errors.join(" ")),
+                            });
+                        }
+                    }
+                    (org_pool, org_billing, org_codex, summaries)
+                });
+                cx.spawn(async move |this, cx| {
+                    if let Ok((pool, billing, codex, summaries)) = usage_rx.await {
+                        let _ = this.update(cx, |this, cx| {
+                            if this.route == Route::Organization
+                                && this.account.as_ref() == Some(&expected_usage_account)
+                                && let Some(data) = &mut this.data
+                                && let Some(meta) = &mut data.org_overview
+                            {
+                                meta.copilot_pool = pool;
+                                meta.copilot_billing = billing;
+                                meta.codex_usage = codex;
+                                meta.configured_account_usage = summaries;
+                                meta.usage_loading = false;
+                                cx.notify();
+                            }
+                        });
+                    }
+                })
+                .detach();
+            }
+        }
     }
 
     /// Organization overview metrics, Open on GitHub, configured accounts,
@@ -312,7 +780,7 @@ impl GitHubView {
                 ),
         );
 
-        // Configured accounts section for this organization.
+        // Configured accounts section for this organization (with live Copilot/Codex pulse summaries).
         let org_accounts: Vec<&buddy_core::github::AccountScope> = self
             .configured_accounts
             .iter()
@@ -322,22 +790,132 @@ impl GitHubView {
             .iter()
             .map(|a| a.username().to_ascii_lowercase())
             .collect();
-        if !org_accounts.is_empty() {
-            let mut acct_row = h_flex().flex_wrap().items_center().gap_2().child(
-                div()
-                    .text_size(zpx(12.0))
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Configured accounts:"),
-            );
-            for acct in org_accounts {
-                let active = self.account.as_ref() == Some(acct);
-                acct_row = acct_row.child(pill_badge(
-                    format!("{} / {}", acct.organization(), acct.username()),
-                    active,
-                    cx,
-                ));
+
+        // Organization Copilot pulse & budget card (OrgCopilotSection).
+        if meta.copilot_pool.is_some() || meta.copilot_billing.is_some() || meta.usage_loading {
+            section = section.child(render_org_copilot_pulse(meta, cx));
+        }
+
+        // Organization Codex allowance card (OrgCodexSection).
+        if let Some(codex) = &meta.codex_usage {
+            section = section.child(render_org_codex_pulse(codex, cx));
+        }
+
+        if !org_accounts.is_empty() || !meta.configured_account_usage.is_empty() {
+            let mut acct_grid = h_flex().flex_wrap().items_stretch().gap_2();
+            if !org_accounts.is_empty() {
+                for acct in &org_accounts {
+                    let active = self.account.as_ref() == Some(*acct);
+                    let usage = meta
+                        .configured_account_usage
+                        .iter()
+                        .find(|u| u.username.eq_ignore_ascii_case(acct.username()));
+                    let summary_line = match usage {
+                        Some(u) if u.provider == UsageProvider::Codex => {
+                            if let Some(codex) = &u.codex {
+                                codex
+                                    .windows
+                                    .first()
+                                    .map(|w| {
+                                        format!(
+                                            "{}: {:.0}% used ({:.0}% left)",
+                                            w.label, w.used_percent, w.remaining_percent
+                                        )
+                                    })
+                                    .unwrap_or_else(|| "Codex active".into())
+                            } else {
+                                u.error
+                                    .clone()
+                                    .unwrap_or_else(|| "Codex allowance unavailable".into())
+                            }
+                        }
+                        Some(u) => {
+                            if let Some(pool) = &u.pool {
+                                let share = u
+                                    .billing
+                                    .as_ref()
+                                    .and_then(|b| b.share_of_org_percent(pool.used as f64))
+                                    .map(|s| format!(" · My share {s:.0}%"))
+                                    .unwrap_or_default();
+                                format!("{} / {} credits{share}", pool.used, pool.allotment)
+                            } else if let Some(b) = &u.billing {
+                                format!("Net ${:.2} ({}-{:02})", b.usage.net_cost, b.year, b.month)
+                            } else {
+                                u.error
+                                    .clone()
+                                    .unwrap_or_else(|| "Copilot quota unavailable".into())
+                            }
+                        }
+                        None if meta.usage_loading => "Loading usage…".into(),
+                        None => "Configured account".into(),
+                    };
+                    let provider_label = usage
+                        .map(|u| {
+                            if u.provider == UsageProvider::Codex {
+                                "Codex"
+                            } else {
+                                "Copilot"
+                            }
+                        })
+                        .unwrap_or("GitHub");
+                    acct_grid = acct_grid.child(
+                        v_flex()
+                            .min_w(zpx(220.0))
+                            .p_2()
+                            .gap_1()
+                            .rounded(zpx(6.0))
+                            .border_1()
+                            .border_color(if active {
+                                cx.theme().primary
+                            } else {
+                                cx.theme().border
+                            })
+                            .bg(cx.theme().secondary)
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(self.avatar_or_initials(
+                                                acct.username(),
+                                                None,
+                                                18.0,
+                                                cx,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_size(zpx(12.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child(format!("@{}", acct.username())),
+                                            ),
+                                    )
+                                    .child(pill_badge(provider_label, active, cx)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(zpx(11.0))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(summary_line),
+                            ),
+                    );
+                }
             }
-            section = section.child(acct_row);
+            section = section.child(
+                v_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(zpx(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Configured Accounts"),
+                    )
+                    .child(acct_grid),
+            );
         }
 
         // Top contributors strip.
@@ -1038,6 +1616,7 @@ mod tests {
                                     commits_today_coverage: CommitActivityCoverage::Complete,
                                     top_contributors: vec![("member-55".into(), 9)],
                                 },
+                                ..Default::default()
                             }),
                             ..Default::default()
                         });
@@ -1122,6 +1701,142 @@ mod tests {
             assert!(!window.find_all_by_label("Active (—)").is_empty());
             assert!(!window.find_all_by_label("Idle (—)").is_empty());
             assert!(window.try_find("github-roster-member-55").is_some());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn org_overview_renders_copilot_and_codex_pulse_cards_and_account_summaries(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use buddy_core::github::AccountScope;
+        use gpui_kit::AppContext as _;
+        use gpui_kit::test::TestWindowExt as _;
+
+        let mut config = buddy_core::config::AppConfig::default();
+        config.github.accounts = vec![
+            buddy_core::config::GitHubAccount {
+                username: "alice".into(),
+                org: "acme".into(),
+                repo_root: None,
+                usage_provider: Some(UsageProvider::Copilot),
+                extra: Default::default(),
+            },
+            buddy_core::config::GitHubAccount {
+                username: "bob".into(),
+                org: "acme".into(),
+                repo_root: None,
+                usage_provider: Some(UsageProvider::Codex),
+                extra: Default::default(),
+            },
+        ];
+        let (handle, view) = cx
+            .foreground_executor()
+            .clone()
+            .block_test(cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::theme::install(&config, cx);
+                cx.set_global(Settings::new(config.clone()));
+                cx.set_global(crate::runtime::Runtime::for_test(
+                    cx.background_executor().clone(),
+                ));
+                gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                    cx.new(|cx| {
+                        let mut v = GitHubView::new(window, cx);
+                        v.active = true;
+                        let acct = AccountScope::new("alice", "acme").unwrap();
+                        v.account = Some(acct.clone());
+                        v.configured_accounts =
+                            vec![acct, AccountScope::new("bob", "acme").unwrap()];
+                        v.route = Route::Organization;
+                        let now = Timestamp::now();
+                        let pool = UsagePool {
+                            used: 1200,
+                            allotment: 3900,
+                            overage_count: 0,
+                            reset_at: "2027-02-01T00:00:00Z".parse().unwrap(),
+                        };
+                        let billing = BillingSnapshot {
+                            usage: copilot_usage::ParsedBillingUsage {
+                                premium_requests: 1200,
+                                gross_cost: 24.0,
+                                discount: 12.0,
+                                net_cost: 12.0,
+                                business_seats: 1.0,
+                                seat_plan: "business".into(),
+                            },
+                            personal_used: Some(600.0),
+                            budget_amount: Some(50.0),
+                            budget_unavailable: false,
+                            prevent_further_usage: false,
+                            fetched_at: now,
+                            year: 2027,
+                            month: 1,
+                        };
+                        let codex = CodexUsageSnapshot {
+                            plan_type: Some("pro".into()),
+                            windows: vec![codex_usage::UsageWindow {
+                                kind: codex_usage::WindowKind::Weekly,
+                                label: "Weekly".into(),
+                                used_percent: 40.0,
+                                remaining_percent: 60.0,
+                                projected_percent: 65.0,
+                                reset_at: "2027-01-08 00:00 UTC".into(),
+                                duration_seconds: 604_800.0,
+                                period_start: "2027-01-01 00:00 UTC".into(),
+                            }],
+                            fetched_at: now.as_millisecond(),
+                        };
+                        let mut page = super::super::data::PageData {
+                            title: "acme".into(),
+                            ..Default::default()
+                        };
+                        page.org_overview = Some(OrgOverviewMeta {
+                            repo_count: 5,
+                            stars: 120,
+                            insights: OrganizationInsights::default(),
+                            copilot_pool: Some(pool.clone()),
+                            copilot_billing: Some(billing.clone()),
+                            codex_usage: Some(codex.clone()),
+                            configured_account_usage: vec![
+                                OrgAccountUsageSummary {
+                                    username: "alice".into(),
+                                    provider: UsageProvider::Copilot,
+                                    pool: Some(pool),
+                                    billing: Some(billing),
+                                    codex: None,
+                                    error: None,
+                                },
+                                OrgAccountUsageSummary {
+                                    username: "bob".into(),
+                                    provider: UsageProvider::Codex,
+                                    pool: None,
+                                    billing: None,
+                                    codex: Some(codex),
+                                    error: None,
+                                },
+                            ],
+                            usage_loading: false,
+                        });
+                        v.data = Some(page);
+                        v
+                    })
+                })
+            }))
+            .unwrap();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("github-open-org").is_some());
+            let meta = view
+                .read(cx)
+                .data
+                .as_ref()
+                .and_then(|d| d.org_overview.as_ref())
+                .unwrap();
+            assert!(meta.copilot_pool.is_some());
+            assert!(meta.codex_usage.is_some());
+            assert_eq!(meta.configured_account_usage.len(), 2);
         })
         .unwrap();
     }

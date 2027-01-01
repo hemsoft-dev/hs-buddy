@@ -66,7 +66,14 @@ pub struct CrewView {
     selected: Option<String>,
     path: Entity<InputState>,
     model: Entity<InputState>,
+    model_search: Entity<InputState>,
     message: Entity<TextareaState>,
+    models: Vec<buddy_core::copilot_models::Model>,
+    models_account: String,
+    models_auto_attempted_account: String,
+    models_loading: bool,
+    models_error: Option<String>,
+    pending_model_fallback: Option<String>,
     /// The account chosen for a new conversation.
     account: Option<String>,
     /// The user picked `account`; a later active-account change leaves it alone.
@@ -126,6 +133,7 @@ impl CrewView {
             })
         });
         let model = cx.new(|cx| InputState::new(window, cx).placeholder("Copilot model ID"));
+        let model_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search models…"));
         let message = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .submit_on_enter(true)
@@ -139,8 +147,10 @@ impl CrewView {
             }
         })
         .detach();
-        cx.subscribe(&model, |_, _, _: &InputEvent, cx| cx.notify())
-            .detach();
+        for input in [&model, &model_search] {
+            cx.subscribe(input, |_, _, _: &InputEvent, cx| cx.notify())
+                .detach();
+        }
         cx.subscribe_in(
             &message,
             window,
@@ -176,7 +186,14 @@ impl CrewView {
             selected: None,
             path,
             model,
+            model_search,
             message,
+            models: Vec::new(),
+            models_account: String::new(),
+            models_auto_attempted_account: String::new(),
+            models_loading: false,
+            models_error: None,
+            pending_model_fallback: None,
             account: None,
             account_chosen: false,
             reset_start: false,
@@ -289,11 +306,118 @@ impl CrewView {
             .update(cx, |input, cx| input.set_value(model, window, cx));
     }
 
-    /// Applies a pending start-form reset; called while rendering, with the window.
+    /// Applies a pending start-form reset and pending model fallback; called while rendering.
     pub(super) fn apply_reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if std::mem::take(&mut self.reset_start) && self.selected_session().is_none() {
             self.reset_start_form(window, cx);
         }
+        self.sync_models_for_account(cx);
+        if let Some(fallback) = self.pending_model_fallback.take() {
+            self.model
+                .update(cx, |input, cx| input.set_value(fallback, window, cx));
+        }
+    }
+
+    fn check_model_fallback(&mut self, cx: &gpui_kit::App) {
+        if self.models.is_empty() {
+            return;
+        }
+        let current = self.model.read(cx).value().trim().to_string();
+        let current_ok = !current.is_empty()
+            && self
+                .models
+                .iter()
+                .any(|m| !m.is_disabled && m.id.eq_ignore_ascii_case(&current));
+        if !current_ok && let Some(fallback) = self.models.iter().find(|m| !m.is_disabled) {
+            self.pending_model_fallback = Some(fallback.id.clone());
+        }
+    }
+
+    pub(super) fn sync_models_for_account(&mut self, cx: &mut Context<Self>) {
+        let Some(account) = self.account.clone().filter(|a| !a.trim().is_empty()) else {
+            return;
+        };
+        if self.models_account.eq_ignore_ascii_case(&account) {
+            self.check_model_fallback(cx);
+            return;
+        }
+        if let Some(cached) = crate::copilot_view::chat::ModelCatalogue::get(cx, &account) {
+            self.models = cached;
+            self.models_account = account.clone();
+            self.models_auto_attempted_account = account;
+            self.models_error = None;
+            self.check_model_fallback(cx);
+            return;
+        }
+        if self.models_loading
+            || self
+                .models_auto_attempted_account
+                .eq_ignore_ascii_case(&account)
+            || !cx
+                .try_global::<Runtime>()
+                .is_some_and(Runtime::has_io_reactor)
+        {
+            return;
+        }
+        self.models_auto_attempted_account = account;
+        self.load_models(cx);
+    }
+
+    pub(super) fn load_models(&mut self, cx: &mut Context<Self>) {
+        if self.models_loading || !cx.has_global::<Runtime>() {
+            return;
+        }
+        let Some(account) = self.account.clone().filter(|a| !a.trim().is_empty()) else {
+            self.models_error = Some("Choose a GitHub account before loading models.".into());
+            cx.notify();
+            return;
+        };
+        self.models_loading = true;
+        self.models_error = None;
+        self.models_auto_attempted_account = account.clone();
+        let req_account = account.clone();
+        let rx = Runtime::global(cx)
+            .spawn(async move { buddy_core::copilot_models::list(&req_account).await });
+        cx.spawn(async move |this, cx| {
+            let result = rx.await;
+            let _ = this.update(cx, |this, cx| {
+                this.models_loading = false;
+                if let Ok(Ok(models)) = &result {
+                    crate::copilot_view::chat::ModelCatalogue::store(cx, &account, models.clone());
+                }
+                if this
+                    .account
+                    .as_deref()
+                    .is_some_and(|a| a.eq_ignore_ascii_case(&account))
+                {
+                    match result {
+                        Ok(Ok(models)) => {
+                            let current = this.model.read(cx).value().trim().to_string();
+                            let current_ok = !current.is_empty()
+                                && models
+                                    .iter()
+                                    .any(|m| !m.is_disabled && m.id.eq_ignore_ascii_case(&current));
+                            if !current_ok
+                                && let Some(fallback) = models.iter().find(|m| !m.is_disabled)
+                            {
+                                this.pending_model_fallback = Some(fallback.id.clone());
+                            }
+                            this.models = models;
+                            this.models_account = account;
+                            this.models_error = None;
+                        }
+                        Ok(Err(err)) => this.models_error = Some(err.into()),
+                        Err(_) => {
+                            this.models_error =
+                                Some("Model discovery stopped. Try refreshing models.".into())
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn accounts(cx: &gpui_kit::App) -> Vec<buddy_core::config::GitHubAccount> {
@@ -586,6 +710,8 @@ impl CrewView {
         self.disarm(cx);
         self.account = Some(account);
         self.account_chosen = true;
+        self.models_auto_attempted_account.clear();
+        self.sync_models_for_account(cx);
         cx.notify();
     }
 

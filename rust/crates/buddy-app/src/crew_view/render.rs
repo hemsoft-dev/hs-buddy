@@ -222,7 +222,43 @@ impl CrewView {
                     ),
             );
         }
-        let model_empty = self.model.read(cx).value().trim().is_empty();
+        let current_model = self.model.read(cx).value().trim().to_string();
+        let model_empty = current_model.is_empty();
+        let active_models = if self
+            .account
+            .as_deref()
+            .is_some_and(|a| self.models_account.eq_ignore_ascii_case(a))
+        {
+            self.models.clone()
+        } else {
+            Vec::new()
+        };
+        let view_select = cx.entity().downgrade();
+        let view_refresh = cx.entity().downgrade();
+        let model_picker = crate::copilot_view::model_picker::render_model_picker(
+            crate::copilot_view::model_picker::ModelPickerProps {
+                id_prefix: "crew-model-picker",
+                current: current_model,
+                models: active_models,
+                search: self.model_search.clone(),
+                loading: self.models_loading,
+                disabled: self.busy || self.account.is_none(),
+                compact: false,
+                error: self.models_error.clone(),
+                on_select: std::rc::Rc::new(move |id, window, cx| {
+                    let _ = view_select.update(cx, |this, cx| {
+                        this.model
+                            .update(cx, |input, cx| input.set_value(id, window, cx));
+                        cx.notify();
+                    });
+                }),
+                on_refresh: std::rc::Rc::new(move |_, cx| {
+                    let _ = view_refresh.update(cx, |this, cx| {
+                        this.load_models(cx);
+                    });
+                }),
+            },
+        );
         v_flex()
             .gap_3()
             .p_3()
@@ -246,10 +282,7 @@ impl CrewView {
             } else {
                 choices.into_any_element()
             })
-            .child(div().w(zpx(320.)).child(labeled(
-                "Model",
-                Input::new(&self.model).disabled(self.busy),
-            )))
+            .child(labeled("Model", model_picker))
             .child(
                 h_flex().child(
                     Button::new("crew-start-session")

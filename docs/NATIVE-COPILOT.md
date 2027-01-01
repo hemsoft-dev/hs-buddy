@@ -13,10 +13,12 @@ helper establishes process ownership before starting the SDK, then checks the
 resolved program and hashes before returning it to the parent.
 
 Install GitHub CLI and sign in with the account you intend to use. Select that
-account in Chat and load available models, or enter a model ID. Buddy requests
-that account's credential from `gh` and verifies the SDK's authenticated login
-before creating a session or listing models. Model discovery does not send a
-prompt. The native settings model picker uses this same packaged runtime.
+account in Chat, the Assistant sidebar, or Crew to auto-discover available
+models in the searchable model picker (or click Refresh in the picker). Buddy
+requests that account's credential from `gh` and verifies the SDK's
+authenticated login before creating a session or listing models. Model discovery
+does not send a prompt. The native settings model picker uses this same packaged
+runtime.
 
 Each turn has an isolated temporary state directory and an explicit credential.
 The SDK cannot inherit ambient GitHub/provider credentials, preload settings,
