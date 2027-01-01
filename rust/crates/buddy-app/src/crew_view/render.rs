@@ -284,7 +284,7 @@ impl CrewView {
                 choices.into_any_element()
             })
             .child(labeled("Model", model_picker))
-            .child(self.render_tools_toggle(project, false, cx))
+            .child(self.render_tools_toggle(project, false, false, cx))
             .child(
                 h_flex().child(
                     Button::new("crew-start-session")
@@ -304,14 +304,16 @@ impl CrewView {
         &self,
         project: &Project,
         disabled: bool,
+        inline: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let enabled = self.tools_enabled(&project.id);
         let project_id = project.id.clone();
         let theme = cx.theme();
         h_flex()
-            .w_full()
+            .when(!inline, |row| row.w_full())
             .min_w_0()
+            .max_w_full()
             .flex_wrap()
             .items_center()
             .gap_2()
@@ -573,13 +575,24 @@ impl CrewView {
             .flex_none()
             .gap_2()
             .debug_selector(|| "crew-composer".into())
-            .child(labeled(
-                "Message",
-                div()
-                    .h(zpx(56.))
-                    .child(Textarea::new(&self.message).disabled(replying)),
-            ))
-            .child(self.render_tools_toggle(project, replying, cx))
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(div().child("Message"))
+                            .child(self.render_tools_toggle(project, replying, true, cx)),
+                    )
+                    .child(
+                        div()
+                            .h(zpx(56.))
+                            .child(Textarea::new(&self.message).disabled(replying)),
+                    ),
+            )
             .child(muted("Enter sends · Shift+Enter adds a newline", cx))
             .when(confirming, |composer| {
                 composer.child(muted(
