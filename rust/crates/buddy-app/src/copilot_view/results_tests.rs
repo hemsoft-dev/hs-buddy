@@ -513,6 +513,13 @@ fn saved_results_append_batches_continuously_without_dropping_earlier_rows_or_se
             assert_eq!(view.rows.last().unwrap().id, "res-29");
             assert_eq!(view.selected_id.as_deref(), Some("res-2"));
             assert_eq!(view.next.as_deref(), Some("c2"));
+
+            // An active row beyond the newest 25 batch does not trigger endless live-refresh polling.
+            assert!(!view.has_active_results());
+            view.rows[29].status = Status::Running;
+            assert!(!view.has_active_results());
+            view.rows[0].status = Status::Running;
+            assert!(view.has_active_results());
         });
     });
 }

@@ -20,11 +20,11 @@ Two workspaces with the same display name remain separate and show their
 workspace identifiers. Grouping never changes the scanned file capability that
 a session row opens.
 
-Paging covers 20 visible entries. A page that starts midway through a project
-also repeats its project control, so the rendered list has at most 21 entries.
-Every session keeps its original scan index. Collapsing a project adjusts the
-page if needed and keeps the selected detail available. Retained tab navigation
-restores its grouped scan and page with its captured source and detail.
+The workspace list scrolls continuously through every project header, date
+bucket heading, and expanded session without a 20-entry page limit. Every
+session keeps its original scan index. Collapsing a project keeps the selected
+detail available. Retained tab navigation restores its grouped scan with its
+captured source and detail.
 
 On a successful rescan of the same selected source, valid expanded identities
 remain and the newest three projects open again, matching Electron's rescan

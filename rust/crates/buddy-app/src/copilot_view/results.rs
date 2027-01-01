@@ -182,6 +182,7 @@ impl ResultsView {
             || self
                 .rows
                 .iter()
+                .take(RESULTS_BATCH_SIZE as usize)
                 .any(|row| matches!(row.status, Status::Pending | Status::Running))
     }
 
