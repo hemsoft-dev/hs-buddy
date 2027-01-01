@@ -520,10 +520,10 @@ class CellInput(unittest.TestCase):
     def test_timeline_pager_gets_a_coarse_owned_scroll_before_expensive_ocr_waits(self):
         actions = self.stage_actions('grid-navigation-dark', 'windows')
         cleared = actions.index(('click', 'Show all worklogs'))
-        waiting = next(index for index, action in enumerate(actions) if action[:2] == ('wait_scroll_text', 'Next rows'))
+        waiting = next(index for index, action in enumerate(actions) if action[:2] == ('wait_scroll_text', 'Synthetic page row 50'))
+        self.assertEqual(len(actions[waiting]), 2)
         self.assertIn(('wheel', -7200), actions[cleared + 1:waiting])
-        self.assertIn(('click', 'Next rows'), actions[waiting + 1:])
-        self.assertIn(('wait_text', 'page 2'), actions[waiting + 1:])
+        self.assertIn(('capture', 'second-page-dark'), actions[waiting + 1:])
 
     @staticmethod
     def driven(stage, session):

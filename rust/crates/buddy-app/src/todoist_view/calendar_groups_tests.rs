@@ -140,10 +140,10 @@ fn calendar_groups_keyboard_can_restore_and_reach_the_next_day(cx: &mut gpui_kit
 }
 
 #[gpui_kit::test]
-fn calendar_groups_collapse_before_pagination_and_restore_the_first_page(
+fn calendar_groups_render_continuously_and_collapse_individual_days(
     cx: &mut gpui_kit::TestAppContext,
 ) {
-    let (handle, view) = setup(cx, dataset("account-a", 35));
+    let (handle, _view) = setup(cx, dataset("account-a", 35));
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(
@@ -153,20 +153,21 @@ fn calendar_groups_collapse_before_pagination_and_restore_the_first_page(
                 .unwrap()
                 .ends_with("(35)")
         );
-        assert!(window.try_find("todoist-complete-tomorrow").is_none());
-        window.click("todoist-task-next", cx);
-        assert_eq!(view.read(cx).task_page, 1);
-        assert!(window.try_find("todoist-complete-today-0").is_none());
+        // All 35 Today tasks plus Overdue and Tomorrow render continuously without a 30-task page cap.
+        assert!(window.try_find("todoist-complete-overdue").is_some());
+        assert!(window.try_find("todoist-complete-today-0").is_some());
+        assert!(window.try_find("todoist-complete-today-34").is_some());
         assert!(window.try_find("todoist-complete-tomorrow").is_some());
+        // Collapsing Today hides all 35 Today tasks while keeping Overdue and Tomorrow visible.
         window.click(("todoist-calendar-day", 1usize), cx);
-        assert_eq!(view.read(cx).task_page, 0);
         assert!(window.try_find("todoist-complete-overdue").is_some());
         assert!(window.try_find("todoist-complete-tomorrow").is_some());
         assert!(window.try_find("todoist-complete-today-0").is_none());
+        // Expanding Today restores all 35 Today tasks immediately alongside Tomorrow.
         window.click(("todoist-calendar-day", 1usize), cx);
-        assert_eq!(view.read(cx).task_page, 0);
         assert!(window.try_find("todoist-complete-today-0").is_some());
-        assert!(window.try_find("todoist-complete-tomorrow").is_none());
+        assert!(window.try_find("todoist-complete-today-34").is_some());
+        assert!(window.try_find("todoist-complete-tomorrow").is_some());
     })
     .unwrap();
 }

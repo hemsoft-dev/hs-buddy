@@ -96,36 +96,12 @@ impl Groups {
         }
         rows
     }
-    pub fn row_count(&self) -> usize {
-        self.groups.len()
-            + self
-                .groups
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| self.is_expanded(*index))
-                .map(|(_, group)| group.sessions.len())
-                .sum::<usize>()
+    /// All visible workspace groups, date bucket headings, and expanded sessions
+    /// in continuous scroll order without a small fixed page cap.
+    pub fn all_rows(&self) -> Vec<Row> {
+        self.with_headings(self.rows())
     }
-    pub fn page(&self, page: usize, size: usize) -> Vec<Row> {
-        let rows = self.rows();
-        let start = page.saturating_mul(size).min(rows.len());
-        let end = start.saturating_add(size).min(rows.len());
-        let mut visible = Vec::new();
-        if let Some(Row::Session(index)) = rows.get(start)
-            && let Some(group) = self
-                .groups
-                .iter()
-                .position(|group| group.sessions.contains(index))
-        {
-            // A continuation page repeats its group's control without
-            // consuming a source row or hiding a row from the next page.
-            visible.push(Row::Group(group));
-        }
-        visible.extend_from_slice(&rows[start..end]);
-        self.with_headings(visible)
-    }
-    /// Sessions in a group are newest first, so each bucket is contiguous. A
-    /// continuation page repeats the heading of its first session.
+    /// Sessions in a group are newest first, so each bucket is contiguous.
     fn with_headings(&self, rows: Vec<Row>) -> Vec<Row> {
         let mut headed = Vec::with_capacity(rows.len() + 4);
         let mut current = None;

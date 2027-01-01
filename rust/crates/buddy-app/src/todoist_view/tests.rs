@@ -320,8 +320,8 @@ fn returning_to_project_reveals_first_task(cx: &mut gpui_kit::TestAppContext) {
         ..Default::default()
     });
     visual.update(|window, cx| window.draw(cx).clear(cx));
-    let pager = visual.debug_bounds("todoist-project-pagination").unwrap();
-    assert!(pager.top() >= controls.top() && pager.bottom() <= controls.bottom());
+    let project_list = visual.debug_bounds("todoist-project-list").unwrap();
+    assert!(project_list.top() >= controls.top() && project_list.bottom() <= controls.bottom());
     assert_eq!(
         visual.debug_bounds("todoist-primary-controls").unwrap(),
         primary
@@ -466,6 +466,41 @@ fn a_completing_task_is_hidden_until_its_request_fails_then_returns_with_the_err
         window.render_frame(cx);
         assert!(window.try_find("todoist-complete-task-0").is_some());
         assert!(!cx.has_global::<Runtime>());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn projects_render_continuously_beyond_old_eight_project_cap(cx: &mut gpui_kit::TestAppContext) {
+    use buddy_core::todoist::parse_projects;
+    use gpui_kit::test::TestWindowExt as _;
+    use serde_json::json;
+    let (handle, view) = today_view(cx);
+    let projects_json: Vec<_> = (0..12)
+        .map(|i| {
+            json!({
+                "id": format!("p{i}"),
+                "name": format!("Project {i}"),
+                "color": "blue",
+                "child_order": i
+            })
+        })
+        .collect();
+    let projects = parse_projects(
+        &serde_json::to_vec(&json!({ "results": projects_json, "next_cursor": null })).unwrap(),
+    )
+    .unwrap()
+    .items;
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |view, cx| {
+            view.catalog = Some(Arc::new(ProjectCatalog { projects }));
+            view.pane = Pane::Projects;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("todoist-project-p0").is_some());
+        assert!(window.try_find("todoist-project-p11").is_some());
+        assert!(window.try_find("todoist-project-next").is_none());
     })
     .unwrap();
 }

@@ -32,7 +32,6 @@ pub(super) struct SessionsView {
     root: Option<Arc<SessionRoot>>,
     loaded_source: Option<PathBuf>,
     scan: Arc<ScanResult>,
-    page: usize,
     selected: Option<usize>,
     detail: Option<SessionDetail>,
     digest: Option<Digest>,
@@ -71,7 +70,6 @@ impl SessionsView {
             root: None,
             loaded_source: None,
             scan: Arc::default(),
-            page: 0,
             selected: None,
             detail: None,
             digest: None,
@@ -159,7 +157,6 @@ impl SessionsView {
                         this.loaded_source = Some(path);
                         this.root = Some(root);
                         this.scan = Arc::new(scan);
-                        this.page = 0;
                         this.selected = None;
                         this.detail = None;
                         this.digest = None;
@@ -235,9 +232,6 @@ impl SessionsView {
             return;
         }
         self.groups.toggle(key);
-        self.page = self
-            .page
-            .min(self.groups.row_count().saturating_sub(1) / PAGE);
         cx.notify();
     }
 }
@@ -265,7 +259,7 @@ impl Render for SessionsView {
             .min_h_0()
             .gap_1()
             .overflow_y_scroll();
-        for row in self.groups.page(self.page, PAGE) {
+        for row in self.groups.all_rows() {
             let index = match row {
                 groups::Row::Group(index) => {
                     let key = self.groups.groups[index].key.clone();
@@ -552,31 +546,6 @@ impl Render for SessionsView {
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                Button::new("copilot-session-previous")
-                                    .label("Previous sessions")
-                                    .disabled(self.page == 0 || self.busy)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.page = this.page.saturating_sub(1);
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("copilot-session-next")
-                                    .label("Next sessions")
-                                    .disabled(
-                                        (self.page + 1) * PAGE >= self.groups.row_count()
-                                            || self.busy,
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.page += 1;
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
                     .child(div().text_color(muted).child(if self.busy {
                         "Reading session files…".into()
                     } else {
@@ -647,7 +616,6 @@ impl SessionsView {
         let detail = self.detail.clone();
         let digest = self.digest.clone();
         let groups = self.groups.clone();
-        let page = self.page;
         let mut d =
             crate::shell::navigation::Destination::section(Some(crate::app::Section::Copilot));
         d.key = format!("copilot-sessions:{source:?}:{file:?}");
@@ -670,7 +638,6 @@ impl SessionsView {
                 if same_root
                     && view.loaded_source == source
                     && view.selected == selected
-                    && view.page == page
                     && view.groups == groups
                 {
                     return;
@@ -681,7 +648,6 @@ impl SessionsView {
                 view.root = root.clone();
                 view.scan = scan.clone();
                 view.groups = groups.clone();
-                view.page = page;
                 view.selected = selected;
                 view.detail = detail.clone();
                 view.digest = digest.clone();

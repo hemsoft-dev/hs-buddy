@@ -121,11 +121,6 @@ fn grid_instructions(macos: bool) -> &'static str {
     }
 }
 
-/// A pager only appears when there is another page to reach.
-fn pager_needed(count: usize, size: usize) -> bool {
-    count > size
-}
-
 /// The day columns scroll under an always-visible scrollbar, so the dates
 /// beyond the pane are discoverable. The bar overlays the viewport as a
 /// sibling; inside the scrolled element it would move with the content.
@@ -317,7 +312,7 @@ impl TempoView {
             heading = heading.child(head.child(text).test_support());
         }
         let mut columns = v_flex().child(heading);
-        for issue in issues.iter().skip(self.page * 8).take(8) {
+        for issue in &issues {
             let capex = self.metadata.is_capex(*issue);
             let (pill_bg, pill_text) = pill_colors(capex, theme);
             let pill = div()
@@ -477,18 +472,27 @@ impl TempoView {
                         columns.w(zpx(width)),
                     )),
             );
-        if pager_needed(issues.len(), 8) {
-            body = body.child(self.pagination(issues.len(), 8, cx));
+        if !issues.is_empty() {
+            body = body.child(
+                div()
+                    .text_color(theme.muted_foreground)
+                    .child(row_summary(issues.len())),
+            );
         }
         body.into_any_element()
     }
     fn render_timeline(&self, cx: &Context<Self>) -> AnyElement {
+        #[cfg(test)]
+        if let Some(days) = &self.test_days {
+            return self.render_timeline_days(days, cx);
+        }
         let Some(data) = &self.data else {
             return div().child("Connect to load worklogs.").into_any_element();
         };
-        let mut worklogs: Vec<_> = data
-            .summary
-            .days
+        self.render_timeline_days(&data.summary.days, cx)
+    }
+    fn render_timeline_days(&self, days: &[SummaryDay], cx: &Context<Self>) -> AnyElement {
+        let mut worklogs: Vec<_> = days
             .iter()
             .flat_map(|day| day.logged.worklogs.iter())
             .filter(|row| {
@@ -510,7 +514,6 @@ impl TempoView {
                             .label("Show all worklogs")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.cell_filter = None;
-                                this.page = 0;
                                 cx.notify();
                             })),
                     ),
@@ -519,7 +522,7 @@ impl TempoView {
         if worklogs.is_empty() {
             rows = rows.child(div().child("No worklogs in this date range."));
         }
-        for row in worklogs.iter().skip(self.page * 20).take(20) {
+        for row in &worklogs {
             let id = row.id;
             let target = (**row).clone();
             // Billing appears only when it is known; listing reads omit it.
@@ -610,35 +613,14 @@ impl TempoView {
                     ),
             );
         }
-        if pager_needed(worklogs.len(), 20) {
-            rows = rows.child(self.pagination(worklogs.len(), 20, cx));
+        if !worklogs.is_empty() {
+            rows = rows.child(
+                div()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(row_summary(worklogs.len())),
+            );
         }
         rows.into_any_element()
-    }
-    fn pagination(&self, count: usize, size: usize, cx: &Context<Self>) -> AnyElement {
-        h_flex()
-            .flex_wrap()
-            .gap_2()
-            .child(
-                Button::new("tempo-page-previous")
-                    .label("Previous rows")
-                    .disabled(self.page == 0 || self.busy)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.page = this.page.saturating_sub(1);
-                        cx.notify();
-                    })),
-            )
-            .child(page_summary(count, self.page))
-            .child(
-                Button::new("tempo-page-next")
-                    .label("Next rows")
-                    .disabled((self.page + 1) * size >= count || self.busy)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.page += 1;
-                        cx.notify();
-                    })),
-            )
-            .into_any_element()
     }
 }
 impl Render for TempoView {
@@ -1352,9 +1334,9 @@ pub(super) fn discard_prompt(ready: bool) -> (Tone, String) {
     (Tone::Danger, text.to_owned())
 }
 
-fn page_summary(count: usize, page: usize) -> String {
+fn row_summary(count: usize) -> String {
     let noun = if count == 1 { "row" } else { "rows" };
-    format!("{count} {noun} · page {}", page + 1)
+    format!("{count} {noun}")
 }
 
 struct RecoveryPolicy {
@@ -1469,12 +1451,6 @@ mod recovery_policy_tests {
         );
     }
     #[test]
-    fn finish_review_a_pager_appears_only_with_more_than_one_page() {
-        assert!(!pager_needed(0, 20));
-        assert!(!pager_needed(20, 20));
-        assert!(pager_needed(21, 20));
-    }
-    #[test]
     fn destructive_confirmations_use_the_danger_tone_of_their_button() {
         // #879: both prompts sat in a warning-orange frame beside a red button.
         let date = jiff::civil::date(2026, 11, 5);
@@ -1490,10 +1466,10 @@ mod recovery_policy_tests {
         assert!(discard_prompt(true).1 != discard_prompt(false).1);
     }
     #[test]
-    fn pager_summary_counts_one_row_in_the_singular() {
-        assert_eq!(page_summary(0, 0), "0 rows · page 1");
-        assert_eq!(page_summary(1, 0), "1 row · page 1");
-        assert_eq!(page_summary(51, 1), "51 rows · page 2");
+    fn row_summary_counts_one_row_in_the_singular() {
+        assert_eq!(row_summary(0), "0 rows");
+        assert_eq!(row_summary(1), "1 row");
+        assert_eq!(row_summary(51), "51 rows");
     }
 }
 

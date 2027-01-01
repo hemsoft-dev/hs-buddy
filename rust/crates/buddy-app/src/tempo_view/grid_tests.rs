@@ -744,3 +744,44 @@ fn the_description_line_folds_whitespace_and_clips() {
     // Text that fits is left whole.
     assert_eq!(description_line("abcde", 5), "abcde");
 }
+
+#[gpui_kit::test]
+fn tempo_grid_and_timeline_render_continuously_beyond_old_page_caps(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let logs: Vec<Worklog> = (0..25)
+        .map(|i| worklog(3000 + i as u64, 100 + (i as u64 % 12), day(14)))
+        .collect();
+    let total_seconds: u64 = logs.iter().map(|w| w.seconds).sum();
+    let summary_day = SummaryDay {
+        logged: DayTotal {
+            date: day(14),
+            seconds: total_seconds,
+            worklogs: logs,
+        },
+        schedule: None,
+    };
+    let (handle, view) = setup(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |view, cx| {
+            view.test_days = Some(vec![summary_day]);
+            cx.notify();
+        });
+        // Grid renders all 12 distinct issues continuously (beyond old 8-issue page cap).
+        window.render_frame(cx);
+        assert!(window.try_find("tempo-issue-100").is_some());
+        assert!(window.try_find("tempo-issue-111").is_some());
+        assert!(window.try_find("tempo-page-next").is_none());
+
+        // Timeline renders all 25 worklogs continuously (beyond old 20-worklog page cap).
+        view.update(cx, |view, cx| {
+            view.pane = Pane::Timeline;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("tempo-edit-3000").is_some());
+        assert!(window.try_find("tempo-edit-3024").is_some());
+        assert!(window.try_find("tempo-page-next").is_none());
+    })
+    .unwrap();
+}

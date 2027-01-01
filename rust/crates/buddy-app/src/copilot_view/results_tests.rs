@@ -455,3 +455,158 @@ fn a_pr_review_can_be_re_run_with_opt_in_read_only_repo_tools(cx: &mut gpui_kit:
         ]
     );
 }
+
+#[gpui_kit::test]
+fn saved_results_append_batches_continuously_without_dropping_earlier_rows_or_selection(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use buddy_core::copilot_results::summaries::parse_results;
+    let view = setup(cx);
+    let make_page = |start: usize, count: usize, done: bool, cursor: &str| {
+        let rows: Vec<_> = (start..start + count)
+            .map(|i| {
+                serde_json::json!({
+                    "_id": format!("res-{i}"),
+                    "promptPreview": format!("Prompt {i}"),
+                    "status": "completed",
+                    "categoryLabel": "general",
+                    "createdAt": 1700000000000.0 - (i as f64 * 1000.0),
+                    "hasOutput": true
+                })
+            })
+            .collect();
+        let wire = serde_json::json!({
+            "page": rows,
+            "isDone": done,
+            "continueCursor": cursor
+        });
+        parse_results(&serde_json::to_vec(&wire).unwrap()).unwrap()
+    };
+    cx.update(|cx| {
+        view.update(cx, |view, _| {
+            view.apply_history_page(
+                HistoryFilter::All,
+                make_page(0, 15, false, "c1"),
+                LoadMode::Reset,
+            );
+            view.selected_id = Some("res-2".into());
+            // Second batch overlaps res-14 and appends res-15..res-29 without clearing selection.
+            view.apply_history_page(
+                HistoryFilter::All,
+                make_page(14, 16, false, "c2"),
+                LoadMode::Append,
+            );
+            assert_eq!(view.rows.len(), 30);
+            assert_eq!(view.rows.first().unwrap().id, "res-0");
+            assert_eq!(view.rows.last().unwrap().id, "res-29");
+            assert_eq!(view.selected_id.as_deref(), Some("res-2"));
+            assert_eq!(view.next.as_deref(), Some("c2"));
+            assert!(!view.done);
+
+            // Live refresh updates newest rows without discarding appended older batches, cursor, or selection.
+            view.apply_history_page(
+                HistoryFilter::All,
+                make_page(0, 15, false, "c1-new"),
+                LoadMode::LiveRefresh,
+            );
+            assert_eq!(view.rows.len(), 30);
+            assert_eq!(view.rows.last().unwrap().id, "res-29");
+            assert_eq!(view.selected_id.as_deref(), Some("res-2"));
+            assert_eq!(view.next.as_deref(), Some("c2"));
+
+            // Live refresh prunes rows strictly newer than the refreshed batch's tail that
+            // disappeared (deleted or no longer matching filter), while keeping older rows.
+            let mut pruned_wire = make_page(0, 15, false, "c1-pruned");
+            pruned_wire.rows.retain(|row| row.id != "res-3");
+            view.apply_history_page(HistoryFilter::All, pruned_wire, LoadMode::LiveRefresh);
+            assert!(!view.rows.iter().any(|row| row.id == "res-3"));
+            assert!(view.rows.iter().any(|row| row.id == "res-29"));
+            assert_eq!(view.rows.len(), 29);
+
+            // An active row outside the live-refreshed window (14 rows here) does not keep polling.
+            assert!(!view.has_active_results());
+            view.rows[14].status = Status::Running;
+            assert!(!view.has_active_results());
+            view.rows[28].status = Status::Running;
+            assert!(!view.has_active_results());
+            view.rows[0].status = Status::Running;
+            assert!(view.has_active_results());
+
+            // When live refresh returns `is_done: true`, it replaces stale appended rows cleanly.
+            view.apply_history_page(
+                HistoryFilter::All,
+                make_page(0, 3, true, "c-done"),
+                LoadMode::LiveRefresh,
+            );
+            assert_eq!(view.rows.len(), 3);
+            assert!(!view.loaded_more);
+            assert!(view.done);
+            assert!(!view.has_active_results());
+        });
+    });
+}
+
+#[test]
+fn fetch_history_batch_halves_size_on_split_before_failing_at_one() {
+    use buddy_core::copilot_results::summaries::parse_results;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let split_page = || {
+        let wire = serde_json::json!({
+            "page": [],
+            "isDone": false,
+            "continueCursor": "c",
+            "splitCursor": "split",
+            "pageStatus": "SplitRequired"
+        });
+        parse_results(&serde_json::to_vec(&wire).unwrap()).unwrap()
+    };
+    let ok_page = |count: u8| {
+        let rows: Vec<_> = (0..count)
+            .map(|i| {
+                serde_json::json!({
+                    "_id": format!("r-{i}"),
+                    "promptPreview": format!("Prompt {i}"),
+                    "status": "completed",
+                    "categoryLabel": "general",
+                    "createdAt": 1700000000000.0 - f64::from(i),
+                    "hasOutput": true
+                })
+            })
+            .collect();
+        let wire = serde_json::json!({
+            "page": rows,
+            "isDone": false,
+            "continueCursor": "next"
+        });
+        parse_results(&serde_json::to_vec(&wire).unwrap()).unwrap()
+    };
+
+    let sizes = std::cell::RefCell::new(Vec::new());
+    let page = runtime
+        .block_on(fetch_history_batch(|size| {
+            sizes.borrow_mut().push(size);
+            let res = if size > 6 {
+                split_page()
+            } else {
+                ok_page(size)
+            };
+            async move { Ok(res) }
+        }))
+        .unwrap();
+    assert_eq!(*sizes.borrow(), vec![25, 12, 6]);
+    assert_eq!(page.rows.len(), 6);
+
+    let fail_sizes = std::cell::RefCell::new(Vec::new());
+    let err = runtime
+        .block_on(fetch_history_batch(|size| {
+            fail_sizes.borrow_mut().push(size);
+            let res = split_page();
+            async move { Ok(res) }
+        }))
+        .err()
+        .expect("expected InvalidResponse when size 1 still requires split");
+    assert_eq!(*fail_sizes.borrow(), vec![25, 12, 6, 3, 1]);
+    assert!(matches!(err, Error::InvalidResponse));
+}

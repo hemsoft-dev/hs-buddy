@@ -62,14 +62,11 @@ fn shell_totals_follow_unfiltered_snapshots_and_preserve_stale_counts(
                         (ViewTarget::AutomationRuns, Pane::History),
                         (ViewTarget::AutomationJobs, Pane::Jobs),
                     ] {
-                        view.page = 3;
-                        view.job_page = 2;
                         // An open editor or run detail would otherwise cover the list.
                         view.form = Some(Form::new_job(None, false, window, cx));
                         view.selected_run = Some("run-1".into());
                         view.show_target(target, cx);
                         assert!(view.pane == expected);
-                        assert_eq!((view.page, view.job_page), (0, 0));
                         assert!(view.form.is_none() && view.selected_run.is_none());
                     }
                     view
@@ -1174,15 +1171,14 @@ fn run_cleanup_waits_for_confirmation_and_closes_when_sent(cx: &mut gpui_kit::Te
 
 // Test-only state access for the root shell's real status-bar mouse tests.
 impl AutomationView {
-    /// A retained page on a different list than `target` opens.
+    /// A retained pane on a different list than `target` opens.
     pub(crate) fn seed_status_click_page(&mut self, target: ViewTarget, cx: &mut Context<Self>) {
         self.pane = if target == ViewTarget::AutomationRuns {
             Pane::Jobs
         } else {
             Pane::History
         };
-        self.page = 3;
-        self.job_page = 2;
+        self.selected_run = Some("run-1".into());
         cx.notify();
     }
 
@@ -1193,7 +1189,7 @@ impl AutomationView {
             _ => Pane::Jobs,
         };
         assert!(self.pane == expected);
-        assert_eq!((self.page, self.job_page), (0, 0));
+        assert!(self.selected_run.is_none());
     }
 }
 
@@ -1339,20 +1335,10 @@ fn run_history_shows_cards_or_a_list_and_pages_both(cx: &mut gpui_kit::TestAppCo
     assert_eq!(saved["ui"]["future"], 7);
     visual.update(|window, cx| window.draw(cx).clear(cx));
     assert!(visual.debug_bounds("automation-run-list-header").is_some());
-    assert!(visual.debug_bounds("automation-run-list-row-7").is_some());
-    assert!(visual.debug_bounds("automation-run-list-row-8").is_none());
+    // All 10 runs render continuously without an 8-item page break.
+    assert!(visual.debug_bounds("automation-run-list-row-0").is_some());
+    assert!(visual.debug_bounds("automation-run-list-row-9").is_some());
     assert!(visual.debug_bounds("automation-run-row-0").is_none());
-
-    // The list pages like the cards: the second page holds the last two runs.
-    visual.update(|_, cx| {
-        view.update(cx, |view, cx| {
-            view.page = 1;
-            cx.notify();
-        })
-    });
-    visual.update(|window, cx| window.draw(cx).clear(cx));
-    assert!(visual.debug_bounds("automation-run-list-row-1").is_some());
-    assert!(visual.debug_bounds("automation-run-list-row-2").is_none());
 
     // The name opens the run's output beneath its row, as Electron's list row does.
     visual.update(|_, cx| {
@@ -1363,7 +1349,7 @@ fn run_history_shows_cards_or_a_list_and_pages_both(cx: &mut gpui_kit::TestAppCo
     visual.update(|window, cx| window.draw(cx).clear(cx));
     assert!(visual.debug_bounds("automation-run-output").is_some());
 
-    // Back to cards: the same page and output stay shown.
+    // Back to cards: all 10 runs and the expanded output stay shown continuously.
     visual.update(|_, cx| {
         view.update(cx, |view, cx| {
             view.choose_run_view(ViewMode::Card, Some(&path), cx)
@@ -1372,7 +1358,7 @@ fn run_history_shows_cards_or_a_list_and_pages_both(cx: &mut gpui_kit::TestAppCo
     let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(saved["native"]["automation"]["viewModes"][RUN_LIST], "card");
     visual.update(|window, cx| window.draw(cx).clear(cx));
-    assert!(visual.debug_bounds("automation-run-row-1").is_some());
+    assert!(visual.debug_bounds("automation-run-row-9").is_some());
     assert!(visual.debug_bounds("automation-run-list").is_none());
     assert!(visual.debug_bounds("automation-run-output").is_some());
 }
@@ -1452,4 +1438,160 @@ fn the_synced_choice_seeds_only_a_device_without_one(cx: &mut gpui_kit::TestAppC
     });
     let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(saved["native"]["automation"]["viewModes"][RUN_LIST], "list");
+}
+
+#[test]
+fn hourly_cron_builder_offers_all_sixty_minutes() {
+    use super::render::cron_minute_options;
+    use buddy_core::automation::cron::CronFrequency;
+    let hourly = cron_minute_options(CronFrequency::Hourly);
+    assert_eq!(hourly.len(), 60);
+    assert_eq!(hourly.first().copied(), Some(0));
+    assert_eq!(hourly.last().copied(), Some(59));
+    for minute in [1u8, 7, 17, 42, 59] {
+        assert!(hourly.contains(&minute), "expected minute {minute}");
+    }
+    assert!(cron_minute_options(CronFrequency::Custom).is_empty());
+}
+
+#[gpui_kit::test]
+fn continuous_jobs_schedules_and_expandable_run_output_render_beyond_old_caps(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use gpui_kit::test::TestWindowExt as _;
+    let (window, view) = open_drawn(cx);
+    let mut visual = gpui_kit::VisualTestContext::from_window(window, cx);
+    let mut snap = sample();
+    snap.jobs = (0..12)
+        .map(|i| {
+            serde_json::from_value(json!({
+                "_id": format!("job-{i}"),
+                "name": format!("Job {i}"),
+                "workerType": "exec",
+                "config": {"command": format!("echo {i}")}
+            }))
+            .unwrap()
+        })
+        .collect();
+    snap.schedules = (0..12)
+        .map(|i| {
+            serde_json::from_value(json!({
+                "_id": format!("sched-{i}"),
+                "jobId": "job-0",
+                "name": format!("Schedule {i}"),
+                "cron": format!("{} * * * *", i + 1),
+                "enabled": true,
+                "missedPolicy": "skip"
+            }))
+            .unwrap()
+        })
+        .collect();
+    let long_output = format!("HEAD_MARKER_{}_TAIL_MARKER", "x".repeat(20 * 1024));
+    snap.runs = vec![
+        serde_json::from_value(json!({
+            "_id": "run-long",
+            "jobId": "job-0",
+            "status": "completed",
+            "startedAt": 1700000000000.0,
+            "output": long_output
+        }))
+        .unwrap(),
+        serde_json::from_value(json!({
+            "_id": "run-short",
+            "jobId": "job-0",
+            "status": "completed",
+            "startedAt": 1699999000000.0,
+            "output": "short output"
+        }))
+        .unwrap(),
+    ];
+
+    // Jobs: all 12 render continuously beyond the old PAGE=8 cap.
+    visual.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.snapshot = snap;
+            view.select_pane(Pane::Jobs, cx);
+        });
+    });
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(visual.debug_bounds("automation-job-row-0").is_some());
+    assert!(visual.debug_bounds("automation-job-row-11").is_some());
+
+    // Schedules: all 12 render continuously beyond the old PAGE=8 cap.
+    visual.update(|_, cx| {
+        view.update(cx, |view, cx| view.select_pane(Pane::Schedules, cx));
+    });
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(visual.debug_bounds("automation-schedule-row-0").is_some());
+    assert!(visual.debug_bounds("automation-schedule-row-11").is_some());
+
+    // Run output > 16 KB offers explicit "Show full output" expansion without dropping earlier bytes.
+    visual.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.select_pane(Pane::History, cx);
+            view.toggle_output("run-long", cx);
+        });
+    });
+    visual.update(|window, cx| {
+        window.render_frame(cx);
+        let (preview, cut, total_len) = view
+            .read(cx)
+            .run_output_text(&view.read(cx).snapshot.runs[0]);
+        assert!(cut);
+        assert!(total_len > 20 * 1024);
+        assert!(!preview.contains("HEAD_MARKER_"));
+        assert!(preview.contains("TAIL_MARKER"));
+        assert!(
+            window
+                .try_find("automation-run-full-output-run-long")
+                .is_none()
+        );
+        let toggle = window.find("automation-toggle-full-output-run-long");
+        assert!(
+            toggle.label().unwrap().starts_with("Show full output ("),
+            "unexpected label: {:?}",
+            toggle.label()
+        );
+        window.click("automation-toggle-full-output-run-long", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).expanded_outputs.contains("run-long"));
+        let (full, cut_after, _) = view
+            .read(cx)
+            .run_output_text(&view.read(cx).snapshot.runs[0]);
+        assert!(!cut_after);
+        assert!(full.contains("HEAD_MARKER_"));
+        assert!(full.contains("TAIL_MARKER"));
+        let full_el = window.find("automation-run-full-output-run-long");
+        let rendered_label = full_el.label().unwrap();
+        assert!(rendered_label.contains("HEAD_MARKER_"));
+        assert!(rendered_label.contains("TAIL_MARKER"));
+        assert!(
+            window
+                .find("automation-toggle-full-output-run-long")
+                .label()
+                == Some("Show recent 16 KB")
+        );
+
+        // Switching to another run and returning reopens on the trailing 16 KB preview.
+        view.update(cx, |view, cx| {
+            view.toggle_output("run-short", cx);
+            view.toggle_output("run-long", cx);
+        });
+        window.render_frame(cx);
+        assert!(!view.read(cx).expanded_outputs.contains("run-long"));
+        assert!(
+            window
+                .try_find("automation-run-full-output-run-long")
+                .is_none()
+        );
+
+        // Expanding again and navigating via show_target also clears expanded state.
+        window.click("automation-toggle-full-output-run-long", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).expanded_outputs.contains("run-long"));
+        view.update(cx, |view, cx| {
+            view.show_target(crate::app::ViewTarget::AutomationJobs, cx);
+        });
+        assert!(view.read(cx).expanded_outputs.is_empty());
+    });
 }

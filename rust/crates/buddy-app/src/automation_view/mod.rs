@@ -51,9 +51,9 @@ pub struct AutomationView {
     run_input: Entity<TextareaState>,
     run_target: Option<(String, String)>,
     form: Option<Form>,
-    page: usize,
-    job_page: usize,
     selected_run: Option<String>,
+    /// Run IDs whose full captured output (beyond the 16 KB preview) is expanded.
+    expanded_outputs: std::collections::HashSet<String>,
     /// Status filter on Run History (`None` = All).
     status_filter: Option<RunStatus>,
     /// The schedule whose detail and recent runs replace the Schedules list.
@@ -112,6 +112,7 @@ impl AutomationView {
         };
         self.form = None;
         self.selected_run = None;
+        self.expanded_outputs.clear();
         self.select_pane(pane, cx);
     }
 
@@ -222,8 +223,6 @@ impl AutomationView {
         self.set_job_runs(None, cx);
         self.cleanup_confirm = false;
         self.pane = pane;
-        self.page = 0;
-        self.job_page = 0;
         cx.notify();
     }
 
@@ -298,8 +297,7 @@ impl AutomationView {
         let run_input = cx.new(|cx| {
             TextareaState::new(window, cx).placeholder("Optional JSON input; empty omits input")
         });
-        cx.subscribe(&filter, |this, _, _: &InputEvent, cx| {
-            this.page = 0;
+        cx.subscribe(&filter, |_, _, _: &InputEvent, cx| {
             cx.notify();
         })
         .detach();
@@ -332,9 +330,8 @@ impl AutomationView {
             run_input,
             run_target: None,
             form: None,
-            page: 0,
-            job_page: 0,
             selected_run: None,
+            expanded_outputs: std::collections::HashSet::new(),
             status_filter: None,
             schedule_detail: None,
             job_runs_id: None,

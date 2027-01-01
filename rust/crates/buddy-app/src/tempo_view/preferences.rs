@@ -31,7 +31,6 @@ impl TempoView {
     pub(super) fn select_pane(&mut self, pane: Pane, cx: &mut Context<Self>) {
         self.pane = pane;
         self.cell_filter = None;
-        self.page = 0;
         if cx.has_global::<Runtime>()
             && cx.has_global::<crate::settings::Settings>()
             && !crate::settings::Settings::update(cx, |config| pane.store(config))

@@ -25,6 +25,20 @@ mod rerun;
 #[path = "results_tests.rs"]
 mod tests;
 
+/// Maximum batch size validated by `copilot_backend::history` (25 rows per fetch).
+const RESULTS_BATCH_SIZE: u8 = 25;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoadMode {
+    /// Reset the list to the newest batch (initial load, filter change, Refresh).
+    Reset,
+    /// Append the next older batch from `self.next` (`Load more`).
+    Append,
+    /// Background 3-second poll while a run is active: refresh the newest batch
+    /// without discarding appended older batches, cursor, or current selection.
+    LiveRefresh,
+}
+
 #[derive(Clone, Copy)]
 enum Loading {
     List(uuid::Uuid),
@@ -58,6 +72,8 @@ pub(super) struct ResultsView {
     rows: Vec<ResultSummary>,
     next: Option<String>,
     done: bool,
+    loaded_more: bool,
+    live_window: Option<usize>,
     initialized: bool,
     list_loading: bool,
     detail_loading: bool,
@@ -106,6 +122,30 @@ fn status_label(status: Status) -> &'static str {
     }
 }
 
+/// Fetches one history batch starting at `RESULTS_BATCH_SIZE` and halving the
+/// requested size when Convex marks a page `SplitRequired` due to large
+/// documents, down to 1 row before returning `Error::InvalidResponse`.
+async fn fetch_history_batch<F, Fut>(
+    mut fetch: F,
+) -> Result<buddy_core::copilot_results::summaries::Page<ResultSummary>, Error>
+where
+    F: FnMut(u8) -> Fut,
+    Fut:
+        Future<Output = Result<buddy_core::copilot_results::summaries::Page<ResultSummary>, Error>>,
+{
+    let mut size = RESULTS_BATCH_SIZE;
+    loop {
+        let page = fetch(size).await?;
+        if page.can_append() {
+            return Ok(page);
+        }
+        if size <= 1 {
+            return Err(Error::InvalidResponse);
+        }
+        size = (size / 2).max(1);
+    }
+}
+
 impl ResultsView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let category = cx.new(|cx| InputState::new(window, cx).placeholder("Category"));
@@ -128,6 +168,8 @@ impl ResultsView {
             rows: Vec::new(),
             next: None,
             done: true,
+            loaded_more: false,
+            live_window: None,
             initialized: false,
             list_loading: false,
             detail_loading: false,
@@ -160,12 +202,17 @@ impl ResultsView {
     }
 
     fn has_active_results(&self) -> bool {
+        let window = self
+            .live_window
+            .unwrap_or(RESULTS_BATCH_SIZE as usize)
+            .min(RESULTS_BATCH_SIZE as usize);
         self.selected
             .as_ref()
             .is_some_and(|r| matches!(r.status, Status::Pending | Status::Running))
             || self
                 .rows
                 .iter()
+                .take(window)
                 .any(|row| matches!(row.status, Status::Pending | Status::Running))
     }
 
@@ -187,7 +234,7 @@ impl ResultsView {
                     {
                         this.open(id, cx);
                     } else {
-                        this.load(true, cx);
+                        this.load_mode(LoadMode::LiveRefresh, cx);
                     }
                 }
             });
@@ -303,7 +350,19 @@ impl ResultsView {
         cx.notify();
     }
     fn load(&mut self, newest: bool, cx: &mut Context<Self>) {
-        self.publication.pending = None;
+        self.load_mode(
+            if newest {
+                LoadMode::Reset
+            } else {
+                LoadMode::Append
+            },
+            cx,
+        );
+    }
+    fn load_mode(&mut self, mode: LoadMode, cx: &mut Context<Self>) {
+        if mode != LoadMode::LiveRefresh {
+            self.publication.pending = None;
+        }
         if self.busy() || !cx.has_global::<Runtime>() {
             return;
         }
@@ -311,7 +370,15 @@ impl ResultsView {
             self.list_error = Some("The configured assistant service address is invalid.".into());
             return;
         };
-        let cursor = if newest { None } else { self.next.clone() };
+        let cursor = match mode {
+            LoadMode::Reset | LoadMode::LiveRefresh => None,
+            LoadMode::Append => self.next.clone(),
+        };
+        let effective_mode = if mode == LoadMode::Append && cursor.is_none() {
+            LoadMode::Reset
+        } else {
+            mode
+        };
         let filter = self.filter.clone();
         let shown_filter = filter.clone();
         self.list_loading = true;
@@ -322,16 +389,13 @@ impl ResultsView {
             cx,
             Loading::List(ticket),
             async move {
-                let page = backend.history(cursor.as_deref(), 10, &filter).await?;
-                let page = if page.can_append() {
-                    page
-                } else {
-                    backend.history(cursor.as_deref(), 1, &filter).await?
-                };
-                if !page.can_append() {
-                    return Err(Error::InvalidResponse);
-                }
-                Ok(page)
+                fetch_history_batch(|size| {
+                    let backend = backend.clone();
+                    let cursor = cursor.clone();
+                    let filter = filter.clone();
+                    async move { backend.history(cursor.as_deref(), size, &filter).await }
+                })
+                .await
             },
             move |this, result, cx| {
                 if this.list_ticket != ticket {
@@ -341,15 +405,7 @@ impl ResultsView {
                 this.initialized = true;
                 match result {
                     Ok(page) => {
-                        this.shown_filter = shown_filter;
-                        this.rows = page.rows;
-                        this.next = Some(page.continue_cursor);
-                        this.done = page.is_done;
-                        this.skipped = page.skipped;
-                        this.selected = None;
-                        this.selected_id = None;
-                        this.detail_error = None;
-                        this.delete_confirm = false;
+                        this.apply_history_page(shown_filter, page, effective_mode);
                         this.schedule_live_refresh(cx);
                     }
                     Err(error) => {
@@ -362,6 +418,71 @@ impl ResultsView {
             },
         );
         cx.notify();
+    }
+    fn apply_history_page(
+        &mut self,
+        shown_filter: HistoryFilter,
+        page: buddy_core::copilot_results::summaries::Page<ResultSummary>,
+        mode: LoadMode,
+    ) {
+        self.shown_filter = shown_filter;
+        match mode {
+            LoadMode::Append => {
+                let mut seen: std::collections::HashSet<String> =
+                    self.rows.iter().map(|r| r.id.clone()).collect();
+                for row in page.rows {
+                    if seen.insert(row.id.clone()) {
+                        self.rows.push(row);
+                    }
+                }
+                self.skipped = self.skipped.saturating_add(page.skipped);
+                self.next = Some(page.continue_cursor);
+                self.done = page.is_done;
+                self.loaded_more = true;
+            }
+            LoadMode::LiveRefresh => {
+                let fresh_len = page.rows.len();
+                self.live_window = Some(fresh_len);
+                if page.is_done || !self.loaded_more {
+                    self.rows = page.rows;
+                    self.skipped = page.skipped;
+                    self.next = Some(page.continue_cursor);
+                    self.done = page.is_done;
+                    self.loaded_more = false;
+                } else {
+                    let fresh_ids: std::collections::HashSet<String> =
+                        page.rows.iter().map(|r| r.id.clone()).collect();
+                    let cutoff = page.rows.last().map(|r| r.created_at);
+                    let mut merged = page.rows;
+                    for row in std::mem::take(&mut self.rows) {
+                        if fresh_ids.contains(&row.id) {
+                            continue;
+                        }
+                        // Drop rows strictly newer than the refreshed batch's tail:
+                        // they were covered by the newest window and either deleted
+                        // or no longer match the active filter.
+                        if cutoff.is_some_and(|min_fresh_at| row.created_at > min_fresh_at) {
+                            continue;
+                        }
+                        merged.push(row);
+                    }
+                    self.rows = merged;
+                    // Keep existing older cursor and `done` flag so `Load more` continues smoothly.
+                }
+            }
+            LoadMode::Reset => {
+                self.live_window = Some(page.rows.len());
+                self.rows = page.rows;
+                self.skipped = page.skipped;
+                self.next = Some(page.continue_cursor);
+                self.done = page.is_done;
+                self.loaded_more = false;
+                self.selected = None;
+                self.selected_id = None;
+                self.detail_error = None;
+                self.delete_confirm = false;
+            }
+        }
     }
     fn filter(&mut self, filter: HistoryFilter, cx: &mut Context<Self>) {
         if self.busy() {
@@ -826,24 +947,33 @@ impl Render for ResultsView {
         }
         let paging = h_flex()
             .flex_wrap()
+            .items_center()
             .gap_2()
             .child(
                 Button::new("copilot-results-newest")
-                    .label("Newest results")
+                    .label("Refresh")
                     .disabled(self.busy())
                     .on_click(cx.listener(|this, _, _, cx| this.load(true, cx))),
             )
-            .child(
+            .children((!self.done && self.next.is_some()).then(|| {
                 Button::new("copilot-results-older")
-                    .label("Older results")
-                    .disabled(self.busy() || self.done || self.next.is_none())
-                    .on_click(cx.listener(|this, _, _, cx| this.load(false, cx))),
-            )
-            .child(
-                div()
-                    .text_color(muted)
-                    .child(format!("{} results on this page", self.rows.len())),
-            );
+                    .label("Load more")
+                    .disabled(self.busy())
+                    .on_click(cx.listener(|this, _, _, cx| this.load(false, cx)))
+            }))
+            .child(div().text_color(muted).child(if self.done {
+                format!(
+                    "{} {}",
+                    self.rows.len(),
+                    if self.rows.len() == 1 {
+                        "result"
+                    } else {
+                        "results"
+                    }
+                )
+            } else {
+                format!("{} results loaded", self.rows.len())
+            }));
         let mut list = v_flex()
             .id("copilot-results-list")
             .w(zpx(260.0))

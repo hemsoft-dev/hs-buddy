@@ -3,9 +3,6 @@ use buddy_core::todoist::{DayKind, Task, WriteKind, project_tasks};
 use gpui_kit::component::Sizable as _;
 use gpui_kit::{AnyElement, InteractiveElement, StatefulInteractiveElement};
 
-const PAGE: usize = 30;
-const PROJECT_PAGE: usize = 8;
-
 impl TodoistView {
     pub(super) fn toggle_calendar_group(
         &mut self,
@@ -26,7 +23,6 @@ impl TodoistView {
         if !self.collapsed_days.remove(&key) {
             self.collapsed_days.insert(key);
         }
-        self.task_page = 0;
         self.delete_target = None;
         cx.notify();
     }
@@ -85,7 +81,6 @@ impl TodoistView {
             {
                 self.project = None;
             }
-            self.task_page = 0;
             self.delete_target = None;
             cx.notify();
         }
@@ -100,7 +95,6 @@ impl TodoistView {
             data.coverage == Coverage::All || data.coverage == Coverage::Project(project.clone())
         }) {
             self.project = Some(project);
-            self.task_page = 0;
             self.delete_target = None;
             cx.notify();
         } else {
@@ -161,12 +155,11 @@ impl TodoistView {
                 .iter()
                 .filter(|project| !project.archived && !project.deleted)
                 .collect();
-            let mut choices = h_flex().flex_wrap().gap_2();
-            for project in projects
-                .iter()
-                .skip(self.project_page * PROJECT_PAGE)
-                .take(PROJECT_PAGE)
-            {
+            let mut choices = h_flex()
+                .debug_selector(|| "todoist-project-list".into())
+                .flex_wrap()
+                .gap_2();
+            for project in &projects {
                 let id = project.id.clone();
                 choices = choices.child(
                     Button::new(format!("todoist-project-{}", id.as_str()))
@@ -178,29 +171,7 @@ impl TodoistView {
                         })),
                 );
             }
-            body = body.child(choices).child(
-                h_flex()
-                    .debug_selector(|| "todoist-project-pagination".into())
-                    .gap_2()
-                    .child(
-                        Button::new("todoist-project-prev")
-                            .label("Previous projects")
-                            .disabled(self.project_page == 0)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.project_page = this.project_page.saturating_sub(1);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("todoist-project-next")
-                            .label("Next projects")
-                            .disabled((self.project_page + 1) * PROJECT_PAGE >= projects.len())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.project_page += 1;
-                                cx.notify();
-                            })),
-                    ),
-            );
+            body = body.child(choices);
         }
         body.into_any_element()
     }
@@ -380,15 +351,12 @@ impl TodoistView {
         }
 
         let total_rows: usize = sections.iter().map(|section| section.tasks.len()).sum();
-        let page = self.task_page.min(total_rows.saturating_sub(1) / PAGE);
-        let page_start = page * PAGE;
-        let page_end = page_start + PAGE;
         let mut list = v_flex()
             .gap_2()
             // Each task scope starts at its own first row. A stable shared ID
             // carries Upcoming's offset into an already selected project.
             .id(format!(
-                "todoist-task-list-{}-{}-{page}",
+                "todoist-task-list-{}-{}",
                 match self.pane {
                     Pane::Today => "today",
                     Pane::Upcoming => "upcoming",
@@ -402,26 +370,9 @@ impl TodoistView {
             .min_h_0()
             .w_full();
 
-        let mut seen_tasks = 0usize;
         let mut rendered_row_index = 0usize;
         let mut rendered_any_section = false;
         for section in &sections {
-            let section_start = seen_tasks;
-            let section_end = section_start + section.tasks.len();
-            seen_tasks = section_end;
-
-            let show_empty_section = section.tasks.is_empty()
-                && ((section_start >= page_start && section_start < page_end)
-                    || (total_rows <= page_end && section_start == total_rows));
-            let slice_start = page_start.saturating_sub(section_start);
-            let slice_end = page_end
-                .saturating_sub(section_start)
-                .min(section.tasks.len());
-            let has_visible_tasks = slice_start < slice_end;
-
-            if !has_visible_tasks && !show_empty_section {
-                continue;
-            }
             rendered_any_section = true;
 
             let mut header_row = h_flex().items_center().justify_between().gap_2().child(
@@ -487,7 +438,7 @@ impl TodoistView {
                 continue;
             }
 
-            for task in &section.tasks[slice_start..slice_end] {
+            for task in &section.tasks {
                 let index = rendered_row_index;
                 rendered_row_index += 1;
                 let project = project_by_id
@@ -609,32 +560,10 @@ impl TodoistView {
             }));
         }
         body.child(list)
-            .child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
-                        Button::new("todoist-task-prev")
-                            .label("Previous tasks")
-                            .disabled(page == 0)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.task_page = this.task_page.saturating_sub(1);
-                                this.delete_target = None;
-                                cx.notify();
-                            })),
-                    )
-                    .child(div().child(format!("{total_rows} tasks · page {}", page + 1)))
-                    .child(
-                        Button::new("todoist-task-next")
-                            .label("Next tasks")
-                            .disabled((page + 1) * PAGE >= total_rows)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.task_page += 1;
-                                this.delete_target = None;
-                                cx.notify();
-                            })),
-                    ),
-            )
+            .child(div().text_color(cx.theme().muted_foreground).child(format!(
+                "{total_rows} {}",
+                if total_rows == 1 { "task" } else { "tasks" }
+            )))
             .into_any_element()
     }
 }
