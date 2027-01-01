@@ -1121,3 +1121,31 @@ fn a_payload_whose_click_ended_is_dropped_not_sent(cx: &mut gpui_kit::TestAppCon
     same!(send(cx, None), InjectOutcome::Started);
     same!(turns.seen.borrow().len(), 1);
 }
+
+#[gpui_kit::test]
+fn injected_turn_starts_even_while_background_models_are_loading(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    setup(cx);
+    let (handle, view) = chat(cx, true);
+    let turns = record_turns(cx, &view, false);
+    catalogue(cx, &view, Some(&["claude-opus-4.6"]));
+    cx.update(|cx| {
+        view.update(cx, |view, _| {
+            // Simulate concurrent auto-discovery in flight when the injected prompt resolves.
+            view.models_loading = true;
+        });
+    });
+    inject(
+        cx,
+        handle,
+        &view,
+        injected(Some("claude-opus-4.6"), Some(LIST)),
+    );
+    same!(
+        turns.seen.borrow().len(),
+        1,
+        "injected prompt must not strand while models_loading is true"
+    );
+    same!(turns.seen.borrow()[0].context.model, "claude-opus-4.6");
+}

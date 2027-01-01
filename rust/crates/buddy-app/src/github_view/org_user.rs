@@ -340,7 +340,7 @@ fn render_org_copilot_pulse(meta: &OrgOverviewMeta, cx: &App) -> gpui_kit::Div {
                             .child(
                                 div()
                                     .h_full()
-                                    .w(zpx((360.0 * (pct / 100.0)) as f32))
+                                    .w(gpui_kit::relative((pct / 100.0) as f32))
                                     .bg(if pct >= 90.0 { danger } else { theme.info }),
                             )
                     })),

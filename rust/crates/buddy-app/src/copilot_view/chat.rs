@@ -562,7 +562,7 @@ impl ChatView {
         ) -> Result<(RunHandle, F), buddy_core::copilot_runs::Failure>,
         record_review_run: impl FnOnce(&gpui_kit::App),
     ) {
-        if self.models_loading
+        if (!queued && self.models_loading)
             || self.review_loading
             || (!saved && self.review.is_some())
             || !cx.has_global::<Runtime>()
@@ -794,17 +794,22 @@ impl ChatView {
     /// Hydrate available models from the shared `ModelCatalogue` or auto-load
     /// them once per selected account when the IO runtime is active.
     pub(crate) fn sync_models_for_account(&mut self, cx: &mut Context<Self>) {
+        // An injected prompt manages its own frozen model check (J1/J4) and
+        // must neither spawn a duplicate catalogue read nor rewrite `self.model`.
+        if self.injected.is_some() {
+            return;
+        }
         let account = self.account.read(cx).value().trim().to_string();
         if account.is_empty() || self.models_account.eq_ignore_ascii_case(&account) {
             return;
         }
         if let Some(cached) = ModelCatalogue::get(cx, &account) {
             let current = self.model.read(cx).value().trim().to_string();
-            let needs_fallback = current.is_empty()
-                || cached
+            let current_ok = !current.is_empty()
+                && cached
                     .iter()
-                    .any(|m| m.is_disabled && m.id.eq_ignore_ascii_case(&current));
-            if needs_fallback && let Some(fallback) = cached.iter().find(|m| !m.is_disabled) {
+                    .any(|m| !m.is_disabled && m.id.eq_ignore_ascii_case(&current));
+            if !current_ok && let Some(fallback) = cached.iter().find(|m| !m.is_disabled) {
                 self.pending_model_fallback = Some(fallback.id.clone());
             }
             self.models = cached;

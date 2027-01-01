@@ -297,7 +297,11 @@ pub(crate) fn render_model_picker(props: ModelPickerProps) -> AnyElement {
                     h_flex()
                         .items_center()
                         .gap_1()
-                        .child(div().flex_1().child(Input::new(&search)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(Input::new(&search).aria_label("Search models")),
+                        )
                         .child(
                             Button::new(format!("{id_prefix}-refresh"))
                                 .xsmall()
@@ -444,6 +448,48 @@ mod tests {
             assert!(window.try_find("assistant-model-picker-trigger").is_some());
             assert!(window.try_find("copilot-allow-tools").is_none());
             // Auto-hydrated disabled model `o3-restricted` fell back to first enabled model `GPT-4.1`.
+            assert!(!window.find_all_by_label("GPT-4.1 ▾").is_empty());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn cached_catalogue_falls_back_when_previous_account_model_is_absent(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use crate::copilot_view::chat::{ChatView, ModelCatalogue};
+        use crate::settings::Settings;
+        use gpui_kit::AppContext as _;
+        use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+
+        let mut config = buddy_core::config::AppConfig::default();
+        config.github.accounts = vec![buddy_core::config::GitHubAccount {
+            username: "bob".into(),
+            org: "beta".into(),
+            repo_root: None,
+            usage_provider: None,
+            extra: Default::default(),
+        }];
+        config.copilot.gh_account = "bob".into();
+        // Model from a previous account that does not exist in bob's cached catalogue.
+        config.copilot.model = "unavailable-model-id".into();
+
+        let (handle, _) = cx
+            .foreground_executor()
+            .clone()
+            .block_test(cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::theme::install(&config, cx);
+                cx.set_global(Settings::new(config.clone()));
+                ModelCatalogue::store(cx, "bob", sample_models());
+                gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                    cx.new(|cx| ChatView::new(window, cx))
+                })
+            }))
+            .unwrap();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
             assert!(!window.find_all_by_label("GPT-4.1 ▾").is_empty());
         })
         .unwrap();

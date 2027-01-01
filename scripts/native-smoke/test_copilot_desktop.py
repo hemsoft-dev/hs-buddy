@@ -728,6 +728,9 @@ class CopilotQualificationTests(unittest.TestCase):
                         self.context = True
                         # Opening a captured review auto-loads models for its account.
                         self.catalog = True
+                    elif len(action) >= 2 and action[0] == 'input' and action[1] == 'GitHub account':
+                        # Selecting a configured GitHub account auto-loads models for it.
+                        self.catalog = True
                     elif action == ('wait_models', 'Synthetic offline model'):
                         if not self.catalog:
                             raise AssertionError('Model discovery was not requested')

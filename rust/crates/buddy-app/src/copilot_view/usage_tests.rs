@@ -685,3 +685,71 @@ fn multi_account_usage_grid_renders_copilot_and_codex_cards_simultaneously(
         assert!(!window.find_all_by_label("Select").is_empty());
     });
 }
+
+#[gpui_kit::test]
+fn org_pool_summary_includes_copilot_account_after_same_org_codex_account(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+
+    let mut config = buddy_core::config::AppConfig::default();
+    // Codex account precedes Copilot account in the same org ("shared-org").
+    config.github.accounts = vec![
+        account("codex-first", "shared-org", UsageProvider::Codex),
+        account("copilot-second", "shared-org", UsageProvider::Copilot),
+    ];
+    let (handle, view) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&config, cx);
+            cx.set_global(Settings::new(config.clone()));
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| UsageView::new(window, cx))
+            })
+        }))
+        .unwrap();
+    let mut visual = gpui_kit::VisualTestContext::from_window(handle, cx);
+    let now = Timestamp::now();
+    visual.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.config = config.github.clone();
+            view.selected = 1;
+            let pool = UsagePool {
+                used: 900,
+                allotment: 3000,
+                overage_count: 0,
+                reset_at: "2027-02-01T00:00:00Z".parse().unwrap(),
+            };
+            view.account_snapshots.insert(
+                0,
+                CachedAccountUsage {
+                    pool: None,
+                    billing: None,
+                    codex: None,
+                    error: Some("No Codex login".into()),
+                    fetched_at: Some(now),
+                },
+            );
+            view.account_snapshots.insert(
+                1,
+                CachedAccountUsage {
+                    pool: Some(pool.clone()),
+                    billing: None,
+                    codex: None,
+                    error: None,
+                    fetched_at: Some(now),
+                },
+            );
+            view.pool = Some(pool);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(
+            !window
+                .find_all_by_label("Org Pool Summary · 900 / 3000 credits (30%)")
+                .is_empty()
+        );
+    });
+}

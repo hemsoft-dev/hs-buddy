@@ -318,26 +318,35 @@ impl CrewView {
         }
     }
 
+    fn check_model_fallback(&mut self, cx: &gpui_kit::App) {
+        if self.models.is_empty() {
+            return;
+        }
+        let current = self.model.read(cx).value().trim().to_string();
+        let current_ok = !current.is_empty()
+            && self
+                .models
+                .iter()
+                .any(|m| !m.is_disabled && m.id.eq_ignore_ascii_case(&current));
+        if !current_ok && let Some(fallback) = self.models.iter().find(|m| !m.is_disabled) {
+            self.pending_model_fallback = Some(fallback.id.clone());
+        }
+    }
+
     pub(super) fn sync_models_for_account(&mut self, cx: &mut Context<Self>) {
         let Some(account) = self.account.clone().filter(|a| !a.trim().is_empty()) else {
             return;
         };
         if self.models_account.eq_ignore_ascii_case(&account) {
+            self.check_model_fallback(cx);
             return;
         }
         if let Some(cached) = crate::copilot_view::chat::ModelCatalogue::get(cx, &account) {
-            let current = self.model.read(cx).value().trim().to_string();
-            let needs_fallback = current.is_empty()
-                || cached
-                    .iter()
-                    .any(|m| m.is_disabled && m.id.eq_ignore_ascii_case(&current));
-            if needs_fallback && let Some(fallback) = cached.iter().find(|m| !m.is_disabled) {
-                self.pending_model_fallback = Some(fallback.id.clone());
-            }
             self.models = cached;
             self.models_account = account.clone();
             self.models_auto_attempted_account = account;
             self.models_error = None;
+            self.check_model_fallback(cx);
             return;
         }
         if self.models_loading

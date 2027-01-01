@@ -817,9 +817,9 @@ impl UsageView {
                                 .child(
                                     div()
                                         .h_full()
-                                        .w(zpx((300.0
-                                            * (metrics.used_percent.clamp(0.0, 100.0) / 100.0))
-                                            as f32))
+                                        .w(gpui_kit::relative(
+                                            (metrics.used_percent.clamp(0.0, 100.0) / 100.0) as f32,
+                                        ))
                                         .bg(used_color),
                                 ),
                         ),
@@ -854,7 +854,9 @@ impl UsageView {
                                 .child(
                                     div()
                                         .h_full()
-                                        .w(zpx((300.0 * (share.clamp(0.0, 100.0) / 100.0)) as f32))
+                                        .w(gpui_kit::relative(
+                                            (share.clamp(0.0, 100.0) / 100.0) as f32,
+                                        ))
                                         .bg(theme.info),
                                 ),
                         ),
@@ -917,7 +919,7 @@ impl UsageView {
                             .child(
                                 div()
                                     .h_full()
-                                    .w(zpx((300.0 * (spent_pct / 100.0)) as f32))
+                                    .w(gpui_kit::relative((spent_pct / 100.0) as f32))
                                     .bg(if spent_pct >= 90.0 { danger } else { theme.info }),
                             )
                     }))
@@ -1314,18 +1316,28 @@ impl Render for UsageView {
             let mut total_projected_credits = 0i64;
             let mut total_est_overage = 0.0f64;
             let now = Timestamp::now();
-            let mut seen_orgs = std::collections::HashSet::new();
+            let mut seen_pool_orgs = std::collections::HashSet::new();
+            let mut seen_billing_orgs = std::collections::HashSet::new();
+            let mut seen_org_names = std::collections::HashSet::new();
             let mut org_names: Vec<String> = Vec::new();
             for (index, cached) in &self.account_snapshots {
-                if let Some(account) = self.config.accounts.get(*index)
-                    && !account.org.trim().is_empty()
+                let org = self
+                    .config
+                    .accounts
+                    .get(*index)
+                    .map(|account| account.org.trim())
+                    .filter(|org| !org.is_empty());
+                let org_key = org.map(str::to_ascii_lowercase);
+                if let (Some(name), Some(key)) = (org, org_key.as_ref())
+                    && seen_org_names.insert(key.clone())
                 {
-                    if !seen_orgs.insert(account.org.to_ascii_lowercase()) {
-                        continue;
-                    }
-                    org_names.push(account.org.clone());
+                    org_names.push(name.to_string());
                 }
-                if let Some(pool) = &cached.pool {
+                if let Some(pool) = &cached.pool
+                    && org_key
+                        .as_ref()
+                        .is_none_or(|key| seen_pool_orgs.insert(key.clone()))
+                {
                     total_used += pool.used;
                     total_allotment += pool.allotment;
                     total_overage += pool.overage_cost();
@@ -1334,7 +1346,11 @@ impl Render for UsageView {
                         total_est_overage += proj.projected_overage_cost;
                     }
                 }
-                if let Some(billing) = &cached.billing {
+                if let Some(billing) = &cached.billing
+                    && org_key
+                        .as_ref()
+                        .is_none_or(|key| seen_billing_orgs.insert(key.clone()))
+                {
                     total_spend += billing.usage.net_cost;
                     if let Some(proj) = copilot_usage::budget::projected_spend(
                         billing.usage.net_cost,
@@ -1359,6 +1375,13 @@ impl Render for UsageView {
                 } else {
                     theme.success
                 };
+                let summary_title = if total_allotment > 0 {
+                    format!(
+                        "Org Pool Summary · {total_used} / {total_allotment} credits ({pool_pct:.0}%)"
+                    )
+                } else {
+                    "Accounts Summary".to_string()
+                };
                 view = view.child(
                     v_flex()
                         .gap_2()
@@ -1375,15 +1398,13 @@ impl Render for UsageView {
                                 .gap_2()
                                 .child(
                                     div()
+                                        .id("copilot-usage-org-pool-summary")
+                                        .role(gpui_kit::Role::Status)
+                                        .aria_label(summary_title.clone())
+                                        .test_support()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_size(zpx(12.0))
-                                        .child(if total_allotment > 0 {
-                                            format!(
-                                                "Org Pool Summary · {total_used} / {total_allotment} credits ({pool_pct:.0}%)"
-                                            )
-                                        } else {
-                                            "Accounts Summary".to_string()
-                                        }),
+                                        .child(summary_title),
                                 )
                                 .children((!org_names.is_empty()).then(|| {
                                     div()
@@ -1402,7 +1423,7 @@ impl Render for UsageView {
                                 .child(
                                     div()
                                         .h_full()
-                                        .w(zpx((560.0 * (pool_pct / 100.0)) as f32))
+                                        .w(gpui_kit::relative((pool_pct / 100.0) as f32))
                                         .bg(pool_bar_color),
                                 )
                         }))

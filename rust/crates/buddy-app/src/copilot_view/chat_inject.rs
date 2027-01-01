@@ -128,8 +128,8 @@ impl PartialEq for Origin {
 
 impl Eq for Origin {}
 
-/// The model catalogue each account was last offered, loaded by any chat:
-/// the Copilot section's Load available models fills it for the sidebar too.
+/// The model catalogue each account was last offered, shared across Copilot
+/// Chat, the Assistant sidebar, and Crew whenever models are discovered.
 #[derive(Default)]
 pub(crate) struct ModelCatalogue(HashMap<String, Vec<Model>>);
 
