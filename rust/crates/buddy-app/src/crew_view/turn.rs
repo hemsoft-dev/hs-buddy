@@ -1,8 +1,11 @@
 //! One assistant reply, behind a small interface so the view can be tested without a model.
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use buddy_core::copilot_assistant::{self, Progress, RunHandle, RunOptions};
+use buddy_core::copilot_backend::RecordOptions;
 use buddy_core::copilot_runs::{Context as RunContext, Failure, Phase};
+use buddy_core::copilot_sdk::ToolPolicy;
 use buddy_core::crew::{Message, Project, Reply};
 use futures::future::BoxFuture;
 use tokio::sync::watch;
@@ -28,6 +31,8 @@ pub(super) struct Request {
     pub account: String,
     pub model: String,
     pub prompt: String,
+    pub repo_root: PathBuf,
+    pub allow_tools: bool,
 }
 
 pub(super) type Started = (Arc<dyn Turn>, Option<BoxFuture<'static, ()>>);
@@ -119,7 +124,8 @@ impl Turn for Assistant {
     }
 }
 
-/// The real assistant: Chat's tool-less SDK turn, run as the conversation's account.
+/// The real assistant: runs as the conversation's account, either tool-less
+/// (default) or with repository-scoped tools pinned to `request.repo_root`.
 pub(super) fn assistant() -> Starter {
     Arc::new(|request: Request| {
         let owned_directory = buddy_core::config::config_path()
@@ -128,19 +134,31 @@ pub(super) fn assistant() -> Starter {
             .ok_or("The private assistant directory is unavailable.")?;
         let executable = std::env::current_exe()
             .map_err(|_| "The private assistant directory is unavailable.".to_string())?;
-        let (run, future) = copilot_assistant::start(RunOptions {
-            context: RunContext {
-                account: request.account,
-                model: request.model,
+        let policy = if request.allow_tools {
+            ToolPolicy::ScopedRepo {
+                repo_root: request.repo_root,
+                read_only: false,
+            }
+        } else {
+            ToolPolicy::Disabled
+        };
+        let (run, future) = copilot_assistant::start_with_policy(
+            RunOptions {
+                context: RunContext {
+                    account: request.account,
+                    model: request.model,
+                    review: None,
+                },
+                prompt: request.prompt,
+                saved: false,
                 review: None,
+                backend: None,
+                executable,
+                owned_directory,
             },
-            prompt: request.prompt,
-            saved: false,
-            review: None,
-            backend: None,
-            executable,
-            owned_directory,
-        })
+            RecordOptions::default(),
+            policy,
+        )
         .map_err(|failure| failure_text(failure).to_string())?;
         let turn: Arc<dyn Turn> = Arc::new(Assistant(run));
         Ok((turn, Some(Box::pin(future) as BoxFuture<'static, ()>)))

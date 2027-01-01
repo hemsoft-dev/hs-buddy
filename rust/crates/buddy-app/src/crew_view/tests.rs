@@ -574,8 +574,8 @@ fn the_compact_window_keeps_changes_and_composer_in_view(cx: &mut gpui_kit::Test
     // The newest message, not the first, is in view.
     let (offset, max) = view.read_with(&visual, |view, _| {
         (
-            view.conversation_scroll.offset(),
-            view.conversation_scroll.max_offset(),
+            view.active_scroll_handle().offset(),
+            view.active_scroll_handle().max_offset(),
         )
     });
     assert!(f32::from(max.y) > 0., "the conversation overflows: {max:?}");
@@ -870,8 +870,8 @@ fn a_reopened_conversation_shows_its_newest_message(cx: &mut gpui_kit::TestAppCo
     }
     let (offset, max) = reopened.read_with(&visual, |view, _| {
         (
-            view.conversation_scroll.offset(),
-            view.conversation_scroll.max_offset(),
+            view.active_scroll_handle().offset(),
+            view.active_scroll_handle().max_offset(),
         )
     });
     assert!(f32::from(max.y) > 0., "{max:?}");
@@ -1092,4 +1092,139 @@ fn any_other_action_disarms_a_pending_confirm(cx: &mut gpui_kit::TestAppContext)
         "fn main() { /* agent */ }\n"
     );
     assert_eq!(assistant.count(), 3);
+}
+
+#[gpui_kit::test]
+fn crew_tools_opt_in_passes_scoped_repo_root_and_shows_indicator(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use gpui_kit::test::TestWindowExt as _;
+    let root = tempfile::tempdir().unwrap();
+    let alpha = repository(root.path(), "alpha");
+    let assistant = Arc::new(Assistant::default());
+    let (window, view) = open(cx, &assistant, 1200., 820.);
+    let mut visual = VisualTestContext::from_window(window, cx);
+    attach(&view, root.path(), &mut visual);
+    add(&view, &alpha, &mut visual);
+    start(&view, &mut visual);
+
+    // Default: tools are off and indicator badge is absent.
+    visual.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("crew-allow-tools").is_some());
+        assert!(window.try_find("crew-tools-active-badge").is_none());
+    });
+    type_and_send(&view, "Read-only question", &mut visual);
+    assistant.last().finish(Reply::Complete("Done".into()));
+    visual.run_until_parked();
+    {
+        let reqs = assistant.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert!(!reqs[0].allow_tools);
+    }
+
+    // Opt in for alpha: indicator badge appears and request carries allow_tools + git_root.
+    let alpha_id = view.read_with(&visual, |view, _| view.selected.clone().unwrap());
+    let expected_root = view.read_with(&visual, |view, _| {
+        view.selected_project().unwrap().git_root.clone()
+    });
+    view.update(&mut visual, |view, cx| {
+        view.set_tools_enabled(alpha_id, true, cx);
+    });
+    visual.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("crew-tools-active-badge").is_some());
+    });
+    type_and_send(&view, "Edit with scoped tools", &mut visual);
+    assistant.last().finish(Reply::Complete("Edited".into()));
+    visual.run_until_parked();
+    let reqs = assistant.requests.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert!(reqs[1].allow_tools);
+    assert_eq!(reqs[1].repo_root, expected_root);
+}
+
+#[gpui_kit::test]
+fn crew_multi_project_tabs_have_distinct_keys_and_preserve_drafts_and_scroll(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let (alpha, beta) = (
+        repository(root.path(), "alpha"),
+        repository(root.path(), "beta"),
+    );
+    let assistant = Arc::new(Assistant::default());
+    let (window, view) = open(cx, &assistant, 1200., 820.);
+    let mut visual = VisualTestContext::from_window(window, cx);
+    attach(&view, root.path(), &mut visual);
+    add(&view, &alpha, &mut visual);
+    start(&view, &mut visual);
+    let alpha_dest = visual.update(|_, cx| view.read(cx).destination(view.clone(), cx));
+    visual.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.message
+                .update(cx, |input, cx| input.set_value("alpha draft", window, cx))
+        })
+    });
+
+    add(&view, &beta, &mut visual);
+    start(&view, &mut visual);
+    let beta_dest = visual.update(|_, cx| view.read(cx).destination(view.clone(), cx));
+    assert_ne!(alpha_dest.key, beta_dest.key);
+    assert!(alpha_dest.key.starts_with("crew:"));
+    assert!(beta_dest.key.starts_with("crew:"));
+    assert_eq!(alpha_dest.label, "alpha");
+    assert_eq!(beta_dest.label, "beta");
+
+    // Open both in global Tabs and restore alpha via its tab destination.
+    let mut tabs = crate::shell::navigation::Tabs::default();
+    tabs.open(alpha_dest.clone());
+    tabs.open(beta_dest.clone());
+    assert_eq!(tabs.items.len(), 2);
+    assert_eq!(tabs.active.as_deref(), Some(beta_dest.key.as_str()));
+
+    // Simulate active streaming follow on beta, then switch back to visited alpha tab:
+    // follow_frames and scroll_to_end must reset so alpha's scroll position is preserved.
+    view.update(&mut visual, |view, _| {
+        view.scroll_to_end = true;
+        view.follow_frames = 25;
+    });
+    visual.update(|window, cx| {
+        (alpha_dest.restore)(window, cx);
+    });
+    assert_eq!(composer(&view, &mut visual), "alpha draft");
+    let (scroll_to_end, follow_frames, handles) = view.read_with(&visual, |view, _| {
+        (
+            view.scroll_to_end,
+            view.follow_frames,
+            view.scroll_handles.len(),
+        )
+    });
+    assert!(!scroll_to_end);
+    assert_eq!(follow_frames, 0);
+    assert_eq!(handles, 2);
+
+    // Closing the active Crew tab removes its handle; reopening it must recreate
+    // the scroll handle and set scroll_to_end so newest messages are shown.
+    let alpha_id = view.read_with(&visual, |view, _| view.selected.clone().unwrap());
+    visual.update(|_, cx| {
+        (alpha_dest.close)(cx);
+    });
+    assert!(!view.read_with(&visual, |view, _| {
+        view.scroll_handles.contains_key(&alpha_id)
+    }));
+    assert!(view.read_with(&visual, |view, _| view.scroll_to_end));
+    view.update(&mut visual, |view, _| {
+        view.scroll_to_end = false;
+        view.follow_frames = 0;
+    });
+    visual.update(|window, cx| {
+        (alpha_dest.restore)(window, cx);
+    });
+    assert!(view.read_with(&visual, |view, _| {
+        view.scroll_handles.contains_key(&alpha_id)
+    }));
+    assert!(view.read_with(&visual, |view, _| {
+        view.scroll_to_end || view.follow_frames > 0
+    }));
 }

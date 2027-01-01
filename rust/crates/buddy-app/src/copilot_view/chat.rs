@@ -19,7 +19,7 @@ use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, Render, Styled, Window, div,
+    ParentElement, Render, Styled, TestSupportExt as _, Window, div,
 };
 use std::rc::Rc;
 
@@ -54,11 +54,42 @@ impl Message {
 }
 pub(super) enum ChatEvent {
     OpenResult(String),
+    /// A saved prompt run received its result ID; open a tracked result tab
+    /// without disrupting the active Chat streaming view.
+    TrackResultTab {
+        id: String,
+        label: String,
+    },
     /// The Recent rows changed (a read finished or a gone result was
     /// dropped); the Copilot sidebar lists the same rows.
     RecentChanged,
 }
 impl EventEmitter<ChatEvent> for ChatView {}
+
+/// A saved Copilot run promoted to the background so the user can launch
+/// additional concurrent prompt runs while earlier ones continue executing.
+struct TrackedRun {
+    id: uuid::Uuid,
+    handle: RunHandle,
+    prompt_preview: String,
+    model: String,
+    account: String,
+    tools_badge: Option<String>,
+    tab_tracked: bool,
+}
+
+fn short_preview(text: &str, max_chars: usize) -> String {
+    let single: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out: String = single.chars().take(max_chars).collect();
+    if single.chars().count() > max_chars {
+        out.push('…');
+    }
+    if out.is_empty() {
+        "Saved prompt".into()
+    } else {
+        out
+    }
+}
 pub(crate) struct ChatView {
     sidebar_context: Option<crate::assistant_context::AssistantContext>,
     sidebar_source: Option<gpui_kit::WeakEntity<crate::app::BuddyApp>>,
@@ -72,6 +103,13 @@ pub(crate) struct ChatView {
     reset_account: bool,
     messages: Vec<Message>,
     run: Option<RunHandle>,
+    current_run_saved: bool,
+    current_run_prompt_preview: String,
+    current_run_model: String,
+    current_run_tab_tracked: bool,
+    current_run_tools_badge: Option<String>,
+    /// Earlier saved runs executing or finished concurrently in the background.
+    background_runs: Vec<TrackedRun>,
     generation: uuid::Uuid,
     backend: Option<CopilotBackend>,
     error: Option<String>,
@@ -199,6 +237,12 @@ impl ChatView {
             reset_account: false,
             messages: Vec::new(),
             run: None,
+            current_run_saved: false,
+            current_run_prompt_preview: String::new(),
+            current_run_model: String::new(),
+            current_run_tab_tracked: false,
+            current_run_tools_badge: None,
+            background_runs: Vec::new(),
             generation: uuid::Uuid::new_v4(),
             backend: CopilotBackend::new(&buddy_core::convex_data::convex_url()).ok(),
             error: None,
@@ -509,14 +553,144 @@ impl ChatView {
         full
     }
 
+    fn resolve_review_repo_path(&self, cx: &gpui_kit::App) -> Option<std::path::PathBuf> {
+        let review = self.review.as_ref()?;
+        if !cx.has_global::<Settings>() {
+            return None;
+        }
+        let (owner, repo) = review.snapshot.context.repository.split_once('/')?;
+        buddy_core::copilot_sdk::resolve_account_repo_path(
+            &Settings::global(cx).config,
+            &review.snapshot.account,
+            Some(owner),
+            repo,
+        )
+    }
+
+    fn active_tool_policy(
+        &self,
+        cx: &gpui_kit::App,
+    ) -> (buddy_core::copilot_sdk::ToolPolicy, Option<String>) {
+        if self.review.is_some() {
+            if self.allow_tools
+                && let Some(repo_root) = self.resolve_review_repo_path(cx)
+            {
+                let label = format!("Scoped repo tools (read-only) · {}", repo_root.display());
+                return (
+                    buddy_core::copilot_sdk::ToolPolicy::ScopedRepo {
+                        repo_root,
+                        read_only: true,
+                    },
+                    Some(label),
+                );
+            }
+            return (buddy_core::copilot_sdk::ToolPolicy::Disabled, None);
+        }
+        if self.allow_tools {
+            (
+                buddy_core::copilot_sdk::ToolPolicy::AllowAll,
+                Some("Copilot SDK tools enabled".into()),
+            )
+        } else {
+            (buddy_core::copilot_sdk::ToolPolicy::Disabled, None)
+        }
+    }
+
+    fn maybe_track_current_result_tab(&mut self, cx: &mut Context<Self>) {
+        if self.current_run_tab_tracked || !self.current_run_saved {
+            return;
+        }
+        if let Some(id) = self.run.as_ref().and_then(|run| run.snapshot().result_id) {
+            self.current_run_tab_tracked = true;
+            let label = format!(
+                "Result: {}",
+                short_preview(&self.current_run_prompt_preview, 28)
+            );
+            cx.emit(ChatEvent::TrackResultTab { id, label });
+        }
+    }
+
+    fn maybe_track_background_result_tab(&mut self, run_id: uuid::Uuid, cx: &mut Context<Self>) {
+        if let Some(entry) = self
+            .background_runs
+            .iter_mut()
+            .find(|entry| entry.id == run_id)
+            && !entry.tab_tracked
+            && let Some(id) = entry.handle.snapshot().result_id
+        {
+            entry.tab_tracked = true;
+            let label = format!("Result: {}", short_preview(&entry.prompt_preview, 28));
+            cx.emit(ChatEvent::TrackResultTab { id, label });
+        }
+    }
+
+    fn promote_current_run_to_background(&mut self, cx: &mut Context<Self>) {
+        let Some(handle) = self.run.take() else {
+            return;
+        };
+        // The promoted run's conversation moved to `background_runs`, and the
+        // concurrent foreground run starts without prior history, so drop
+        // earlier transcript turns to avoid sending unanswered prompts on later follow-ups.
+        self.messages.clear();
+        let mut updates = handle.subscribe();
+        let run_id = uuid::Uuid::new_v4();
+        let mut entry = TrackedRun {
+            id: run_id,
+            handle,
+            prompt_preview: std::mem::take(&mut self.current_run_prompt_preview),
+            model: std::mem::take(&mut self.current_run_model),
+            account: self.run_account.clone(),
+            tools_badge: self.current_run_tools_badge.take(),
+            tab_tracked: self.current_run_tab_tracked,
+        };
+        if !entry.tab_tracked
+            && let Some(id) = entry.handle.snapshot().result_id
+        {
+            entry.tab_tracked = true;
+            let label = format!("Result: {}", short_preview(&entry.prompt_preview, 28));
+            cx.emit(ChatEvent::TrackResultTab { id, label });
+        }
+        let mut seen = entry.handle.activity();
+        self.background_runs.insert(0, entry);
+        self.current_run_saved = false;
+        self.current_run_tab_tracked = false;
+        cx.spawn(async move |this, cx| {
+            while updates.changed().await.is_ok() {
+                let alive = this
+                    .update(cx, |this, cx| {
+                        this.maybe_track_background_result_tab(run_id, cx);
+                        let now = this
+                            .background_runs
+                            .iter()
+                            .find(|item| item.id == run_id)
+                            .map(|item| item.handle.activity());
+                        let Some(now) = now else {
+                            return false;
+                        };
+                        if now != seen {
+                            seen = now;
+                            this.refresh_recent(cx);
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     fn send(&mut self, saved: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let allow_tools = self.allow_tools && self.review.is_none();
+        let (policy, _) = self.active_tool_policy(cx);
         self.send_with(
             saved,
             window,
             cx,
             move |options, record| {
-                copilot_assistant::start_with_tools(options, record.clone(), allow_tools)
+                copilot_assistant::start_with_policy(options, record.clone(), policy)
             },
             Self::record_review_run,
         );
@@ -569,10 +743,20 @@ impl ChatView {
         {
             return;
         }
-        if self.run.as_ref().is_some_and(|run| {
+        let current_busy_or_unconfirmed = self.run.as_ref().is_some_and(|run| {
             let state = run.snapshot();
             state.busy || state.save == SaveState::Unconfirmed
-        }) {
+        });
+        let can_launch_concurrent_saved = saved
+            && !queued
+            && self.review.is_none()
+            && self.sidebar_context.is_none()
+            && self.current_run_saved
+            && self.run.as_ref().is_some_and(|run| {
+                let state = run.snapshot();
+                state.busy && state.save != SaveState::Unconfirmed
+            });
+        if current_busy_or_unconfirmed && !can_launch_concurrent_saved {
             return;
         }
         // J3: a run carrying a queued payload is never replaced before it is
@@ -632,10 +816,30 @@ impl ChatView {
                 ),
                 None,
             )
+        } else if can_launch_concurrent_saved {
+            // Launching a concurrent saved prompt preserves the earlier saved
+            // run in `background_runs` without folding its incomplete stream
+            // into this prompt's history.
+            (format!("{DEFAULT_PREAMBLE}\nUser: {text}"), None)
         } else {
             self.refresh_sidebar_context(cx);
             self.retain_answer(false);
-            self.conversation_prompt(&text, &run_account)
+            let (mut prompt, withheld) = self.conversation_prompt(&text, &run_account);
+            if self.review.is_some()
+                && matches!(
+                    self.active_tool_policy(cx).0,
+                    buddy_core::copilot_sdk::ToolPolicy::ScopedRepo {
+                        read_only: true,
+                        ..
+                    }
+                )
+            {
+                prompt = prompt.replace(
+                    buddy_core::copilot_review::NO_TOOLS_SENTENCE,
+                    buddy_core::copilot_review::SCOPED_READ_TOOLS_SENTENCE,
+                );
+            }
+            (prompt, withheld)
         };
         if full.len() > 256 * 1024 {
             self.error = Some(
@@ -686,12 +890,35 @@ impl ChatView {
                 return;
             }
         };
+        let next_tools_badge = if queued {
+            None
+        } else {
+            self.active_tool_policy(cx).1
+        };
         if review_run {
             record_review_run(cx);
         }
+        if can_launch_concurrent_saved {
+            self.promote_current_run_to_background(cx);
+        }
+        let prompt_preview = if text.is_empty() {
+            self.review
+                .as_ref()
+                .map(|r| format!("PR Review: {}", r.snapshot.title))
+                .unwrap_or_else(|| "Review the captured pull request.".into())
+        } else {
+            short_preview(&text, 64)
+        };
+        let run_model = self.model.read(cx).value().trim().to_string();
         let mut updates = run.subscribe();
         self.run = Some(run);
+        self.current_run_saved = saved;
+        self.current_run_prompt_preview = prompt_preview;
+        self.current_run_model = run_model;
+        self.current_run_tab_tracked = false;
+        self.current_run_tools_badge = next_tools_badge;
         self.run_account = run_account.clone();
+        self.maybe_track_current_result_tab(cx);
         if queued {
             // J3: it stays queued until the session confirms submission.
             if let Some(pending) = &mut self.injected {
@@ -740,6 +967,7 @@ impl ChatView {
                                 this.conversation_scroll.scroll_to_bottom();
                             }
                             this.observe_injected(cx);
+                            this.maybe_track_current_result_tab(cx);
                             let now = saved
                                 .then(|| this.run.as_ref().map(RunHandle::activity))
                                 .flatten();
@@ -774,6 +1002,12 @@ impl ChatView {
             return;
         }
         self.run = None;
+        self.current_run_saved = false;
+        self.current_run_prompt_preview.clear();
+        self.current_run_model.clear();
+        self.current_run_tab_tracked = false;
+        self.current_run_tools_badge = None;
+        self.allow_tools = false;
         // The prompt box was filled from the capture with its PR's URL; a new
         // conversation may run as another account, so it starts empty.
         self.clear_review_prompt |= self.review.is_some();
@@ -988,6 +1222,7 @@ impl ChatView {
                     Ok(Ok((review, instructions, notice))) => {
                         this.review = Some(review);
                         this.apply_review = true;
+                        this.allow_tools = false;
                         this.review_instructions = instructions;
                         if notice.is_some() {
                             this.notice = notice;
@@ -1278,6 +1513,175 @@ impl Render for ChatView {
             }
             body = body.child(answer);
         }
+        if !self.background_runs.is_empty() && !is_sidebar {
+            let mut panel = v_flex()
+                .id("copilot-concurrent-runs")
+                .role(gpui_kit::Role::Region)
+                .aria_label("Background runs")
+                .test_support()
+                .gap_2()
+                .p_2()
+                .rounded(zpx(6.0))
+                .border_1()
+                .border_color(border)
+                .bg(theme.secondary)
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(muted)
+                        .child(format!("Background runs ({})", self.background_runs.len())),
+                );
+            for (idx, entry) in self.background_runs.iter().enumerate() {
+                let snap = entry.handle.snapshot();
+                let bg_unconfirmed = snap.save == SaveState::Unconfirmed;
+                let status_text = if bg_unconfirmed {
+                    "Save unconfirmed"
+                } else {
+                    match (snap.progress, snap.phase) {
+                        (Progress::Preparing, _) => "Preparing",
+                        (Progress::Running, _) => "Running",
+                        (Progress::Stopping, _) => "Stopping",
+                        (Progress::Finished, Phase::Completed) => "Completed",
+                        (Progress::Finished, Phase::Cancelled) => "Cancelled",
+                        (Progress::Finished, _) => "Failed",
+                    }
+                };
+                let status_color = if bg_unconfirmed {
+                    theme.warning
+                } else {
+                    match (snap.progress, snap.phase) {
+                        (Progress::Preparing | Progress::Running | Progress::Stopping, _) => {
+                            theme.info
+                        }
+                        (Progress::Finished, Phase::Completed) => theme.success,
+                        (Progress::Finished, Phase::Cancelled) => theme.warning,
+                        (Progress::Finished, _) => danger,
+                    }
+                };
+                let entry_id = entry.id;
+                let result_id = snap.result_id.clone();
+                let has_output = !snap.output.is_empty();
+                let can_stop =
+                    snap.busy && matches!(snap.progress, Progress::Preparing | Progress::Running);
+                let mut row = h_flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .px_1()
+                                    .rounded(zpx(4.0))
+                                    .bg(status_color.opacity(0.16))
+                                    .text_xs()
+                                    .text_color(status_color)
+                                    .child(status_text),
+                            )
+                            .child(div().text_xs().child(entry.prompt_preview.clone()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(format!("{} · @{}", entry.model, entry.account)),
+                            )
+                            .children(entry.tools_badge.clone().map(|badge| {
+                                div()
+                                    .px_1()
+                                    .rounded(zpx(4.0))
+                                    .bg(theme.warning.opacity(0.16))
+                                    .text_xs()
+                                    .text_color(theme.warning)
+                                    .child(badge)
+                            })),
+                    );
+                let mut btns = h_flex().gap_1();
+                if bg_unconfirmed && !snap.busy {
+                    btns = btns.child(
+                        Button::new(("copilot-bg-retry-save", idx))
+                            .xsmall()
+                            .label(if result_id.is_some() {
+                                "Retry save"
+                            } else {
+                                "Reconcile"
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(future) = this
+                                    .background_runs
+                                    .iter()
+                                    .find(|r| r.id == entry_id)
+                                    .and_then(|r| r.handle.retry_save())
+                                {
+                                    Runtime::global(cx).spawn_detached(future);
+                                    cx.notify();
+                                }
+                            })),
+                    );
+                }
+                if !snap.busy && has_output {
+                    btns = btns.child(
+                        Button::new(("copilot-bg-copy", idx))
+                            .xsmall()
+                            .label("Copy answer")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(item) =
+                                    this.background_runs.iter().find(|r| r.id == entry_id)
+                                {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        item.handle.snapshot().output,
+                                    ));
+                                    this.notice = Some("Answer copied.".into());
+                                    cx.notify();
+                                }
+                            })),
+                    );
+                }
+                if let Some(res_id) = result_id {
+                    btns = btns.child(
+                        Button::new(("copilot-bg-open", idx))
+                            .xsmall()
+                            .label("Open result")
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(ChatEvent::OpenResult(res_id.clone()));
+                            })),
+                    );
+                }
+                if can_stop {
+                    btns = btns.child(
+                        Button::new(("copilot-bg-cancel", idx))
+                            .xsmall()
+                            .label("Cancel")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(item) =
+                                    this.background_runs.iter().find(|r| r.id == entry_id)
+                                {
+                                    item.handle.cancel();
+                                    cx.notify();
+                                }
+                            })),
+                    );
+                } else if !snap.busy {
+                    btns = btns.child(
+                        Button::new(("copilot-bg-dismiss", idx))
+                            .xsmall()
+                            .ghost()
+                            .label(if bg_unconfirmed { "Discard" } else { "Dismiss" })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.background_runs.retain(|r| r.id != entry_id);
+                                cx.notify();
+                            })),
+                    );
+                }
+                row = row.child(btns);
+                panel = panel.child(row);
+            }
+            body = body.child(panel);
+        }
         let configured_accounts: Vec<(String, String)> = if cx.has_global::<Settings>() {
             Settings::global(cx)
                 .config
@@ -1432,6 +1836,100 @@ impl Render for ChatView {
                 )
         };
 
+        let allow_concurrent_save =
+            !is_sidebar && self.review.is_none() && self.current_run_saved && !uncertain;
+        let prompt_disabled = (busy && !allow_concurrent_save) || self.review_loading;
+        let review_repo_scope = self.resolve_review_repo_path(cx);
+        let review_tools_checked =
+            self.review.is_some() && self.allow_tools && review_repo_scope.is_some();
+        let warning = theme.warning;
+        let tools_control = if !is_sidebar {
+            Some(if let Some(review) = &self.review {
+                let repo_name = review
+                    .snapshot
+                    .context
+                    .repository
+                    .split_once('/')
+                    .map(|(_, repo)| repo.to_string())
+                    .unwrap_or_else(|| review.snapshot.context.repository.clone());
+                let mut row = h_flex().flex_wrap().items_center().gap_2().child(
+                    Checkbox::new("copilot-allow-tools")
+                        .label(format!("Allow read-only repo tools ({repo_name})"))
+                        .checked(review_tools_checked)
+                        .disabled(busy || review_repo_scope.is_none())
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            this.allow_tools = *checked;
+                            cx.notify();
+                        })),
+                );
+                if let Some(path) = &review_repo_scope {
+                    if review_tools_checked {
+                        row = row.child(
+                            div()
+                                .id("copilot-tools-active-badge")
+                                .role(gpui_kit::Role::Status)
+                                .aria_label(format!(
+                                    "Scoped repo tools enabled (read-only) for {}",
+                                    path.display()
+                                ))
+                                .test_support()
+                                .max_w_full()
+                                .whitespace_normal()
+                                .px_2()
+                                .py(zpx(2.0))
+                                .rounded(zpx(4.0))
+                                .bg(warning.opacity(0.18))
+                                .border_1()
+                                .border_color(warning.opacity(0.5))
+                                .text_xs()
+                                .text_color(warning)
+                                .child(format!(
+                                    "Scoped repo tools enabled (read-only) · {}",
+                                    path.display()
+                                )),
+                        );
+                    }
+                } else {
+                    row = row.child(div().text_xs().text_color(muted).child(
+                        "Configure a local repo root in Settings → Accounts to enable read-only repo tools.",
+                    ));
+                }
+                row
+            } else {
+                let mut row = h_flex().flex_wrap().items_center().gap_2().child(
+                    Checkbox::new("copilot-allow-tools")
+                        .label("Allow Copilot SDK tools (approveAll)")
+                        .checked(self.allow_tools)
+                        .disabled(busy && !allow_concurrent_save)
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            this.allow_tools = *checked;
+                            cx.notify();
+                        })),
+                );
+                if self.allow_tools {
+                    row = row.child(
+                        div()
+                            .id("copilot-tools-active-badge")
+                            .role(gpui_kit::Role::Status)
+                            .aria_label("Copilot SDK tools enabled")
+                            .test_support()
+                            .px_2()
+                            .py(zpx(2.0))
+                            .rounded(zpx(4.0))
+                            .bg(warning.opacity(0.18))
+                            .border_1()
+                            .border_color(warning.opacity(0.5))
+                            .text_xs()
+                            .text_color(warning)
+                            .child("Copilot SDK tools enabled"),
+                    );
+                }
+                row
+            })
+        } else {
+            None
+        };
+
         let mut content = v_flex()
             .size_full()
             .gap_2()
@@ -1473,7 +1971,7 @@ impl Render for ChatView {
                         },
                     ))
                     .h(zpx(if is_sidebar { 58.0 } else { 72.0 }))
-                    .child(Textarea::new(&self.prompt).disabled(busy || self.review_loading)),
+                    .child(Textarea::new(&self.prompt).disabled(prompt_disabled)),
             )
             .children(self.review_prompt_actions(busy, cx))
             .children((!is_sidebar).then(|| {
@@ -1487,19 +1985,13 @@ impl Render for ChatView {
                     } else {
                         "Enter sends · Ctrl+Enter runs and saves · Shift+Enter adds a newline"
                     }))
-                    .children(self.review.is_none().then(|| {
-                        Checkbox::new("copilot-allow-tools")
-                            .label("Allow Copilot SDK tools (approveAll)")
-                            .checked(self.allow_tools)
-                            .disabled(busy)
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                this.allow_tools = *checked;
-                                cx.notify();
-                            }))
-                    }))
+                    .children(tools_control)
             }))
             .children((!is_sidebar).then(|| {
-                self.category_picker(busy || self.models_loading || self.review_loading, cx)
+                self.category_picker(
+                    (busy && !allow_concurrent_save) || self.models_loading || self.review_loading,
+                    cx,
+                )
             }))
             .child(
                 h_flex()
@@ -1534,7 +2026,8 @@ impl Render for ChatView {
                                 Button::new("copilot-run-save")
                                     .label("Run and save")
                                     .disabled(
-                                        busy || self.models_loading
+                                        (busy && !allow_concurrent_save)
+                                            || self.models_loading
                                             || self.review_loading
                                             || uncertain
                                             || empty,
@@ -1594,11 +2087,33 @@ impl Render for ChatView {
 
 impl ChatView {
     /// Electron's prompt-header "N active" badge; the sidebar assistant has none.
+    fn local_active_saved_runs(&self) -> usize {
+        let current = usize::from(
+            self.current_run_saved && self.run.as_ref().is_some_and(|run| run.snapshot().busy),
+        );
+        let bg = self
+            .background_runs
+            .iter()
+            .filter(|entry| entry.handle.snapshot().busy)
+            .count();
+        current + bg
+    }
+
     fn header_badge(&self) -> Option<String> {
-        self.sidebar_context
-            .is_none()
-            .then(|| self.recent.badge())
-            .flatten()
+        if self.sidebar_context.is_some() {
+            return None;
+        }
+        let local = self.local_active_saved_runs();
+        let backend_badge = self.recent.badge();
+        if local == 0 {
+            return backend_badge;
+        }
+        let backend_count = backend_badge
+            .as_deref()
+            .and_then(|s| s.split_whitespace().next())
+            .and_then(|n| n.parse::<usize>().ok())
+            .unwrap_or(0);
+        Some(format!("{} active", local.max(backend_count)))
     }
 
     /// Electron's category dropdown beside Send. A captured review is always
@@ -2185,6 +2700,366 @@ mod account_tests {
             Some("workuser".into())
         );
         assert_eq!(detect_account_from_prompt("No links here", &accounts), None);
+    }
+
+    #[gpui_kit::test]
+    fn concurrent_saved_runs_promote_earlier_run_to_background_and_update_active_badge(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::test::TestWindowExt as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let config = buddy_core::config::AppConfig::default();
+        let (handle, view) = cx
+            .foreground_executor()
+            .clone()
+            .block_test(cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::theme::install(&config, cx);
+                cx.set_global(Settings::new(config.clone()));
+                cx.set_global(Runtime::for_test(cx.background_executor().clone()));
+                gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                    cx.new(|cx| ChatView::new(window, cx))
+                })
+            }))
+            .unwrap();
+
+        let idle_run = |options: RunOptions, temp: &tempfile::TempDir| {
+            copilot_assistant::start(RunOptions {
+                context: options.context,
+                prompt: options.prompt,
+                saved: false,
+                review: None,
+                backend: None,
+                executable: temp.path().join("never-start.exe"),
+                owned_directory: temp.path().join("must-remain-absent"),
+            })
+            .map(|(run, _)| (run, std::future::ready(())))
+        };
+
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.account
+                    .update(cx, |state, cx| state.set_value("alice", window, cx));
+                view.model
+                    .update(cx, |state, cx| state.set_value("gpt-4.1", window, cx));
+                view.prompt.update(cx, |state, cx| {
+                    state.set_value("First concurrent prompt", window, cx)
+                });
+                view.allow_tools = true;
+                view.send_with(true, window, cx, |opts, _| idle_run(opts, &temp), |_| {});
+                assert_eq!(view.background_runs.len(), 0);
+                assert_eq!(view.header_badge().as_deref(), Some("1 active"));
+                assert_eq!(
+                    view.current_run_tools_badge.as_deref(),
+                    Some("Copilot SDK tools enabled")
+                );
+
+                // Toggle tools OFF and launch a second saved run while the first saved run is still busy.
+                // Promoted background run must retain its own tools badge while the new run has None.
+                view.allow_tools = false;
+                view.prompt.update(cx, |state, cx| {
+                    state.set_value("Second concurrent prompt", window, cx)
+                });
+                view.send_with(true, window, cx, |opts, _| idle_run(opts, &temp), |_| {});
+                assert_eq!(view.background_runs.len(), 1);
+                assert_eq!(
+                    view.background_runs[0].tools_badge.as_deref(),
+                    Some("Copilot SDK tools enabled")
+                );
+                assert_eq!(view.current_run_tools_badge, None);
+                assert_eq!(view.header_badge().as_deref(), Some("2 active"));
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("copilot-concurrent-runs").is_some());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn pr_review_tool_policy_defaults_disabled_and_scopes_to_repo_when_opted_in(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::test::TestWindowExt as _;
+
+        let base = tempfile::tempdir().unwrap();
+        let repo_dir = base.path().join("hs-buddy");
+        std::fs::create_dir(&repo_dir).unwrap();
+        let canonical_repo = std::fs::canonicalize(&repo_dir).unwrap();
+
+        let mut config = buddy_core::config::AppConfig::default();
+        config.github.accounts = vec![buddy_core::config::GitHubAccount {
+            username: "HemSoft".into(),
+            org: "hemsoft-dev".into(),
+            repo_root: Some(base.path().to_string_lossy().into_owned()),
+            usage_provider: None,
+            extra: Default::default(),
+        }];
+        let (handle, view) = cx
+            .foreground_executor()
+            .clone()
+            .block_test(cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::theme::install(&config, cx);
+                cx.set_global(Settings::new(config.clone()));
+                cx.set_global(Runtime::for_test(cx.background_executor().clone()));
+                gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                    cx.new(|cx| ChatView::new(window, cx))
+                })
+            }))
+            .unwrap();
+
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.review = Some(buddy_core::copilot_review::CapturedReview {
+                    snapshot: buddy_core::copilot_backend::ReviewSnapshot {
+                        account: "HemSoft".into(),
+                        context: buddy_core::copilot_runs::ReviewContext {
+                            repository: "hemsoft-dev/hs-buddy".into(),
+                            pull_request: 1156,
+                            head: "a".repeat(40),
+                        },
+                        title: "Scoped tools".into(),
+                        threads: buddy_core::copilot_results::summaries::ThreadStats {
+                            total: 0,
+                            unresolved: 0,
+                            outdated: 0,
+                        },
+                    },
+                    prompt: "PR diff".into(),
+                });
+                assert_eq!(
+                    view.active_tool_policy(cx).0,
+                    buddy_core::copilot_sdk::ToolPolicy::Disabled
+                );
+                view.allow_tools = true;
+                assert_eq!(
+                    view.active_tool_policy(cx).0,
+                    buddy_core::copilot_sdk::ToolPolicy::ScopedRepo {
+                        repo_root: canonical_repo,
+                        read_only: true,
+                    }
+                );
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("copilot-allow-tools").is_some());
+            assert!(window.try_find("copilot-tools-active-badge").is_some());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn follow_up_run_and_save_after_completion_keeps_conversation_history(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let config = buddy_core::config::AppConfig::default();
+        let (handle, view) = cx
+            .foreground_executor()
+            .clone()
+            .block_test(cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::theme::install(&config, cx);
+                cx.set_global(Settings::new(config.clone()));
+                cx.set_global(Runtime::for_test(cx.background_executor().clone()));
+                gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                    cx.new(|cx| ChatView::new(window, cx))
+                })
+            }))
+            .unwrap();
+
+        let captured_prompts = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.account
+                    .update(cx, |state, cx| state.set_value("alice", window, cx));
+                view.model
+                    .update(cx, |state, cx| state.set_value("gpt-4.1", window, cx));
+                view.prompt
+                    .update(cx, |state, cx| state.set_value("First turn", window, cx));
+                let prompts = captured_prompts.clone();
+                view.send_with(
+                    true,
+                    window,
+                    cx,
+                    |opts, _| {
+                        prompts.borrow_mut().push(opts.prompt.clone());
+                        let (run, _) = copilot_assistant::start(RunOptions {
+                            context: opts.context,
+                            prompt: opts.prompt,
+                            saved: false,
+                            review: None,
+                            backend: None,
+                            executable: temp.path().join("never-start.exe"),
+                            owned_directory: temp.path().join("must-remain-absent"),
+                        })?;
+                        // Finish the first saved run before sending a follow-up.
+                        run.cancel();
+                        Ok((run, std::future::ready(())))
+                    },
+                    |_| {},
+                );
+                // Wait until cancelled run is no longer busy by replacing with a finished state via run.cancel()
+                assert_eq!(view.background_runs.len(), 0);
+            });
+        })
+        .unwrap();
+        // Verify that once `current_run_saved` is true but `run` is finished (or None),
+        // follow-up Run and save includes prior messages in conversation_prompt.
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.run = None;
+                view.messages.push(Message {
+                    user: false,
+                    partial: false,
+                    unconfirmed: false,
+                    text: "First answer".into(),
+                    note: None,
+                    context: None,
+                    account: "alice".into(),
+                });
+                view.prompt.update(cx, |state, cx| {
+                    state.set_value("Follow-up question", window, cx)
+                });
+                let prompts = captured_prompts.clone();
+                view.send_with(
+                    true,
+                    window,
+                    cx,
+                    |opts, _| {
+                        prompts.borrow_mut().push(opts.prompt.clone());
+                        copilot_assistant::start(RunOptions {
+                            context: opts.context,
+                            prompt: opts.prompt,
+                            saved: false,
+                            review: None,
+                            backend: None,
+                            executable: temp.path().join("never-start.exe"),
+                            owned_directory: temp.path().join("must-remain-absent"),
+                        })
+                        .map(|(run, _)| (run, std::future::ready(())))
+                    },
+                    |_| {},
+                );
+                assert_eq!(view.background_runs.len(), 0);
+            });
+        })
+        .unwrap();
+        let prompts = captured_prompts.borrow();
+        assert_eq!(prompts.len(), 2);
+        assert!(prompts[1].contains("User: First turn"));
+        assert!(prompts[1].contains("Assistant: First answer"));
+        assert!(prompts[1].contains("User: Follow-up question"));
+    }
+
+    #[gpui_kit::test]
+    fn followup_after_concurrent_launch_omits_promoted_unanswered_prompt(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let config = buddy_core::config::AppConfig::default();
+        let (handle, view) = cx
+            .foreground_executor()
+            .clone()
+            .block_test(cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::theme::install(&config, cx);
+                cx.set_global(Settings::new(config.clone()));
+                cx.set_global(Runtime::for_test(cx.background_executor().clone()));
+                gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                    cx.new(|cx| ChatView::new(window, cx))
+                })
+            }))
+            .unwrap();
+        let captured_prompts = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let make_run = |opts: RunOptions| {
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            let (run, _) = copilot_assistant::start(RunOptions {
+                context: opts.context,
+                prompt: opts.prompt,
+                saved: false,
+                review: None,
+                backend: None,
+                executable: temp.path().join("never-start.exe"),
+                owned_directory: temp.path().join("must-remain-absent"),
+            })
+            .unwrap();
+            let _keep = tx;
+            (run, async move {
+                let _ = rx.await;
+            })
+        };
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.account
+                    .update(cx, |state, cx| state.set_value("alice", window, cx));
+                view.model
+                    .update(cx, |state, cx| state.set_value("gpt-5", window, cx));
+                // Launch prompt A (stays busy while we launch prompt B concurrently).
+                view.prompt
+                    .update(cx, |state, cx| state.set_value("Prompt A", window, cx));
+                let prompts = captured_prompts.clone();
+                view.send_with(
+                    true,
+                    window,
+                    cx,
+                    |opts, _| {
+                        prompts.borrow_mut().push(opts.prompt.clone());
+                        Ok(make_run(opts))
+                    },
+                    |_| {},
+                );
+                // Launch prompt B concurrently while A is busy.
+                view.prompt
+                    .update(cx, |state, cx| state.set_value("Prompt B", window, cx));
+                let prompts = captured_prompts.clone();
+                view.send_with(
+                    true,
+                    window,
+                    cx,
+                    |opts, _| {
+                        prompts.borrow_mut().push(opts.prompt.clone());
+                        Ok(make_run(opts))
+                    },
+                    |_| {},
+                );
+                assert_eq!(view.background_runs.len(), 1);
+                assert_eq!(view.messages.len(), 1);
+                assert_eq!(view.messages[0].text, "Prompt B");
+                // Finish B and send a follow-up; Prompt A must not leak into history.
+                view.run = None;
+                view.messages.push(Message {
+                    user: false,
+                    partial: false,
+                    unconfirmed: false,
+                    text: "Answer B".into(),
+                    note: None,
+                    context: None,
+                    account: "alice".into(),
+                });
+                view.prompt
+                    .update(cx, |state, cx| state.set_value("Follow-up C", window, cx));
+                let prompts = captured_prompts.clone();
+                view.send_with(
+                    true,
+                    window,
+                    cx,
+                    |opts, _| {
+                        prompts.borrow_mut().push(opts.prompt.clone());
+                        Ok(make_run(opts))
+                    },
+                    |_| {},
+                );
+            });
+        })
+        .unwrap();
+        let prompts = captured_prompts.borrow();
+        assert_eq!(prompts.len(), 3);
+        assert!(!prompts[2].contains("Prompt A"));
+        assert!(prompts[2].contains("User: Prompt B"));
+        assert!(prompts[2].contains("Assistant: Answer B"));
+        assert!(prompts[2].contains("User: Follow-up C"));
     }
 }
 

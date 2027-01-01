@@ -5,12 +5,13 @@ use buddy_core::crew::{Message, Project, Role, Session, Status};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{Disableable, Selectable};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div,
+    StatefulInteractiveElement, Styled, TestSupportExt as _, Window, div,
 };
 
 use super::{Confirm, CrewView};
@@ -269,9 +270,9 @@ impl CrewView {
             .child(div().text_lg().child("Start a conversation"))
             .child(muted(
                 format!(
-                    "Copilot answers questions about {} as the account you choose. It cannot \
-                     change files. From now on, Changed files lists what changes in this folder, \
-                     by anyone, so each change can be kept or undone.",
+                    "Copilot answers questions about {} as the account you choose. Tools stay off \
+                     by default; opt in below to allow repo-scoped tools inside this folder. \
+                     Changed files lists what changes in this folder so each change can be kept or undone.",
                     project.github_slug
                 ),
                 cx,
@@ -283,6 +284,7 @@ impl CrewView {
                 choices.into_any_element()
             })
             .child(labeled("Model", model_picker))
+            .child(self.render_tools_toggle(project, false, false, cx))
             .child(
                 h_flex().child(
                     Button::new("crew-start-session")
@@ -298,10 +300,68 @@ impl CrewView {
             .into_any_element()
     }
 
+    fn render_tools_toggle(
+        &self,
+        project: &Project,
+        disabled: bool,
+        inline: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let enabled = self.tools_enabled(&project.id);
+        let project_id = project.id.clone();
+        let theme = cx.theme();
+        h_flex()
+            .when(!inline, |row| row.w_full())
+            .min_w_0()
+            .max_w_full()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                Checkbox::new("crew-allow-tools")
+                    .label(format!(
+                        "Allow repo file tools (scoped to {})",
+                        project.display_name
+                    ))
+                    .checked(enabled)
+                    .disabled(disabled)
+                    .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                        this.set_tools_enabled(project_id.clone(), *checked, cx);
+                    })),
+            )
+            .when(enabled, |row| {
+                row.child(
+                    div()
+                        .id("crew-tools-active-badge")
+                        .role(gpui_kit::Role::Status)
+                        .aria_label(format!(
+                            "Repo file tools enabled, scoped to {}",
+                            project.git_root.display()
+                        ))
+                        .test_support()
+                        .max_w_full()
+                        .whitespace_normal()
+                        .px_2()
+                        .py(zpx(2.0))
+                        .rounded(zpx(4.0))
+                        .bg(theme.warning.opacity(0.18))
+                        .border_1()
+                        .border_color(theme.warning.opacity(0.5))
+                        .text_xs()
+                        .text_color(theme.warning)
+                        .child(format!(
+                            "Repo file tools enabled (shell denied) · {}",
+                            project.git_root.display()
+                        )),
+                )
+            })
+            .into_any_element()
+    }
+
     fn render_conversation(&self, project: &Project, session: &Session, cx: &App) -> AnyElement {
         let mut body = v_flex()
             .id("crew-conversation")
-            .track_scroll(&self.conversation_scroll)
+            .track_scroll(self.scroll_handle_for(&project.id))
             .flex_1()
             .min_h(zpx(110.))
             .gap_3()
@@ -515,12 +575,24 @@ impl CrewView {
             .flex_none()
             .gap_2()
             .debug_selector(|| "crew-composer".into())
-            .child(labeled(
-                "Message",
-                div()
-                    .h(zpx(56.))
-                    .child(Textarea::new(&self.message).disabled(replying)),
-            ))
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(div().child("Message"))
+                            .child(self.render_tools_toggle(project, replying, true, cx)),
+                    )
+                    .child(
+                        div()
+                            .h(zpx(56.))
+                            .child(Textarea::new(&self.message).disabled(replying)),
+                    ),
+            )
             .child(muted("Enter sends · Shift+Enter adds a newline", cx))
             .when(confirming, |composer| {
                 composer.child(muted(
@@ -563,6 +635,8 @@ impl CrewView {
             ),
             None => project.github_slug.clone(),
         };
+        let tools_on = self.tools_enabled(&project.id);
+        let warning = cx.theme().warning;
         let header = v_flex()
             .gap_1()
             .debug_selector(|| "crew-header".into())
@@ -572,7 +646,21 @@ impl CrewView {
                     .items_center()
                     .gap_3()
                     .child(div().text_xl().child(project.display_name.clone()))
-                    .child(muted(identity, cx)),
+                    .child(muted(identity, cx))
+                    .when(tools_on, |row| {
+                        row.child(
+                            div()
+                                .px_2()
+                                .py(zpx(2.0))
+                                .rounded(zpx(4.0))
+                                .bg(warning.opacity(0.18))
+                                .border_1()
+                                .border_color(warning.opacity(0.5))
+                                .text_xs()
+                                .text_color(warning)
+                                .child("Tools enabled"),
+                        )
+                    }),
             )
             .child(muted(
                 format!(
@@ -627,13 +715,16 @@ impl CrewView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.apply_reset(window, cx);
+        if let Some(id) = self.selected.as_ref() {
+            self.scroll_handles.entry(id.clone()).or_default();
+        }
         if std::mem::take(&mut self.scroll_to_end) {
             self.follow_frames = 30;
         }
         // Held for about half a second, so content that settles late is still followed.
         if self.follow_frames > 0 {
             self.follow_frames -= 1;
-            self.conversation_scroll.scroll_to_bottom();
+            self.active_scroll_handle().scroll_to_bottom();
             window.request_animation_frame();
         }
         h_flex()

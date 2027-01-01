@@ -6,11 +6,12 @@ use buddy_core::copilot_results::{ContentState, SavedResult, Status};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{Disableable, Selectable};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, AppContext as _, ClipboardItem, Context, Entity, InteractiveElement, IntoElement,
-    ParentElement, Render, StatefulInteractiveElement, Styled, Window, div,
+    ParentElement, Render, StatefulInteractiveElement, Styled, TestSupportExt as _, Window, div,
 };
 
 use super::markdown;
@@ -74,6 +75,8 @@ pub(super) struct ResultsView {
     skipped: usize,
     publication: publish::State,
     rerun: rerun::State,
+    /// Explicit opt-in for read-only repo-scoped tools when re-running a saved PR review.
+    allow_review_tools: bool,
 }
 /// A PR page's "Publish to PR…": the result to open, the PR its review run
 /// was listed under, and the open request that owes the confirmation.
@@ -142,6 +145,7 @@ impl ResultsView {
             skipped: 0,
             publication: publish::State::new(crate::data_cache::github_clients(cx)),
             rerun: rerun::State::default(),
+            allow_review_tools: false,
         }
     }
     fn busy(&self) -> bool {
@@ -381,6 +385,7 @@ impl ResultsView {
         }
         if self.selected_id.as_deref() != Some(&id) {
             self.selected = None;
+            self.allow_review_tools = false;
         }
         self.selected_id = Some(id.clone());
         self.show_prompt = false;
@@ -658,6 +663,59 @@ impl ResultsView {
             );
         }
         detail = detail.child(actions);
+        if result.is_pr_review() {
+            let repo_scope = self.review_rerun_repo_path(result, cx);
+            let repo_label = result.review_repo_name().unwrap_or("repository");
+            let tools_checked = self.allow_review_tools && repo_scope.is_some();
+            let warning = theme.warning;
+            let mut scope_row = h_flex().flex_wrap().items_center().gap_2().child(
+                Checkbox::new("copilot-rerun-allow-tools")
+                    .label(format!("Allow read-only repo tools ({repo_label})"))
+                    .checked(tools_checked)
+                    .disabled(self.busy() || self.rerun_busy() || repo_scope.is_none())
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.allow_review_tools = *checked;
+                        cx.notify();
+                    })),
+            );
+            if let Some(path) = &repo_scope {
+                if tools_checked {
+                    scope_row = scope_row.child(
+                        div()
+                            .id("copilot-rerun-tools-badge")
+                            .role(gpui_kit::Role::Status)
+                            .aria_label(format!(
+                                "Scoped repo tools enabled (read-only) for {}",
+                                path.display()
+                            ))
+                            .test_support()
+                            .max_w_full()
+                            .whitespace_normal()
+                            .px_2()
+                            .py(zpx(2.0))
+                            .rounded(zpx(4.0))
+                            .bg(warning.opacity(0.18))
+                            .border_1()
+                            .border_color(warning.opacity(0.5))
+                            .text_xs()
+                            .text_color(warning)
+                            .child(format!(
+                                "Scoped repo tools enabled (read-only) · {}",
+                                path.display()
+                            )),
+                    );
+                }
+            } else {
+                scope_row = scope_row.child(div().text_xs().text_color(muted).child(
+                    "Configure a local repo root in Settings → Accounts to enable read-only repo tools.",
+                ));
+            }
+            detail = detail.child(scope_row).child(
+                div().text_xs().text_color(muted).child(
+                    "Re-running a saved PR review uses the stored prompt (plus read-only local repo files if enabled) and does not re-fetch the live PR diff, so re-run outputs cannot be published directly to the PR.",
+                ),
+            );
+        }
         detail = detail.children(self.rerun_status(cx));
         detail = detail.child(self.publication_controls(cx));
         if self.delete_confirm {
@@ -704,11 +762,7 @@ impl ResultsView {
         if let Some(message) = message {
             detail = detail.child(div().text_color(muted).child(message));
         }
-        if !result.can_rerun() {
-            detail = detail.child(div().text_color(muted).child(
-                "A PR review is not re-run here: start a new review from the pull request so it sees the current changes.",
-            ));
-        } else if result.content_state() == ContentState::Failed {
+        if result.can_rerun() && result.content_state() == ContentState::Failed {
             // Electron's failed panel offers Retry under the failure message.
             detail = detail.child(
                 Button::new("copilot-retry-failed-result")
@@ -930,18 +984,54 @@ impl Render for ResultsView {
     }
 }
 
+fn preview_label(text: &str, max_chars: usize) -> String {
+    let first_line = text.lines().next().unwrap_or("").trim();
+    let count = first_line.chars().count();
+    if count <= max_chars {
+        first_line.to_string()
+    } else {
+        let prefix: String = first_line
+            .chars()
+            .take(max_chars.saturating_sub(1))
+            .collect();
+        format!("{prefix}…")
+    }
+}
+
 impl ResultsView {
+    fn tab_label_for(&self, id: &str) -> String {
+        if let Some(selected) = self.selected.as_ref().filter(|r| r.id == id) {
+            let trimmed = selected.prompt.trim();
+            if !trimmed.is_empty() {
+                return format!("Result: {}", preview_label(trimmed, 28));
+            }
+        }
+        if let Some(row) = self.rows.iter().find(|r| r.id == id) {
+            let trimmed = row.prompt_preview.trim();
+            if !trimmed.is_empty() {
+                return format!("Result: {}", preview_label(trimmed, 28));
+            }
+        }
+        format!("Result: {id}")
+    }
+
     pub(super) fn destination(
         &self,
         entity: Entity<Self>,
     ) -> crate::shell::navigation::Destination {
-        let id = self.selected_id.clone();
+        let id = self
+            .selected_id
+            .clone()
+            .or_else(|| self.pending_open.clone());
         let mut d =
             crate::shell::navigation::Destination::section(Some(crate::app::Section::Copilot));
-        d.key = format!("copilot-result:{id:?}");
+        d.key = id
+            .as_ref()
+            .map(|id| format!("copilot:result:{id}"))
+            .unwrap_or_else(|| "copilot:results".into());
         d.label = id
             .as_ref()
-            .map(|id| format!("Result: {id}"))
+            .map(|id| self.tab_label_for(id))
             .unwrap_or_else(|| "Copilot: Saved results".into());
         d.restore = std::rc::Rc::new(move |_, cx| {
             entity.update(cx, |view, cx| {

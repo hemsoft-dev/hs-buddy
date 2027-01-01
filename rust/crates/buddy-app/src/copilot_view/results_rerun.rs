@@ -6,6 +6,7 @@ use crate::settings::Settings;
 use buddy_core::copilot_assistant::{self, Activity, Progress, RunHandle, RunOptions, SaveState};
 use buddy_core::copilot_backend::RecordOptions;
 use buddy_core::copilot_runs::{Context as RunContext, Failure, Phase};
+use buddy_core::copilot_sdk::{ToolPolicy, resolve_account_repo_path};
 
 #[derive(Default)]
 pub(super) struct State {
@@ -82,29 +83,73 @@ impl ResultsView {
         cx.notify();
     }
 
+    pub(super) fn review_rerun_repo_path(
+        &self,
+        result: &SavedResult,
+        cx: &gpui_kit::App,
+    ) -> Option<std::path::PathBuf> {
+        if !result.is_pr_review() || !cx.has_global::<Settings>() {
+            return None;
+        }
+        let repo = result.review_repo_name()?;
+        let config = &Settings::global(cx).config;
+        let account = result
+            .saved_account()
+            .unwrap_or(config.copilot.gh_account.as_str());
+        resolve_account_repo_path(config, account, result.review_owner(), repo)
+    }
+
+    pub(super) fn rerun_tool_policy(&self, result: &SavedResult, cx: &gpui_kit::App) -> ToolPolicy {
+        if result.is_pr_review()
+            && self.allow_review_tools
+            && let Some(repo_root) = self.review_rerun_repo_path(result, cx)
+        {
+            return ToolPolicy::ScopedRepo {
+                repo_root,
+                read_only: true,
+            };
+        }
+        ToolPolicy::Disabled
+    }
+
     pub(super) fn rerun(&mut self, cx: &mut Context<Self>) {
-        self.rerun_with(cx, |options, record| {
-            copilot_assistant::start_with(options, record.clone())
+        self.rerun_with_policy(cx, |options, record, policy| {
+            copilot_assistant::start_with_policy(options, record.clone(), policy)
         });
     }
 
+    #[cfg(test)]
     pub(super) fn rerun_with<F: Future<Output = ()> + Send + 'static>(
         &mut self,
         cx: &mut Context<Self>,
         start: impl FnOnce(RunOptions, &RecordOptions) -> Result<(RunHandle, F), Failure>,
+    ) {
+        self.rerun_with_policy(cx, |options, record, _policy| start(options, record));
+    }
+
+    pub(super) fn rerun_with_policy<F: Future<Output = ()> + Send + 'static>(
+        &mut self,
+        cx: &mut Context<Self>,
+        start: impl FnOnce(RunOptions, &RecordOptions, ToolPolicy) -> Result<(RunHandle, F), Failure>,
     ) {
         self.publication.pending = None;
         self.delete_confirm = false;
         if self.busy() || self.rerun_busy() || !cx.has_global::<Runtime>() {
             return;
         }
-        let Some(result) = self.selected.as_ref().filter(|result| result.can_rerun()) else {
+        let Some(result) = self
+            .selected
+            .as_ref()
+            .filter(|result| result.can_rerun())
+            .cloned()
+        else {
             return;
         };
+        let policy = self.rerun_tool_policy(&result, cx);
         let settings = cx
             .has_global::<Settings>()
             .then(|| &Settings::global(cx).config);
-        let context = match identity(result, settings) {
+        let context = match identity(&result, settings) {
             Ok(context) => context,
             Err(error) => {
                 self.rerun_not_started(error.into(), cx);
@@ -119,10 +164,26 @@ impl ResultsView {
             category: None,
             rerun_of: Some(result.id.clone()),
         };
+        let prompt = if result.is_pr_review() {
+            match &policy {
+                ToolPolicy::ScopedRepo {
+                    read_only: true, ..
+                } => result.prompt.replace(
+                    buddy_core::copilot_review::NO_TOOLS_SENTENCE,
+                    buddy_core::copilot_review::SCOPED_READ_TOOLS_SENTENCE,
+                ),
+                _ => result.prompt.replace(
+                    buddy_core::copilot_review::SCOPED_READ_TOOLS_SENTENCE,
+                    buddy_core::copilot_review::NO_TOOLS_SENTENCE,
+                ),
+            }
+        } else {
+            result.prompt.clone()
+        };
         let started = start(
             RunOptions {
                 context,
-                prompt: result.prompt.clone(),
+                prompt,
                 saved: true,
                 review: None,
                 backend: self.backend.clone(),
@@ -130,6 +191,7 @@ impl ResultsView {
                 owned_directory,
             },
             &record,
+            policy,
         );
         let (run, future) = match started {
             Ok(started) => started,

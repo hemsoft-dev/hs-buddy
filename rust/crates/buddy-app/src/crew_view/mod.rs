@@ -87,12 +87,16 @@ pub struct CrewView {
     turns: HashMap<String, Active>,
     /// Unsent message text of projects not shown now, by project id.
     drafts: HashMap<String, String>,
+    /// Explicit per-project opt-in for repository-scoped Copilot SDK tools (default false).
+    allow_tools: HashMap<String, bool>,
+    /// Per-project scroll handles so switching Crew tabs retains scroll position.
+    scroll_handles: HashMap<String, ScrollHandle>,
     /// Projects whose send is being recorded, before their reply starts.
     sending: HashSet<String>,
     /// Projects whose finished reply is waiting for another save attempt.
     save_failed: HashSet<String>,
     changes: Option<Changes>,
-    /// The conversation's scroll position; new messages and the live reply are kept in view.
+    /// Fallback scroll handle when no project is selected.
     conversation_scroll: ScrollHandle,
     /// Scroll the conversation to its end at the next render.
     scroll_to_end: bool,
@@ -200,6 +204,8 @@ impl CrewView {
             default_account: None,
             turns: HashMap::new(),
             drafts: HashMap::new(),
+            allow_tools: HashMap::new(),
+            scroll_handles: HashMap::new(),
             sending: HashSet::new(),
             save_failed: HashSet::new(),
             changes: None,
@@ -538,8 +544,69 @@ impl CrewView {
         self.sessions.get(self.selected.as_ref()?)
     }
 
+    pub(crate) fn has_project(&self, id: &str) -> bool {
+        self.projects.iter().any(|project| project.id == id)
+    }
+
+    /// Synchronize live replying badges across all open Crew project tabs
+    /// (including inactive tabs whose replies completed in the background).
+    pub(crate) fn refresh_tab_badges(&self, tabs: &mut crate::shell::navigation::Tabs) {
+        for tab in &mut tabs.items {
+            let Some(project_id) = tab.key.strip_prefix("crew:") else {
+                continue;
+            };
+            if project_id == "home" {
+                continue;
+            }
+            tab.badge = self
+                .replying(project_id)
+                .then(|| crate::shell::navigation::Badge {
+                    count: 1,
+                    unseen: 0,
+                    progress: None,
+                    tooltip: "Copilot is replying".into(),
+                });
+        }
+    }
+
+    pub(super) fn tools_enabled(&self, project_id: &str) -> bool {
+        self.allow_tools.get(project_id).copied().unwrap_or(false)
+    }
+
+    pub(super) fn set_tools_enabled(
+        &mut self,
+        project_id: String,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if enabled {
+            self.allow_tools.insert(project_id, true);
+        } else {
+            self.allow_tools.remove(&project_id);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn scroll_handle_for(&self, project_id: &str) -> &ScrollHandle {
+        self.scroll_handles
+            .get(project_id)
+            .unwrap_or(&self.conversation_scroll)
+    }
+
+    pub(super) fn active_scroll_handle(&self) -> &ScrollHandle {
+        self.selected
+            .as_deref()
+            .and_then(|id| self.scroll_handles.get(id))
+            .unwrap_or(&self.conversation_scroll)
+    }
+
     pub(super) fn select(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected.as_ref() == Some(&id) {
+            if !self.scroll_handles.contains_key(&id) {
+                self.scroll_handles.entry(id).or_default();
+                self.scroll_to_end = true;
+                cx.notify();
+            }
             return;
         }
         // A draft belongs to its project; it never travels to another conversation.
@@ -554,6 +621,8 @@ impl CrewView {
         let restored = self.drafts.remove(&id).unwrap_or_default();
         self.message
             .update(cx, |input, cx| input.set_value(restored, window, cx));
+        let first_visit = !self.scroll_handles.contains_key(&id);
+        self.scroll_handles.entry(id.clone()).or_default();
         self.selected = Some(id.clone());
         self.confirm = None;
         self.error = None;
@@ -561,7 +630,12 @@ impl CrewView {
         self.changes = None;
         self.reset_start = false;
         self.reset_start_form(window, cx);
-        self.scroll_to_end = true;
+        if first_visit {
+            self.scroll_to_end = true;
+        } else {
+            self.scroll_to_end = false;
+            self.follow_frames = 0;
+        }
         self.scan(cx);
         cx.notify();
     }
@@ -896,10 +970,26 @@ impl CrewView {
         guard: TurnGuard,
         cx: &mut Context<Self>,
     ) {
+        let Some(repo_root) = self
+            .projects
+            .iter()
+            .find(|p| p.id == project)
+            .map(|p| p.git_root.clone())
+        else {
+            let reply = Reply::Failed {
+                partial: String::new(),
+                reason: "Project folder is unavailable.".into(),
+            };
+            self.record(project.into(), session.id, request, reply, Some(guard), cx);
+            return;
+        };
+        let allow_tools = self.tools_enabled(project);
         let started = (self.starter)(turn::Request {
             account: session.account.clone(),
             model: session.model.clone(),
             prompt,
+            repo_root,
+            allow_tools,
         });
         let (turn, future) = match started {
             Ok(started) => started,
@@ -1216,18 +1306,45 @@ impl CrewView {
     ) -> crate::shell::navigation::Destination {
         let selected = self.selected.clone();
         let _ = cx;
+        let key = selected
+            .as_ref()
+            .map(|id| format!("crew:{id}"))
+            .unwrap_or_else(|| "crew:home".into());
+        let badge = selected.as_ref().and_then(|id| {
+            self.replying(id).then(|| crate::shell::navigation::Badge {
+                count: 1,
+                unseen: 0,
+                progress: None,
+                tooltip: "Copilot is replying".into(),
+            })
+        });
+        let avail_entity = entity.clone();
+        let avail_selected = selected.clone();
+        let close_entity = entity.clone();
+        let close_selected = selected.clone();
         crate::shell::navigation::Destination {
-            key: format!("crew:{selected:?}"),
+            key,
             label: self
                 .selected_project()
                 .map(|p| p.display_name.clone())
                 .unwrap_or_else(|| "The Crew".into()),
             section: Some(crate::app::Section::Crew),
-            badge: None,
-            available: std::rc::Rc::new(|_| true),
-            close: std::rc::Rc::new(|_| {}),
+            badge,
+            available: std::rc::Rc::new(move |cx| match &avail_selected {
+                Some(id) => avail_entity.read(cx).has_project(id),
+                None => true,
+            }),
+            close: std::rc::Rc::new(move |cx| {
+                if let Some(id) = &close_selected {
+                    close_entity.update(cx, |view, _| {
+                        view.scroll_handles.remove(id);
+                        if view.selected.as_deref() == Some(id.as_str()) {
+                            view.scroll_to_end = true;
+                        }
+                    });
+                }
+            }),
             restore: std::rc::Rc::new(move |window, cx| {
-                let _ = window;
                 entity.update(cx, |view, cx| {
                     if let Some(id) = &selected {
                         view.select(id.clone(), window, cx);

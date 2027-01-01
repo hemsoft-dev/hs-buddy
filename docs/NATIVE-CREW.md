@@ -31,8 +31,11 @@ also after a conversation is cleared. A conversation keeps its account and model
 start again.
 
 Replies come from the same assistant as Copilot Chat: the bundled Copilot runtime,
-signed in as the conversation's account through `gh`, with no tools. It cannot edit
-files, run commands or post to GitHub. Each message sends Electron's context line,
+signed in as the conversation's account through `gh`. Tools are disabled by default
+(`DenyAllHandler`). Users can explicitly opt in per project to allow repository-scoped
+file read/write tools pinned to that project's Git root; shell commands, network/URL
+requests, sandbox bypasses, and paths outside the project repository remain denied.
+Each message sends Electron's context line,
 `Project: owner/repo at <path>`, followed by the conversation as stored when the reply
 starts (including turns another window added), so one project's conversation never
 reaches another's. Enter sends; Shift+Enter adds a

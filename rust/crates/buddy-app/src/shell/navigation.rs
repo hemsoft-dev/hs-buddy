@@ -94,6 +94,19 @@ impl Tabs {
         }
         self.select(&key);
     }
+    /// Add or update a tracked tab without switching away from the currently
+    /// active tab (used when launching concurrent background Copilot runs).
+    pub fn open_background(&mut self, destination: Destination) {
+        let key = destination.key.clone();
+        if let Some(existing) = self.items.iter_mut().find(|tab| tab.key == key) {
+            *existing = destination;
+        } else {
+            self.items.push(destination);
+        }
+        if self.active.is_none() {
+            self.active = Some(key);
+        }
+    }
     pub fn select(&mut self, key: &str) {
         if self.active.as_deref() == Some(key) || !self.items.iter().any(|tab| tab.key == key) {
             return;

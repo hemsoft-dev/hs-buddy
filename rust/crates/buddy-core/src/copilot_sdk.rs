@@ -2,15 +2,380 @@
 //! and a dedicated owned state directory, separate from the session reader.
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
-use github_copilot_sdk::handler::{ApproveAllHandler, DenyAllHandler};
+use async_trait::async_trait;
+use github_copilot_sdk::handler::{
+    ApproveAllHandler, DenyAllHandler, PermissionHandler, PermissionResult,
+};
+use github_copilot_sdk::mode::ToolSet;
 use github_copilot_sdk::session::Session;
-use github_copilot_sdk::types::{SessionConfig, SessionEvent};
+use github_copilot_sdk::types::{
+    PermissionRequestData, PermissionRequestKind, RequestId, SessionConfig, SessionEvent, SessionId,
+};
 use github_copilot_sdk::{CliProgram, Client, ClientMode, ClientOptions, LogLevel, Transport};
 
 use crate::copilot_runs::{Execution, Failure, Phase, RunKey};
+
+/// Explicit Copilot SDK tool permission policy for a session.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ToolPolicy {
+    /// Default read-only mode: `DenyAllHandler` and empty `available_tools`.
+    #[default]
+    Disabled,
+    /// Interactive opt-in mode (`ApproveAllHandler`), matching Electron chat.
+    AllowAll,
+    /// Repository-scoped opt-in mode for PR reviews (`read_only: true`) and Crew
+    /// sessions (`read_only: false`). Pins `working_directory` to the canonical
+    /// repository root and enforces path containment in [`ScopedRepoPermissionHandler`].
+    ScopedRepo { repo_root: PathBuf, read_only: bool },
+}
+
+/// Resolves a local repository checkout under a configured GitHub account's
+/// `repo_root`, ensuring `repo` is a single normal path segment and the resolved
+/// directory stays canonically contained inside `repo_root`.
+pub fn resolve_account_repo_path(
+    config: &crate::config::AppConfig,
+    account: &str,
+    owner: Option<&str>,
+    repo: &str,
+) -> Option<PathBuf> {
+    let repo = repo.trim();
+    if repo.is_empty()
+        || repo.chars().any(char::is_control)
+        || repo.contains('/')
+        || repo.contains('\\')
+    {
+        return None;
+    }
+    let mut comps = Path::new(repo).components();
+    if !matches!(comps.next(), Some(Component::Normal(_))) || comps.next().is_some() {
+        return None;
+    }
+    let account_trimmed = account.trim();
+    let owner_trimmed = owner.map(str::trim).filter(|o| !o.is_empty());
+    let has_root = |entry: &&crate::config::GitHubAccount| {
+        entry
+            .repo_root
+            .as_deref()
+            .is_some_and(|r| !r.trim().is_empty())
+    };
+    let matched = if let Some(org) = owner_trimmed {
+        // When a PR owner/org is known, require the org to match so a shared
+        // username across multiple orgs never resolves the wrong checkout.
+        config
+            .github
+            .accounts
+            .iter()
+            .filter(has_root)
+            .find(|entry| {
+                !account_trimmed.is_empty()
+                    && entry.username.eq_ignore_ascii_case(account_trimmed)
+                    && entry.org.eq_ignore_ascii_case(org)
+            })
+            .or_else(|| {
+                config
+                    .github
+                    .accounts
+                    .iter()
+                    .filter(has_root)
+                    .find(|entry| entry.org.eq_ignore_ascii_case(org))
+            })
+    } else {
+        config
+            .github
+            .accounts
+            .iter()
+            .filter(has_root)
+            .find(|entry| {
+                !account_trimmed.is_empty() && entry.username.eq_ignore_ascii_case(account_trimmed)
+            })
+    }?;
+    let root_raw = matched.repo_root.as_deref()?.trim();
+    let canonical_root = std::fs::canonicalize(root_raw).ok()?;
+    if !canonical_root.is_dir() {
+        return None;
+    }
+    let candidate = canonical_root.join(repo);
+    if !candidate.is_dir() {
+        return None;
+    }
+    let canonical_candidate = std::fs::canonicalize(&candidate).ok()?;
+    canonical_candidate
+        .starts_with(&canonical_root)
+        .then_some(canonical_candidate)
+}
+
+/// Permission handler enforcing repository path containment for opt-in scoped
+/// PR review (`read_only = true`) and Crew (`read_only = false`) tool sessions.
+#[derive(Debug, Clone)]
+pub struct ScopedRepoPermissionHandler {
+    canonical_root: PathBuf,
+    read_only: bool,
+}
+
+impl ScopedRepoPermissionHandler {
+    pub fn new(canonical_root: PathBuf, read_only: bool) -> Self {
+        Self {
+            canonical_root,
+            read_only,
+        }
+    }
+
+    pub fn evaluate(&self, data: &PermissionRequestData) -> PermissionResult {
+        let payload = serde_json::Value::from(data);
+        let flag = |key: &str| {
+            data.extra
+                .get(key)
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+                || payload
+                    .get(key)
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false)
+        };
+        if data.managed_approval_required == Some(true) || flag("managedApprovalRequired") {
+            return PermissionResult::reject(Some(
+                "Managed policy requires explicit approval; request denied.".into(),
+            ));
+        }
+        if flag("requestSandboxBypass") {
+            return PermissionResult::reject(Some(
+                "Sandbox bypass denied by repository-scoped tool policy.".into(),
+            ));
+        }
+        let kind = data.kind;
+        let paths = collect_request_paths(&payload);
+        match kind {
+            Some(PermissionRequestKind::Read) => {
+                if paths.is_empty()
+                    || !paths
+                        .iter()
+                        .all(|p| path_within_root(&self.canonical_root, p, false, false))
+                {
+                    return PermissionResult::reject(Some(
+                        "Read denied: path is outside the scoped repository.".into(),
+                    ));
+                }
+                PermissionResult::approve_once()
+            }
+            Some(PermissionRequestKind::Write) => {
+                if self.read_only {
+                    return PermissionResult::reject(Some(
+                        "Write denied: session is scoped to read-only repository tools.".into(),
+                    ));
+                }
+                if paths.is_empty()
+                    || !paths
+                        .iter()
+                        .all(|p| path_within_root(&self.canonical_root, p, true, true))
+                {
+                    return PermissionResult::reject(Some(
+                        "Write denied: path is outside the scoped repository or inside .git."
+                            .into(),
+                    ));
+                }
+                PermissionResult::approve_once()
+            }
+            Some(PermissionRequestKind::Shell) => PermissionResult::reject(Some(
+                "Shell denied: repository-scoped tool policy permits in-repo file tools only."
+                    .into(),
+            )),
+            _ => PermissionResult::reject(Some(
+                "Tool permission denied by repository-scoped policy.".into(),
+            )),
+        }
+    }
+}
+
+#[async_trait]
+impl PermissionHandler for ScopedRepoPermissionHandler {
+    async fn handle(
+        &self,
+        _session_id: SessionId,
+        _request_id: RequestId,
+        data: PermissionRequestData,
+    ) -> PermissionResult {
+        self.evaluate(&data)
+    }
+}
+
+fn collect_request_paths(value: &serde_json::Value) -> Vec<String> {
+    // Covers SDK 1.0.35 wire fields (`PermissionRequestRead::path` / `resolvedPath`,
+    // `PermissionRequestWrite::fileName` / `resolvedPath` / `fileEdits[].{before,after}.path`)
+    // plus fallback path keys.
+    const SINGLE_KEYS: [&str; 12] = [
+        "path",
+        "resolvedPath",
+        "fileName",
+        "file_name",
+        "filePath",
+        "file_path",
+        "file",
+        "targetPath",
+        "destination",
+        "cwd",
+        "workingDirectory",
+        "directory",
+    ];
+    const LIST_KEYS: [&str; 3] = ["paths", "files", "possiblePaths"];
+    let mut out = Vec::new();
+    let Some(obj) = value.as_object() else {
+        return out;
+    };
+    for key in SINGLE_KEYS {
+        if let Some(s) = obj.get(key).and_then(serde_json::Value::as_str) {
+            out.push(s.to_owned());
+        }
+    }
+    for key in LIST_KEYS {
+        if let Some(arr) = obj.get(key).and_then(serde_json::Value::as_array) {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    out.push(s.to_owned());
+                }
+            }
+        }
+    }
+    collect_file_edit_paths(obj, &mut out);
+    out
+}
+
+fn collect_file_edit_paths(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    out: &mut Vec<String>,
+) {
+    for key in ["fileEdits", "file_edits"] {
+        let Some(arr) = obj.get(key).and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        for edit in arr {
+            let Some(edit_obj) = edit.as_object() else {
+                continue;
+            };
+            for direct in [
+                "path",
+                "oldPath",
+                "newPath",
+                "fileName",
+                "filePath",
+                "resolvedPath",
+            ] {
+                if let Some(s) = edit_obj.get(direct).and_then(serde_json::Value::as_str) {
+                    out.push(s.to_owned());
+                }
+            }
+            for side in ["before", "after"] {
+                match edit_obj.get(side) {
+                    Some(serde_json::Value::String(s)) => out.push(s.clone()),
+                    Some(serde_json::Value::Object(side_obj)) => {
+                        for field in ["path", "resolvedPath", "fileName", "filePath"] {
+                            if let Some(s) = side_obj.get(field).and_then(serde_json::Value::as_str)
+                            {
+                                out.push(s.to_owned());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn contains_git_dir(path: &Path) -> bool {
+    path.components().any(|c| {
+        if let Component::Normal(segment) = c {
+            segment
+                .to_string_lossy()
+                .trim_end_matches(['.', ' '])
+                .eq_ignore_ascii_case(".git")
+        } else {
+            false
+        }
+    })
+}
+
+fn path_within_root(
+    canonical_root: &Path,
+    raw: &str,
+    allow_nonexistent: bool,
+    forbid_git_dir: bool,
+) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    let raw_path = Path::new(trimmed);
+    if raw_path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return false;
+    }
+    let joined = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        canonical_root.join(raw_path)
+    };
+    if forbid_git_dir && contains_git_dir(&joined) {
+        return false;
+    }
+    if let Ok(canon) = std::fs::canonicalize(&joined) {
+        if forbid_git_dir && contains_git_dir(&canon) {
+            return false;
+        }
+        return canon.starts_with(canonical_root);
+    }
+    if !allow_nonexistent {
+        return false;
+    }
+    // Walk up from `joined` to the nearest existing ancestor. If any component
+    // along the tail has symlink metadata (e.g. a dangling symlink), reject it.
+    // Canonicalizing the nearest existing ancestor handles non-verbatim Windows
+    // absolute paths (like `C:\repo\new.rs`) against verbatim `\\?\C:\repo`.
+    let mut cursor = joined.as_path();
+    let mut tail = Vec::new();
+    loop {
+        if let Ok(meta) = std::fs::symlink_metadata(cursor) {
+            if meta.file_type().is_symlink() {
+                return false;
+            }
+            let Ok(canon_ancestor) = std::fs::canonicalize(cursor) else {
+                return false;
+            };
+            if !canon_ancestor.starts_with(canonical_root) {
+                return false;
+            }
+            if forbid_git_dir && contains_git_dir(&canon_ancestor) {
+                return false;
+            }
+            let mut probe = canon_ancestor;
+            for part in tail.into_iter().rev() {
+                probe.push(part);
+                if forbid_git_dir && contains_git_dir(&probe) {
+                    return false;
+                }
+                if let Ok(meta) = std::fs::symlink_metadata(&probe)
+                    && meta.file_type().is_symlink()
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+        let Some(name) = cursor.file_name() else {
+            return false;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            return false;
+        };
+        cursor = parent;
+    }
+}
 
 /// Owns one isolated SDK child. Session handles may retain SDK client clones;
 /// dropping this owner still terminates its child instead of awaiting those
@@ -68,10 +433,25 @@ impl AssistantRuntime {
         model: &str,
         allow_tools: bool,
     ) -> Result<Session, Failure> {
+        let policy = if allow_tools {
+            ToolPolicy::AllowAll
+        } else {
+            ToolPolicy::Disabled
+        };
+        self.create_session_with_policy(account, model, &policy)
+            .await
+    }
+
+    pub async fn create_session_with_policy(
+        &self,
+        account: &str,
+        model: &str,
+        policy: &ToolPolicy,
+    ) -> Result<Session, Failure> {
         if !crate::copilot_runs::account_slug(account) {
             return Err(Failure::InvalidContext);
         }
-        let mut config = session_config_with_tools(model, allow_tools)?;
+        let mut config = session_config_with_policy(model, policy)?;
         if let Some(fixture) = &self.fixture {
             fixture.identity(account, Some(model))?;
             config.provider = Some(fixture.provider());
@@ -326,18 +706,65 @@ pub fn session_config(model: &str) -> Result<SessionConfig, Failure> {
 /// Session configuration supporting Electron's `ApproveAllHandler` tool mode when
 /// `allow_tools` is enabled, or read-only `DenyAllHandler` when disabled.
 pub fn session_config_with_tools(model: &str, allow_tools: bool) -> Result<SessionConfig, Failure> {
+    let policy = if allow_tools {
+        ToolPolicy::AllowAll
+    } else {
+        ToolPolicy::Disabled
+    };
+    session_config_with_policy(model, &policy)
+}
+
+/// Session configuration honoring an explicit [`ToolPolicy`], including
+/// repository-scoped working directory and [`ScopedRepoPermissionHandler`].
+pub fn session_config_with_policy(
+    model: &str,
+    policy: &ToolPolicy,
+) -> Result<SessionConfig, Failure> {
     if model.is_empty() || model.len() > 256 || model.chars().any(char::is_control) {
         return Err(Failure::InvalidContext);
     }
-    let mut config = if allow_tools {
-        SessionConfig::default().with_permission_handler(std::sync::Arc::new(ApproveAllHandler))
-    } else {
-        SessionConfig::default().with_permission_handler(std::sync::Arc::new(DenyAllHandler))
+    let mut config = match policy {
+        ToolPolicy::Disabled => {
+            let mut c = SessionConfig::default().with_permission_handler(Arc::new(DenyAllHandler));
+            c.available_tools = Some(vec![]);
+            c
+        }
+        ToolPolicy::AllowAll => {
+            let mut c =
+                SessionConfig::default().with_permission_handler(Arc::new(ApproveAllHandler));
+            let tools = ToolSet::new()
+                .add_builtin("*")
+                .and_then(|set| set.add_mcp("*"))
+                .and_then(|set| set.add_custom("*"))
+                .map_err(|_| Failure::InvalidContext)?
+                .into_vec();
+            c.available_tools = Some(tools);
+            c
+        }
+        ToolPolicy::ScopedRepo {
+            repo_root,
+            read_only,
+        } => {
+            let canonical =
+                std::fs::canonicalize(repo_root).map_err(|_| Failure::InvalidContext)?;
+            if !canonical.is_dir() {
+                return Err(Failure::InvalidContext);
+            }
+            let mut c = SessionConfig::default().with_permission_handler(Arc::new(
+                ScopedRepoPermissionHandler::new(canonical.clone(), *read_only),
+            ));
+            c.working_directory = Some(canonical);
+            let tools = ToolSet::new()
+                .add_builtin("*")
+                .map_err(|_| Failure::InvalidContext)?
+                .into_vec();
+            c.available_tools = Some(tools);
+            c
+        }
     };
     config.model = Some(model.to_owned());
     config.allowed_models = Some(vec![model.to_owned()]);
     config.streaming = Some(true);
-    config.available_tools = if allow_tools { None } else { Some(vec![]) };
     Ok(config)
 }
 
@@ -531,5 +958,253 @@ mod tests {
         assert_eq!(config.available_tools, Some(vec![]));
         assert_eq!(config.allowed_models, Some(vec!["gpt-4.1".to_owned()]));
         assert_eq!(config.streaming, Some(true));
+    }
+
+    #[test]
+    fn scoped_repo_policy_pins_working_directory_and_enforces_containment() {
+        use github_copilot_sdk::types::PermissionDecision;
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let in_file = root.path().join("README.md");
+        let out_file = outside.path().join("secret.txt");
+        std::fs::write(&in_file, "ok").unwrap();
+        std::fs::write(&out_file, "nope").unwrap();
+
+        let cfg = session_config_with_policy(
+            "gpt-4.1",
+            &ToolPolicy::ScopedRepo {
+                repo_root: root.path().to_path_buf(),
+                read_only: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.working_directory,
+            Some(std::fs::canonicalize(root.path()).unwrap())
+        );
+        // ClientMode::Empty requires an explicit source-qualified available_tools list.
+        assert_eq!(cfg.available_tools, Some(vec!["builtin:*".to_owned()]));
+        let allow_all_cfg = session_config_with_policy("gpt-4.1", &ToolPolicy::AllowAll).unwrap();
+        assert_eq!(
+            allow_all_cfg.available_tools,
+            Some(vec![
+                "builtin:*".to_owned(),
+                "mcp:*".to_owned(),
+                "custom:*".to_owned()
+            ])
+        );
+
+        // Non-existent repo root is rejected.
+        assert!(matches!(
+            session_config_with_policy(
+                "gpt-4.1",
+                &ToolPolicy::ScopedRepo {
+                    repo_root: root.path().join("does-not-exist"),
+                    read_only: true,
+                }
+            ),
+            Err(Failure::InvalidContext)
+        ));
+
+        let canon_root = std::fs::canonicalize(root.path()).unwrap();
+        let ro = ScopedRepoPermissionHandler::new(canon_root.clone(), true);
+        let rw = ScopedRepoPermissionHandler::new(canon_root, false);
+
+        let is_approved = |res: PermissionResult| {
+            matches!(
+                res,
+                PermissionResult::Decision {
+                    decision: PermissionDecision::ApproveOnce(_),
+                    ..
+                }
+            )
+        };
+        let req = |kind: PermissionRequestKind, extra: serde_json::Value| PermissionRequestData {
+            kind: Some(kind),
+            extra,
+            ..Default::default()
+        };
+
+        // Read-only (PR review): uses SDK PermissionRequestRead (`path`, `resolvedPath`).
+        assert!(is_approved(ro.evaluate(&req(
+            PermissionRequestKind::Read,
+            json!({"permissionRequest": {"path": "README.md", "resolvedPath": in_file.to_string_lossy()}})
+        ))));
+        assert!(!is_approved(ro.evaluate(&req(
+            PermissionRequestKind::Read,
+            json!({"permissionRequest": {"path": out_file.to_string_lossy()}})
+        ))));
+        assert!(!is_approved(ro.evaluate(&req(
+            PermissionRequestKind::Read,
+            json!({"permissionRequest": {"path": "../secret.txt"}})
+        ))));
+        assert!(!is_approved(ro.evaluate(&req(
+            PermissionRequestKind::Write,
+            json!({"permissionRequest": {"fileName": "README.md"}})
+        ))));
+        assert!(!is_approved(ro.evaluate(&req(
+            PermissionRequestKind::Shell,
+            json!({"permissionRequest": {"fullCommandText": "git status", "possiblePaths": [], "possibleUrls": []}})
+        ))));
+        // Managed policy (top-level or nested) and sandbox bypass always block auto-approval.
+        let mut managed = req(
+            PermissionRequestKind::Read,
+            json!({"permissionRequest": {"path": "README.md"}}),
+        );
+        managed.managed_approval_required = Some(true);
+        assert!(!is_approved(ro.evaluate(&managed)));
+        assert!(!is_approved(ro.evaluate(&req(
+            PermissionRequestKind::Read,
+            json!({"permissionRequest": {"path": "README.md", "managedApprovalRequired": true}})
+        ))));
+        assert!(!is_approved(rw.evaluate(&req(
+            PermissionRequestKind::Write,
+            json!({"permissionRequest": {"fileName": "src/new.rs", "requestSandboxBypass": true}})
+        ))));
+
+        // Read-write (Crew): uses SDK PermissionRequestWrite (`fileName`, `resolvedPath`), denies Shell.
+        assert!(is_approved(rw.evaluate(&req(
+            PermissionRequestKind::Write,
+            json!({"permissionRequest": {"fileName": "src/new_file.rs"}})
+        ))));
+        // Non-verbatim ordinary absolute path for a new file (common on Windows) must also be approved.
+        let abs_new = root.path().join("src").join("abs_new_file.rs");
+        let abs_new_str = abs_new.to_string_lossy().to_string();
+        let plain_abs_new = abs_new_str.strip_prefix(r"\\?\").unwrap_or(&abs_new_str);
+        assert!(is_approved(rw.evaluate(&req(
+            PermissionRequestKind::Write,
+            json!({"permissionRequest": {"fileName": plain_abs_new}})
+        ))));
+        assert!(is_approved(rw.evaluate(&req(
+            PermissionRequestKind::Write,
+            json!({"permissionRequest": {"fileName": "README.md", "resolvedPath": in_file.to_string_lossy()}})
+        ))));
+        assert!(!is_approved(rw.evaluate(&req(
+            PermissionRequestKind::Write,
+            json!({"permissionRequest": {"fileName": out_file.to_string_lossy()}})
+        ))));
+        assert!(!is_approved(rw.evaluate(&req(
+            PermissionRequestKind::Write,
+            json!({"permissionRequest": {"fileName": "README.md", "resolvedPath": out_file.to_string_lossy()}})
+        ))));
+        assert!(!is_approved(rw.evaluate(&req(
+            PermissionRequestKind::Shell,
+            json!({"permissionRequest": {"fullCommandText": "cat ~/.ssh/id_rsa", "possiblePaths": [], "possibleUrls": []}})
+        ))));
+        // Writes inside `.git` (config, hooks, case/trailing-dot variants) are always denied.
+        for git_target in [
+            ".git/config",
+            ".git/hooks/pre-commit",
+            ".GIT/config",
+            ".git./config",
+            "sub/.git/config",
+        ] {
+            assert!(
+                !is_approved(rw.evaluate(&req(
+                    PermissionRequestKind::Write,
+                    json!({"permissionRequest": {"fileName": git_target}})
+                ))),
+                "expected write to {git_target} to be denied"
+            );
+        }
+        // Move/rename edits in `fileEdits` must validate BOTH `before.path` and `after.path`.
+        let in_dest = root.path().join("moved.md");
+        assert!(is_approved(rw.evaluate(&req(
+            PermissionRequestKind::Write,
+            json!({
+                "permissionRequest": {
+                    "fileName": "README.md",
+                    "fileEdits": [{
+                        "before": {"path": in_file.to_string_lossy()},
+                        "after": {"path": in_dest.to_string_lossy()}
+                    }]
+                }
+            })
+        ))));
+        assert!(!is_approved(rw.evaluate(&req(
+            PermissionRequestKind::Write,
+            json!({
+                "permissionRequest": {
+                    "fileName": "README.md",
+                    "fileEdits": [{
+                        "before": {"path": in_file.to_string_lossy()},
+                        "after": {"path": out_file.to_string_lossy()}
+                    }]
+                }
+            })
+        ))));
+        assert!(!is_approved(rw.evaluate(&req(
+            PermissionRequestKind::Write,
+            json!({
+                "permissionRequest": {
+                    "fileName": "README.md",
+                    "fileEdits": [{
+                        "before": {"path": out_file.to_string_lossy()},
+                        "after": {"path": in_dest.to_string_lossy()}
+                    }]
+                }
+            })
+        ))));
+        let git_hook = root.path().join(".git").join("hooks").join("pre-commit");
+        assert!(!is_approved(rw.evaluate(&req(
+            PermissionRequestKind::Write,
+            json!({
+                "permissionRequest": {
+                    "fileName": "README.md",
+                    "fileEdits": [{
+                        "before": {"path": in_file.to_string_lossy()},
+                        "after": {"path": git_hook.to_string_lossy()}
+                    }]
+                }
+            })
+        ))));
+        // Dangling symlink pointing outside the repo must be rejected on write.
+        let dangling = root.path().join("escape-link");
+        let outside_missing = outside.path().join("created-outside.txt");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside_missing, &dangling).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&outside_missing, &dangling).is_ok();
+        if linked {
+            assert!(!is_approved(rw.evaluate(&req(
+                PermissionRequestKind::Write,
+                json!({"permissionRequest": {"fileName": "escape-link"}})
+            ))));
+        }
+    }
+
+    #[test]
+    fn resolve_account_repo_path_rejects_traversal_and_matches_configured_root() {
+        let base_a = tempfile::tempdir().unwrap();
+        let base_b = tempfile::tempdir().unwrap();
+        let repo_a = base_a.path().join("hs-buddy");
+        let repo_b = base_b.path().join("hs-buddy");
+        std::fs::create_dir(&repo_a).unwrap();
+        std::fs::create_dir(&repo_b).unwrap();
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.github.accounts = vec![
+            crate::config::GitHubAccount {
+                username: "HemSoft".into(),
+                org: "org-a".into(),
+                repo_root: Some(base_a.path().to_string_lossy().into_owned()),
+                usage_provider: None,
+                extra: Default::default(),
+            },
+            crate::config::GitHubAccount {
+                username: "HemSoft".into(),
+                org: "org-b".into(),
+                repo_root: Some(base_b.path().to_string_lossy().into_owned()),
+                usage_provider: None,
+                extra: Default::default(),
+            },
+        ];
+        // Shared username across two orgs must resolve the PR owner's org root.
+        let resolved_b =
+            resolve_account_repo_path(&cfg, "HemSoft", Some("org-b"), "hs-buddy").unwrap();
+        assert_eq!(resolved_b, std::fs::canonicalize(&repo_b).unwrap());
+        assert!(resolve_account_repo_path(&cfg, "HemSoft", Some("org-c"), "hs-buddy").is_none());
+        assert!(resolve_account_repo_path(&cfg, "HemSoft", None, "../escape").is_none());
+        assert!(resolve_account_repo_path(&cfg, "HemSoft", None, "sub/dir").is_none());
+        assert!(resolve_account_repo_path(&cfg, "HemSoft", None, "missing-repo").is_none());
     }
 }

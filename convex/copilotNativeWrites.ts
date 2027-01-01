@@ -165,18 +165,52 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+const NO_TOOLS_SENTENCE = 'You have no tools and must not change files or post comments.'
+const SCOPED_READ_TOOLS_SENTENCE =
+  'Read-only repository file tools are enabled for a local checkout of this repository, which may differ from the captured PR head; treat the captured JSON records below as authoritative for the PR diff, and do not change files, run shell commands, or post comments.'
+
+function normalizeReviewToolSentence(prompt: string): string {
+  return prompt.replaceAll(SCOPED_READ_TOOLS_SENTENCE, NO_TOOLS_SENTENCE)
+}
+
+function rerunPromptMatches(
+  source: { prompt: string; category?: string },
+  prompt: string
+): boolean {
+  if (source.prompt === prompt) return true
+  return (
+    source.category === 'pr-review' &&
+    normalizeReviewToolSentence(source.prompt) === normalizeReviewToolSentence(prompt)
+  )
+}
+
+function buildRerunMetadata(
+  source: { category?: string; metadata?: unknown },
+  sourceId: Id<'copilotResults'>,
+  account: string
+): Record<string, unknown> {
+  const baseMetadata: Record<string, unknown> = isRecord(source.metadata)
+    ? { ...source.metadata, ghAccount: account }
+    : { ghAccount: account }
+  if (source.category === 'pr-review') {
+    // A saved PR review re-run does not re-capture the GitHub PR diff at the
+    // original head SHA, so strip reviewedHeadSha and mark unverifiedHead so
+    // it cannot be published as a head-verified review.
+    delete baseMetadata.reviewedHeadSha
+    baseMetadata.rerunFromResultId = sourceId
+    baseMetadata.unverifiedHead = true
+  }
+  return baseMetadata
+}
+
 // Electron's re-run sends the saved prompt, category and metadata again; the
 // metadata's ghAccount chooses the account.
 async function rerunSource(ctx: MutationCtx, args: BeginArgs, sourceId: Id<'copilotResults'>) {
   const source = await ctx.db.get(sourceId)
   if (!source) throw new Error('The result to re-run no longer exists.')
-  if (source.prompt !== args.prompt) throw new Error('A re-run must send the saved prompt.')
-  // A native session cannot fetch a PR's diff, so its answer must never stand
-  // for a review of the saved head.
-  if (source.category === 'pr-review')
-    throw new Error('A PR review is re-run from its pull request, not from a saved result.')
-  const metadata: unknown = source.metadata
-  const raw = isRecord(metadata) ? metadata.ghAccount : undefined
+  if (!rerunPromptMatches(source, args.prompt))
+    throw new Error('A re-run must send the saved prompt.')
+  const raw = isRecord(source.metadata) ? source.metadata.ghAccount : undefined
   // A blank or padded saved login reads as the native client reads it:
   // trimmed, and unset when empty.
   const saved = typeof raw === 'string' ? raw.trim() : ''
@@ -184,11 +218,9 @@ async function rerunSource(ctx: MutationCtx, args: BeginArgs, sourceId: Id<'copi
     throw new Error('Re-run this result with its saved account.')
   return {
     category: source.category,
-    metadata: isRecord(metadata)
-      ? { ...metadata, ghAccount: args.account }
-      : { ghAccount: args.account },
-    // No AI Reviews entry: a native session has no tools to fetch the PR
-    // diff, so a re-run must not stand for a review of the saved head.
+    metadata: buildRerunMetadata(source, sourceId, args.account),
+    // Do not insert a synthetic prReviewRuns row on re-run: head freshness
+    // remains owned by PR capture flows.
   }
 }
 

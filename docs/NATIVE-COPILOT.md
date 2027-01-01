@@ -22,9 +22,12 @@ runtime.
 
 Each turn has an isolated temporary state directory and an explicit credential.
 The SDK cannot inherit ambient GitHub/provider credentials, preload settings,
-debug logging or automatic login. Sessions advertise no tools and deny tool
-permission requests. They cannot edit a checkout, run shell commands or post
-GitHub comments. SDK, Convex and WebSocket transport diagnostics are excluded from the app
+debug logging or automatic login. By default sessions advertise no tools and
+deny permission requests (`DenyAllHandler`). Users can explicitly opt into
+Copilot SDK tools per Chat conversation or opt into read-only repository file
+tools scoped to a configured local checkout for PR reviews and PR review
+re-runs (shell commands, file writes, and out-of-repo paths remain denied).
+SDK, Convex and WebSocket transport diagnostics are excluded from the app
 logger. Normal shutdown stops the owned process before removing its temporary
 state. Abrupt process termination can leave temporary files; this is not secure
 erasure. The verified executable cache remains available for later turns.
@@ -32,7 +35,9 @@ erasure. The verified executable cache remains available for later turns.
 ## Chat and saved results
 
 **Send message** keeps the turn in the current conversation. **Run and save**
-first creates a pending result and claims its send through Convex. A saved turn
+first creates a pending result and claims its send through Convex, opens a
+tracked result tab once claimed, and allows launching additional concurrent
+saved runs while earlier runs execute in the background. A saved turn
 cannot start inference before that acknowledgment. Request IDs and immutable
 completion digests prevent storage reconciliation from sending the prompt again.
 

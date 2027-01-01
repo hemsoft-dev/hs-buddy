@@ -62,17 +62,65 @@ test('a request without a category stays general and a captured review stays a P
   expect(results.map(row => row.category).sort()).toEqual(['general', 'pr-review'])
 })
 
-test('a PR review is never re-run from a saved result', async () => {
+test('a PR review can be re-run from a saved result while keeping its metadata and account guard', async () => {
   const t = convexTest(schema, modules)
   const source = await t.mutation(begin, { ...input, review })
+  const rerun = await t.mutation(begin, { ...input, requestId: rerunRequest, rerunOf: source.id })
+  expect(rerun).toMatchObject({ created: true, status: 'pending' })
+  // Another account is still refused for PR review re-runs.
   await expect(
-    t.mutation(begin, { ...input, requestId: rerunRequest, rerunOf: source.id })
-  ).rejects.toThrow('PR review')
+    t.mutation(begin, {
+      ...input,
+      account: 'other',
+      requestId: 'ee112233-4455-4677-8899-aabbccddeeff',
+      rerunOf: source.id,
+    })
+  ).rejects.toThrow('saved account')
   const { results, reviews } = await rows(t)
-  // Only the original result and its review run exist.
-  expect(results).toHaveLength(1)
+  // Two results exist, while prReviewRuns still records only the original captured review.
+  expect(results).toHaveLength(2)
   expect(reviews).toHaveLength(1)
-  expect(await t.query(api.copilotResults.countActive, {})).toEqual({ pending: 1, running: 0 })
+  const storedRerun = results.find(row => row._id === rerun.id)
+  expect(storedRerun).toMatchObject({
+    category: 'pr-review',
+    metadata: {
+      owner: review.owner,
+      repo: review.repo,
+      prNumber: review.prNumber,
+      ghAccount: input.account,
+      rerunFromResultId: source.id,
+      unverifiedHead: true,
+    },
+  })
+  expect(storedRerun?.metadata).not.toHaveProperty('reviewedHeadSha')
+  expect(await t.query(api.copilotResults.countActive, {})).toEqual({ pending: 2, running: 0 })
+})
+
+test('a PR review re-run accepts swapping only the built-in tool sentence and rejects arbitrary edits', async () => {
+  const t = convexTest(schema, modules)
+  const noTools = 'You have no tools and must not change files or post comments.'
+  const scopedTools =
+    'Read-only repository file tools are enabled for a local checkout of this repository, which may differ from the captured PR head; treat the captured JSON records below as authoritative for the PR diff, and do not change files, run shell commands, or post comments.'
+  const source = await t.mutation(begin, {
+    ...input,
+    prompt: `Review this PR. ${noTools}`,
+    review,
+  })
+  const swapped = await t.mutation(begin, {
+    ...input,
+    requestId: rerunRequest,
+    prompt: `Review this PR. ${scopedTools}`,
+    rerunOf: source.id,
+  })
+  expect(swapped).toMatchObject({ created: true, status: 'pending' })
+  await expect(
+    t.mutation(begin, {
+      ...input,
+      requestId: 'dd112233-4455-4677-8899-aabbccddeeff',
+      prompt: `Tampered prompt. ${scopedTools}`,
+      rerunOf: source.id,
+    })
+  ).rejects.toThrow('saved prompt')
 })
 
 test('a re-run of an Electron result keeps its metadata and category as saved', async () => {
