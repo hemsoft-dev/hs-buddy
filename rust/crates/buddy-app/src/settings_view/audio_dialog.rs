@@ -239,7 +239,7 @@ fn prompt_audio_file_linux(
                     Ok(response) => Ok(response
                         .uris()
                         .first()
-                        .and_then(|uri| uri.to_file_path().ok())),
+                        .and_then(|uri| file_uri_to_path(uri.as_str()))),
                     Err(ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled)) => {
                         Ok(None)
                     }
@@ -251,6 +251,12 @@ fn prompt_audio_file_linux(
         })
         .detach();
     rx
+}
+
+/// Converts a `file://` URI (returned by XDG Desktop Portal) into a local path.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(super) fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
+    reqwest::Url::parse(uri).ok()?.to_file_path().ok()
 }
 
 #[cfg(test)]
@@ -268,5 +274,16 @@ mod tests {
             assert!(globs.contains(&format!("*.{ext}")));
             assert!(globs.contains(&format!("*.{}", ext.to_ascii_uppercase())));
         }
+        #[cfg(unix)]
+        assert_eq!(
+            file_uri_to_path("file:///tmp/review%20chime.mp3"),
+            Some(PathBuf::from("/tmp/review chime.mp3"))
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            file_uri_to_path("file:///C:/Users/demo/review%20chime.mp3"),
+            Some(PathBuf::from("C:\\Users\\demo\\review chime.mp3"))
+        );
+        assert_eq!(file_uri_to_path("https://example.com/chime.mp3"), None);
     }
 }

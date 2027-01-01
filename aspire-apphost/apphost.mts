@@ -17,8 +17,11 @@ const convex = await builder
   .withRunScript('convex:dev')
 
 // Native GPUI desktop app is the default Aspire desktop target.
-// Set BUDDY_ASPIRE_NATIVE=0 to disable it when running Electron alone.
-if (process.env.BUDDY_ASPIRE_NATIVE !== '0') {
+// Skip it when BUDDY_ASPIRE_NATIVE=0, or when BUDDY_DEBUG_PORT is set for
+// Electron-only debugging/benchmarking unless BUDDY_ASPIRE_NATIVE=1 is explicit.
+const electronDebugOnly =
+  Boolean(process.env.BUDDY_DEBUG_PORT) && process.env.BUDDY_ASPIRE_NATIVE !== '1'
+if (process.env.BUDDY_ASPIRE_NATIVE !== '0' && !electronDebugOnly) {
   await builder
     .addJavaScriptApp('buddy-native', '..')
     .withBun({ install: false })

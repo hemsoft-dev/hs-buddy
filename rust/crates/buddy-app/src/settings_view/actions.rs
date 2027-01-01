@@ -142,7 +142,14 @@ impl SettingsView {
         let display = path.display().to_string();
         self.stop_preview();
         self.pending_fields.push(("sound".into(), display.clone()));
-        self.save_sound(display, cx);
+        if self.busy {
+            self.pending_sound_save = Some(display);
+            self.status =
+                Some("Audio file selected. Saving once the current operation finishes…".into());
+            cx.notify();
+        } else {
+            self.save_sound(display, cx);
+        }
     }
 
     pub(super) fn choose_path(&mut self, field: String, directories: bool, cx: &mut Context<Self>) {
@@ -197,6 +204,7 @@ impl SettingsView {
         if self.busy {
             return;
         }
+        self.pending_sound_save = None;
         self.stop_preview();
         self.busy = true;
         let path = value.trim().to_string();

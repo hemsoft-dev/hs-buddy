@@ -292,14 +292,17 @@ pub fn tempo_capex_cache_key(scope: &str, issue_key: &str) -> String {
     format!("tempo:capex:{scope}:{issue_key}")
 }
 
-/// Privacy-preserving coordinate bucket digest (~1 km resolution, matching
-/// Electron's `COORD_TOLERANCE = 0.01`) so saved weather coordinates never
-/// appear in plaintext inside `native-data-cache.json`.
-fn weather_coord_digest(latitude: f64, longitude: f64) -> String {
+/// Keyed SHA-256 coordinate bucket digest (~1 km resolution, matching
+/// Electron's `COORD_TOLERANCE = 0.01`). Keying with an OS-keychain secret
+/// prevents offline dictionary matching of persisted cache keys back to a city.
+fn weather_coord_digest(secret: &[u8; 32], domain: &[u8], latitude: f64, longitude: f64) -> String {
     use sha2::{Digest as _, Sha256};
     let lat_bucket = (latitude * 100.0).round() as i64;
     let lon_bucket = (longitude * 100.0).round() as i64;
     let mut hasher = Sha256::new();
+    hasher.update(secret);
+    hasher.update((domain.len() as u64).to_be_bytes());
+    hasher.update(domain);
     hasher.update(lat_bucket.to_be_bytes());
     hasher.update(lon_bucket.to_be_bytes());
     let digest = hasher.finalize();
@@ -311,17 +314,17 @@ fn weather_coord_digest(latitude: f64, longitude: f64) -> String {
     hex
 }
 
-pub fn weather_cache_key(latitude: f64, longitude: f64) -> String {
+pub fn weather_cache_key(secret: &[u8; 32], latitude: f64, longitude: f64) -> String {
     format!(
         "dashboard:weather:{}",
-        weather_coord_digest(latitude, longitude)
+        weather_coord_digest(secret, b"weather", latitude, longitude)
     )
 }
 
-pub fn pollen_cache_key(latitude: f64, longitude: f64) -> String {
+pub fn pollen_cache_key(secret: &[u8; 32], latitude: f64, longitude: f64) -> String {
     format!(
         "dashboard:pollen:{}",
-        weather_coord_digest(latitude, longitude)
+        weather_coord_digest(secret, b"pollen", latitude, longitude)
     )
 }
 

@@ -53,8 +53,10 @@ The [AppHost](../aspire-apphost/apphost.mts) starts Convex and `buddy-native`
 (`native:dev` with `.withOtlpExporter()`) by default when running `aspire run`
 from the repository. Set `BUDDY_ASPIRE_ELECTRON=1` to run the legacy Vite +
 Electron resource alongside native, or combine it with `BUDDY_ASPIRE_NATIVE=0`
-to run Electron alone. No endpoint or header value should be copied into
-qualification receipts or logs.
+to run Electron alone. Setting `BUDDY_DEBUG_PORT` (used by Electron CDP debug
+and startup measurement scripts) runs Electron alone unless
+`BUDDY_ASPIRE_NATIVE=1` is also set. No endpoint or header value should be
+copied into qualification receipts or logs.
 
 The [Rust OTLP SDK](https://docs.rs/opentelemetry-otlp/0.31.1/opentelemetry_otlp/)
 implements HTTP protobuf. The exporter protocol and signal URLs are explicit;

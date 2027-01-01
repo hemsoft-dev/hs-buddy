@@ -70,6 +70,12 @@ pub struct SettingsView {
     field_baselines: BTreeMap<String, String>,
     color_pickers: BTreeMap<&'static str, Entity<ColorPickerState>>,
     syncing_color_pickers: bool,
+    /// Color picker currently originating a drag/selection so `install_pending`
+    /// updates its `#RRGGBB` input without rewriting its HSLA sliders back from 8-bit hex.
+    skip_picker_sync: Option<&'static str>,
+    color_save_generation: u64,
+    /// Audio file chosen while another Settings operation was busy; saved once idle.
+    pending_sound_save: Option<String>,
     status: Option<String>,
     backend_warning: Option<String>,
     busy: bool,
@@ -156,6 +162,9 @@ impl SettingsView {
             field_baselines: BTreeMap::new(),
             color_pickers: BTreeMap::new(),
             syncing_color_pickers: false,
+            skip_picker_sync: None,
+            color_save_generation: 0,
+            pending_sound_save: None,
             status: None,
             backend_warning: None,
             busy: false,
@@ -252,7 +261,26 @@ impl SettingsView {
             }
             if let ColorPickerEvent::Change(Some(color)) = event {
                 let hex = appearance::hsla_to_hex(*color);
-                this.local(LocalEdit::Color(field, hex), cx);
+                // Show the updated hex in the text input immediately without
+                // writing back into the picker's HSLA sliders during a drag.
+                this.skip_picker_sync = Some(id);
+                this.pending_fields.push((id.into(), hex.clone()));
+                this.color_save_generation = this.color_save_generation.wrapping_add(1);
+                let generation = this.color_save_generation;
+                cx.notify();
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(150))
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        if this.color_save_generation != generation {
+                            return;
+                        }
+                        this.skip_picker_sync = Some(id);
+                        this.local(LocalEdit::Color(field, hex), cx);
+                    });
+                })
+                .detach();
             }
         })
         .detach();
@@ -302,7 +330,9 @@ impl SettingsView {
                 if stop_audio {
                     this.stop_preview();
                 }
-                if let Some(color_id) = &color_id {
+                if let Some(color_id) = &color_id
+                    && this.skip_picker_sync != Some(color_id.as_str())
+                {
                     let current = this.value(color_id, cx);
                     this.sync_color_picker(color_id, &current, window, cx);
                 }
@@ -333,6 +363,11 @@ impl SettingsView {
                 this.update(cx, |this, cx| {
                     let current_feedback = this.status.clone();
                     apply(this, value, cx);
+                    if !this.busy
+                        && let Some(path) = this.pending_sound_save.take()
+                    {
+                        this.save_sound(path, cx);
+                    }
                     if this.panel != origin {
                         this.status = current_feedback;
                     }
@@ -565,11 +600,19 @@ impl SettingsView {
                 }
             }
         }
+        let skip_picker = self.skip_picker_sync.take();
         for (id, value) in std::mem::take(&mut self.pending_fields) {
             if let Some(field) = self.fields.get(&id) {
+                let prev_skip = self.skip_picker_sync;
+                if skip_picker == Some(id.as_str()) {
+                    self.skip_picker_sync = skip_picker;
+                }
                 field.update(cx, |input, cx| input.set_value(value.clone(), window, cx));
+                self.skip_picker_sync = prev_skip;
             }
-            self.sync_color_picker(&id, &value, window, cx);
+            if skip_picker != Some(id.as_str()) {
+                self.sync_color_picker(&id, &value, window, cx);
+            }
         }
         if self.pending_key_clear {
             self.pending_key_clear = false;

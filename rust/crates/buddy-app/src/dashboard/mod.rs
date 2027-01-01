@@ -164,10 +164,17 @@ pub struct DashboardView {
     weather: Option<WeatherData>,
     weather_error: Option<String>,
     weather_location: WeatherLocation,
+    /// Keychain-held secret used to key persisted Weather/Pollen cache entries.
+    /// When unavailable (locked keychain or headless test), Weather/Pollen stay
+    /// in-memory only rather than writing unsalted coordinate digests to disk.
+    weather_cache_secret: Option<[u8; 32]>,
     /// Bumped whenever the location or an explicit weather request starts;
     /// responses carrying an older generation are ignored.
     weather_generation: u64,
     pollen_generation: u64,
+    /// Timestamp (ms since epoch) of the currently displayed Pollen snapshot,
+    /// used by scheduled ticks to detect 2-hour TTL expiry.
+    pollen_fetched_at_ms: Option<i64>,
     finance_generation: u64,
     copilot_generation: u64,
     /// UTC (year, month) the Copilot report was fetched for; a rollover refetches.
@@ -286,8 +293,10 @@ impl DashboardView {
             weather: None,
             weather_error: None,
             weather_location: weather::default_location(),
+            weather_cache_secret: None,
             weather_generation: 0,
             pollen_generation: 0,
+            pollen_fetched_at_ms: None,
             finance_generation: 0,
             copilot_generation: 0,
             copilot_period: None,
@@ -535,12 +544,24 @@ impl DashboardView {
         self.run(
             cx,
             async move {
-                tokio::task::spawn_blocking(secrets::try_load_weather_location)
-                    .await
-                    .unwrap_or_else(|err| Err(err.to_string()))
+                tokio::task::spawn_blocking(|| {
+                    let saved = secrets::try_load_weather_location();
+                    let cache_secret = secrets::load_or_create_weather_cache_key();
+                    (saved, cache_secret)
+                })
+                .await
+                .unwrap_or_else(|err| (Err(err.to_string()), Err(err.to_string())))
             },
-            |this, saved, cx| {
+            |this, (saved, cache_secret), cx| {
                 this.restore_pending = false;
+                match cache_secret {
+                    Ok(secret) => this.weather_cache_secret = Some(secret),
+                    Err(err) => {
+                        log::warn!(
+                            "weather/pollen disk cache disabled (keychain unavailable): {err}"
+                        );
+                    }
+                }
                 // An unreadable keychain is not an empty one: it may hold a
                 // newer city, so the legacy plaintext must not be written
                 // over it; it stays in the config for a later attempt.
@@ -632,12 +653,24 @@ impl DashboardView {
         self.weather_generation
     }
 
+    fn pollen_is_stale(&self, now_ms: i64) -> bool {
+        match self.pollen_fetched_at_ms {
+            None => true,
+            Some(fetched_at) => {
+                let age = now_ms.saturating_sub(fetched_at);
+                !(0..buddy_core::data_cache::POLLEN_TTL_MS).contains(&age)
+            }
+        }
+    }
+
     fn restore_cached_weather(&mut self, cx: &App) -> bool {
-        let Some(cache) = crate::data_cache::cache(cx) else {
+        let (Some(cache), Some(secret)) = (crate::data_cache::cache(cx), self.weather_cache_secret)
+        else {
             return false;
         };
         let now_ms = jiff::Timestamp::now().as_millisecond();
         let key = buddy_core::data_cache::weather_cache_key(
+            &secret,
             self.weather_location.latitude,
             self.weather_location.longitude,
         );
@@ -655,11 +688,13 @@ impl DashboardView {
     }
 
     fn restore_cached_pollen(&mut self, cx: &App) -> bool {
-        let Some(cache) = crate::data_cache::cache(cx) else {
+        let (Some(cache), Some(secret)) = (crate::data_cache::cache(cx), self.weather_cache_secret)
+        else {
             return false;
         };
         let now_ms = jiff::Timestamp::now().as_millisecond();
         let key = buddy_core::data_cache::pollen_cache_key(
+            &secret,
             self.weather_location.latitude,
             self.weather_location.longitude,
         );
@@ -667,11 +702,15 @@ impl DashboardView {
             return false;
         };
         self.pollen = Some(cached.data);
+        self.pollen_fetched_at_ms = Some(cached.fetched_at_ms);
         self.pollen_error = None;
         true
     }
 
     fn load_weather(&mut self, force: bool, cx: &mut Context<Self>) {
+        // Advance generation unconditionally so an earlier in-flight weather
+        // response can never overwrite a cache hit for a newly selected city.
+        let generation = self.next_weather_generation();
         if !force && self.restore_cached_weather(cx) {
             return;
         }
@@ -680,9 +719,13 @@ impl DashboardView {
         let location = self.weather_location.clone();
         let cache = crate::data_cache::cache(cx);
         let clear_gen = cache.as_ref().map(|c| c.clear_generation()).unwrap_or(0);
-        let cache_key =
-            buddy_core::data_cache::weather_cache_key(location.latitude, location.longitude);
-        let generation = self.next_weather_generation();
+        let cache_key = self.weather_cache_secret.map(|secret| {
+            buddy_core::data_cache::weather_cache_key(
+                &secret,
+                location.latitude,
+                location.longitude,
+            )
+        });
         self.run(
             cx,
             async move { weather::fetch_weather(&http, &location).await },
@@ -692,7 +735,7 @@ impl DashboardView {
                 }
                 match result {
                     Ok(data) => {
-                        if let Some(cache) = cache {
+                        if let (Some(cache), Some(cache_key)) = (cache, cache_key) {
                             let now_ms = jiff::Timestamp::now().as_millisecond();
                             let cached = buddy_core::data_cache::CachedWeather::from_weather(&data);
                             let write = cache.put(clear_gen, cache_key, &cached, now_ms);
@@ -741,7 +784,9 @@ impl DashboardView {
                     }
                 };
                 let force = std::mem::take(&mut this.pollen_force_pending);
-                if force || key != this.loaded_pollen_key || this.pollen.is_none() {
+                let now_ms = jiff::Timestamp::now().as_millisecond();
+                let stale = this.pollen.is_none() || this.pollen_is_stale(now_ms);
+                if force || key != this.loaded_pollen_key || stale {
                     this.fetch_pollen_with_key(key, force, cx);
                 }
             },
@@ -749,10 +794,14 @@ impl DashboardView {
     }
 
     fn fetch_pollen_with_key(&mut self, key: String, force: bool, cx: &mut Context<Self>) {
+        // Advance generation unconditionally so any in-flight pollen reply for a
+        // previous location or key cannot overwrite a fresh cache hit or cleared state.
+        self.pollen_generation += 1;
+        let generation = self.pollen_generation;
         self.loaded_pollen_key = key.clone();
         if key.trim().is_empty() {
-            self.pollen_generation += 1;
             self.pollen = None;
+            self.pollen_fetched_at_ms = None;
             self.pollen_error = None;
             return;
         }
@@ -766,9 +815,9 @@ impl DashboardView {
         );
         let cache = crate::data_cache::cache(cx);
         let clear_gen = cache.as_ref().map(|c| c.clear_generation()).unwrap_or(0);
-        let cache_key = buddy_core::data_cache::pollen_cache_key(lat, lon);
-        self.pollen_generation += 1;
-        let generation = self.pollen_generation;
+        let cache_key = self
+            .weather_cache_secret
+            .map(|secret| buddy_core::data_cache::pollen_cache_key(&secret, lat, lon));
         self.run(
             cx,
             async move { pollen::fetch_pollen(&http, lat, lon, &key).await },
@@ -778,16 +827,18 @@ impl DashboardView {
                 }
                 match result {
                     Ok(data) => {
-                        if let Some(cache) = cache {
-                            let now_ms = jiff::Timestamp::now().as_millisecond();
+                        let now_ms = jiff::Timestamp::now().as_millisecond();
+                        if let (Some(cache), Some(cache_key)) = (cache, cache_key) {
                             let write = cache.put(clear_gen, cache_key, &data, now_ms);
                             crate::data_cache::persist(write, cx);
                         }
                         this.pollen = Some(data);
+                        this.pollen_fetched_at_ms = Some(now_ms);
                         this.pollen_error = None;
                     }
                     Err(PollenError::NoApiKey) => {
                         this.pollen = None;
+                        this.pollen_fetched_at_ms = None;
                         this.pollen_error = None;
                     }
                     Err(PollenError::Message(message)) => this.pollen_error = Some(message),
@@ -1019,8 +1070,15 @@ impl DashboardView {
         self.lookup_in_flight = false;
         self.restored_location = None;
         self.weather_location = location;
+        // Synchronously invalidate any in-flight Weather or Pollen requests for
+        // the previous location before async credential lookups or cache hits run.
+        self.next_weather_generation();
+        self.pollen_generation = self.pollen_generation.wrapping_add(1);
+        self.pollen_key_generation = self.pollen_key_generation.wrapping_add(1);
+        self.pollen_force_pending = false;
         self.weather = None;
         self.pollen = None;
+        self.pollen_fetched_at_ms = None;
         self.persist_weather_location(cx);
         self.load_weather(false, cx);
         self.load_pollen(false, cx);
@@ -1276,6 +1334,7 @@ impl DashboardView {
         self.weather = None;
         self.weather_error = None;
         self.pollen = None;
+        self.pollen_fetched_at_ms = None;
         self.pollen_error = None;
         self.loaded_pollen_key.clear();
         self.pollen_force_pending = false;
@@ -1941,8 +2000,17 @@ mod tests {
             species: Vec::new(),
             health_recommendations: vec!["Stay indoors during peak hours.".into()],
         };
-        let weather_key = buddy_core::data_cache::weather_cache_key(loc.latitude, loc.longitude);
-        let pollen_key = buddy_core::data_cache::pollen_cache_key(loc.latitude, loc.longitude);
+        let secret = [0x42u8; 32];
+        let other_secret = [0x99u8; 32];
+        let weather_key =
+            buddy_core::data_cache::weather_cache_key(&secret, loc.latitude, loc.longitude);
+        let pollen_key =
+            buddy_core::data_cache::pollen_cache_key(&secret, loc.latitude, loc.longitude);
+        assert_ne!(
+            weather_key,
+            buddy_core::data_cache::weather_cache_key(&other_secret, loc.latitude, loc.longitude),
+            "cache keys must depend on the keychain secret"
+        );
         assert_eq!(
             buddy_core::data_cache::ttl_ms(&weather_key),
             buddy_core::data_cache::WEATHER_TTL_MS
@@ -1984,21 +2052,30 @@ mod tests {
 
         cx.update(|cx| {
             dashboard.update(cx, |view, cx| {
+                view.weather_cache_secret = Some(secret);
                 // Default auto-refresh intervals match Electron: Off (0) until opted in.
                 assert_eq!(view.weather_refresh.interval_minutes, 0);
                 assert_eq!(view.finance_refresh.interval_minutes, 0);
                 assert!(!view.weather_refresh.is_due());
                 assert!(!view.finance_refresh.is_due());
 
-                // Fresh cached weather (<30m) and pollen (<2h) hydrate without network fetches.
-                assert!(view.restore_cached_weather(cx));
+                // Fresh cached weather (<30m) and pollen (<2h) hydrate without network fetches
+                // AND advance request generations to invalidate earlier in-flight requests.
+                let prev_w_gen = view.weather_generation;
+                view.load_weather(false, cx);
+                assert_eq!(view.weather_generation, prev_w_gen + 1);
                 assert_eq!(view.weather.as_ref().unwrap().temperature, 72);
                 assert_eq!(view.weather.as_ref().unwrap().location_name, loc.name);
                 assert!(view.weather_refresh.last_refreshed.is_some());
 
+                let prev_p_gen = view.pollen_generation;
                 view.fetch_pollen_with_key("test-key".into(), false, cx);
+                assert_eq!(view.pollen_generation, prev_p_gen + 1);
                 assert_eq!(view.pollen.as_ref().unwrap().tree, 3);
-                assert_eq!(view.pollen_generation, 0);
+                assert!(!view.pollen_is_stale(now_ms));
+
+                // After the 2-hour TTL elapses, scheduled ticks detect staleness.
+                assert!(view.pollen_is_stale(now_ms + 76 * 60 * 1000));
             });
         });
 
