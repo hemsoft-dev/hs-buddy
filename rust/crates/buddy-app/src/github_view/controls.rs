@@ -100,6 +100,7 @@ impl GitHubView {
                     .label(label)
                     .tooltip(tooltip)
                     .selected(viewer_reacted)
+                    .toggled(viewer_reacted)
                     .disabled(disabled)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.prepare(

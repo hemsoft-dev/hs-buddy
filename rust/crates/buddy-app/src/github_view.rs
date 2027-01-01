@@ -630,11 +630,11 @@ impl GitHubView {
 
     /// Synchronously hydrate `self.data` from the preloaded disk cache so
     /// startup and route navigation show cached rows without a loading flash.
-    fn hydrate_from_cache(&mut self, cx: &App) {
+    fn hydrate_from_cache(&mut self, cx: &mut Context<Self>) {
         self.hydrate_from_cache_inner(false, cx);
     }
 
-    fn hydrate_from_cache_inner(&mut self, preserve_live_cursor: bool, cx: &App) {
+    fn hydrate_from_cache_inner(&mut self, preserve_live_cursor: bool, cx: &mut Context<Self>) {
         if self.data.is_some() {
             return;
         }
@@ -720,6 +720,9 @@ impl GitHubView {
         self.data = Some(page);
         self.data_from_disk_cache = true;
         self.remember_repo_display_names();
+        if self.active {
+            self.prefetch_visible_avatars(cx);
+        }
     }
 
     pub(super) fn prefetch_visible_avatars(&mut self, cx: &mut Context<Self>) {
