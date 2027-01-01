@@ -112,6 +112,7 @@ impl AutomationView {
         };
         self.form = None;
         self.selected_run = None;
+        self.expanded_outputs.clear();
         self.select_pane(pane, cx);
     }
 

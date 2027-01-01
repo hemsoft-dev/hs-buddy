@@ -73,6 +73,7 @@ pub(super) struct ResultsView {
     next: Option<String>,
     done: bool,
     loaded_more: bool,
+    live_window: Option<usize>,
     initialized: bool,
     list_loading: bool,
     detail_loading: bool,
@@ -121,6 +122,30 @@ fn status_label(status: Status) -> &'static str {
     }
 }
 
+/// Fetches one history batch starting at `RESULTS_BATCH_SIZE` and halving the
+/// requested size when Convex marks a page `SplitRequired` due to large
+/// documents, down to 1 row before returning `Error::InvalidResponse`.
+async fn fetch_history_batch<F, Fut>(
+    mut fetch: F,
+) -> Result<buddy_core::copilot_results::summaries::Page<ResultSummary>, Error>
+where
+    F: FnMut(u8) -> Fut,
+    Fut:
+        Future<Output = Result<buddy_core::copilot_results::summaries::Page<ResultSummary>, Error>>,
+{
+    let mut size = RESULTS_BATCH_SIZE;
+    loop {
+        let page = fetch(size).await?;
+        if page.can_append() {
+            return Ok(page);
+        }
+        if size <= 1 {
+            return Err(Error::InvalidResponse);
+        }
+        size = (size / 2).max(1);
+    }
+}
+
 impl ResultsView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let category = cx.new(|cx| InputState::new(window, cx).placeholder("Category"));
@@ -144,6 +169,7 @@ impl ResultsView {
             next: None,
             done: true,
             loaded_more: false,
+            live_window: None,
             initialized: false,
             list_loading: false,
             detail_loading: false,
@@ -176,13 +202,17 @@ impl ResultsView {
     }
 
     fn has_active_results(&self) -> bool {
+        let window = self
+            .live_window
+            .unwrap_or(RESULTS_BATCH_SIZE as usize)
+            .min(RESULTS_BATCH_SIZE as usize);
         self.selected
             .as_ref()
             .is_some_and(|r| matches!(r.status, Status::Pending | Status::Running))
             || self
                 .rows
                 .iter()
-                .take(RESULTS_BATCH_SIZE as usize)
+                .take(window)
                 .any(|row| matches!(row.status, Status::Pending | Status::Running))
     }
 
@@ -359,18 +389,13 @@ impl ResultsView {
             cx,
             Loading::List(ticket),
             async move {
-                let page = backend
-                    .history(cursor.as_deref(), RESULTS_BATCH_SIZE, &filter)
-                    .await?;
-                let page = if page.can_append() {
-                    page
-                } else {
-                    backend.history(cursor.as_deref(), 1, &filter).await?
-                };
-                if !page.can_append() {
-                    return Err(Error::InvalidResponse);
-                }
-                Ok(page)
+                fetch_history_batch(|size| {
+                    let backend = backend.clone();
+                    let cursor = cursor.clone();
+                    let filter = filter.clone();
+                    async move { backend.history(cursor.as_deref(), size, &filter).await }
+                })
+                .await
             },
             move |this, result, cx| {
                 if this.list_ticket != ticket {
@@ -416,25 +441,37 @@ impl ResultsView {
                 self.loaded_more = true;
             }
             LoadMode::LiveRefresh => {
-                let fresh_ids: std::collections::HashSet<String> =
-                    page.rows.iter().map(|r| r.id.clone()).collect();
-                let mut merged = page.rows;
-                if self.loaded_more {
-                    for row in std::mem::take(&mut self.rows) {
-                        if !fresh_ids.contains(&row.id) {
-                            merged.push(row);
-                        }
-                    }
-                    self.rows = merged;
-                    // Keep existing older cursor and `done` flag so `Load more` continues smoothly.
-                } else {
-                    self.rows = merged;
+                let fresh_len = page.rows.len();
+                self.live_window = Some(fresh_len);
+                if page.is_done || !self.loaded_more {
+                    self.rows = page.rows;
                     self.skipped = page.skipped;
                     self.next = Some(page.continue_cursor);
                     self.done = page.is_done;
+                    self.loaded_more = false;
+                } else {
+                    let fresh_ids: std::collections::HashSet<String> =
+                        page.rows.iter().map(|r| r.id.clone()).collect();
+                    let cutoff = page.rows.last().map(|r| r.created_at);
+                    let mut merged = page.rows;
+                    for row in std::mem::take(&mut self.rows) {
+                        if fresh_ids.contains(&row.id) {
+                            continue;
+                        }
+                        // Drop rows strictly newer than the refreshed batch's tail:
+                        // they were covered by the newest window and either deleted
+                        // or no longer match the active filter.
+                        if cutoff.is_some_and(|min_fresh_at| row.created_at > min_fresh_at) {
+                            continue;
+                        }
+                        merged.push(row);
+                    }
+                    self.rows = merged;
+                    // Keep existing older cursor and `done` flag so `Load more` continues smoothly.
                 }
             }
             LoadMode::Reset => {
+                self.live_window = Some(page.rows.len());
                 self.rows = page.rows;
                 self.skipped = page.skipped;
                 self.next = Some(page.continue_cursor);

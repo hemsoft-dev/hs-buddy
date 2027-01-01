@@ -61,7 +61,7 @@ fn workspace_identity_groups_interleaved_sessions_without_retargeting_their_file
     let mut groups = Groups::default();
     groups.reconcile(&scan.sessions, false, &now());
     let ids: Vec<_> = groups
-        .page(0, 20)
+        .all_rows()
         .into_iter()
         .filter_map(|row| match row {
             Row::Session(i) => Some(
@@ -77,7 +77,7 @@ fn workspace_identity_groups_interleaved_sessions_without_retargeting_their_file
     assert_ne!(groups.label(0), groups.label(1));
     groups.toggle("a");
     assert_eq!(
-        groups.page(0, 20),
+        groups.all_rows(),
         [
             Row::Group(0),
             Row::Group(1),
@@ -94,7 +94,7 @@ fn workspace_identity_groups_interleaved_sessions_without_retargeting_their_file
 }
 
 #[test]
-fn continuation_pages_keep_the_group_control_and_every_original_row_exactly_once() {
+fn continuous_rows_keep_the_group_control_and_every_original_row_exactly_once() {
     let rows: Vec<_> = (0..45)
         .map(|i| ("a", format!("session-{i}"), 100 - i))
         .collect();
@@ -105,25 +105,22 @@ fn continuation_pages_keep_the_group_control_and_every_original_row_exactly_once
     let (_temp, _root, scan) = fixture(&borrowed);
     let mut groups = Groups::default();
     groups.reconcile(&scan.sessions, false, &now());
-    let mut seen = Vec::new();
-    for page in 0..3 {
-        let rows = groups.page(page, 20);
-        assert_eq!(rows[0], Row::Group(0));
-        // A continuation page repeats its group control and date heading.
-        assert_eq!(rows[1], Row::Bucket(DateBucket::Older));
-        assert!(rows.len() <= 22);
-        seen.extend(rows.into_iter().filter_map(|row| {
+    let all = groups.all_rows();
+    assert_eq!(all[0], Row::Group(0));
+    assert_eq!(all[1], Row::Bucket(DateBucket::Older));
+    let seen: Vec<_> = all
+        .into_iter()
+        .filter_map(|row| {
             if let Row::Session(i) = row {
                 Some(i)
             } else {
                 None
             }
-        }));
-    }
+        })
+        .collect();
     assert_eq!(seen, (0..45).collect::<Vec<_>>());
     groups.toggle("a");
-    assert_eq!(groups.page(0, 20), [Row::Group(0)]);
-    assert!(groups.page(1, 20).is_empty());
+    assert_eq!(groups.all_rows(), [Row::Group(0)]);
 }
 
 #[test]
@@ -253,7 +250,7 @@ fn each_workspace_lists_its_sessions_under_electrons_date_headings() {
         Row::Bucket(bucket) => bucket.label().to_string(),
         Row::Session(index) => scan.sessions[*index].session_id.clone(),
     };
-    let rows: Vec<_> = groups.page(0, 20).iter().map(id).collect();
+    let rows: Vec<_> = groups.all_rows().iter().map(id).collect();
     assert_eq!(
         rows,
         [
@@ -274,37 +271,6 @@ fn each_workspace_lists_its_sessions_under_electrons_date_headings() {
             "a-older-2",
         ]
     );
-    // Headings do not consume paged rows, so paging still covers each
-    // session once and a continuation page restates its first heading.
-    let first: Vec<_> = groups.page(0, 6).iter().map(id).collect();
-    assert_eq!(
-        first,
-        [
-            "group b",
-            "Today",
-            "b-today",
-            "Older",
-            "b-older",
-            "group a",
-            "Today",
-            "a-today",
-            "Yesterday",
-            "a-yesterday",
-        ]
-    );
-    let second: Vec<_> = groups.page(1, 6).iter().map(id).collect();
-    assert_eq!(
-        second,
-        [
-            "group a",
-            "This Week",
-            "a-week",
-            "Older",
-            "a-older-1",
-            "a-older-2",
-        ]
-    );
-    assert_eq!(groups.row_count(), 9);
 }
 
 #[test]
@@ -313,11 +279,11 @@ fn buckets_are_fixed_at_scan_time_like_electrons_memoized_groups() {
     let (_temp, _root, scan) = fixture(&[("a", "one", midnight + 1)]);
     let mut groups = Groups::default();
     groups.reconcile(&scan.sessions, false, &now());
-    assert_eq!(groups.page(0, 20)[1], Row::Bucket(DateBucket::Today));
+    assert_eq!(groups.all_rows()[1], Row::Bucket(DateBucket::Today));
     let tomorrow = now().checked_add(jiff::Span::new().days(1)).unwrap();
-    assert_eq!(groups.page(0, 20)[1], Row::Bucket(DateBucket::Today));
+    assert_eq!(groups.all_rows()[1], Row::Bucket(DateBucket::Today));
     groups.reconcile(&scan.sessions, true, &tomorrow);
-    assert_eq!(groups.page(0, 20)[1], Row::Bucket(DateBucket::Yesterday));
+    assert_eq!(groups.all_rows()[1], Row::Bucket(DateBucket::Yesterday));
 }
 
 #[test]

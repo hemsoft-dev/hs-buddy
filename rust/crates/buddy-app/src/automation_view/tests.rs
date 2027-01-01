@@ -1496,6 +1496,14 @@ fn continuous_jobs_schedules_and_expandable_run_output_render_beyond_old_caps(
             "output": long_output
         }))
         .unwrap(),
+        serde_json::from_value(json!({
+            "_id": "run-short",
+            "jobId": "job-0",
+            "status": "completed",
+            "startedAt": 1699999000000.0,
+            "output": "short output"
+        }))
+        .unwrap(),
     ];
 
     // Jobs: all 12 render continuously beyond the old PAGE=8 cap.
@@ -1526,10 +1534,11 @@ fn continuous_jobs_schedules_and_expandable_run_output_render_beyond_old_caps(
     });
     visual.update(|window, cx| {
         window.render_frame(cx);
-        let (preview, cut) = view
+        let (preview, cut, total_len) = view
             .read(cx)
             .run_output_text(&view.read(cx).snapshot.runs[0]);
         assert!(cut);
+        assert!(total_len > 20 * 1024);
         assert!(!preview.contains("HEAD_MARKER_"));
         assert!(preview.contains("TAIL_MARKER"));
         assert!(
@@ -1546,7 +1555,7 @@ fn continuous_jobs_schedules_and_expandable_run_output_render_beyond_old_caps(
         window.click("automation-toggle-full-output-run-long", cx);
         window.render_frame(cx);
         assert!(view.read(cx).expanded_outputs.contains("run-long"));
-        let (full, cut_after) = view
+        let (full, cut_after, _) = view
             .read(cx)
             .run_output_text(&view.read(cx).snapshot.runs[0]);
         assert!(!cut_after);
@@ -1562,5 +1571,27 @@ fn continuous_jobs_schedules_and_expandable_run_output_render_beyond_old_caps(
                 .label()
                 == Some("Show recent 16 KB")
         );
+
+        // Switching to another run and returning reopens on the trailing 16 KB preview.
+        view.update(cx, |view, cx| {
+            view.toggle_output("run-short", cx);
+            view.toggle_output("run-long", cx);
+        });
+        window.render_frame(cx);
+        assert!(!view.read(cx).expanded_outputs.contains("run-long"));
+        assert!(
+            window
+                .try_find("automation-run-full-output-run-long")
+                .is_none()
+        );
+
+        // Expanding again and navigating via show_target also clears expanded state.
+        window.click("automation-toggle-full-output-run-long", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).expanded_outputs.contains("run-long"));
+        view.update(cx, |view, cx| {
+            view.show_target(crate::app::ViewTarget::AutomationJobs, cx);
+        });
+        assert!(view.read(cx).expanded_outputs.is_empty());
     });
 }

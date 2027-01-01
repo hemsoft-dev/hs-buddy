@@ -1715,19 +1715,29 @@ impl AutomationView {
             .into_any_element()
     }
 
-    /// Resolved run output text for display and whether it was clipped to the 16 KB preview.
-    pub(super) fn run_output_text(&self, run: &Run) -> (String, bool) {
+    /// Resolved run output text for display, whether it was clipped to the 16 KB
+    /// preview, and the full byte length before clipping.
+    pub(super) fn run_output_text(&self, run: &Run) -> (String, bool, usize) {
         let live = self
             .snapshot
             .output
             .as_ref()
             .filter(|(id, _)| id == &run.id)
-            .map(|(_, text)| text.clone());
-        let text = live.or_else(|| run_output(run)).unwrap_or_default();
+            .map(|(_, text)| text.as_str());
+        let owned;
+        let text: &str = match live {
+            Some(s) => s,
+            None => {
+                owned = run_output(run).unwrap_or_default();
+                &owned
+            }
+        };
+        let total_len = text.len();
         if self.expanded_outputs.contains(&run.id) {
-            (text, false)
+            (text.to_owned(), false, total_len)
         } else {
-            bounded_output(&text)
+            let (shown, cut) = bounded_output(text);
+            (shown, cut, total_len)
         }
     }
 
@@ -1735,18 +1745,12 @@ impl AutomationView {
     /// default for large outputs, with an explicit "Show full output" expansion
     /// so earlier bytes are never dropped.
     fn render_run_output(&self, run: &Run, cx: &mut Context<Self>) -> gpui_kit::Div {
-        let live = self
-            .snapshot
-            .output
-            .as_ref()
-            .filter(|(id, _)| id == &run.id)
-            .map(|(_, text)| text.clone());
-        let text = live.or_else(|| run_output(run)).unwrap_or_default();
         let expanded = self.expanded_outputs.contains(&run.id);
-        let (shown, cut) = self.run_output_text(run);
-        let is_long = text.len() > OUTPUT_LIMIT;
+        let (shown, cut, total_len) = self.run_output_text(run);
+        let shown = SharedString::from(shown);
+        let is_long = total_len > OUTPUT_LIMIT;
         let run_id_for_toggle = run.id.clone();
-        let total_size_label = buddy_core::data_cache::format_bytes(text.len() as u64);
+        let total_size_label = buddy_core::data_cache::format_bytes(total_len as u64);
         let completed = run
             .extra
             .get("completedAt")
@@ -1845,7 +1849,7 @@ impl AutomationView {
                     .overflow_y_scroll()
                     .whitespace_normal()
                     .font_family(cx.theme().mono_font_family.clone())
-                    .child(SharedString::from(shown))
+                    .child(shown)
                     .test_support()
                     .into_any_element()
             } else {
@@ -1853,7 +1857,7 @@ impl AutomationView {
                 div()
                     .whitespace_normal()
                     .font_family(cx.theme().mono_font_family.clone())
-                    .child(SharedString::from(shown))
+                    .child(shown)
                     .into_any_element()
             })
     }
@@ -1868,9 +1872,9 @@ impl AutomationView {
     }
 
     pub(super) fn toggle_output(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.expanded_outputs.clear();
         if self.selected_run.as_deref() == Some(id) {
             self.selected_run = None;
-            self.expanded_outputs.remove(id);
         } else {
             self.selected_run = Some(id.to_owned());
         }
