@@ -11,12 +11,13 @@ Today shows overdue tasks and the current account day. Upcoming includes
 overdue tasks and seven account days, including today. Projects shows the
 selected project's active tasks, including tasks without a due date. Filter
 tasks searches loaded task names, descriptions, labels and project names.
-Project selection and filtering do not send task changes. Lists have explicit
-pages and scrolling; Tab reaches inputs and actions.
+Project selection and filtering do not send task changes. Tasks and projects
+scroll continuously without small fixed page breaks; Tab reaches inputs and
+actions.
 
 Today and Upcoming offer Collapse and Expand for each nonempty account day,
 including Overdue. Each button names its day and matching task count. Collapse
-hides that day's rows before pagination and returns to the first page. The
+hides that day's rows directly in the continuous list. The
 button remains available when all matching rows are hidden. Enter and Space
 activate the focused button; Tab moves between controls. Filtering updates the
 counts without expanding hidden days. These view preferences last for the open

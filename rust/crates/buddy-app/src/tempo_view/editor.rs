@@ -35,6 +35,9 @@ pub(super) struct Editor {
     pub billing_filter: Entity<InputState>,
     /// Generation counter for debounced issue-key auto-lookup (400 ms).
     lookup_debounce: u64,
+    /// Query string of the currently in-flight lookup (if any), so blur does not
+    /// restart an identical lookup that is already pending.
+    pending_lookup: Option<(u64, String)>,
     /// The lookup and the billing choice, with their invariants
     /// (`draft_billing`). Nothing else holds billing state.
     billing_state: DraftBilling,
@@ -212,6 +215,7 @@ impl Editor {
             description,
             billing_filter,
             lookup_debounce: 0,
+            pending_lookup: None,
             billing_state,
         }
     }
@@ -244,6 +248,7 @@ impl Editor {
     /// is sent.
     pub fn invalidate_connection(&mut self) {
         self.id = uuid::Uuid::new_v4();
+        self.pending_lookup = None;
         self.billing_state.invalidate();
     }
     #[cfg(test)]
@@ -280,7 +285,20 @@ impl Editor {
     /// An issue lookup for this draft is being sent. Its response must
     /// carry the returned generation.
     pub fn begin_lookup(&mut self) -> u64 {
+        self.pending_lookup = None;
         self.billing_state.begin_lookup()
+    }
+    /// Begin a lookup for `query` and remember it as pending until settled.
+    pub fn begin_lookup_for(&mut self, query: String) -> u64 {
+        let generation = self.billing_state.begin_lookup();
+        self.pending_lookup = Some((generation, query));
+        generation
+    }
+    /// Whether a lookup for `query` is already in flight for this editor.
+    pub fn is_lookup_pending_for(&self, query: &str) -> bool {
+        self.pending_lookup
+            .as_ref()
+            .is_some_and(|(_, pending)| pending == query)
     }
     /// Every account, offered until a lookup narrows the list, as Electron's
     /// editor lists `tempo:get-accounts` before a project is known. A catalog
@@ -316,6 +334,13 @@ impl Editor {
         result: Result<EditorIssue, String>,
         cx: &Context<TempoView>,
     ) -> Result<(), String> {
+        if self
+            .pending_lookup
+            .as_ref()
+            .is_some_and(|(pending_gen, _)| *pending_gen == generation)
+        {
+            self.pending_lookup = None;
+        }
         let checked = result.and_then(|info| {
             if self.issue.read(cx).value().as_ref() != query.as_str() {
                 return Err(
@@ -567,7 +592,7 @@ impl TempoView {
             return;
         }
         let query = editor.issue.read(cx).value().to_string();
-        if !looks_like_issue_key(&query) {
+        if !looks_like_issue_key(&query) || editor.is_lookup_pending_for(&query) {
             return;
         }
         editor.invalidate_auto_lookup();
@@ -1059,5 +1084,45 @@ mod tests {
         assert!(!looks_like_issue_key("FIX-"));
         assert!(!looks_like_issue_key("hello"));
         assert_eq!(AUTO_LOOKUP_DEBOUNCE, std::time::Duration::from_millis(400));
+    }
+
+    #[gpui_kit::test]
+    fn pending_lookup_guard_prevents_duplicate_blur_lookup_and_clears_on_settle(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.foreground_executor()
+            .clone()
+            .block_test(cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
+                gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                    cx.new(|cx| {
+                        let view = TempoView::new(window, cx);
+                        let mut editor = Editor::new(
+                            None,
+                            "2026-10-16".parse().unwrap(),
+                            next_start_time(0),
+                            window,
+                            cx,
+                        );
+                        editor
+                            .issue
+                            .update(cx, |f, cx| f.set_value("SYNTH-19", window, cx));
+                        assert!(!editor.is_lookup_pending_for("SYNTH-19"));
+                        let generation = editor.begin_lookup_for("SYNTH-19".into());
+                        assert!(editor.is_lookup_pending_for("SYNTH-19"));
+                        assert!(!editor.is_lookup_pending_for("SYNTH-20"));
+                        let _ = editor.settle_lookup(
+                            generation,
+                            "SYNTH-19".into(),
+                            Err("temporary error".into()),
+                            cx,
+                        );
+                        assert!(!editor.is_lookup_pending_for("SYNTH-19"));
+                        view
+                    })
+                })
+            }))
+            .unwrap();
     }
 }

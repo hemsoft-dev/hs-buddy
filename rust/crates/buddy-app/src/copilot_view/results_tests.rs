@@ -484,15 +484,35 @@ fn saved_results_append_batches_continuously_without_dropping_earlier_rows_or_se
     };
     cx.update(|cx| {
         view.update(cx, |view, _| {
-            view.apply_history_page(HistoryFilter::All, make_page(0, 15, false, "c1"), false);
+            view.apply_history_page(
+                HistoryFilter::All,
+                make_page(0, 15, false, "c1"),
+                LoadMode::Reset,
+            );
             view.selected_id = Some("res-2".into());
             // Second batch overlaps res-14 and appends res-15..res-29 without clearing selection.
-            view.apply_history_page(HistoryFilter::All, make_page(14, 16, true, ""), true);
+            view.apply_history_page(
+                HistoryFilter::All,
+                make_page(14, 16, false, "c2"),
+                LoadMode::Append,
+            );
             assert_eq!(view.rows.len(), 30);
             assert_eq!(view.rows.first().unwrap().id, "res-0");
             assert_eq!(view.rows.last().unwrap().id, "res-29");
             assert_eq!(view.selected_id.as_deref(), Some("res-2"));
-            assert!(view.done);
+            assert_eq!(view.next.as_deref(), Some("c2"));
+            assert!(!view.done);
+
+            // Live refresh updates newest rows without discarding appended older batches, cursor, or selection.
+            view.apply_history_page(
+                HistoryFilter::All,
+                make_page(0, 15, false, "c1-new"),
+                LoadMode::LiveRefresh,
+            );
+            assert_eq!(view.rows.len(), 30);
+            assert_eq!(view.rows.last().unwrap().id, "res-29");
+            assert_eq!(view.selected_id.as_deref(), Some("res-2"));
+            assert_eq!(view.next.as_deref(), Some("c2"));
         });
     });
 }

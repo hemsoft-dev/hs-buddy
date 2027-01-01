@@ -34,8 +34,9 @@ reply. See [Tempo's rate-limit guidance](https://help.tempo.io/kb/latest/tempo-a
 
 Logged time retains whole seconds. Required time comes from Tempo's daily
 schedule, including holidays and nonworking days. Missing schedule data remains
-unknown. Issue details supply issue keys and CapEx classification. Failed or
-missing classification remains unclassified and does not become non-CapEx.
+unknown. Issue details supply issue keys and CapEx classification, resolved concurrently
+with bounded parallelism. Failed or missing classification remains unclassified
+and does not become non-CapEx.
 
 ## Grid and Timeline
 
@@ -51,8 +52,8 @@ several worklogs opens a filtered Timeline with Show all worklogs.
 Timeline shows each worklog's date, start time, duration, issue, issue summary
 and description. When its work attributes are loaded, it also shows the
 billing account, or "none" without one. Worklogs read without attributes show
-no billing line. Timesheet pages hold 8 issue rows and Timeline pages hold 20
-worklogs; page controls appear only when a view has more than one page.
+no billing line. Timesheet and Timeline scroll continuously through all loaded
+issue rows and worklogs.
 
 Logged, Required and Balance lead the summary, and a negative balance is
 marked. Outcomes, errors, classification problems, recovery guidance and

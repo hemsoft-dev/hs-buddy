@@ -77,10 +77,13 @@ impl TempoView {
         let (Some(editor), Some(connection)) = (&mut self.editor, &self.connection) else {
             return;
         };
-        if editor.id != editor_id || editor.original.is_some() {
+        if editor.id != editor_id
+            || editor.original.is_some()
+            || editor.is_lookup_pending_for(&query)
+        {
             return;
         }
-        let lookup_generation = editor.begin_lookup();
+        let lookup_generation = editor.begin_lookup_for(query.clone());
         let generation = self.generation;
         let rx =
             Runtime::global(cx).spawn(connection.session.background_editor_issue(query.clone()));
@@ -259,11 +262,11 @@ impl TempoView {
         // A lookup moves its draft to a new generation; only the response
         // `settle` pairs with it can resolve the draft.
         self.lookup_in_flight = match operation {
-            Operation::Lookup(id, _) => self
+            Operation::Lookup(id, query) => self
                 .editor
                 .as_mut()
                 .filter(|editor| editor.id == *id)
-                .map(|editor| (*id, editor.begin_lookup())),
+                .map(|editor| (*id, editor.begin_lookup_for(query.clone()))),
             _ => None,
         };
         self.busy = true;

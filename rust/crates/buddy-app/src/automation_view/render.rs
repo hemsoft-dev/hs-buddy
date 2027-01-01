@@ -10,7 +10,7 @@ use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::select::Select;
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::{AnyElement, App, SharedString};
+use gpui_kit::{AnyElement, App, SharedString, TestSupportExt as _};
 
 use super::*;
 
@@ -1715,6 +1715,22 @@ impl AutomationView {
             .into_any_element()
     }
 
+    /// Resolved run output text for display and whether it was clipped to the 16 KB preview.
+    pub(super) fn run_output_text(&self, run: &Run) -> (String, bool) {
+        let live = self
+            .snapshot
+            .output
+            .as_ref()
+            .filter(|(id, _)| id == &run.id)
+            .map(|(_, text)| text.clone());
+        let text = live.or_else(|| run_output(run)).unwrap_or_default();
+        if self.expanded_outputs.contains(&run.id) {
+            (text, false)
+        } else {
+            bounded_output(&text)
+        }
+    }
+
     /// The run's output as Show output reveals it: trailing 16 KB preview by
     /// default for large outputs, with an explicit "Show full output" expansion
     /// so earlier bytes are never dropped.
@@ -1727,11 +1743,7 @@ impl AutomationView {
             .map(|(_, text)| text.clone());
         let text = live.or_else(|| run_output(run)).unwrap_or_default();
         let expanded = self.expanded_outputs.contains(&run.id);
-        let (shown, cut) = if expanded {
-            (text.clone(), false)
-        } else {
-            bounded_output(&text)
-        };
+        let (shown, cut) = self.run_output_text(run);
         let is_long = text.len() > OUTPUT_LIMIT;
         let run_id_for_toggle = run.id.clone();
         let total_size_label = buddy_core::data_cache::format_bytes(text.len() as u64);
@@ -1828,11 +1840,13 @@ impl AutomationView {
                         "automation-run-full-output-{}",
                         run.id
                     )))
+                    .aria_label(shown.clone())
                     .max_h(zpx(480.))
                     .overflow_y_scroll()
                     .whitespace_normal()
                     .font_family(cx.theme().mono_font_family.clone())
                     .child(SharedString::from(shown))
+                    .test_support()
                     .into_any_element()
             } else {
                 // Shell output is data: show it in the theme's monospace face.

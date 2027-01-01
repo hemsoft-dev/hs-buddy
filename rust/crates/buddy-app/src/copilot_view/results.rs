@@ -28,6 +28,17 @@ mod tests;
 /// Maximum batch size validated by `copilot_backend::history` (25 rows per fetch).
 const RESULTS_BATCH_SIZE: u8 = 25;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoadMode {
+    /// Reset the list to the newest batch (initial load, filter change, Refresh).
+    Reset,
+    /// Append the next older batch from `self.next` (`Load more`).
+    Append,
+    /// Background 3-second poll while a run is active: refresh the newest batch
+    /// without discarding appended older batches, cursor, or current selection.
+    LiveRefresh,
+}
+
 #[derive(Clone, Copy)]
 enum Loading {
     List(uuid::Uuid),
@@ -61,6 +72,7 @@ pub(super) struct ResultsView {
     rows: Vec<ResultSummary>,
     next: Option<String>,
     done: bool,
+    loaded_more: bool,
     initialized: bool,
     list_loading: bool,
     detail_loading: bool,
@@ -131,6 +143,7 @@ impl ResultsView {
             rows: Vec::new(),
             next: None,
             done: true,
+            loaded_more: false,
             initialized: false,
             list_loading: false,
             detail_loading: false,
@@ -190,7 +203,7 @@ impl ResultsView {
                     {
                         this.open(id, cx);
                     } else {
-                        this.load(true, cx);
+                        this.load_mode(LoadMode::LiveRefresh, cx);
                     }
                 }
             });
@@ -306,7 +319,19 @@ impl ResultsView {
         cx.notify();
     }
     fn load(&mut self, newest: bool, cx: &mut Context<Self>) {
-        self.publication.pending = None;
+        self.load_mode(
+            if newest {
+                LoadMode::Reset
+            } else {
+                LoadMode::Append
+            },
+            cx,
+        );
+    }
+    fn load_mode(&mut self, mode: LoadMode, cx: &mut Context<Self>) {
+        if mode != LoadMode::LiveRefresh {
+            self.publication.pending = None;
+        }
         if self.busy() || !cx.has_global::<Runtime>() {
             return;
         }
@@ -314,14 +339,21 @@ impl ResultsView {
             self.list_error = Some("The configured assistant service address is invalid.".into());
             return;
         };
-        let cursor = if newest { None } else { self.next.clone() };
+        let cursor = match mode {
+            LoadMode::Reset | LoadMode::LiveRefresh => None,
+            LoadMode::Append => self.next.clone(),
+        };
+        let effective_mode = if mode == LoadMode::Append && cursor.is_none() {
+            LoadMode::Reset
+        } else {
+            mode
+        };
         let filter = self.filter.clone();
         let shown_filter = filter.clone();
         self.list_loading = true;
         self.list_error = None;
         self.list_ticket = uuid::Uuid::new_v4();
         let ticket = self.list_ticket;
-        let append = !newest && cursor.is_some();
         self.run(
             cx,
             Loading::List(ticket),
@@ -347,7 +379,7 @@ impl ResultsView {
                 this.initialized = true;
                 match result {
                     Ok(page) => {
-                        this.apply_history_page(shown_filter, page, append);
+                        this.apply_history_page(shown_filter, page, effective_mode);
                         this.schedule_live_refresh(cx);
                     }
                     Err(error) => {
@@ -365,28 +397,54 @@ impl ResultsView {
         &mut self,
         shown_filter: HistoryFilter,
         page: buddy_core::copilot_results::summaries::Page<ResultSummary>,
-        append: bool,
+        mode: LoadMode,
     ) {
         self.shown_filter = shown_filter;
-        if append {
-            let mut seen: std::collections::HashSet<String> =
-                self.rows.iter().map(|r| r.id.clone()).collect();
-            for row in page.rows {
-                if seen.insert(row.id.clone()) {
-                    self.rows.push(row);
+        match mode {
+            LoadMode::Append => {
+                let mut seen: std::collections::HashSet<String> =
+                    self.rows.iter().map(|r| r.id.clone()).collect();
+                for row in page.rows {
+                    if seen.insert(row.id.clone()) {
+                        self.rows.push(row);
+                    }
+                }
+                self.skipped = self.skipped.saturating_add(page.skipped);
+                self.next = Some(page.continue_cursor);
+                self.done = page.is_done;
+                self.loaded_more = true;
+            }
+            LoadMode::LiveRefresh => {
+                let fresh_ids: std::collections::HashSet<String> =
+                    page.rows.iter().map(|r| r.id.clone()).collect();
+                let mut merged = page.rows;
+                if self.loaded_more {
+                    for row in std::mem::take(&mut self.rows) {
+                        if !fresh_ids.contains(&row.id) {
+                            merged.push(row);
+                        }
+                    }
+                    self.rows = merged;
+                    // Keep existing older cursor and `done` flag so `Load more` continues smoothly.
+                } else {
+                    self.rows = merged;
+                    self.skipped = page.skipped;
+                    self.next = Some(page.continue_cursor);
+                    self.done = page.is_done;
                 }
             }
-            self.skipped = self.skipped.saturating_add(page.skipped);
-        } else {
-            self.rows = page.rows;
-            self.skipped = page.skipped;
-            self.selected = None;
-            self.selected_id = None;
-            self.detail_error = None;
-            self.delete_confirm = false;
+            LoadMode::Reset => {
+                self.rows = page.rows;
+                self.skipped = page.skipped;
+                self.next = Some(page.continue_cursor);
+                self.done = page.is_done;
+                self.loaded_more = false;
+                self.selected = None;
+                self.selected_id = None;
+                self.detail_error = None;
+                self.delete_confirm = false;
+            }
         }
-        self.next = Some(page.continue_cursor);
-        self.done = page.is_done;
     }
     fn filter(&mut self, filter: HistoryFilter, cx: &mut Context<Self>) {
         if self.busy() {

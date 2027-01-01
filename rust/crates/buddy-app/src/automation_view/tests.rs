@@ -1526,6 +1526,17 @@ fn continuous_jobs_schedules_and_expandable_run_output_render_beyond_old_caps(
     });
     visual.update(|window, cx| {
         window.render_frame(cx);
+        let (preview, cut) = view
+            .read(cx)
+            .run_output_text(&view.read(cx).snapshot.runs[0]);
+        assert!(cut);
+        assert!(!preview.contains("HEAD_MARKER_"));
+        assert!(preview.contains("TAIL_MARKER"));
+        assert!(
+            window
+                .try_find("automation-run-full-output-run-long")
+                .is_none()
+        );
         let toggle = window.find("automation-toggle-full-output-run-long");
         assert!(
             toggle.label().unwrap().starts_with("Show full output ("),
@@ -1535,6 +1546,16 @@ fn continuous_jobs_schedules_and_expandable_run_output_render_beyond_old_caps(
         window.click("automation-toggle-full-output-run-long", cx);
         window.render_frame(cx);
         assert!(view.read(cx).expanded_outputs.contains("run-long"));
+        let (full, cut_after) = view
+            .read(cx)
+            .run_output_text(&view.read(cx).snapshot.runs[0]);
+        assert!(!cut_after);
+        assert!(full.contains("HEAD_MARKER_"));
+        assert!(full.contains("TAIL_MARKER"));
+        let full_el = window.find("automation-run-full-output-run-long");
+        let rendered_label = full_el.label().unwrap();
+        assert!(rendered_label.contains("HEAD_MARKER_"));
+        assert!(rendered_label.contains("TAIL_MARKER"));
         assert!(
             window
                 .find("automation-toggle-full-output-run-long")
