@@ -167,32 +167,31 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 const NO_TOOLS_SENTENCE = 'You have no tools and must not change files or post comments.'
 const SCOPED_READ_TOOLS_SENTENCE =
-  "Read-only repository file tools are enabled for this PR's local checkout. You may read repository files for additional context, and must not change files, run shell commands, or post comments."
+  'Read-only repository file tools are enabled for a local checkout of this repository, which may differ from the captured PR head; treat the captured JSON records below as authoritative for the PR diff, and do not change files, run shell commands, or post comments.'
 
 function normalizeReviewToolSentence(prompt: string): string {
   return prompt.replaceAll(SCOPED_READ_TOOLS_SENTENCE, NO_TOOLS_SENTENCE)
 }
 
-// Electron's re-run sends the saved prompt, category and metadata again; the
-// metadata's ghAccount chooses the account.
-async function rerunSource(ctx: MutationCtx, args: BeginArgs, sourceId: Id<'copilotResults'>) {
-  const source = await ctx.db.get(sourceId)
-  if (!source) throw new Error('The result to re-run no longer exists.')
-  const promptMatches =
-    source.prompt === args.prompt ||
-    (source.category === 'pr-review' &&
-      normalizeReviewToolSentence(source.prompt) === normalizeReviewToolSentence(args.prompt))
-  if (!promptMatches) throw new Error('A re-run must send the saved prompt.')
-  const metadata: unknown = source.metadata
-  const raw = isRecord(metadata) ? metadata.ghAccount : undefined
-  // A blank or padded saved login reads as the native client reads it:
-  // trimmed, and unset when empty.
-  const saved = typeof raw === 'string' ? raw.trim() : ''
-  if (saved !== '' && saved.toLowerCase() !== args.account.toLowerCase())
-    throw new Error('Re-run this result with its saved account.')
-  const baseMetadata: Record<string, unknown> = isRecord(metadata)
-    ? { ...metadata, ghAccount: args.account }
-    : { ghAccount: args.account }
+function rerunPromptMatches(
+  source: { prompt: string; category?: string },
+  prompt: string
+): boolean {
+  if (source.prompt === prompt) return true
+  return (
+    source.category === 'pr-review' &&
+    normalizeReviewToolSentence(source.prompt) === normalizeReviewToolSentence(prompt)
+  )
+}
+
+function buildRerunMetadata(
+  source: { category?: string; metadata?: unknown },
+  sourceId: Id<'copilotResults'>,
+  account: string
+): Record<string, unknown> {
+  const baseMetadata: Record<string, unknown> = isRecord(source.metadata)
+    ? { ...source.metadata, ghAccount: account }
+    : { ghAccount: account }
   if (source.category === 'pr-review') {
     // A saved PR review re-run does not re-capture the GitHub PR diff at the
     // original head SHA, so strip reviewedHeadSha and mark unverifiedHead so
@@ -201,9 +200,25 @@ async function rerunSource(ctx: MutationCtx, args: BeginArgs, sourceId: Id<'copi
     baseMetadata.rerunFromResultId = sourceId
     baseMetadata.unverifiedHead = true
   }
+  return baseMetadata
+}
+
+// Electron's re-run sends the saved prompt, category and metadata again; the
+// metadata's ghAccount chooses the account.
+async function rerunSource(ctx: MutationCtx, args: BeginArgs, sourceId: Id<'copilotResults'>) {
+  const source = await ctx.db.get(sourceId)
+  if (!source) throw new Error('The result to re-run no longer exists.')
+  if (!rerunPromptMatches(source, args.prompt))
+    throw new Error('A re-run must send the saved prompt.')
+  const raw = isRecord(source.metadata) ? source.metadata.ghAccount : undefined
+  // A blank or padded saved login reads as the native client reads it:
+  // trimmed, and unset when empty.
+  const saved = typeof raw === 'string' ? raw.trim() : ''
+  if (saved !== '' && saved.toLowerCase() !== args.account.toLowerCase())
+    throw new Error('Re-run this result with its saved account.')
   return {
     category: source.category,
-    metadata: baseMetadata,
+    metadata: buildRerunMetadata(source, sourceId, args.account),
     // Do not insert a synthetic prReviewRuns row on re-run: head freshness
     // remains owned by PR capture flows.
   }

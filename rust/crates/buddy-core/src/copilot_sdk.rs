@@ -254,22 +254,6 @@ fn contains_git_dir(path: &Path) -> bool {
     })
 }
 
-fn has_symlink_component(canonical_root: &Path, joined: &Path) -> bool {
-    let Ok(rel) = joined.strip_prefix(canonical_root) else {
-        return true;
-    };
-    let mut cursor = canonical_root.to_path_buf();
-    for comp in rel.components() {
-        cursor.push(comp);
-        if let Ok(meta) = std::fs::symlink_metadata(&cursor)
-            && meta.file_type().is_symlink()
-        {
-            return true;
-        }
-    }
-    false
-}
-
 fn path_within_root(
     canonical_root: &Path,
     raw: &str,
@@ -304,25 +288,49 @@ fn path_within_root(
     if !allow_nonexistent {
         return false;
     }
-    // Reject dangling symlinks on any component under `canonical_root`.
-    if has_symlink_component(canonical_root, &joined) {
-        return false;
-    }
-    // Walk up to the nearest existing ancestor and confirm it sits inside
-    // `canonical_root` with no `..` components or `.git` directories.
+    // Walk up from `joined` to the nearest existing ancestor. If any component
+    // along the tail has symlink metadata (e.g. a dangling symlink), reject it.
+    // Canonicalizing the nearest existing ancestor handles non-verbatim Windows
+    // absolute paths (like `C:\repo\new.rs`) against verbatim `\\?\C:\repo`.
     let mut cursor = joined.as_path();
-    while let Some(parent) = cursor.parent() {
-        if parent.exists() {
-            return std::fs::canonicalize(parent)
-                .map(|canon| {
-                    canon.starts_with(canonical_root)
-                        && (!forbid_git_dir || !contains_git_dir(&canon))
-                })
-                .unwrap_or(false);
+    let mut tail = Vec::new();
+    loop {
+        if let Ok(meta) = std::fs::symlink_metadata(cursor) {
+            if meta.file_type().is_symlink() {
+                return false;
+            }
+            let Ok(canon_ancestor) = std::fs::canonicalize(cursor) else {
+                return false;
+            };
+            if !canon_ancestor.starts_with(canonical_root) {
+                return false;
+            }
+            if forbid_git_dir && contains_git_dir(&canon_ancestor) {
+                return false;
+            }
+            let mut probe = canon_ancestor;
+            for part in tail.into_iter().rev() {
+                probe.push(part);
+                if forbid_git_dir && contains_git_dir(&probe) {
+                    return false;
+                }
+                if let Ok(meta) = std::fs::symlink_metadata(&probe)
+                    && meta.file_type().is_symlink()
+                {
+                    return false;
+                }
+            }
+            return true;
         }
+        let Some(name) = cursor.file_name() else {
+            return false;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            return false;
+        };
         cursor = parent;
     }
-    false
 }
 
 /// Owns one isolated SDK child. Session handles may retain SDK client clones;
@@ -1014,6 +1022,14 @@ mod tests {
         assert!(is_approved(rw.evaluate(&req(
             PermissionRequestKind::Write,
             json!({"permissionRequest": {"fileName": "src/new_file.rs"}})
+        ))));
+        // Non-verbatim ordinary absolute path for a new file (common on Windows) must also be approved.
+        let abs_new = root.path().join("src").join("abs_new_file.rs");
+        let abs_new_str = abs_new.to_string_lossy().to_string();
+        let plain_abs_new = abs_new_str.strip_prefix(r"\\?\").unwrap_or(&abs_new_str);
+        assert!(is_approved(rw.evaluate(&req(
+            PermissionRequestKind::Write,
+            json!({"permissionRequest": {"fileName": plain_abs_new}})
         ))));
         assert!(is_approved(rw.evaluate(&req(
             PermissionRequestKind::Write,

@@ -31,7 +31,7 @@ pub const NO_TOOLS_SENTENCE: &str = "You have no tools and must not change files
 
 /// Replacement instruction used when the user explicitly opts into read-only
 /// repository file tools for a captured PR review.
-pub const SCOPED_READ_TOOLS_SENTENCE: &str = "Read-only repository file tools are enabled for this PR's local checkout. You may read repository files for additional context, and must not change files, run shell commands, or post comments.";
+pub const SCOPED_READ_TOOLS_SENTENCE: &str = "Read-only repository file tools are enabled for a local checkout of this repository, which may differ from the captured PR head; treat the captured JSON records below as authoritative for the PR diff, and do not change files, run shell commands, or post comments.";
 
 /// The placeholder Electron's `copilot.prReviewPromptTemplate` uses for the
 /// PR's URL (`usePRReviewData.ts`).

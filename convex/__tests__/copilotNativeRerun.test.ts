@@ -96,6 +96,33 @@ test('a PR review can be re-run from a saved result while keeping its metadata a
   expect(await t.query(api.copilotResults.countActive, {})).toEqual({ pending: 2, running: 0 })
 })
 
+test('a PR review re-run accepts swapping only the built-in tool sentence and rejects arbitrary edits', async () => {
+  const t = convexTest(schema, modules)
+  const noTools = 'You have no tools and must not change files or post comments.'
+  const scopedTools =
+    'Read-only repository file tools are enabled for a local checkout of this repository, which may differ from the captured PR head; treat the captured JSON records below as authoritative for the PR diff, and do not change files, run shell commands, or post comments.'
+  const source = await t.mutation(begin, {
+    ...input,
+    prompt: `Review this PR. ${noTools}`,
+    review,
+  })
+  const swapped = await t.mutation(begin, {
+    ...input,
+    requestId: rerunRequest,
+    prompt: `Review this PR. ${scopedTools}`,
+    rerunOf: source.id,
+  })
+  expect(swapped).toMatchObject({ created: true, status: 'pending' })
+  await expect(
+    t.mutation(begin, {
+      ...input,
+      requestId: 'dd112233-4455-4677-8899-aabbccddeeff',
+      prompt: `Tampered prompt. ${scopedTools}`,
+      rerunOf: source.id,
+    })
+  ).rejects.toThrow('saved prompt')
+})
+
 test('a re-run of an Electron result keeps its metadata and category as saved', async () => {
   const t = convexTest(schema, modules)
   const id = await t.mutation(api.copilotResults.create, {

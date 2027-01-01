@@ -1183,11 +1183,24 @@ fn crew_multi_project_tabs_have_distinct_keys_and_preserve_drafts_and_scroll(
     assert_eq!(tabs.items.len(), 2);
     assert_eq!(tabs.active.as_deref(), Some(beta_dest.key.as_str()));
 
+    // Simulate active streaming follow on beta, then switch back to visited alpha tab:
+    // follow_frames and scroll_to_end must reset so alpha's scroll position is preserved.
+    view.update(&mut visual, |view, _| {
+        view.scroll_to_end = true;
+        view.follow_frames = 25;
+    });
     visual.update(|window, cx| {
         (alpha_dest.restore)(window, cx);
     });
     assert_eq!(composer(&view, &mut visual), "alpha draft");
-    // Scroll handles stay distinct per project id.
-    let handles = view.read_with(&visual, |view, _| view.scroll_handles.len());
+    let (scroll_to_end, follow_frames, handles) = view.read_with(&visual, |view, _| {
+        (
+            view.scroll_to_end,
+            view.follow_frames,
+            view.scroll_handles.len(),
+        )
+    });
+    assert!(!scroll_to_end);
+    assert_eq!(follow_frames, 0);
     assert_eq!(handles, 2);
 }

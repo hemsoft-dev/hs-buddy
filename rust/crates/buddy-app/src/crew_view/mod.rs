@@ -627,6 +627,9 @@ impl CrewView {
         self.reset_start_form(window, cx);
         if first_visit {
             self.scroll_to_end = true;
+        } else {
+            self.scroll_to_end = false;
+            self.follow_frames = 0;
         }
         self.scan(cx);
         cx.notify();
