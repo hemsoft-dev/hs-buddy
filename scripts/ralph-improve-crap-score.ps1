@@ -4,6 +4,7 @@ param(
     [switch]$Autopilot,
     [switch]$NoAudio,
     [switch]$SkipReview,
+    [switch]$MergeWhenClean,
     [string]$Model,
     [string]$Provider,
     [string]$ReviewProduct,
@@ -11,6 +12,8 @@ param(
     [string[]]$Agents,
     [Alias('Repeat')]
     [int]$Max = 10,
+    [string]$Branch,
+    [string]$Prompt,
     [string]$WorkUntil,
     [switch]$Once,
     [switch]$Help
@@ -49,17 +52,22 @@ if ($Help) {
     exit 0
 }
 
-# Resolve ralph.ps1 — direct call needed; splatting doesn't survive the alias's @args forwarding
-$_ralphCmd = Get-Command ralph -ErrorAction SilentlyContinue
-$_ralph = if ($_ralphCmd.CommandType -eq 'Function' -and $_ralphCmd.ScriptBlock -match "'([^']+\.ps1)'") {
-    $matches[1]
-} elseif ($_ralphCmd.Source) { $_ralphCmd.Source } else { $null }
+# Resolve ralph.ps1 — prefer Buddy's launcher env var, then ralph command
+$_ralph = if ($env:RALPH_SCRIPT_PATH -and (Test-Path $env:RALPH_SCRIPT_PATH)) {
+    $env:RALPH_SCRIPT_PATH
+} else {
+    $_ralphCmd = Get-Command ralph -ErrorAction SilentlyContinue
+    if ($_ralphCmd.CommandType -eq 'Function' -and $_ralphCmd.ScriptBlock -match "'((?:[^']|'')+\.ps1)'") {
+        $matches[1] -replace "''", "'"
+    } elseif ($_ralphCmd.Source) { $_ralphCmd.Source } else { $null }
+}
 if (-not $_ralph -or -not (Test-Path $_ralph)) { throw "Cannot resolve ralph.ps1 from 'ralph' command" }
 
 $passThru = @{}
 if ($Autopilot) { $passThru['Autopilot'] = $true }
 if ($NoAudio) { $passThru['NoAudio'] = $true }
 if ($SkipReview) { $passThru['SkipReview'] = $true }
+if ($MergeWhenClean) { $passThru['MergeWhenClean'] = $true }
 if ($Model) { $passThru['Model'] = $Model }
 if ($Provider) { $passThru['Provider'] = $Provider }
 if ($ReviewProduct) { $passThru['ReviewProduct'] = $ReviewProduct }
@@ -68,7 +76,10 @@ if ($Agents) { $passThru['Agents'] = $Agents }
 if ($Max -gt 0) { $passThru['Max'] = $Max }
 if ($WorkUntil) { $passThru['WorkUntil'] = $WorkUntil }
 if ($Once) { $passThru['Once'] = $true }
-& $_ralph -Prompt "Improve the CRAP score for this repo. Identify methods with high cyclomatic complexity and low test coverage. Reduce complexity through refactoring and add targeted unit tests to bring CRAP scores below 30. Use the crap skill for reporting." -Branch "feature/improve-crap-score" -CleanupWorktree @passThru
+$defaultPrompt = "Improve the CRAP score for this repo. Identify methods with high cyclomatic complexity and low test coverage. Reduce complexity through refactoring and add targeted unit tests to bring CRAP scores below 30. Use the crap skill for reporting."
+$effectivePrompt = if ($Prompt) { $Prompt } else { $defaultPrompt }
+$effectiveBranch = if ($Branch) { $Branch } else { 'feature/improve-crap-score' }
+& $_ralph -Prompt $effectivePrompt -Branch $effectiveBranch -CleanupWorktree @passThru
 if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }

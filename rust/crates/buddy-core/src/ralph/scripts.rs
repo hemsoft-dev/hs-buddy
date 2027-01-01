@@ -6,8 +6,9 @@
 //! `BUDDY_RALPH_SCRIPTS_DIR` selects another folder instead, for development and for the
 //! harmless stub used in qualification.
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -118,6 +119,146 @@ impl Scripts {
             .split('/')
             .fold(self.root.clone(), |path, part| path.join(part))
     }
+
+    /// Returns the bundled template matching `file`, if any.
+    pub fn bundled_template(&self, file: &str) -> Option<Template> {
+        self.templates()
+            .into_iter()
+            .find(|template| template.file == file)
+    }
+
+    /// Reads template metadata (`description`, `default_prompt`) for `file`,
+    /// preferring `<repository>/scripts/<file>` when valid and falling back to
+    /// the bundled template.
+    pub fn template_for_repository(
+        &self,
+        repository: Option<&Path>,
+        file: &str,
+    ) -> Option<Template> {
+        let path = self.resolve_template(repository, file).ok()?;
+        let text = std::fs::read_to_string(path).ok()?;
+        Some(Template::parse(file, &text))
+    }
+
+    /// Resolves a template script by checking `<repository>/scripts/<file>` first
+    /// (with strict canonical path-containment inside the repository) and falling
+    /// back to the bundled script when no repo-local override exists.
+    pub fn resolve_template(
+        &self,
+        repository: Option<&Path>,
+        file: &str,
+    ) -> Result<PathBuf, String> {
+        if !is_safe_template_filename(file) {
+            return Err(format!("Invalid template script: {file}"));
+        }
+        if file.contains("-repeat") || file.contains("-run-all") {
+            return Err(format!("Template script not found: {file}"));
+        }
+        if let Some(repository) = repository
+            && let Some(override_path) = resolve_repo_template(repository, file)?
+        {
+            return Ok(override_path);
+        }
+        if self
+            .templates()
+            .iter()
+            .any(|template| template.file == file)
+        {
+            return Ok(self.path(&format!("scripts/{file}")));
+        }
+        Err(format!("Template script not found: {file}"))
+    }
+}
+
+/// Whether `file` is a single safe `.ps1` file name without path separators,
+/// drive specifiers (`:`), or traversal components.
+fn is_safe_template_filename(file: &str) -> bool {
+    if file.is_empty()
+        || !file.ends_with(".ps1")
+        || file.starts_with('.')
+        || file.contains(['/', '\\', ':', '\0'])
+    {
+        return false;
+    }
+    let mut components = Path::new(file).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(name)), None) if name == OsStr::new(file)
+    )
+}
+
+/// Strips Windows' `\\?\` local-drive verbatim prefix after canonical containment
+/// checks so PowerShell receives a standard path (UNC verbatim paths stay intact).
+fn normalize_local_path(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(text) = path.to_str()
+            && let Some(stripped) = text.strip_prefix("\\\\?\\")
+            && !stripped.starts_with("UNC\\")
+        {
+            return PathBuf::from(stripped);
+        }
+    }
+    path
+}
+
+/// Whether `file` is a single safe `.ps1` template file name without path
+/// separators, traversal components, or wrapper names (`-repeat`, `-run-all`).
+pub fn is_valid_template_file(file: &str) -> bool {
+    is_safe_template_filename(file) && !file.contains("-repeat") && !file.contains("-run-all")
+}
+
+/// Resolves `<repository>/scripts/<file>` when present, rejecting any symlink or
+/// path that resolves outside `<repository>/scripts`. Returns `Ok(None)` when the
+/// repository has no override for `file`.
+fn resolve_repo_template(repository: &Path, file: &str) -> Result<Option<PathBuf>, String> {
+    let repo_canon = repository.canonicalize().map_err(|_| {
+        format!(
+            "The repository folder does not exist: {}",
+            repository.display()
+        )
+    })?;
+    let scripts_dir = repo_canon.join("scripts");
+    match std::fs::symlink_metadata(&scripts_dir) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Ok(None),
+        Ok(meta) => {
+            if !meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+                return Ok(None);
+            }
+        }
+    }
+    let scripts_canon = match scripts_dir.canonicalize() {
+        Ok(canon) if canon.starts_with(&repo_canon) && canon.is_dir() => canon,
+        _ => {
+            return Err(format!(
+                "Template script folder escapes the repository: {}",
+                scripts_dir.display()
+            ));
+        }
+    };
+    let candidate = scripts_canon.join(file);
+    match std::fs::symlink_metadata(&candidate) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!(
+                "Template script could not be inspected inside the repository: {file} ({error})"
+            ));
+        }
+        Ok(_) => {}
+    }
+    let candidate_canon = candidate.canonicalize().map_err(|_| {
+        format!("Template script path could not be resolved inside the repository: {file}")
+    })?;
+    if !candidate_canon.starts_with(&scripts_canon) || !candidate_canon.starts_with(&repo_canon) {
+        return Err(format!(
+            "Template script path escapes the repository: {file}"
+        ));
+    }
+    if !candidate_canon.is_file() {
+        return Err(format!("Template script is not a file: {file}"));
+    }
+    Ok(Some(normalize_local_path(candidate_canon)))
 }
 
 fn extract(state: &Path, files: &[(&str, &str)]) -> io::Result<Scripts> {
@@ -199,6 +340,7 @@ impl Template {
 
 /// The text after ` — ` or ` - ` in the first comment, else the next comment that is not a version.
 fn description(text: &str) -> Option<String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let comments = text
         .lines()
         .map(str::trim)
@@ -720,5 +862,165 @@ mod tests {
             assert!(declared.contains(name), "{name}");
         }
         assert!(!declared.contains("AutoApprove"));
+    }
+
+    #[test]
+    fn resolve_template_prefers_repo_local_override_and_rejects_traversal() {
+        let bundled = Scripts::at(scripts_dir());
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir(repo.path().join(".git")).unwrap();
+
+        // 1. No repo-local scripts folder -> falls back to bundled script.
+        let fallback = bundled
+            .resolve_template(Some(repo.path()), "ralph-simplisticate.ps1")
+            .unwrap();
+        assert_eq!(fallback, bundled.path("scripts/ralph-simplisticate.ps1"));
+
+        // 2. Repo-local override in `<repo>/scripts/<template>` wins over bundled.
+        let repo_scripts = repo.path().join("scripts");
+        std::fs::create_dir(&repo_scripts).unwrap();
+        let override_file = repo_scripts.join("ralph-simplisticate.ps1");
+        std::fs::write(
+            &override_file,
+            "# ralph-simplisticate.ps1 — Custom repo simplifier.\nparam([switch]$Autopilot)\n$customPrompt = @'\nRepo custom prompt\n'@\n",
+        )
+        .unwrap();
+        let resolved = bundled
+            .resolve_template(Some(repo.path()), "ralph-simplisticate.ps1")
+            .unwrap();
+        assert_eq!(
+            resolved,
+            normalize_local_path(override_file.canonicalize().unwrap())
+        );
+        #[cfg(windows)]
+        assert!(!resolved.to_string_lossy().starts_with("\\\\?\\"));
+        let meta = bundled
+            .template_for_repository(Some(repo.path()), "ralph-simplisticate.ps1")
+            .unwrap();
+        assert_eq!(meta.description, "Custom repo simplifier");
+        assert_eq!(meta.default_prompt.as_deref(), Some("Repo custom prompt"));
+
+        // 3. Other templates without an override still fall back to bundled.
+        let other = bundled
+            .resolve_template(Some(repo.path()), "ralph-improve-quality.ps1")
+            .unwrap();
+        assert_eq!(other, bundled.path("scripts/ralph-improve-quality.ps1"));
+
+        // 4. Repo-local custom template not in bundled scripts is also discovered.
+        let custom_file = repo_scripts.join("ralph-custom-check.ps1");
+        std::fs::write(&custom_file, "# custom\nparam([switch]$Autopilot)\n").unwrap();
+        let custom = bundled
+            .resolve_template(Some(repo.path()), "ralph-custom-check.ps1")
+            .unwrap();
+        assert_eq!(
+            custom,
+            normalize_local_path(custom_file.canonicalize().unwrap())
+        );
+
+        // 5. Bound/no-repo calls ignore repo-local overrides and use bundled only.
+        assert_eq!(
+            bundled
+                .resolve_template(None, "ralph-simplisticate.ps1")
+                .unwrap(),
+            bundled.path("scripts/ralph-simplisticate.ps1")
+        );
+        assert!(
+            bundled
+                .resolve_template(None, "ralph-custom-check.ps1")
+                .is_err()
+        );
+
+        // 6. Path traversal, separators, non-.ps1, and NUL are refused as invalid;
+        // wrapper scripts (-repeat, -run-all) are rejected as not found.
+        for bad in [
+            "../ralph.ps1",
+            "..\\ralph.ps1",
+            "sub/ralph-simplisticate.ps1",
+            "sub\\ralph-simplisticate.ps1",
+            "/etc/passwd.ps1",
+            "C:ralph-simplisticate.ps1",
+            "ralph-simplisticate.sh",
+            ".hidden.ps1",
+            "ralph\0.ps1",
+            "",
+        ] {
+            let err = bundled
+                .resolve_template(Some(repo.path()), bad)
+                .unwrap_err();
+            assert!(
+                err.starts_with("Invalid template script:"),
+                "unexpected error for {bad:?}: {err}"
+            );
+        }
+        for wrapper in ["ralph-repeat.ps1", "ralph-run-all.ps1"] {
+            assert!(!is_valid_template_file(wrapper));
+            let err = bundled
+                .resolve_template(Some(repo.path()), wrapper)
+                .unwrap_err();
+            assert_eq!(err, format!("Template script not found: {wrapper}"));
+        }
+
+        // 7. A directory with a .ps1 name is refused.
+        std::fs::create_dir(repo_scripts.join("ralph-dir.ps1")).unwrap();
+        assert!(
+            bundled
+                .resolve_template(Some(repo.path()), "ralph-dir.ps1")
+                .unwrap_err()
+                .contains("is not a file")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_template_rejects_symlinks_escaping_repository() {
+        use std::os::unix::fs::symlink;
+
+        let bundled = Scripts::at(scripts_dir());
+        let outer = tempfile::tempdir().unwrap();
+        let outside_script = outer.path().join("outside.ps1");
+        std::fs::write(&outside_script, "param()\n").unwrap();
+
+        let repo = outer.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("scripts")).unwrap();
+        symlink(&outside_script, repo.join("scripts/ralph-escape.ps1")).unwrap();
+        assert!(
+            bundled
+                .resolve_template(Some(&repo), "ralph-escape.ps1")
+                .unwrap_err()
+                .contains("escapes the repository")
+        );
+
+        let repo2 = outer.path().join("repo2");
+        std::fs::create_dir_all(repo2.join(".git")).unwrap();
+        symlink(outer.path(), repo2.join("scripts")).unwrap();
+        assert!(
+            bundled
+                .resolve_template(Some(&repo2), "outside.ps1")
+                .unwrap_err()
+                .contains("escapes the repository")
+        );
+    }
+
+    #[test]
+    fn every_bundled_template_declares_merge_when_clean() {
+        let bundled = Scripts::at(scripts_dir());
+        let templates = bundled.templates();
+        assert!(!templates.is_empty());
+        for template in templates {
+            let text = std::fs::read_to_string(bundled.path(&format!("scripts/{}", template.file)))
+                .unwrap();
+            let params = declared_parameters(&text);
+            assert!(
+                params.contains("MergeWhenClean"),
+                "{} must declare -MergeWhenClean",
+                template.file
+            );
+            assert!(
+                text.contains("$passThru['MergeWhenClean'] = $true"),
+                "{} must forward -MergeWhenClean to ralph.ps1",
+                template.file
+            );
+        }
     }
 }

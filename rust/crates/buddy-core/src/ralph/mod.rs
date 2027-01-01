@@ -31,6 +31,7 @@ pub struct PreparedLaunch {
     pub launch: Launch,
     pub tools: launch::Tools,
     pub script: PathBuf,
+    pub ralph_script: Option<PathBuf>,
     pub declared: BTreeSet<String>,
     pub repository_key: Option<PathBuf>,
     pub base: Option<launch::CycleBase>,
@@ -62,8 +63,15 @@ pub(crate) fn prepare_with(
     };
     let catalog = scripts.catalog()?;
     let (script, declared) = launch.validate(&catalog, &scripts)?;
-    // Recorded with Default spelled out, so Retry repeats the same choices.
-    let mut launch = launch.resolved(&catalog);
+    // Drop an unedited bundled default prompt when a repo-local override is selected
+    // so the override's own customized prompt is not replaced.
+    let mut launch = launch;
+    launch.prompt = launch.effective_prompt(&scripts, &script);
+    let ralph_script =
+        matches!(launch.script, launch::Script::Template(_)).then(|| scripts.path("ralph.ps1"));
+    // Recorded with Default spelled out for parameters the script accepts, so
+    // Retry repeats the same choices without failing on minimal overrides.
+    let mut launch = launch.resolved_for(&catalog, &declared);
     let tools = discover()?;
     let (repository_key, base, bound) = if let Some(binding) = launch.github_binding.clone() {
         let deadline = Instant::now() + lookup_budget;
@@ -128,6 +136,7 @@ pub(crate) fn prepare_with(
         launch,
         tools,
         script,
+        ralph_script,
         declared,
         repository_key,
         base,
@@ -148,6 +157,7 @@ pub fn start_prepared(
         launch,
         tools,
         script,
+        ralph_script,
         declared,
         repository_key,
         base,
@@ -163,6 +173,7 @@ pub fn start_prepared(
         base: base.clone(),
         bound: bound.clone(),
         script,
+        ralph_script,
         arguments: launch.arguments(
             &declared,
             prompt.then(|| folder.join(store::PROMPT)).as_deref(),

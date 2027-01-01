@@ -1,7 +1,11 @@
 use super::form::{
     model_choices, offers_no_pr, offers_skip_review, repository_path, review_model_choices, whole,
 };
-use super::render::{advanced_summary, branch, duration, progress, stats, title};
+use super::render::{
+    StatTile, advanced_summary, branch, cycle_progress, duration, iteration_progress,
+    partition_sidebar_runs, progress, sidebar_run_subtitle, stat_tiles, state_icon, stats,
+    time_ago, title,
+};
 use super::*;
 use buddy_core::ralph::launch::{Plan, Script};
 use buddy_core::ralph::progress::{Phase, Progress};
@@ -39,6 +43,7 @@ fn write_run(root: &Path, id: &str, created: i64, status: Option<Status>, lines:
             base: None,
             bound: None,
             script: folder.join("ralph-pr.ps1"),
+            ralph_script: None,
             arguments: vec![],
             directory: root.to_path_buf(),
             path: Default::default(),
@@ -1231,5 +1236,334 @@ fn ralph_pr_auto_approve_defaults_on_for_fresh_and_handoff_and_preserves_retry(
                 assert!(!retried.launch(cx).unwrap().auto_approve);
             }
         });
+    });
+}
+
+#[test]
+fn sidebar_partition_icons_subtitles_progress_and_stat_tiles_match_parity() {
+    use buddy_core::ralph::progress::Stats;
+    use gpui_kit::assets::IconName;
+
+    assert_eq!(state_icon(RunState::Starting), IconName::Clock);
+    assert_eq!(state_icon(RunState::Running), IconName::LoaderCircle);
+    assert_eq!(state_icon(RunState::Stopping), IconName::LoaderCircle);
+    assert_eq!(state_icon(RunState::Completed), IconName::CircleCheck);
+    assert_eq!(state_icon(RunState::Failed), IconName::CircleX);
+    assert_eq!(state_icon(RunState::Stopped), IconName::TriangleAlert);
+    assert_eq!(state_icon(RunState::Interrupted), IconName::TriangleAlert);
+
+    let now = 10_000_000;
+    assert_eq!(time_ago(now - 30_000, now), "just now");
+    assert_eq!(time_ago(now - 5 * 60_000, now), "5m ago");
+    assert_eq!(time_ago(now - 3 * 3_600_000, now), "3h ago");
+    assert_eq!(time_ago(now - 2 * 86_400_000, now), "2d ago");
+
+    let all_stats = Stats {
+        scan_iterations: 4,
+        issues_created: 3,
+        checks: 7,
+        agent_turns: 5,
+        reviews: 2,
+        copilot_prs: 1,
+        total_cost: Some("$1.44".into()),
+        total_premium: Some(36),
+    };
+    assert_eq!(
+        stat_tiles(&all_stats),
+        vec![
+            StatTile {
+                value: "4".into(),
+                label: "Scans".into(),
+                wide: false
+            },
+            StatTile {
+                value: "3".into(),
+                label: "Issues Created".into(),
+                wide: false
+            },
+            StatTile {
+                value: "7".into(),
+                label: "Checks".into(),
+                wide: false
+            },
+            StatTile {
+                value: "5".into(),
+                label: "Agent Turns".into(),
+                wide: false
+            },
+            StatTile {
+                value: "2".into(),
+                label: "Reviews".into(),
+                wide: false
+            },
+            StatTile {
+                value: "1".into(),
+                label: "Copilot PRs".into(),
+                wide: false
+            },
+            StatTile {
+                value: "$1.44".into(),
+                label: "36 premium".into(),
+                wide: true
+            },
+        ]
+    );
+    assert!(stat_tiles(&Stats::default()).is_empty());
+
+    // Active and recent runs partition cleanly and cap recent sidebar runs at 10.
+    let root = tempfile::tempdir().unwrap();
+    let mut active_status = status(HostState::Running, None);
+    active_status.progress.phase = Phase::Iterating;
+    active_status.progress.iteration = Some(2);
+    write_run(
+        root.path(),
+        "run-active",
+        now - 120_000,
+        Some(active_status),
+        "",
+    );
+    // Override active run's request to Script::Ralph with 5 iterations and 3 cycles.
+    let active_req_path = root.path().join("runs/run-active/request.json");
+    let mut req: Request =
+        serde_json::from_slice(&std::fs::read(&active_req_path).unwrap()).unwrap();
+    req.launch.script = Script::Ralph;
+    req.launch.iterations = 5;
+    req.launch.cycles = 3;
+    req.plan.cycles = 3;
+    std::fs::write(&active_req_path, serde_json::to_vec(&req).unwrap()).unwrap();
+
+    for i in 0..12 {
+        let mut done = status(HostState::Completed, None);
+        done.finished_at = Some(now - (i + 1) * 60_000);
+        write_run(
+            root.path(),
+            &format!("run-done-{i:02}"),
+            now - (i + 2) * 60_000,
+            Some(done),
+            "",
+        );
+    }
+
+    let mut store = Store::at(root.path().to_path_buf()).unwrap();
+    let all = store.runs();
+    let (active, recent) = partition_sidebar_runs(&all);
+    // Without a live host lock, store marks an unowned running status as Interrupted;
+    // exercise active subtitle & progress directly by setting state to Running.
+    assert_eq!(active.len(), 0);
+    assert_eq!(recent.len(), 10);
+
+    let mut active_run = all
+        .iter()
+        .find(|r| r.request.id == "run-active")
+        .unwrap()
+        .clone();
+    active_run.state = RunState::Running;
+    assert_eq!(sidebar_run_subtitle(&active_run, now), "2/5");
+    assert_eq!(iteration_progress(&active_run), Some((2, 5, 40)));
+    assert_eq!(cycle_progress(&active_run), Some((1, 3, 33)));
+
+    let done_run = all.iter().find(|r| r.request.id == "run-done-04").unwrap();
+    assert_eq!(sidebar_run_subtitle(done_run, now), "5m ago");
+}
+
+#[gpui_kit::test]
+fn template_launch_form_enables_repeat_cycles_and_renders_progress_and_stats(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let now = buddy_core::ralph::store::now_ms();
+
+    let mut active_status = status(HostState::Running, None);
+    active_status.progress.phase = Phase::Iterating;
+    active_status.progress.iteration = Some(3);
+    active_status.progress.stats = buddy_core::ralph::progress::Stats {
+        scan_iterations: 2,
+        issues_created: 1,
+        checks: 4,
+        agent_turns: 3,
+        reviews: 2,
+        copilot_prs: 1,
+        total_cost: Some("$0.92".into()),
+        total_premium: Some(23),
+    };
+    write_run(
+        root.path(),
+        "active-loop",
+        now - 90_000,
+        Some(active_status),
+        "== Iteration 3/5\n",
+    );
+    let req_path = root.path().join("runs/active-loop/request.json");
+    let mut req: Request = serde_json::from_slice(&std::fs::read(&req_path).unwrap()).unwrap();
+    req.launch.script = Script::Template("ralph-simplisticate.ps1".into());
+    req.launch.iterations = 5;
+    req.launch.cycles = 3;
+    req.plan.cycles = 3;
+    std::fs::write(&req_path, serde_json::to_vec(&req).unwrap()).unwrap();
+
+    let mut done_status = status(HostState::Completed, None);
+    done_status.finished_at = Some(now - 180_000);
+    write_run(
+        root.path(),
+        "recent-loop",
+        now - 300_000,
+        Some(done_status),
+        "done\n",
+    );
+
+    let (window, view) = open(cx, 1200., 820.);
+    let mut visual = VisualTestContext::from_window(window, cx);
+    attach(&view, root.path(), &mut visual);
+
+    // 1. Template form accepts repeat cycles 1..50 and merge flag.
+    visual.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.new_form(
+                Script::Template("ralph-simplisticate.ps1".into()),
+                None,
+                window,
+                cx,
+            );
+            let form = view.form.as_mut().unwrap();
+            form.merge = true;
+            form.fields["cycles"].update(cx, |input, cx| input.set_value("4", window, cx));
+            let launch = form.launch(cx).unwrap();
+            assert_eq!(launch.cycles, 4);
+            assert!(launch.merge);
+        });
+    });
+
+    // 2. Dashboard active card shows a progress bar and detail view shows progress bar + 7-tile stats grid.
+    visual.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.open_dashboard(cx);
+            if let Some(run) = view.runs.iter_mut().find(|r| r.request.id == "active-loop") {
+                run.state = RunState::Running;
+            }
+            cx.notify();
+        });
+    });
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("ralph-card-progress-0").is_some());
+
+    visual.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.open_detail("active-loop".into(), cx);
+            if let Some(run) = view.runs.iter_mut().find(|r| r.request.id == "active-loop") {
+                run.state = RunState::Running;
+            }
+            cx.notify();
+        });
+    });
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("ralph-progress-card").is_some());
+    assert!(visual.debug_bounds("ralph-detail-progress").is_some());
+    assert!(visual.debug_bounds("ralph-detail-cycle-progress").is_some());
+    assert!(visual.debug_bounds("ralph-stats-grid").is_some());
+    for selector in [
+        "ralph-stat-tile-0",
+        "ralph-stat-tile-1",
+        "ralph-stat-tile-2",
+        "ralph-stat-tile-3",
+        "ralph-stat-tile-4",
+        "ralph-stat-tile-5",
+        "ralph-stat-tile-6",
+    ] {
+        assert!(
+            visual.debug_bounds(selector).is_some(),
+            "missing stat tile {selector}"
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn template_form_refreshes_override_prompt_when_repository_changes(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let repo_a = root.path().join("repo-a");
+    let repo_b = root.path().join("repo-b");
+    std::fs::create_dir_all(repo_a.join(".git")).unwrap();
+    std::fs::create_dir_all(repo_a.join("scripts")).unwrap();
+    std::fs::create_dir_all(repo_b.join(".git")).unwrap();
+    std::fs::write(
+        repo_a.join("scripts/ralph-simplisticate.ps1"),
+        "# ralph-simplisticate.ps1 — Repo A override.\nparam([int]$Max)\n$customPrompt = @'\nRepo A custom prompt\n'@\n",
+    )
+    .unwrap();
+
+    let (window, view) = open(cx, 1200., 820.);
+    let mut visual = VisualTestContext::from_window(window, cx);
+    attach(&view, root.path(), &mut visual);
+
+    let (repo_field, prompt_field) = visual.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.new_form(
+                Script::Template("ralph-simplisticate.ps1".into()),
+                None,
+                window,
+                cx,
+            );
+            let form = view.form.as_ref().unwrap();
+            let bundled_prompt = form.prompt.read(cx).value().to_string();
+            assert!(!bundled_prompt.is_empty());
+            // Unedited template form emits an empty prompt so overrides use their own prompt.
+            assert!(form.launch(cx).unwrap().prompt.is_empty());
+            (form.fields["repository"].clone(), form.prompt.clone())
+        })
+    });
+    // Switching repository to Repo A refreshes the visible prompt to Repo A's override.
+    visual.update(|window, cx| {
+        repo_field.update(cx, |input, cx| {
+            input.set_value(repo_a.display().to_string(), window, cx);
+            cx.emit(gpui_kit::component::input::InputEvent::Change);
+        });
+    });
+    visual.run_until_parked();
+    visual.update(|_, cx| {
+        let form = view.read(cx).form.as_ref().unwrap();
+        assert_eq!(
+            form.prompt.read(cx).value().as_str(),
+            "Repo A custom prompt"
+        );
+        assert!(form.launch(cx).unwrap().prompt.is_empty());
+    });
+    // Switching to Repo B (no override) restores the bundled prompt instead of leaking Repo A's prompt.
+    visual.update(|window, cx| {
+        repo_field.update(cx, |input, cx| {
+            input.set_value(repo_b.display().to_string(), window, cx);
+            cx.emit(gpui_kit::component::input::InputEvent::Change);
+        });
+    });
+    visual.run_until_parked();
+    visual.update(|_, cx| {
+        let form = view.read(cx).form.as_ref().unwrap();
+        assert_ne!(
+            form.prompt.read(cx).value().as_str(),
+            "Repo A custom prompt"
+        );
+        assert!(form.launch(cx).unwrap().prompt.is_empty());
+    });
+    // Explicitly editing the prompt keeps the edit across repository changes and sends it.
+    visual.update(|window, cx| {
+        prompt_field.update(cx, |textarea, cx| {
+            textarea.set_value("User custom override prompt", window, cx);
+            cx.emit(gpui_kit::component::input::InputEvent::Change);
+        });
+    });
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        repo_field.update(cx, |input, cx| {
+            input.set_value(repo_a.display().to_string(), window, cx);
+            cx.emit(gpui_kit::component::input::InputEvent::Change);
+        });
+    });
+    visual.run_until_parked();
+    visual.update(|_, cx| {
+        let form = view.read(cx).form.as_ref().unwrap();
+        assert_eq!(
+            form.launch(cx).unwrap().prompt,
+            "User custom override prompt"
+        );
     });
 }

@@ -41,14 +41,15 @@ impl Script {
     pub fn uses_iterations(&self) -> bool {
         !matches!(self, Self::Pr)
     }
-    /// Only a Ralph Loop can merge its pull request (`-MergeWhenClean`), and a further
-    /// cycle builds on the previous one only once that pull request is merged.
+    /// Ralph Loop and template scripts can merge their pull request
+    /// (`-MergeWhenClean`), so further repeat cycles build cleanly on each
+    /// merged pull request.
     pub fn uses_cycles(&self) -> bool {
-        matches!(self, Self::Ralph)
+        matches!(self, Self::Ralph | Self::Template(_))
     }
     /// The scripts that can merge their pull request when it is clean.
     pub fn can_merge(&self) -> bool {
-        matches!(self, Self::Ralph | Self::Pr)
+        matches!(self, Self::Ralph | Self::Pr | Self::Template(_))
     }
 }
 
@@ -353,6 +354,11 @@ pub struct Plan {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bound: Option<BoundPlan>,
     pub script: PathBuf,
+    /// Bundled `ralph.ps1` exposed as `function global:ralph` inside the
+    /// `-NoProfile` launcher so repo-local template scripts calling
+    /// `Get-Command ralph` resolve Buddy's `ralph.ps1` without a profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ralph_script: Option<PathBuf>,
     /// Everything after `-File <script>`.
     pub arguments: Vec<String>,
     pub directory: PathBuf,
@@ -395,11 +401,21 @@ impl Plan {
                 call.push_str(&quoted(argument));
             }
         }
+        let ralph_helper = self
+            .ralph_script
+            .as_ref()
+            .map(|ralph| {
+                let literal = quoted(&ralph.to_string_lossy());
+                format!(
+                    "$env:RALPH_SCRIPT_PATH = {literal}\nfunction global:ralph {{ & {literal} @args }}\n"
+                )
+            })
+            .unwrap_or_default();
         // `$?` is false only when the script itself ends with a non-zero `exit`. A script
         // that ends normally succeeded, even if a native command it handled failed last
         // and left its code in $LASTEXITCODE.
         format!(
-            "# Written by Buddy for this run.\n[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n$global:LASTEXITCODE = 0\n{call}\nif ($?) {{ exit 0 }}\nif ($LASTEXITCODE) {{ exit $LASTEXITCODE }}\nexit 1\n"
+            "# Written by Buddy for this run.\n[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n$global:LASTEXITCODE = 0\n{ralph_helper}{call}\nif ($?) {{ exit 0 }}\nif ($LASTEXITCODE) {{ exit $LASTEXITCODE }}\nexit 1\n"
         )
     }
 
@@ -670,6 +686,44 @@ impl Launch {
         launch
     }
 
+    /// Like [`Self::resolved`], but for template overrides clears resolved
+    /// defaults for parameters the script does not declare (`Model`,
+    /// `Provider`, `Agents`) so retrying the recorded launch validates cleanly.
+    pub fn resolved_for(&self, catalog: &Catalog, declared: &BTreeSet<String>) -> Self {
+        let mut launch = self.resolved(catalog);
+        if matches!(launch.script, Script::Template(_)) {
+            if !declared.contains("Model") {
+                launch.model.clear();
+            }
+            if !declared.contains("Provider") {
+                launch.provider.clear();
+            }
+            if !declared.contains("Agents") {
+                launch.dev_agent.clear();
+                launch.review_agents.clear();
+            }
+        }
+        launch
+    }
+
+    /// Effective prompt for `resolved_script`. When a template resolves to a
+    /// repo-local override and the launch still holds the unedited bundled
+    /// default prompt, omit it so the repo-local script uses its own prompt.
+    pub fn effective_prompt(&self, scripts: &Scripts, resolved_script: &Path) -> String {
+        if let Script::Template(file) = &self.script {
+            let bundled = scripts.path(&format!("scripts/{file}"));
+            if resolved_script != bundled
+                && scripts
+                    .bundled_template(file)
+                    .and_then(|template| template.default_prompt)
+                    .is_some_and(|bundled_prompt| bundled_prompt == self.prompt)
+            {
+                return String::new();
+            }
+        }
+        self.prompt.clone()
+    }
+
     /// Checks every input against the catalog and the scripts folder.
     pub fn validate(
         &self,
@@ -718,15 +772,17 @@ impl Launch {
                 return Err(super::binding::BindingError::MissingIdentity.into());
             }
         }
-        if let Script::Template(file) = &self.script
-            && !scripts
-                .templates()
-                .iter()
-                .any(|template| &template.file == file)
-        {
-            return Err(format!("Template script not found: {file}"));
-        }
-        let script = scripts.path(&self.script.relative_path());
+        let script = match &self.script {
+            Script::Template(file) => {
+                // GitHub-bound runs always execute bundled scripts inside an isolated clone.
+                let repo = self
+                    .github_binding
+                    .is_none()
+                    .then_some(repository.as_path());
+                scripts.resolve_template(repo, file)?
+            }
+            _ => scripts.path(&self.script.relative_path()),
+        };
         let text = std::fs::read_to_string(&script)
             .map_err(|_| format!("Script not found: {}", script.display()))?;
         if !self.provider.is_empty() && catalog.provider(&self.provider).is_none() {
@@ -817,12 +873,42 @@ impl Launch {
             return Err("The prompt must be under 64 KB.".into());
         }
         let declared = declared_parameters(&text);
-        // PowerShell refuses a parameter the script does not declare, so Electron's launch
-        // failed there; native says which option the chosen script lacks before starting.
+        let is_template = matches!(self.script, Script::Template(_));
+        let effective_prompt = self.effective_prompt(scripts, &script);
+        // PowerShell refuses a parameter the script does not declare, and a
+        // repo-local template override must not silently discard requested
+        // launch inputs (iterations, branch, prompt, model, provider, agents).
         for (chosen, parameter, option) in [
             (!self.work_until.is_empty(), "WorkUntil", "Work until"),
             (self.skip_review, "SkipReview", "Skip review"),
             (self.no_pr, "NoPR", "No pull request"),
+            (
+                self.merge && matches!(self.script, Script::Ralph | Script::Template(_)),
+                "MergeWhenClean",
+                "Merge the PR when clean",
+            ),
+            (is_template, "Max", "Work iterations"),
+            (
+                is_template && !self.branch.is_empty(),
+                "Branch",
+                "Branch prefix",
+            ),
+            (
+                is_template && !effective_prompt.trim().is_empty(),
+                "Prompt",
+                "Prompt",
+            ),
+            (is_template && !self.model.is_empty(), "Model", "Model"),
+            (
+                is_template && !self.provider.is_empty(),
+                "Provider",
+                "Provider",
+            ),
+            (
+                is_template && (!self.dev_agent.is_empty() || !self.review_agents.is_empty()),
+                "Agents",
+                "Agents",
+            ),
         ] {
             if chosen && !declared.contains(parameter) {
                 return Err(format!(
@@ -927,7 +1013,7 @@ impl Launch {
                     // A merge Buddy was asked for that did not happen is a failed run.
                     add("RequireMerge", None);
                 }
-                Script::Ralph => add("MergeWhenClean", None),
+                Script::Ralph | Script::Template(_) => add("MergeWhenClean", None),
                 _ => {}
             }
         } else if self.auto_approve && self.script == Script::Pr {
@@ -1344,6 +1430,7 @@ mod tests {
             base: None,
             bound: None,
             script: PathBuf::from("D:/scripts/it's/ralph.ps1"),
+            ralph_script: None,
             arguments: [
                 "-Autopilot",
                 "-Branch",
@@ -1451,7 +1538,7 @@ mod tests {
     }
 
     #[test]
-    fn repeat_cycles_need_merging_and_only_ralph_loops_repeat() {
+    fn repeat_cycles_need_merging_and_work_for_ralph_and_templates() {
         let repository = repository();
         let scripts = scripts();
         let catalog = scripts.catalog().unwrap();
@@ -1465,7 +1552,120 @@ mod tests {
         );
         launch.merge = true;
         assert!(launch.validate(&catalog, &scripts).is_ok());
+
+        // Bundled templates support Repeat Cycles 1..50 under the same merge safety rules.
         launch.script = Script::Template("ralph-simplisticate.ps1".into());
+        launch.cycles = 50;
+        let (path, declared) = launch.validate(&catalog, &scripts).unwrap();
+        assert_eq!(path, scripts.path("scripts/ralph-simplisticate.ps1"));
+        assert!(declared.contains("MergeWhenClean"));
+        let args = launch.arguments(&declared, None);
+        assert!(args.contains(&"-MergeWhenClean".into()));
+
+        // Templates still require merge=true when cycles > 1, and reject cycles > 50.
+        launch.merge = false;
+        assert!(
+            launch
+                .validate(&catalog, &scripts)
+                .unwrap_err()
+                .starts_with("Repeat cycles build on each merged pull request.")
+        );
+        launch.merge = true;
+        launch.cycles = 51;
+        assert!(
+            launch
+                .validate(&catalog, &scripts)
+                .unwrap_err()
+                .starts_with("Repeat cycles must be")
+        );
+
+        // A repo-local template without -MergeWhenClean cannot run with merge or repeat cycles.
+        let repo_scripts = repository.path().join("scripts");
+        std::fs::create_dir(&repo_scripts).unwrap();
+        std::fs::write(
+            repo_scripts.join("ralph-simplisticate.ps1"),
+            "param([switch]$Autopilot, [int]$Max)\n",
+        )
+        .unwrap();
+        launch.cycles = 2;
+        launch.merge = true;
+        assert!(
+            launch
+                .validate(&catalog, &scripts)
+                .unwrap_err()
+                .contains("-MergeWhenClean")
+        );
+        // Single-cycle without merge runs the repo-local override cleanly, and
+        // recording resolved defaults via `resolved_for` keeps Retry valid even
+        // when the override omits -Model, -Provider, and -Agents.
+        launch.cycles = 1;
+        launch.merge = false;
+        let (override_path, override_declared) = launch.validate(&catalog, &scripts).unwrap();
+        let retried = launch.resolved_for(&catalog, &override_declared);
+        assert!(retried.model.is_empty());
+        assert!(retried.provider.is_empty());
+        assert!(retried.dev_agent.is_empty());
+        assert!(retried.validate(&catalog, &scripts).is_ok());
+        assert_eq!(
+            override_path.file_name().unwrap(),
+            "ralph-simplisticate.ps1"
+        );
+        assert!(
+            override_path.starts_with(
+                repository
+                    .path()
+                    .canonicalize()
+                    .unwrap()
+                    .to_string_lossy()
+                    .trim_start_matches("\\\\?\\")
+            )
+        );
+
+        // Repo-local override without -Branch or -Prompt refuses explicit branch/prompt
+        // rather than silently discarding them, while ignoring an unedited bundled default prompt.
+        let bundled_prompt = scripts
+            .bundled_template("ralph-simplisticate.ps1")
+            .unwrap()
+            .default_prompt
+            .unwrap();
+        launch.prompt = bundled_prompt;
+        assert_eq!(launch.effective_prompt(&scripts, &override_path), "");
+        assert!(launch.validate(&catalog, &scripts).is_ok());
+
+        launch.prompt = "User edited prompt".into();
+        assert!(
+            launch
+                .validate(&catalog, &scripts)
+                .unwrap_err()
+                .contains("-Prompt")
+        );
+        launch.prompt.clear();
+        launch.branch = "feature/custom".into();
+        assert!(
+            launch
+                .validate(&catalog, &scripts)
+                .unwrap_err()
+                .contains("-Branch")
+        );
+        launch.branch.clear();
+
+        // A repo-local template without -Max is refused because Buddy cannot enforce iterations.
+        std::fs::write(
+            repo_scripts.join("ralph-no-max.ps1"),
+            "param([switch]$Autopilot)\n",
+        )
+        .unwrap();
+        launch.script = Script::Template("ralph-no-max.ps1".into());
+        assert!(
+            launch
+                .validate(&catalog, &scripts)
+                .unwrap_err()
+                .contains("-Max")
+        );
+
+        // Ralph Issues and Ralph PR still reject repeat cycles > 1.
+        launch.script = Script::Issues;
+        launch.cycles = 2;
         assert!(
             launch
                 .validate(&catalog, &scripts)

@@ -8,7 +8,7 @@ follow it. A loop runs one of the PowerShell scripts in `scripts/ralph-loops`:
 | Ralph Loop    | Work iterations on a branch, then a pull request taken through review         |
 | Ralph PR      | Takes an existing pull request through CI and review comments                 |
 | Ralph Issues  | Scans the repository and files GitHub issues for what it finds                |
-| Templates     | The scripts in `scripts/ralph-loops/scripts`, each a preset Ralph Loop        |
+| Templates     | Repo-local `<repo>/scripts/<template>` overrides or bundled scripts in `scripts/ralph-loops/scripts`, each a preset Ralph Loop |
 
 The dashboard lists the scripts, then every Active and Recent run Buddy keeps. New loop opens
 the form for Ralph Loop; choosing a script opens it for that script.
@@ -129,9 +129,10 @@ The form has the same inputs as Electron Buddy:
 - **Review agents**: the review roles to run on the pull request, each with an
   optional model. Ralph Issues opens no pull request, so it has none.
 - **Work iterations** (Scan iterations for Ralph Issues), 1 to 100, and
-  **Repeat cycles**, 1 to 50, for Ralph Loop. A cycle runs the whole script
-  again after the previous one succeeded, and builds on it only once its pull
-  request is merged, so more than one cycle requires the merge option below.
+  **Repeat cycles**, 1 to 50, for Ralph Loop and template scripts. A cycle runs
+  the whole script again after the previous one succeeded, and builds on it only
+  once its pull request is merged, so more than one cycle requires the merge
+  option below (and a `-MergeWhenClean` switch on the resolved script).
   If a cycle's pull request is not merged (it was never opened, never became
   clean, or the merge failed), the run fails instead of starting the next
   cycle. `ralph.ps1` pushes each cycle's branch to `origin` and its pull
@@ -145,7 +146,10 @@ The form has the same inputs as Electron Buddy:
   an upstream, or a checkout that moved to another branch or upstream since
   Launch stops the run. Unlike the old repeat wrapper (which never worked from Electron) and
   the review phase's own clean-up, Buddy never switches the checkout to another
-  branch. Templates run one cycle: they have no way to merge.
+  branch. Launching a template checks `<repo>/scripts/<template>` first (rejecting
+  any path traversal or symlink escaping the repository) and falls back to the
+  bundled script when no repo-local override exists; GitHub-bound runs always
+  execute bundled scripts.
 - **Branch prefix** for Ralph Loop and templates. `ralph.ps1` adds a random
   suffix (`fix/issue-12` becomes `fix/issue-12-1a2b3c4d`), and the run page
   shows the branch the loop actually created once it prints it. Ralph PR works
@@ -164,7 +168,7 @@ The form has the same inputs as Electron Buddy:
   checks described below and lets GitHub enforce all base-branch rules; if
   branch protection blocks the merge, the run still finishes cleanly.
 - **Merge the PR when it is clean and branch protection allows it**, off by
-  default, for Ralph PR and Ralph Loop. When on, `ralph-pr.ps1` merges a clean
+  default, for Ralph PR, Ralph Loop, and template scripts. When on, `ralph-pr.ps1` merges a clean
   pull request with `gh pr merge --squash --delete-branch`, without `--admin`,
   so GitHub still enforces the base branch's rules: required checks and the
   apps that must report them, approvals and conversation resolution. A pull

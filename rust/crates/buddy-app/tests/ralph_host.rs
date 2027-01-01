@@ -182,6 +182,7 @@ impl Fixture {
                     base,
                     bound: None,
                     script,
+                    ralph_script: None,
                     arguments,
                     directory,
                     path: std::env::var_os("PATH").unwrap(),

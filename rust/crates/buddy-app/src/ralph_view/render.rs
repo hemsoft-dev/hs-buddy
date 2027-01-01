@@ -9,6 +9,7 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::component::select::Select;
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, Context, Hsla, InteractiveElement, IntoElement, ParentElement,
     PathPromptOptions, SharedString, StatefulInteractiveElement, Styled, Window, div,
@@ -24,6 +25,8 @@ use gpui_kit::component::Icon;
 
 /// Log lines kept and shown in the detail view; the file keeps everything.
 const SHOWN_LINES: usize = 5000;
+/// Maximum finished runs shown in the sidebar's Recent section.
+const MAX_SIDEBAR_RECENT_RUNS: usize = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LogLineKind {
@@ -124,7 +127,154 @@ pub(super) fn local_time(milliseconds: i64) -> String {
         .unwrap_or_else(|_| "Unknown time".into())
 }
 
+/// Relative elapsed label for finished sidebar runs (`just now`, `5m ago`, `2h ago`, `3d ago`).
+pub(super) fn time_ago(epoch_ms: i64, now_ms: i64) -> String {
+    let mins = (now_ms - epoch_ms).max(0) / 60_000;
+    if mins < 1 {
+        "just now".into()
+    } else if mins < 60 {
+        format!("{mins}m ago")
+    } else if mins < 24 * 60 {
+        format!("{}h ago", mins / 60)
+    } else {
+        format!("{}d ago", mins / (24 * 60))
+    }
+}
+
+/// Distinct per-status icon matching Electron's Ralph sidebar, loop card, and detail header.
+pub(super) fn state_icon(state: RunState) -> IconName {
+    match state {
+        RunState::Starting => IconName::Clock,
+        RunState::Running | RunState::Stopping => IconName::LoaderCircle,
+        RunState::Completed => IconName::CircleCheck,
+        RunState::Failed => IconName::CircleX,
+        RunState::Stopped | RunState::Interrupted => IconName::TriangleAlert,
+    }
+}
+
+/// Partitions runs into Active and Recent lists for the sidebar, capping Recent at 10.
+pub(super) fn partition_sidebar_runs(runs: &[Run]) -> (Vec<&Run>, Vec<&Run>) {
+    let mut active = Vec::new();
+    let mut recent = Vec::new();
+    for run in runs {
+        if run.state.is_active() {
+            active.push(run);
+        } else if recent.len() < MAX_SIDEBAR_RECENT_RUNS {
+            recent.push(run);
+        }
+    }
+    (active, recent)
+}
+
+/// Compact subtitle for a sidebar run row: iteration count or phase for active runs,
+/// relative completion time for recent runs.
+pub(super) fn sidebar_run_subtitle(run: &Run, now_ms: i64) -> String {
+    if run.state.is_active() {
+        let launch = &run.request.launch;
+        if launch.script.uses_iterations()
+            && launch.iterations > 0
+            && let Some(iteration) = run.status.as_ref().and_then(|s| s.progress.iteration)
+        {
+            return format!("{iteration}/{}", launch.iterations);
+        }
+        return run
+            .status
+            .as_ref()
+            .map(|status| phase_label(status.progress.phase).to_owned())
+            .unwrap_or_else(|| run.state.label().to_owned());
+    }
+    let finished = run
+        .status
+        .as_ref()
+        .and_then(|status| status.finished_at.or(Some(status.updated_at)))
+        .unwrap_or(run.request.created_at);
+    time_ago(finished, now_ms)
+}
+
+/// Iteration progress `(current, total, percent)` for runs whose script uses iterations.
+pub(super) fn iteration_progress(run: &Run) -> Option<(u32, u32, u8)> {
+    let launch = &run.request.launch;
+    if !launch.script.uses_iterations() || launch.iterations == 0 {
+        return None;
+    }
+    let observed = run
+        .status
+        .as_ref()
+        .and_then(|status| status.progress.iteration);
+    if !run.state.is_active() && observed.is_none() {
+        return None;
+    }
+    let total = launch.iterations;
+    let current = observed.unwrap_or(0).min(total);
+    let pct = ((u64::from(current) * 100 + u64::from(total) / 2) / u64::from(total)).min(100) as u8;
+    Some((current, total, pct))
+}
+
+/// Cycle progress `(current, total, percent)` for multi-cycle runs (`cycles > 1`).
+pub(super) fn cycle_progress(run: &Run) -> Option<(u32, u32, u8)> {
+    let total = run.request.plan.cycles;
+    if total <= 1 {
+        return None;
+    }
+    let current = run
+        .status
+        .as_ref()
+        .map_or(0, |status| status.cycle)
+        .min(total);
+    let pct = ((u64::from(current) * 100 + u64::from(total) / 2) / u64::from(total)).min(100) as u8;
+    Some((current, total, pct))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct StatTile {
+    pub value: String,
+    pub label: String,
+    pub wide: bool,
+}
+
+/// Structured 7-tile stats grid matching Electron's `RalphRunDetailPanel.tsx`:
+/// Scans, Issues Created, Checks, Agent Turns, Reviews, Copilot PRs, and Total Cost / Premium.
+pub(super) fn stat_tiles(stats: &Stats) -> Vec<StatTile> {
+    let mut tiles = Vec::new();
+    for (count, label) in [
+        (stats.scan_iterations, "Scans"),
+        (stats.issues_created, "Issues Created"),
+        (stats.checks, "Checks"),
+        (stats.agent_turns, "Agent Turns"),
+        (stats.reviews, "Reviews"),
+        (stats.copilot_prs, "Copilot PRs"),
+    ] {
+        if count > 0 {
+            tiles.push(StatTile {
+                value: count.to_string(),
+                label: label.into(),
+                wide: false,
+            });
+        }
+    }
+    match (&stats.total_cost, stats.total_premium) {
+        (Some(cost), Some(premium)) => tiles.push(StatTile {
+            value: cost.clone(),
+            label: format!("{premium} premium"),
+            wide: true,
+        }),
+        (Some(cost), None) => tiles.push(StatTile {
+            value: cost.clone(),
+            label: "Total Cost".into(),
+            wide: true,
+        }),
+        (None, Some(premium)) if premium > 0 => tiles.push(StatTile {
+            value: premium.to_string(),
+            label: "Premium".into(),
+            wide: true,
+        }),
+        _ => {}
+    }
+    tiles
+}
+
 /// Counters worth showing; zeros are left out.
+#[cfg(test)]
 pub(super) fn stats(stats: &Stats) -> Vec<String> {
     let mut parts = vec![];
     for (count, label) in [
@@ -236,6 +386,103 @@ fn muted(text: impl Into<SharedString>, cx: &App) -> gpui_kit::Div {
         .child(text.into())
 }
 
+fn render_progress_bar(
+    selector: String,
+    label: Option<&str>,
+    current: u32,
+    total: u32,
+    pct: u8,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let mut row = h_flex()
+        .items_center()
+        .gap_2()
+        .w_full()
+        .debug_selector(move || selector.clone());
+    if let Some(label) = label {
+        row = row.child(
+            div()
+                .text_size(zpx(12.))
+                .text_color(theme.muted_foreground)
+                .flex_shrink_0()
+                .child(label.to_owned()),
+        );
+    }
+    row.child(
+        div()
+            .flex_1()
+            .h(zpx(8.))
+            .rounded_full()
+            .overflow_hidden()
+            .bg(theme.background)
+            .border_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .h_full()
+                    .w(gpui_kit::relative(f32::from(pct) / 100.0))
+                    .rounded_full()
+                    .bg(theme.primary),
+            ),
+    )
+    .child(
+        div()
+            .text_size(zpx(11.))
+            .font_family(theme.mono_font_family.clone())
+            .text_color(theme.muted_foreground)
+            .flex_shrink_0()
+            .child(format!("{current}/{total}")),
+    )
+    .into_any_element()
+}
+
+fn render_stats_grid(tiles: &[StatTile], cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    let mut grid = h_flex()
+        .flex_wrap()
+        .gap_2()
+        .debug_selector(|| "ralph-stats-grid".into());
+    for (index, tile) in tiles.iter().enumerate() {
+        grid = grid.child(
+            v_flex()
+                .debug_selector(move || format!("ralph-stat-tile-{index}"))
+                .min_w(zpx(if tile.wide { 138. } else { 96. }))
+                .px(zpx(10.))
+                .py(zpx(6.))
+                .rounded_md()
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.background)
+                .child(
+                    div()
+                        .text_size(zpx(14.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(tile.value.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(zpx(11.))
+                        .text_color(theme.muted_foreground)
+                        .child(tile.label.clone()),
+                ),
+        );
+    }
+    grid.into_any_element()
+}
+
+fn sidebar_run_subheader(selector: &'static str, label: &'static str, cx: &App) -> gpui_kit::Div {
+    div()
+        .debug_selector(move || selector.into())
+        .pl(zpx(22.))
+        .pt(zpx(5.))
+        .pb(zpx(2.))
+        .text_size(zpx(10.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(cx.theme().muted_foreground)
+        .child(label)
+}
+
 impl RalphView {
     fn script_description(&self, script: &Script) -> String {
         match script {
@@ -270,7 +517,14 @@ impl RalphView {
         let repository = self.last_repository();
         let templates = self.templates.clone();
         let form = Form::new(
-            script, previous, repository, &catalog, &templates, window, cx,
+            script,
+            previous,
+            repository,
+            &catalog,
+            &templates,
+            self.scripts_root.clone(),
+            window,
+            cx,
         );
         self.open_launch(form, cx);
     }
@@ -378,26 +632,90 @@ impl RalphView {
                 continue;
             }
             if index == 2 {
-                if self.runs.is_empty() {
+                let (active_runs, recent_runs) = partition_sidebar_runs(&self.runs);
+                if active_runs.is_empty() && recent_runs.is_empty() {
                     tree = tree.child(muted("No runs yet", cx).pl(zpx(24.)));
-                }
-                for (i, run) in self.runs.iter().enumerate() {
-                    let id = run.request.id.clone();
-                    tree = tree.child(
-                        sidebar::row(
-                            ("ralph-nav-run", i),
-                            IconName::Activity,
-                            &title(run, &self.templates),
-                            self.detail_id().as_ref() == Some(&id),
-                            true,
-                            cx,
-                        )
-                        .disabled(self.busy)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            crate::view_activity::record(cx);
-                            this.open_detail(id.clone(), cx)
-                        })),
-                    );
+                } else {
+                    let now_ms = buddy_core::ralph::store::now_ms();
+                    let detail = self.detail_id();
+                    for (selector, heading, runs, id_offset) in [
+                        ("ralph-sidebar-active", "ACTIVE", active_runs, 0usize),
+                        ("ralph-sidebar-recent", "RECENT", recent_runs, 1000usize),
+                    ] {
+                        if runs.is_empty() {
+                            continue;
+                        }
+                        tree = tree.child(sidebar_run_subheader(selector, heading, cx));
+                        for (i, run) in runs.into_iter().enumerate() {
+                            let id = run.request.id.clone();
+                            let selected = detail.as_ref() == Some(&id);
+                            let label = title(run, &self.templates);
+                            let subtitle = sidebar_run_subtitle(run, now_ms);
+                            let icon_color = if selected {
+                                cx.theme().primary_foreground
+                            } else {
+                                state_color(run.state, cx)
+                            };
+                            let subtitle_color = if selected {
+                                cx.theme().primary_foreground.opacity(0.85)
+                            } else {
+                                cx.theme().muted_foreground
+                            };
+                            let row_selector = format!("ralph-sidebar-run-{id}");
+                            let row = Button::new(("ralph-nav-run", id_offset + i))
+                                .ghost()
+                                .compact()
+                                .w_full()
+                                .flex_shrink_0()
+                                .h(zpx(28.))
+                                .px(zpx(4.))
+                                .rounded_none()
+                                .selected(selected)
+                                .accessibility_label(format!("{label} ({subtitle})"))
+                                .tooltip(format!("{} — {}", run.state.label(), label))
+                                .when(selected, |s| {
+                                    s.bg(cx.theme().primary)
+                                        .text_color(cx.theme().primary_foreground)
+                                })
+                                .child(
+                                    h_flex()
+                                        .debug_selector(move || row_selector.clone())
+                                        .flex_1()
+                                        .min_w_0()
+                                        .pl(zpx(18.))
+                                        .pr(zpx(4.))
+                                        .gap(zpx(6.))
+                                        .items_center()
+                                        .child(
+                                            Icon::new(state_icon(run.state))
+                                                .size(zpx(13.))
+                                                .flex_shrink_0()
+                                                .text_color(icon_color),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(zpx(12.))
+                                                .child(label),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(zpx(11.))
+                                                .text_color(subtitle_color)
+                                                .child(subtitle),
+                                        ),
+                                )
+                                .disabled(self.busy)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    crate::view_activity::record(cx);
+                                    this.open_detail(id.clone(), cx)
+                                }));
+                            tree = tree.child(row);
+                        }
+                    }
                 }
             } else {
                 for (i, script) in self
@@ -634,36 +952,78 @@ impl RalphView {
             );
         }
         let launch = &run.request.launch;
+        let now_ms = buddy_core::ralph::store::now_ms();
+        let meta = if run.state.is_active() {
+            format!(
+                "{} · {} · {}",
+                if launch.model.is_empty() {
+                    "default model"
+                } else {
+                    &launch.model
+                },
+                branch(run),
+                progress(run)
+            )
+        } else {
+            format!(
+                "{} · {} · {} · {}",
+                if launch.model.is_empty() {
+                    "default model"
+                } else {
+                    &launch.model
+                },
+                branch(run),
+                progress(run),
+                sidebar_run_subtitle(run, now_ms)
+            )
+        };
+        let status_color = state_color(run.state, cx);
         let mut row = v_flex()
-            .gap_1()
-            .pb_3()
-            .border_b_1()
+            .gap_2()
+            .p_3()
+            .rounded_md()
+            .bg(cx.theme().secondary)
+            .border_1()
             .border_color(cx.theme().border)
             .debug_selector(move || format!("ralph-run-{index}"))
             .child(
                 h_flex()
                     .flex_wrap()
+                    .items_center()
+                    .justify_between()
                     .gap_2()
                     .child(
                         div()
-                            .text_color(state_color(run.state, cx))
-                            .child(run.state.label()),
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title(run, &self.templates)),
                     )
-                    .child(div().child(title(run, &self.templates))),
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .text_size(zpx(12.))
+                            .text_color(status_color)
+                            .child(
+                                Icon::new(state_icon(run.state))
+                                    .size(zpx(13.))
+                                    .text_color(status_color),
+                            )
+                            .child(run.state.label()),
+                    ),
             )
-            .child(muted(
-                format!(
-                    "{} · {} · {}",
-                    if launch.model.is_empty() {
-                        "default model"
-                    } else {
-                        &launch.model
-                    },
-                    branch(run),
-                    progress(run)
-                ),
+            .child(muted(meta, cx));
+        if run.state.is_active()
+            && let Some((current, total, pct)) = iteration_progress(run)
+        {
+            row = row.child(render_progress_bar(
+                format!("ralph-card-progress-{index}"),
+                None,
+                current,
+                total,
+                pct,
                 cx,
             ));
+        }
         if let Some(error) = run.error() {
             row = row.child(
                 div()
@@ -1010,25 +1370,28 @@ impl RalphView {
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = paths.await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                match result {
-                    Ok(Ok(Some(paths))) => {
-                        if let (Some(path), Some(form)) = (paths.into_iter().next(), &this.form) {
-                            form.fields["repository"].update(cx, |input, cx| {
-                                input.set_value(path.display().to_string(), window, cx)
-                            });
+            let _ =
+                this.update_in(cx, |this, window, cx| {
+                    match result {
+                        Ok(Ok(Some(paths))) => {
+                            if let (Some(path), Some(mut form)) =
+                                (paths.into_iter().next(), this.form.take())
+                            {
+                                form.fields["repository"].update(cx, |input, cx| {
+                                    input.set_value(path.display().to_string(), window, cx)
+                                });
+                                form.sync_repository_prompt(window, cx);
+                                this.form = Some(form);
+                            }
                         }
-                    }
-                    Ok(Ok(None)) => {}
-                    _ => {
-                        this.error = Some(
+                        Ok(Ok(None)) => {}
+                        _ => this.error = Some(
                             "The folder chooser is unavailable. Enter the repository path instead."
                                 .into(),
-                        )
+                        ),
                     }
-                }
-                cx.notify();
-            });
+                    cx.notify();
+                });
         })
         .detach();
     }
@@ -1046,6 +1409,7 @@ impl RalphView {
             .into_any_element();
         };
         let launch = &run.request.launch;
+        let status_color = state_color(run.state, cx);
         let mut actions = h_flex()
             .flex_wrap()
             .items_center()
@@ -1053,8 +1417,15 @@ impl RalphView {
             .debug_selector(|| "ralph-detail-actions".into())
             .child(div().text_lg().child(title(run, &self.templates)))
             .child(
-                div()
-                    .text_color(state_color(run.state, cx))
+                h_flex()
+                    .items_center()
+                    .gap_1()
+                    .text_color(status_color)
+                    .child(
+                        Icon::new(state_icon(run.state))
+                            .size(zpx(14.))
+                            .text_color(status_color),
+                    )
                     .child(run.state.label()),
             );
         let (stop, retry, edit) = (id.to_owned(), id.to_owned(), launch.clone());
@@ -1132,8 +1503,20 @@ impl RalphView {
             place_parts.push(format!("GitHub: {account}"));
         }
         let place = place_parts.join(" · ");
-        body = body
-            .child(muted(place, cx))
+        let mut progress_card = v_flex()
+            .gap_2()
+            .p_3()
+            .rounded_md()
+            .bg(cx.theme().secondary)
+            .border_1()
+            .border_color(cx.theme().border)
+            .debug_selector(|| "ralph-progress-card".into())
+            .child(
+                div()
+                    .text_size(zpx(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Progress"),
+            )
             .child(muted(
                 format!(
                     "Model: {} · Provider: {} · Agent: {} · Branch: {}",
@@ -1143,21 +1526,41 @@ impl RalphView {
                     branch(run)
                 ),
                 cx,
-            ))
-            .child(muted(
-                format!("Started {} · {}", local_time(started), progress(run)),
+            ));
+        if let Some((current, total, pct)) = iteration_progress(run) {
+            progress_card = progress_card.child(render_progress_bar(
+                "ralph-detail-progress".into(),
+                Some("Iteration"),
+                current,
+                total,
+                pct,
                 cx,
-            ))
-            .children(advanced_summary(launch).map(|text| muted(text, cx)));
+            ));
+        }
+        if let Some((current, total, pct)) = cycle_progress(run) {
+            progress_card = progress_card.child(render_progress_bar(
+                "ralph-detail-cycle-progress".into(),
+                Some("Cycle"),
+                current,
+                total,
+                pct,
+                cx,
+            ));
+        }
         if let Some(status) = &run.status {
-            let counters = stats(&status.progress.stats);
-            if !counters.is_empty() {
-                body = body.child(div().whitespace_normal().child(counters.join(" · ")));
-            }
-            if let Some(code) = status.exit_code {
-                body = body.child(muted(format!("Exit code {code}"), cx));
+            let tiles = stat_tiles(&status.progress.stats);
+            if !tiles.is_empty() {
+                progress_card = progress_card.child(render_stats_grid(&tiles, cx));
             }
         }
+        let mut footer = format!("Started {} · {}", local_time(started), progress(run));
+        if let Some(code) = run.status.as_ref().and_then(|status| status.exit_code) {
+            footer.push_str(&format!(" · Exit code {code}"));
+        }
+        progress_card = progress_card
+            .child(muted(footer, cx))
+            .children(advanced_summary(launch).map(|text| muted(text, cx)));
+        body = body.child(muted(place, cx)).child(progress_card);
         if let Some(error) = run.error() {
             body = body.child(
                 div()

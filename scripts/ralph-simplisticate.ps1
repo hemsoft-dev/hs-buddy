@@ -4,12 +4,16 @@ param(
     [switch]$Autopilot,
     [switch]$NoAudio,
     [switch]$SkipReview,
+    [switch]$MergeWhenClean,
     [string]$Model,
     [string]$Provider,
     [string]$ReviewProduct,
     [string]$ReviewMode,
     [string[]]$Agents,
     [string]$WorkUntil,
+    [int]$Max,
+    [string]$Branch,
+    [string]$Prompt,
     [switch]$Once,
     [switch]$Help
 )
@@ -43,17 +47,22 @@ if ($Help) {
     exit 0
 }
 
-# Resolve ralph.ps1 — direct call needed; splatting doesn't survive the alias's @args forwarding
-$_ralphCmd = Get-Command ralph -ErrorAction SilentlyContinue
-$_ralph = if ($_ralphCmd.CommandType -eq 'Function' -and $_ralphCmd.ScriptBlock -match "'([^']+\.ps1)'") {
-    $matches[1]
-} elseif ($_ralphCmd.Source) { $_ralphCmd.Source } else { $null }
+# Resolve ralph.ps1 — prefer Buddy's launcher env var, then ralph command
+$_ralph = if ($env:RALPH_SCRIPT_PATH -and (Test-Path $env:RALPH_SCRIPT_PATH)) {
+    $env:RALPH_SCRIPT_PATH
+} else {
+    $_ralphCmd = Get-Command ralph -ErrorAction SilentlyContinue
+    if ($_ralphCmd.CommandType -eq 'Function' -and $_ralphCmd.ScriptBlock -match "'((?:[^']|'')+\.ps1)'") {
+        $matches[1] -replace "''", "'"
+    } elseif ($_ralphCmd.Source) { $_ralphCmd.Source } else { $null }
+}
 if (-not $_ralph -or -not (Test-Path $_ralph)) { throw "Cannot resolve ralph.ps1 from 'ralph' command" }
 
 $passThru = @{}
 if ($Autopilot) { $passThru['Autopilot'] = $true }
 if ($NoAudio) { $passThru['NoAudio'] = $true }
 if ($SkipReview) { $passThru['SkipReview'] = $true }
+if ($MergeWhenClean) { $passThru['MergeWhenClean'] = $true }
 if ($Model) { $passThru['Model'] = $Model }
 if ($Provider) { $passThru['Provider'] = $Provider }
 if ($ReviewProduct) { $passThru['ReviewProduct'] = $ReviewProduct }
@@ -81,7 +90,10 @@ WORKFLOW:
 
 CRITICAL: Never split a function without adding tests for the new pieces. Every iteration must move CRAP scores downward. After addressing high-CRAP functions, also fix any other code smells, code repetition, or unnecessary complexity you find.
 '@
-& $_ralph -Prompt $simplisticatePrompt -Branch "feature/simplisticate" -CleanupWorktree -Max 10 @passThru
+$effectivePrompt = if ($Prompt) { $Prompt } else { $simplisticatePrompt }
+$effectiveBranch = if ($Branch) { $Branch } else { "feature/simplisticate" }
+$effectiveMax = if ($Max -gt 0) { $Max } else { 10 }
+& $_ralph -Prompt $effectivePrompt -Branch $effectiveBranch -CleanupWorktree -Max $effectiveMax @passThru
 if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }
