@@ -627,12 +627,15 @@ fn open_hands_every_bookmark_to_the_browser_and_external_open_checks_first(
 ) {
     let mut unsafe_link = bookmark("bad", "Script", "Dev", 0.);
     unsafe_link.url = "javascript:alert(1)".into();
-    let mut internal = bookmark("internal", "Router", "Dev", 1.);
+    let mut metadata = bookmark("meta", "Metadata", "Dev", 1.);
+    metadata.url = "http://169.254.169.254/latest/meta-data".into();
+    let mut internal = bookmark("internal", "Router", "Dev", 2.);
     internal.url = "http://192.168.0.1/admin".into();
     let fake = Fake::with(vec![
         unsafe_link,
+        metadata,
         internal,
-        bookmark("good", "Good", "Dev", 2.),
+        bookmark("good", "Good", "Dev", 3.),
     ]);
     let (mut visual, view) = open(cx, &fake);
     let tabs = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
@@ -643,7 +646,8 @@ fn open_hands_every_bookmark_to_the_browser_and_external_open_checks_first(
         })
     });
 
-    // The system browser only gets addresses the check accepts.
+    // The system browser accepts public and trustable internal bookmarks, while
+    // refusing unsafe schemes and link-local / metadata ranges.
     view.update(&mut visual, |view, cx| view.open_externally("bad", cx));
     visual.run_until_parked();
     assert_eq!(visual.opened_url(), None);
@@ -652,9 +656,16 @@ fn open_hands_every_bookmark_to_the_browser_and_external_open_checks_first(
             .as_deref(),
         Some("Buddy will not open this bookmark. Only http and https URLs are allowed.")
     );
-    view.update(&mut visual, |view, cx| view.open_externally("internal", cx));
+    view.update(&mut visual, |view, cx| view.open_externally("meta", cx));
     visual.run_until_parked();
     assert_eq!(visual.opened_url(), None);
+    view.update(&mut visual, |view, cx| view.open_externally("internal", cx));
+    visual.run_until_parked();
+    assert_eq!(
+        visual.opened_url().as_deref(),
+        Some("http://192.168.0.1/admin")
+    );
+    assert!(view.read_with(&visual, |view, _| view.error.is_none()));
     view.update(&mut visual, |view, cx| view.open_externally("good", cx));
     visual.run_until_parked();
     assert_eq!(
@@ -665,7 +676,7 @@ fn open_hands_every_bookmark_to_the_browser_and_external_open_checks_first(
 
     // Open always reaches the browser, which applies its own rules and
     // explains a refusal in the tab.
-    for id in ["bad", "internal", "good"] {
+    for id in ["bad", "meta", "internal", "good"] {
         view.update(&mut visual, |view, cx| view.open(id, cx));
     }
     visual.run_until_parked();
@@ -673,13 +684,17 @@ fn open_hands_every_bookmark_to_the_browser_and_external_open_checks_first(
         *tabs.borrow(),
         [
             "javascript:alert(1)",
+            "http://169.254.169.254/latest/meta-data",
             "http://192.168.0.1/admin",
             "https://example.com/good"
         ]
     );
     // Only accepted addresses count as visits.
-    assert_eq!(*fake.visits.lock().unwrap(), ["good", "good"]);
-    assert_eq!(fake.tab_opens.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        *fake.visits.lock().unwrap(),
+        ["internal", "good", "internal", "good"]
+    );
+    assert_eq!(fake.tab_opens.load(Ordering::SeqCst), 4);
 }
 
 #[gpui_kit::test]
@@ -1143,5 +1158,79 @@ fn dropdown_category_filter_updates_list_without_changing_tab_destination(
     assert_eq!(
         view.read_with(&visual, |state, _| state.destination(view.clone()).key),
         "bookmarks:Dev"
+    );
+}
+
+#[gpui_kit::test]
+fn edit_and_delete_emit_category_selected_to_reveal_list_dialogs(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let fake = Fake::with(library());
+    let (mut visual, view) = open(cx, &fake);
+    let revealed = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let _subscription = visual.update(|_, cx| {
+        let revealed = revealed.clone();
+        cx.subscribe(&view, move |_, _: &super::CategorySelected, _| {
+            revealed.set(revealed.get() + 1);
+        })
+    });
+
+    visual.update(|window, cx| {
+        view.update(cx, |view, cx| view.edit("rust", window, cx));
+    });
+    assert_eq!(revealed.get(), 1);
+    assert!(view.read_with(&visual, |view, _| view.editor.is_some()));
+
+    visual.update(|window, cx| {
+        view.update(cx, |view, cx| view.close_editor(window, cx));
+    });
+    view.update(&mut visual, |view, cx| view.ask_delete("rust", cx));
+    assert_eq!(revealed.get(), 2);
+    assert_eq!(
+        view.read_with(&visual, |view, _| view
+            .confirm
+            .as_deref()
+            .map(str::to_owned)),
+        Some("rust".into())
+    );
+}
+
+#[gpui_kit::test]
+fn sidebar_bookmark_context_menu_hides_and_restores_browser_overlays(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use gpui_kit::{Modifiers, MouseButton};
+
+    let fake = Fake::with(library());
+    let (mut visual, view) = open(cx, &fake);
+    visual.update(|_, cx| {
+        cx.set_global(crate::browser_view::Overlays::default());
+    });
+    // Expand the News category so its sidebar bookmark row is rendered.
+    view.update(&mut visual, |view, cx| {
+        view.toggle_expanded("News".into(), cx);
+    });
+    visual.run_until_parked();
+    let row = visual
+        .debug_bounds("tree-bookmark-news")
+        .expect("expanded News category renders the sidebar bookmark row");
+    assert_eq!(
+        visual.update(|_, cx| cx.global::<crate::browser_view::Overlays>().0),
+        0
+    );
+
+    visual.simulate_mouse_down(row.center(), MouseButton::Right, Modifiers::none());
+    visual.simulate_mouse_up(row.center(), MouseButton::Right, Modifiers::none());
+    visual.run_until_parked();
+    assert_eq!(
+        visual.update(|_, cx| cx.global::<crate::browser_view::Overlays>().0),
+        1
+    );
+
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+    assert_eq!(
+        visual.update(|_, cx| cx.global::<crate::browser_view::Overlays>().0),
+        0
     );
 }

@@ -291,7 +291,10 @@ impl BrowserView {
             let allowed = view
                 .trusted_host_for_direct_open(&origin)
                 .or_else(|| view.trusted_host_for_direct_open(&saved.url));
-            let tab = view.tab(origin, saved.url, saved.title, allowed, cx);
+            let mut tab = view.tab(origin, saved.url, saved.title, allowed, cx);
+            // Restored tabs from prior sessions never auto-launch external
+            // browser windows when embedded pages are unavailable (e.g. Wayland).
+            tab.auto_opened_external = true;
             view.tabs.push(tab);
         }
         view.active = session.active;
@@ -695,7 +698,7 @@ impl BrowserView {
                         cx.open_url(url.as_str());
                         format!("Opened in your external browser. {unavailable}")
                     } else {
-                        format!("{unavailable} Use Open externally to open it again.")
+                        format!("{unavailable} Use Open externally to open it.")
                     }
                 } else {
                     format!("{unavailable} Open it externally instead.")
@@ -1227,6 +1230,11 @@ impl BrowserView {
                     page.focus_parent();
                     page.set_visible(false);
                 }
+                if browser::trustable_internal_host(&tab.origin_url).as_deref()
+                    == Some(host.as_str())
+                {
+                    tab.url = tab.origin_url.clone();
+                }
                 tab.visible = false;
                 tab.loading = false;
                 tab.starting = false;
@@ -1236,7 +1244,7 @@ impl BrowserView {
                 tab.notice = Some(Notice {
                     text: Blocked::Internal.to_string(),
                     offer: None,
-                    trust_host: browser::trustable_internal_host(&tab.origin_url),
+                    trust_host: browser::trustable_internal_host(&tab.url),
                 });
             }
         }

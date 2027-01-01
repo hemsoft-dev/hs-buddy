@@ -99,16 +99,20 @@ window. They live in `rust/crates/buddy-core/src/browser.rs`:
   Downloads have no Electron equivalent; the download notice's Open externally
   button (or the toolbar's) is the way to download. A refused pop-up's notice
   offers its address the same way, when the policy admits it.
-- Pages get no bridge to the app: no IPC handler, no injected scripts, no
-  developer tools, and no script-initiated clipboard reads (`with_clipboard(false)`
-  stays off on every platform). User-initiated copy/cut/paste, safe right-click
-  context menu commands (Back, Forward, Reload, Copy, Cut, Paste, Select All,
-  Copy Link, Copy Image; DevTools, Save As, View Source, Print, Share, and Open
-  in New Window/Tab are stripped on WebView2), and in-page `Ctrl+F` / `Cmd+F`
-  search are enabled while Buddy's claimed tab/window shortcuts stay forwarded
-  to Buddy and unsafe browser shortcuts (`F12`, `Ctrl+Shift+I/J/C`,
-  `Ctrl+U/S/O/P/N/T/W`) are suppressed. Credentials stay in the app process;
-  the engines run their pages in their own sandboxed processes.
+- Pages get no bridge to the app: no IPC handler, no preload or startup scripts
+  injected into documents, no developer tools, and no script-initiated clipboard
+  reads (`with_clipboard(false)` stays off on every platform). User-initiated
+  copy/cut/paste, safe right-click context menu commands (Back, Forward, Reload,
+  Copy, Cut, Paste, Select All, Copy Link, Copy Image; DevTools, Save As, View
+  Source, Print, Share, and Open in New Window/Tab are stripped on WebView2),
+  and in-page `Ctrl+F` / `Cmd+F` search are enabled while Buddy's claimed
+  tab/window shortcuts stay forwarded to Buddy and unsafe browser shortcuts
+  (`F12`, `Ctrl+Shift+I/J/C`, `Ctrl+U/S/O/P/N/T/W`) are suppressed. Buddy's
+  `Find in page` bar invokes `window.find` in the page's main world with the
+  JSON-encoded query text only when the user explicitly searches, so a page that
+  overrides `window.find` could observe or alter find queries. Credentials stay
+  in the app process; the engines run their pages in their own sandboxed
+  processes.
 
 ## Platform notes
 
@@ -129,9 +133,10 @@ window. They live in `rust/crates/buddy-core/src/browser.rs`:
   `Error::UnsupportedWindowHandle` because GTK3/WebKitGTK has no cross-process
   Wayland child-surface embedding protocol equivalent to X11 `XReparentWindow`
   (tracked upstream at <https://github.com/tauri-apps/wry/issues/1197>). Buddy
-  automatically opens validated pages in the system browser once on Wayland and
-  shows a clear notice with the tracking link and a manual Open externally
-  button. The `.deb` depends on `libwebkit2gtk-4.1-0`,
+  automatically opens validated pages in the system browser once per tab opened
+  in the current session on Wayland (restored tabs from previous sessions wait
+  for a manual click) and shows a clear notice with the tracking link and an
+  Open externally button. The `.deb` depends on `libwebkit2gtk-4.1-0`,
   `libjavascriptcoregtk-4.1-0`, `libsoup-3.0-0` and `libgtk-3-0t64`; building
   needs `libwebkit2gtk-4.1-dev` and `libgtk-3-dev`.
   When the pointer enters a page, a capture-phase GTK motion controller queues a GPUI pointer update

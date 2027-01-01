@@ -1,17 +1,20 @@
 //! Category tree, filters, bookmark cards and the editor.
+use std::cell::Cell;
+use std::rc::Rc;
+
 use buddy_core::bookmarks::{self, Bookmark, CategoryNode};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::input::Paste;
 use gpui_kit::base::{Disableable, Selectable};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, Textarea};
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, ElementId, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window,
-    div, img,
+    AnyElement, App, AppContext as _, Context, DismissEvent, ElementId, InteractiveElement,
+    IntoElement, MouseButton, ParentElement, Render, SharedString, StatefulInteractiveElement,
+    Styled, Window, div, img,
 };
 
 use super::editor::Editor;
@@ -74,6 +77,25 @@ fn category_label(name: &str) -> &str {
 
 fn id(prefix: &str, key: &str) -> ElementId {
     ElementId::Name(format!("{prefix}-{key}").into())
+}
+
+fn set_overlay(open: &Cell<bool>, value: bool, cx: &mut App) {
+    if open.replace(value) != value {
+        crate::browser_view::Overlays::set(value, cx);
+    }
+}
+
+/// Counts an open sidebar context menu against `browser_view::Overlays` so
+/// native webviews hide while the menu is open, releasing on dismiss or drop.
+fn menu_overlay(open: Rc<Cell<bool>>, cx: &mut Context<PopupMenu>) {
+    let release_open = open.clone();
+    cx.on_release(move |_, cx| set_overlay(&release_open, false, cx))
+        .detach();
+    let menu = cx.entity();
+    cx.subscribe(&menu, move |_, _, _: &DismissEvent, cx| {
+        set_overlay(&open, false, cx);
+    })
+    .detach();
 }
 
 /// The most room the tag filter takes above the list.
@@ -232,8 +254,10 @@ impl BookmarksView {
         let view = cx.entity().downgrade();
         let (open, target) = (bookmark.id.clone(), bookmark.id.clone());
         let menu_id = bookmark.id.clone();
+        let selector_id = bookmark.id.clone();
         h_flex()
             .id(id("bookmark-row", &bookmark.id))
+            .debug_selector(move || format!("tree-bookmark-{selector_id}"))
             .gap_1()
             .pl(zpx(26. + depth as f32 * 14.))
             .pr_1()
@@ -256,7 +280,10 @@ impl BookmarksView {
             .on_drop(cx.listener(move |this, dragged: &Dragged, _, cx| {
                 this.drop_on(&dragged.id, &target, cx)
             }))
-            .context_menu(move |menu, _, _| {
+            .context_menu(move |menu, _, cx| {
+                let open = Rc::new(Cell::new(false));
+                set_overlay(&open, true, cx);
+                menu_overlay(open, cx);
                 let action = |label: &'static str,
                               run: fn(
                     &mut BookmarksView,

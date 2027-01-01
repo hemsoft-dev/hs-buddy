@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use buddy_core::browser::{Blocked, Step, TrustedHost, Url};
+use buddy_core::browser::{Blocked, Step, Url};
 use futures::channel::mpsc::UnboundedSender;
 use gpui_kit::{Bounds, Pixels};
 use raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle, WindowHandle};
@@ -290,7 +290,7 @@ impl Host for WryHost {
 fn guard_frames(
     webview: &WebView,
     checker: std::sync::Arc<buddy_core::browser::Checker>,
-    allowed_internal: Option<TrustedHost>,
+    allowed_internal: Option<buddy_core::browser::TrustedHost>,
     events: futures::channel::mpsc::UnboundedSender<PageEvent>,
 ) -> windows::core::Result<()> {
     use webview2_com::{NavigationStartingEventHandler, take_pwstr};

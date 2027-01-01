@@ -1815,13 +1815,20 @@ fn internal_host_opt_in_is_tab_scoped_reversible_and_never_offered_on_redirects(
     let public_notice = harness.read(|view| view.tabs[1].notice.clone()).unwrap();
     assert_eq!(public_notice.trust_host, None);
 
-    // 4. Revoking trust tears down the local tab's page and removes the host from Session.
+    // 4. Revoking trust after the local tab followed a link to a public URL
+    // restores origin_url, tears down the page, removes the host from Session,
+    // and lets re-clicking Trust succeed cleanly.
     harness.update(|view, cx| {
         view.select(Some(0), cx);
+        view.tabs[0].url = PAGE.into();
         view.revoke_active_host_trust(cx);
     });
     assert!(harness.saved().trusted_hosts.is_empty());
     assert!(harness.read(|view| view.tabs[0].page.is_none()));
+    assert_eq!(
+        harness.read(|view| view.tabs[0].url.clone()),
+        "http://127.0.0.1:4310/"
+    );
     assert_eq!(
         harness.read(|view| view.tabs[0]
             .notice
@@ -1829,6 +1836,9 @@ fn internal_host_opt_in_is_tab_scoped_reversible_and_never_offered_on_redirects(
             .and_then(|n| n.trust_host.clone())),
         Some("127.0.0.1".into())
     );
+    harness.update(|view, cx| view.trust_active_host(cx));
+    assert!(harness.read(|view| view.tabs[0].page.is_some()));
+    assert_eq!(harness.saved().trusted_hosts.len(), 1);
 }
 
 #[gpui_kit::test]
@@ -1877,4 +1887,34 @@ fn stop_cancels_startup_before_engine_starts_and_wayland_retry_does_not_claim_re
             .contains("Opened in your external browser.")
     );
     assert!(retry_notice.text.contains("Use Open externally"));
+}
+
+#[gpui_kit::test]
+fn restored_tabs_on_wayland_never_auto_open_external_browser(cx: &mut gpui_kit::TestAppContext) {
+    let wayland = Rc::new(FakeHost {
+        refuse: Some(Unavailable::wayland()),
+        ..FakeHost::default()
+    });
+    let mut config = buddy_core::config::AppConfig::default();
+    Session {
+        tabs: vec![browser::Tab {
+            url: PAGE.into(),
+            origin_url: Some(PAGE.into()),
+            title: "Docs".into(),
+        }],
+        active: Some(0),
+        ..Session::default()
+    }
+    .store(&mut config);
+    let mut restored = open_with(cx, wayland, config);
+    shown(&mut restored);
+    assert_eq!(restored.visual.opened_url(), None);
+    let restored_notice = restored.read(|view| view.tabs[0].notice.clone()).unwrap();
+    assert!(
+        !restored_notice
+            .text
+            .contains("Opened in your external browser.")
+    );
+    assert!(restored_notice.text.contains("Use Open externally"));
+    assert_eq!(restored_notice.offer.as_ref().map(Url::as_str), Some(PAGE));
 }
