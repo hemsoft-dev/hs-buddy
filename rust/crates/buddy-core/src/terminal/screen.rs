@@ -94,6 +94,8 @@ pub struct ScreenSnapshot {
     pub cursor: Option<(usize, usize)>,
     pub title: String,
     pub scroll_offset: usize,
+    pub history_size: usize,
+    pub bell_count: u64,
     pub bracketed_paste: bool,
     pub application_cursor: bool,
     pub colors: Vec<Option<[u8; 3]>>,
@@ -153,6 +155,155 @@ impl ScreenSnapshot {
         }
         result
     }
+
+    fn logical_row_bounds(&self, row: usize) -> (usize, usize) {
+        let rows = usize::from(self.size.rows());
+        let clamped = row.min(rows.saturating_sub(1));
+        let mut start = clamped;
+        while start > 0 && self.wrapped_rows.get(start - 1).copied().unwrap_or(false) {
+            start -= 1;
+        }
+        let mut end = clamped;
+        while end + 1 < rows && self.wrapped_rows.get(end).copied().unwrap_or(false) {
+            end += 1;
+        }
+        (start, end)
+    }
+
+    /// Inclusive cell range for the full logical line (joining soft-wrapped rows)
+    /// containing `cell_index`.
+    pub fn logical_line_selection_at(&self, cell_index: usize) -> Option<(usize, usize)> {
+        let columns = usize::from(self.size.columns());
+        let rows = usize::from(self.size.rows());
+        if columns == 0 || rows == 0 {
+            return None;
+        }
+        let row = (cell_index / columns).min(rows - 1);
+        let (start_row, end_row) = self.logical_row_bounds(row);
+        Some((start_row * columns, (end_row + 1) * columns - 1))
+    }
+
+    /// Inclusive cell range for the word or token under `cell_index`, spanning
+    /// soft-wrapped rows of the same logical line.
+    pub fn word_selection_at(&self, cell_index: usize) -> Option<(usize, usize)> {
+        let columns = usize::from(self.size.columns());
+        let rows = usize::from(self.size.rows());
+        if columns == 0 || rows == 0 {
+            return None;
+        }
+        let clamped = cell_index.min(rows * columns - 1);
+        let row = clamped / columns;
+        let (start_row, end_row) = self.logical_row_bounds(row);
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum CharClass {
+            Whitespace,
+            Separator,
+            Word,
+        }
+        fn classify(text: &str) -> CharClass {
+            let Some(ch) = text.chars().next() else {
+                return CharClass::Whitespace;
+            };
+            if ch.is_whitespace() {
+                CharClass::Whitespace
+            } else if matches!(
+                ch,
+                '(' | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '\''
+                    | '"'
+                    | ','
+                    | ';'
+                    | '<'
+                    | '>'
+                    | '|'
+                    | '&'
+                    | '*'
+                    | '+'
+                    | '='
+                    | '?'
+                    | '!'
+                    | '`'
+                    | '─'
+                    | '│'
+                    | '‘'
+                    | '’'
+                    | '“'
+                    | '”'
+            ) {
+                CharClass::Separator
+            } else {
+                CharClass::Word
+            }
+        }
+
+        // Map every physical cell in the logical line to (start_idx, end_idx_inclusive, class).
+        let line_start = start_row * columns;
+        let line_len = (end_row - start_row + 1) * columns;
+        let mut cell_map: Vec<Option<(usize, usize, CharClass)>> = vec![None; line_len];
+        for cell in &self.cells {
+            if cell.row < start_row || cell.row > end_row {
+                continue;
+            }
+            let start = cell.row * columns + cell.column;
+            let width = cell.width.max(1);
+            let end = (start + width - 1).min(line_start + line_len - 1);
+            let class = classify(&cell.text);
+            for slot in start..=end {
+                cell_map[slot - line_start] = Some((start, end, class));
+            }
+        }
+        // A wide character that does not fit in the final column of a soft-wrapped
+        // row leaves a leading-spacer cell omitted from `self.cells`. Bridge that
+        // spacer to the wrapped wide character on the next row so word selection
+        // does not split across the soft wrap.
+        for row_idx in start_row..end_row {
+            let last_col = row_idx * columns + (columns - 1);
+            let next_row_start = (row_idx + 1) * columns;
+            if self.wrapped_rows.get(row_idx).copied().unwrap_or(false)
+                && cell_map[last_col - line_start].is_none()
+                && let Some((w_start, w_end, w_class)) = cell_map[next_row_start - line_start]
+                && w_end > w_start
+            {
+                cell_map[last_col - line_start] = Some((last_col, w_end, w_class));
+            }
+        }
+        let target_offset = clamped - line_start;
+        let (mut sel_start, mut sel_end, target_class) =
+            cell_map[target_offset].unwrap_or((clamped, clamped, CharClass::Whitespace));
+
+        // Expand left across matching class.
+        while sel_start > line_start {
+            let prev_idx = sel_start - 1;
+            let (p_start, _, p_class) = cell_map[prev_idx - line_start].unwrap_or((
+                prev_idx,
+                prev_idx,
+                CharClass::Whitespace,
+            ));
+            if p_class != target_class {
+                break;
+            }
+            sel_start = p_start;
+        }
+        // Expand right across matching class.
+        while sel_end + 1 < line_start + line_len {
+            let next_idx = sel_end + 1;
+            let (_, n_end, n_class) = cell_map[next_idx - line_start].unwrap_or((
+                next_idx,
+                next_idx,
+                CharClass::Whitespace,
+            ));
+            if n_class != target_class {
+                break;
+            }
+            sel_end = n_end;
+        }
+        Some((sel_start, sel_end))
+    }
 }
 
 struct EventState {
@@ -161,6 +312,7 @@ struct EventState {
     title: String,
     size: TerminalSize,
     overflow: bool,
+    bell_count: u64,
 }
 
 #[derive(Clone)]
@@ -180,6 +332,10 @@ impl EventListener for Listener {
             }
             Event::ResetTitle => {
                 state.title.clear();
+                None
+            }
+            Event::Bell => {
+                state.bell_count = state.bell_count.saturating_add(1);
                 None
             }
             Event::PtyWrite(text) => Some(text.into_bytes()),
@@ -240,6 +396,7 @@ impl TerminalScreen {
             title: String::new(),
             size,
             overflow: false,
+            bell_count: 0,
         })));
         let config = Config {
             scrolling_history: HISTORY_LINES,
@@ -306,6 +463,21 @@ impl TerminalScreen {
         self.term.scroll_display(Scroll::Bottom);
     }
 
+    pub fn scroll_to_offset(&mut self, target: usize) {
+        let history = self.term.grid().history_size();
+        let clamped = target.min(history);
+        if clamped == 0 {
+            self.term.scroll_display(Scroll::Bottom);
+            return;
+        }
+        let current = self.term.grid().display_offset();
+        let delta = clamped as isize - current as isize;
+        if delta != 0 {
+            let step = delta.clamp(i32::MIN as isize, i32::MAX as isize) as i32;
+            self.term.scroll_display(Scroll::Delta(step));
+        }
+    }
+
     /// Replies remain bounded until the session accepts them into its actual PTY input budget.
     pub fn take_replies(&mut self) -> Vec<Vec<u8>> {
         let mut state = self.listener.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -363,6 +535,7 @@ impl TerminalScreen {
         let cursor = (content.mode.contains(TermMode::SHOW_CURSOR)
             && (0..self.size.rows as i32).contains(&cursor_row))
         .then_some((cursor_row.max(0) as usize, content.cursor.point.column.0));
+        let history_size = self.term.grid().history_size();
         let state = self.listener.0.lock().unwrap_or_else(|e| e.into_inner());
         ScreenSnapshot {
             size: self.size,
@@ -371,6 +544,8 @@ impl TerminalScreen {
             cursor,
             title: state.title.clone(),
             scroll_offset: content.display_offset,
+            history_size,
+            bell_count: state.bell_count,
             bracketed_paste: content.mode.contains(TermMode::BRACKETED_PASTE),
             application_cursor: content.mode.contains(TermMode::APP_CURSOR),
             colors: (0..269)
@@ -502,5 +677,63 @@ mod tests {
         assert_eq!(snapshot.selected_text(2..8), "界bcdef");
         assert_eq!(snapshot.selected_text(2..16), "界bcdef\nnext");
         assert_eq!(snapshot.selected_text(5..5), "");
+    }
+
+    #[test]
+    fn bell_event_increments_bell_count_without_leaking_control_bytes() {
+        let mut screen = screen();
+        screen.feed(b"hello\x07world\x07");
+        let snapshot = screen.snapshot();
+        assert_eq!(snapshot.bell_count, 2);
+        assert!(snapshot.text().starts_with("helloworld"));
+        assert!(!snapshot.text().contains('\x07'));
+    }
+
+    #[test]
+    fn history_size_and_scroll_to_offset_track_scrollback() {
+        let mut screen = screen();
+        assert_eq!(screen.snapshot().history_size, 0);
+        for line in 0..15 {
+            screen.feed(format!("line-{line}\r\n").as_bytes());
+        }
+        let history = screen.snapshot().history_size;
+        assert!(history >= 10, "expected scrollback history, got {history}");
+        screen.scroll_to_offset(4);
+        assert_eq!(screen.snapshot().scroll_offset, 4);
+        screen.scroll_to_offset(history + 50);
+        assert_eq!(screen.snapshot().scroll_offset, history);
+        screen.scroll_to_offset(0);
+        assert_eq!(screen.snapshot().scroll_offset, 0);
+    }
+
+    #[test]
+    fn word_and_logical_line_selection_respect_boundaries_wide_cells_and_soft_wraps() {
+        let mut screen = TerminalScreen::new(TerminalSize::new(12, 4).unwrap());
+        screen.feed("fn demo(src/lib.rs)\r\nnext line".as_bytes());
+        let snapshot = screen.snapshot();
+        // Double-click inside `demo` selects only `demo`.
+        let (ws, we) = snapshot.word_selection_at(4).unwrap();
+        assert_eq!(snapshot.selected_text(ws..we + 1), "demo");
+        // Double-click inside soft-wrapped `src/lib.rs` spans row 0 -> row 1.
+        let (ps, pe) = snapshot.word_selection_at(9).unwrap();
+        assert_eq!(snapshot.selected_text(ps..pe + 1), "src/lib.rs");
+        // Double-click on `(` selects only the separator.
+        let (ss, se) = snapshot.word_selection_at(7).unwrap();
+        assert_eq!(snapshot.selected_text(ss..se + 1), "(");
+        // Triple-click on row 0 selects the full soft-wrapped logical line, not row 2.
+        let (ls, le) = snapshot.logical_line_selection_at(3).unwrap();
+        assert_eq!(snapshot.selected_text(ls..le + 1), "fn demo(src/lib.rs)");
+        // Triple-click on row 2 selects only `next line`.
+        let (ls2, le2) = snapshot.logical_line_selection_at(2 * 12 + 1).unwrap();
+        assert_eq!(snapshot.selected_text(ls2..le2 + 1), "next line");
+
+        // Double-click across a soft wrap triggered by a wide character at the margin.
+        let mut wide_screen = TerminalScreen::new(TerminalSize::new(6, 3).unwrap());
+        wide_screen.feed("abcde界fg".as_bytes());
+        let wide_snap = wide_screen.snapshot();
+        let (w_start, w_end) = wide_snap.word_selection_at(1).unwrap();
+        assert_eq!(wide_snap.selected_text(w_start..w_end + 1), "abcde界fg");
+        let (w_start2, w_end2) = wide_snap.word_selection_at(7).unwrap();
+        assert_eq!(wide_snap.selected_text(w_start2..w_end2 + 1), "abcde界fg");
     }
 }
