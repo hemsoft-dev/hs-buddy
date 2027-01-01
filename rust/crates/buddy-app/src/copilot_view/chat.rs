@@ -628,6 +628,10 @@ impl ChatView {
         let Some(handle) = self.run.take() else {
             return;
         };
+        // The promoted run's conversation moved to `background_runs`, and the
+        // concurrent foreground run starts without prior history, so drop
+        // earlier transcript turns to avoid sending unanswered prompts on later follow-ups.
+        self.messages.clear();
         let mut updates = handle.subscribe();
         let run_id = uuid::Uuid::new_v4();
         let mut entry = TrackedRun {
@@ -2947,6 +2951,115 @@ mod account_tests {
         assert!(prompts[1].contains("User: First turn"));
         assert!(prompts[1].contains("Assistant: First answer"));
         assert!(prompts[1].contains("User: Follow-up question"));
+    }
+
+    #[gpui_kit::test]
+    fn followup_after_concurrent_launch_omits_promoted_unanswered_prompt(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let config = buddy_core::config::AppConfig::default();
+        let (handle, view) = cx
+            .foreground_executor()
+            .clone()
+            .block_test(cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::theme::install(&config, cx);
+                cx.set_global(Settings::new(config.clone()));
+                cx.set_global(Runtime::for_test(cx.background_executor().clone()));
+                gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                    cx.new(|cx| ChatView::new(window, cx))
+                })
+            }))
+            .unwrap();
+        let captured_prompts = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let make_run = |opts: RunOptions| {
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            let (run, _) = copilot_assistant::start(RunOptions {
+                context: opts.context,
+                prompt: opts.prompt,
+                saved: false,
+                review: None,
+                backend: None,
+                executable: temp.path().join("never-start.exe"),
+                owned_directory: temp.path().join("must-remain-absent"),
+            })
+            .unwrap();
+            let _keep = tx;
+            (run, async move {
+                let _ = rx.await;
+            })
+        };
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.account
+                    .update(cx, |state, cx| state.set_value("alice", window, cx));
+                view.model
+                    .update(cx, |state, cx| state.set_value("gpt-5", window, cx));
+                // Launch prompt A (stays busy while we launch prompt B concurrently).
+                view.prompt
+                    .update(cx, |state, cx| state.set_value("Prompt A", window, cx));
+                let prompts = captured_prompts.clone();
+                view.send_with(
+                    true,
+                    window,
+                    cx,
+                    |opts, _| {
+                        prompts.borrow_mut().push(opts.prompt.clone());
+                        Ok(make_run(opts))
+                    },
+                    |_| {},
+                );
+                // Launch prompt B concurrently while A is busy.
+                view.prompt
+                    .update(cx, |state, cx| state.set_value("Prompt B", window, cx));
+                let prompts = captured_prompts.clone();
+                view.send_with(
+                    true,
+                    window,
+                    cx,
+                    |opts, _| {
+                        prompts.borrow_mut().push(opts.prompt.clone());
+                        Ok(make_run(opts))
+                    },
+                    |_| {},
+                );
+                assert_eq!(view.background_runs.len(), 1);
+                assert_eq!(view.messages.len(), 1);
+                assert_eq!(view.messages[0].text, "Prompt B");
+                // Finish B and send a follow-up; Prompt A must not leak into history.
+                view.run = None;
+                view.messages.push(Message {
+                    user: false,
+                    partial: false,
+                    unconfirmed: false,
+                    text: "Answer B".into(),
+                    note: None,
+                    context: None,
+                    account: "alice".into(),
+                });
+                view.prompt
+                    .update(cx, |state, cx| state.set_value("Follow-up C", window, cx));
+                let prompts = captured_prompts.clone();
+                view.send_with(
+                    true,
+                    window,
+                    cx,
+                    |opts, _| {
+                        prompts.borrow_mut().push(opts.prompt.clone());
+                        Ok(make_run(opts))
+                    },
+                    |_| {},
+                );
+            });
+        })
+        .unwrap();
+        let prompts = captured_prompts.borrow();
+        assert_eq!(prompts.len(), 3);
+        assert!(!prompts[2].contains("Prompt A"));
+        assert!(prompts[2].contains("User: Prompt B"));
+        assert!(prompts[2].contains("Assistant: Answer B"));
+        assert!(prompts[2].contains("User: Follow-up C"));
     }
 }
 

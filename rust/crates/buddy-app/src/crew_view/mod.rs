@@ -602,6 +602,11 @@ impl CrewView {
 
     pub(super) fn select(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected.as_ref() == Some(&id) {
+            if !self.scroll_handles.contains_key(&id) {
+                self.scroll_handles.entry(id).or_default();
+                self.scroll_to_end = true;
+                cx.notify();
+            }
             return;
         }
         // A draft belongs to its project; it never travels to another conversation.
@@ -1333,6 +1338,9 @@ impl CrewView {
                 if let Some(id) = &close_selected {
                     close_entity.update(cx, |view, _| {
                         view.scroll_handles.remove(id);
+                        if view.selected.as_deref() == Some(id.as_str()) {
+                            view.scroll_to_end = true;
+                        }
                     });
                 }
             }),

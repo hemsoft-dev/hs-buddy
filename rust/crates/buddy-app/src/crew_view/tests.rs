@@ -1203,4 +1203,28 @@ fn crew_multi_project_tabs_have_distinct_keys_and_preserve_drafts_and_scroll(
     assert!(!scroll_to_end);
     assert_eq!(follow_frames, 0);
     assert_eq!(handles, 2);
+
+    // Closing the active Crew tab removes its handle; reopening it must recreate
+    // the scroll handle and set scroll_to_end so newest messages are shown.
+    let alpha_id = view.read_with(&visual, |view, _| view.selected.clone().unwrap());
+    visual.update(|_, cx| {
+        (alpha_dest.close)(cx);
+    });
+    assert!(!view.read_with(&visual, |view, _| {
+        view.scroll_handles.contains_key(&alpha_id)
+    }));
+    assert!(view.read_with(&visual, |view, _| view.scroll_to_end));
+    view.update(&mut visual, |view, _| {
+        view.scroll_to_end = false;
+        view.follow_frames = 0;
+    });
+    visual.update(|window, cx| {
+        (alpha_dest.restore)(window, cx);
+    });
+    assert!(view.read_with(&visual, |view, _| {
+        view.scroll_handles.contains_key(&alpha_id)
+    }));
+    assert!(view.read_with(&visual, |view, _| {
+        view.scroll_to_end || view.follow_frames > 0
+    }));
 }

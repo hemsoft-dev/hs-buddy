@@ -204,7 +204,8 @@ impl PermissionHandler for ScopedRepoPermissionHandler {
 
 fn collect_request_paths(value: &serde_json::Value) -> Vec<String> {
     // Covers SDK 1.0.35 wire fields (`PermissionRequestRead::path` / `resolvedPath`,
-    // `PermissionRequestWrite::fileName` / `resolvedPath`) plus fallback path keys.
+    // `PermissionRequestWrite::fileName` / `resolvedPath` / `fileEdits[].{before,after}.path`)
+    // plus fallback path keys.
     const SINGLE_KEYS: [&str; 12] = [
         "path",
         "resolvedPath",
@@ -238,7 +239,50 @@ fn collect_request_paths(value: &serde_json::Value) -> Vec<String> {
             }
         }
     }
+    collect_file_edit_paths(obj, &mut out);
     out
+}
+
+fn collect_file_edit_paths(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    out: &mut Vec<String>,
+) {
+    for key in ["fileEdits", "file_edits"] {
+        let Some(arr) = obj.get(key).and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        for edit in arr {
+            let Some(edit_obj) = edit.as_object() else {
+                continue;
+            };
+            for direct in [
+                "path",
+                "oldPath",
+                "newPath",
+                "fileName",
+                "filePath",
+                "resolvedPath",
+            ] {
+                if let Some(s) = edit_obj.get(direct).and_then(serde_json::Value::as_str) {
+                    out.push(s.to_owned());
+                }
+            }
+            for side in ["before", "after"] {
+                match edit_obj.get(side) {
+                    Some(serde_json::Value::String(s)) => out.push(s.clone()),
+                    Some(serde_json::Value::Object(side_obj)) => {
+                        for field in ["path", "resolvedPath", "fileName", "filePath"] {
+                            if let Some(s) = side_obj.get(field).and_then(serde_json::Value::as_str)
+                            {
+                                out.push(s.to_owned());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
 }
 
 fn contains_git_dir(path: &Path) -> bool {
@@ -1063,6 +1107,57 @@ mod tests {
                 "expected write to {git_target} to be denied"
             );
         }
+        // Move/rename edits in `fileEdits` must validate BOTH `before.path` and `after.path`.
+        let in_dest = root.path().join("moved.md");
+        assert!(is_approved(rw.evaluate(&req(
+            PermissionRequestKind::Write,
+            json!({
+                "permissionRequest": {
+                    "fileName": "README.md",
+                    "fileEdits": [{
+                        "before": {"path": in_file.to_string_lossy()},
+                        "after": {"path": in_dest.to_string_lossy()}
+                    }]
+                }
+            })
+        ))));
+        assert!(!is_approved(rw.evaluate(&req(
+            PermissionRequestKind::Write,
+            json!({
+                "permissionRequest": {
+                    "fileName": "README.md",
+                    "fileEdits": [{
+                        "before": {"path": in_file.to_string_lossy()},
+                        "after": {"path": out_file.to_string_lossy()}
+                    }]
+                }
+            })
+        ))));
+        assert!(!is_approved(rw.evaluate(&req(
+            PermissionRequestKind::Write,
+            json!({
+                "permissionRequest": {
+                    "fileName": "README.md",
+                    "fileEdits": [{
+                        "before": {"path": out_file.to_string_lossy()},
+                        "after": {"path": in_dest.to_string_lossy()}
+                    }]
+                }
+            })
+        ))));
+        let git_hook = root.path().join(".git").join("hooks").join("pre-commit");
+        assert!(!is_approved(rw.evaluate(&req(
+            PermissionRequestKind::Write,
+            json!({
+                "permissionRequest": {
+                    "fileName": "README.md",
+                    "fileEdits": [{
+                        "before": {"path": in_file.to_string_lossy()},
+                        "after": {"path": git_hook.to_string_lossy()}
+                    }]
+                }
+            })
+        ))));
         // Dangling symlink pointing outside the repo must be rejected on write.
         let dangling = root.path().join("escape-link");
         let outside_missing = outside.path().join("created-outside.txt");

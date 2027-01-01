@@ -702,6 +702,9 @@ impl CrewView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.apply_reset(window, cx);
+        if let Some(id) = self.selected.as_ref() {
+            self.scroll_handles.entry(id.clone()).or_default();
+        }
         if std::mem::take(&mut self.scroll_to_end) {
             self.follow_frames = 30;
         }

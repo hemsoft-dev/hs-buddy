@@ -431,4 +431,19 @@ describe('CopilotResultPanel', () => {
       metadata: undefined,
     })
   })
+
+  it('hides publish button for unverified PR review re-runs', () => {
+    mockResult.category = 'pr-review'
+    mockResult.status = 'completed'
+    mockResult.result = 'Re-run review'
+    mockResult.metadata = {
+      org: 'acme',
+      repo: 'web',
+      prNumber: 42,
+      unverifiedHead: true,
+      rerunFromResultId: 'orig-1',
+    }
+    render(<CopilotResultPanel resultId="r1" />)
+    expect(screen.queryByTitle('Publish review as PR comment')).not.toBeInTheDocument()
+  })
 })

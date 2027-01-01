@@ -984,12 +984,45 @@ impl Render for ResultsView {
     }
 }
 
+fn preview_label(text: &str, max_chars: usize) -> String {
+    let first_line = text.lines().next().unwrap_or("").trim();
+    let count = first_line.chars().count();
+    if count <= max_chars {
+        first_line.to_string()
+    } else {
+        let prefix: String = first_line
+            .chars()
+            .take(max_chars.saturating_sub(1))
+            .collect();
+        format!("{prefix}…")
+    }
+}
+
 impl ResultsView {
+    fn tab_label_for(&self, id: &str) -> String {
+        if let Some(selected) = self.selected.as_ref().filter(|r| r.id == id) {
+            let trimmed = selected.prompt.trim();
+            if !trimmed.is_empty() {
+                return format!("Result: {}", preview_label(trimmed, 28));
+            }
+        }
+        if let Some(row) = self.rows.iter().find(|r| r.id == id) {
+            let trimmed = row.prompt_preview.trim();
+            if !trimmed.is_empty() {
+                return format!("Result: {}", preview_label(trimmed, 28));
+            }
+        }
+        format!("Result: {id}")
+    }
+
     pub(super) fn destination(
         &self,
         entity: Entity<Self>,
     ) -> crate::shell::navigation::Destination {
-        let id = self.selected_id.clone();
+        let id = self
+            .selected_id
+            .clone()
+            .or_else(|| self.pending_open.clone());
         let mut d =
             crate::shell::navigation::Destination::section(Some(crate::app::Section::Copilot));
         d.key = id
@@ -998,7 +1031,7 @@ impl ResultsView {
             .unwrap_or_else(|| "copilot:results".into());
         d.label = id
             .as_ref()
-            .map(|id| format!("Result: {id}"))
+            .map(|id| self.tab_label_for(id))
             .unwrap_or_else(|| "Copilot: Saved results".into());
         d.restore = std::rc::Rc::new(move |_, cx| {
             entity.update(cx, |view, cx| {

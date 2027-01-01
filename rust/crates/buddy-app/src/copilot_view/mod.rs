@@ -42,6 +42,9 @@ pub struct CopilotView {
     usage: Entity<usage::UsageView>,
     /// Electron's sidebar "Recent Results" section starts collapsed.
     recent_expanded: bool,
+    /// Prompt-derived labels remembered for tracked saved-result tabs so opening
+    /// a result tab keeps its readable label instead of falling back to a raw ID.
+    tracked_result_labels: std::collections::HashMap<String, String>,
 }
 pub(crate) enum CopilotEvent {
     /// A saved prompt run received its result ID; open a tracked result tab in
@@ -56,6 +59,7 @@ impl CopilotView {
         cx.subscribe(&chat, |this, _, event: &chat::ChatEvent, cx| match event {
             chat::ChatEvent::OpenResult(id) => this.open_result(id.clone(), cx),
             chat::ChatEvent::TrackResultTab { id, label } => {
+                this.tracked_result_labels.insert(id.clone(), label.clone());
                 cx.emit(CopilotEvent::TrackResultTab {
                     id: id.clone(),
                     label: label.clone(),
@@ -70,6 +74,7 @@ impl CopilotView {
             |this, _, event: &chat::ChatEvent, cx| match event {
                 chat::ChatEvent::OpenResult(id) => this.open_result(id.clone(), cx),
                 chat::ChatEvent::TrackResultTab { id, label } => {
+                    this.tracked_result_labels.insert(id.clone(), label.clone());
                     cx.emit(CopilotEvent::TrackResultTab {
                         id: id.clone(),
                         label: label.clone(),
@@ -88,6 +93,7 @@ impl CopilotView {
                 // A result known to be gone leaves Recent at once, even if
                 // the read that follows fails.
                 if let results::ResultsEvent::Removed(id) = event {
+                    this.tracked_result_labels.remove(id);
                     chat.forget_recent(id, cx);
                 }
                 chat.refresh_recent(cx)
@@ -106,6 +112,7 @@ impl CopilotView {
             sessions,
             usage: cx.new(|cx| usage::UsageView::new(window, cx)),
             recent_expanded: false,
+            tracked_result_labels: std::collections::HashMap::new(),
         }
     }
 
@@ -389,6 +396,12 @@ impl CopilotView {
             }
             .into()
         });
+        if let Some(id) = destination.key.strip_prefix("copilot:result:")
+            && destination.label == format!("Result: {id}")
+            && let Some(tracked) = self.tracked_result_labels.get(id)
+        {
+            destination.label = tracked.clone();
+        }
         destination.restore = std::rc::Rc::new(move |window, cx| {
             entity.update(cx, |view, cx| view.select(pane, cx));
             if let Some(child) = &child {
@@ -410,4 +423,42 @@ fn sidebar_note(id: &'static str, text: &'static str, color: gpui_kit::Hsla) -> 
         .px_2()
         .text_color(color)
         .child(text)
+}
+
+#[cfg(test)]
+mod tracked_result_tab_tests {
+    use super::*;
+
+    #[gpui_kit::test]
+    fn opening_tracked_result_tab_keeps_prompt_label_instead_of_raw_id(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let config = buddy_core::config::AppConfig::default();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&config, cx);
+            cx.set_global(crate::settings::Settings::new(config.clone()));
+        });
+        let (view, visual) = cx.add_window_view(CopilotView::new);
+        visual.update(|window, cx| {
+            let mut tabs = crate::shell::navigation::Tabs::default();
+            let dest = view.update(cx, |this, _| {
+                this.tracked_result_labels
+                    .insert("res-opaque-123".into(), "Result: Summarize diffs".into());
+                this.result_destination(
+                    view.clone(),
+                    "res-opaque-123".into(),
+                    "Result: Summarize diffs".into(),
+                )
+            });
+            tabs.open_background(dest.clone());
+            // Opening the tracked result tab triggers restore -> open_result -> destination().
+            (dest.restore)(window, cx);
+            let reopened = view.read(cx).destination(view.clone(), cx);
+            assert_eq!(reopened.key, "copilot:result:res-opaque-123");
+            assert_eq!(reopened.label, "Result: Summarize diffs");
+            tabs.open(reopened);
+            assert_eq!(tabs.items[0].label, "Result: Summarize diffs");
+        });
+    }
 }

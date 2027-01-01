@@ -24,6 +24,11 @@ interface CopilotResultPanelProps {
   resultId: string
 }
 
+function isUnverifiedRerun(metadata: Record<string, unknown> | null): boolean {
+  if (!metadata) return false
+  return metadata.unverifiedHead === true || isNonEmptyString(metadata.rerunFromResultId)
+}
+
 function canPublishToPR(
   result: NonNullable<ReturnType<typeof useCopilotResult>>,
   metadata: Record<string, unknown> | null
@@ -32,7 +37,8 @@ function canPublishToPR(
     result.category === 'pr-review' &&
     result.status === 'completed' &&
     !!result.result &&
-    extractPRMetadata(metadata) !== null
+    extractPRMetadata(metadata) !== null &&
+    !isUnverifiedRerun(metadata)
   )
 }
 
