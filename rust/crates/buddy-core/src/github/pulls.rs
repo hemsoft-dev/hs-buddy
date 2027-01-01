@@ -14,7 +14,7 @@ const ACCOUNT_FETCH_CONCURRENCY: usize = 3;
 pub(crate) const PULL_LIST_FRAGMENT: &str = r#"
 fragment NativePullList on PullRequest {
    number title state createdAt updatedAt mergedAt headRefName baseRefName headRefOid
-   changedFiles isDraft reviewDecision author {login} repository {nameWithOwner databaseId}
+   changedFiles isDraft reviewDecision author {login avatarUrl(size: 64)} repository {nameWithOwner databaseId}
    assignees {totalCount}
    labels(first:20) {nodes {name color}}
    latestOpinion:reviews(last:1,author:$reviewer) {nodes {state}}
@@ -65,6 +65,11 @@ pub struct PullSummary {
     pub repository_id: Option<u64>,
     pub title: String,
     pub author: String,
+    #[serde(
+        default,
+        deserialize_with = "super::browsing::deserialize_optional_web_url"
+    )]
+    pub author_avatar_url: Option<String>,
     /// List queries omit the description; Some("") is a loaded empty body.
     /// Never serialized to the disk data cache.
     #[serde(skip)]
@@ -195,6 +200,7 @@ impl PullSummary {
                 .as_str()
                 .unwrap_or("Deleted account")
                 .into(),
+            author_avatar_url: super::details::web_url(&value["author"]["avatarUrl"]),
             body: value
                 .get("body")
                 .map(|v| {

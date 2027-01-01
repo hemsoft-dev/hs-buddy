@@ -2268,6 +2268,7 @@ mod tests {
             repository_id: Some(99),
             title: "Safe title".into(),
             author: "octo".into(),
+            author_avatar_url: None,
             body: Some("SECRET PRIVATE BODY".into()),
             state: "OPEN".into(),
             created_at: "2026-12-01T00:00:00Z".into(),

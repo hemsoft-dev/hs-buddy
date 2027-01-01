@@ -3,6 +3,7 @@ mod address_comments;
 #[cfg(test)]
 mod address_fixture;
 mod ai_reviews;
+mod avatars;
 mod controls;
 pub(crate) mod data;
 mod issue_actions;
@@ -305,6 +306,8 @@ pub struct GitHubView {
     org_roster_filter: org_user::RosterFilter,
     org_roster_sort: org_user::RosterSort,
     org_spotlight_member: Option<String>,
+    /// Session-scoped safe avatar image cache (falls back to initials badges).
+    avatars: avatars::AvatarCache,
     /// Tests: entering the view does not read the Convex preferences, which
     /// need the app's I/O runtime.
     #[cfg(test)]
@@ -466,6 +469,7 @@ impl GitHubView {
             org_roster_filter: org_user::RosterFilter::All,
             org_roster_sort: org_user::RosterSort::NameAsc,
             org_spotlight_member: None,
+            avatars: avatars::AvatarCache::default(),
             #[cfg(test)]
             skip_preference_sync: false,
         }
@@ -691,6 +695,130 @@ impl GitHubView {
         self.data = Some(page);
         self.data_from_disk_cache = true;
         self.remember_repo_display_names();
+    }
+
+    pub(super) fn prefetch_visible_avatars(&mut self, cx: &mut Context<Self>) {
+        if !cx
+            .try_global::<Runtime>()
+            .is_some_and(Runtime::has_io_reactor)
+        {
+            return;
+        }
+        let Some(data) = &self.data else {
+            return;
+        };
+        let mut urls: Vec<String> = Vec::new();
+        for row in &data.rows {
+            if let Some(url) = &row.avatar_url {
+                urls.push(url.clone());
+            } else if let Some(author) = &row.author
+                && let Some(url) = github::github_avatar_url_for_login(author)
+            {
+                urls.push(url);
+            }
+            if let Some(meta) = &row.pull_meta
+                && let Some((org, _)) = meta.repo_display.split_once('/')
+                && let Some(url) = github::github_avatar_url_for_login(org)
+            {
+                urls.push(url);
+            }
+        }
+        if let Some(pull) = &data.pull {
+            if let Some(url) = &pull.author_avatar_url {
+                urls.push(url.clone());
+            } else if let Some(url) = github::github_avatar_url_for_login(&pull.author) {
+                urls.push(url);
+            }
+            for (login, _) in &pull.latest_reviews {
+                if let Some(url) = github::github_avatar_url_for_login(login) {
+                    urls.push(url);
+                }
+            }
+            for login in &pull.requested_reviewers {
+                if let Some(url) = github::github_avatar_url_for_login(login) {
+                    urls.push(url);
+                }
+            }
+            for login in &pull.assignees {
+                if let Some(url) = github::github_avatar_url_for_login(login) {
+                    urls.push(url);
+                }
+            }
+        }
+        if let Some(conv) = &data.pr_conversation {
+            for comment in &conv.comments {
+                if let Some(url) = &comment.author_avatar_url {
+                    urls.push(url.clone());
+                } else if let Some(url) = github::github_avatar_url_for_login(&comment.author) {
+                    urls.push(url);
+                }
+            }
+            for review in &conv.reviews {
+                if let Some(url) = &review.author_avatar_url {
+                    urls.push(url.clone());
+                } else if let Some(url) = github::github_avatar_url_for_login(&review.author) {
+                    urls.push(url);
+                }
+            }
+            for thread in &conv.threads {
+                for comment in &thread.comments.items {
+                    if let Some(url) = &comment.author_avatar_url {
+                        urls.push(url.clone());
+                    } else if let Some(url) = github::github_avatar_url_for_login(&comment.author) {
+                        urls.push(url);
+                    }
+                }
+            }
+        }
+        if let Some(org_meta) = &data.org_overview {
+            for (login, _) in &org_meta.insights.top_contributors {
+                if let Some(url) = github::github_avatar_url_for_login(login) {
+                    urls.push(url);
+                }
+            }
+            for member in &org_meta.insights.members {
+                if let Some(url) = &member.avatar_url {
+                    urls.push(url.clone());
+                } else if let Some(url) = github::github_avatar_url_for_login(&member.login) {
+                    urls.push(url);
+                }
+            }
+        }
+        if let Some(user_meta) = &data.user_overview {
+            if let Some(url) = &user_meta.avatar_url {
+                urls.push(url.clone());
+            } else if let Some(url) = github::github_avatar_url_for_login(&user_meta.login) {
+                urls.push(url);
+            }
+        }
+        let started = self.avatars.want(urls.iter().map(String::as_str));
+        self.spawn_avatar_fetches(started, cx);
+    }
+
+    fn spawn_avatar_fetches(&mut self, urls: Vec<String>, cx: &mut Context<Self>) {
+        if !cx
+            .try_global::<Runtime>()
+            .is_some_and(Runtime::has_io_reactor)
+        {
+            return;
+        }
+        for url in urls {
+            let fetch_url = url.clone();
+            let rx = Runtime::global(cx).spawn(async move {
+                buddy_core::bookmarks::favicon::fetch_favicon(&fetch_url, None)
+                    .await
+                    .ok()
+            });
+            cx.spawn(async move |this, cx| {
+                let decoded = rx.await.ok().flatten();
+                let _ = this.update(cx, |this, cx| {
+                    let next = this.avatars.finished(&url, decoded);
+                    this.spawn_avatar_fetches(next, cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
     }
 
     fn configured_accounts_from_settings(cx: &App) -> Vec<AccountScope> {
@@ -1537,6 +1665,7 @@ impl GitHubView {
                     this.load_workbench(repositories, force, cx);
                 }
                 // B1: the banner is read after the page is shown, on its own.
+                this.prefetch_visible_avatars(cx);
                 this.ensure_reviews(cx);
                 cx.notify();
             });
@@ -1813,6 +1942,7 @@ impl GitHubView {
                 | WriteAction::Reply { .. }
                 | WriteAction::Approve { .. }
                 | WriteAction::Resolve { .. }
+                | WriteAction::React { .. }
         );
         let action = pending.action().clone();
         let confirmed = match origin {
@@ -2249,8 +2379,14 @@ impl Render for GitHubView {
                                 "Reopen this review thread.".into()
                             }
                         }
-                        WriteAction::React { reaction, .. } => {
-                            format!("Add {} to this comment.", reaction.label())
+                        WriteAction::React {
+                            reaction, remove, ..
+                        } => {
+                            if *remove {
+                                format!("Remove {} from this comment.", reaction.label())
+                            } else {
+                                format!("Add {} to this comment.", reaction.label())
+                            }
                         }
                     }))
                     .child(

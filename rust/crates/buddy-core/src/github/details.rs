@@ -19,16 +19,24 @@ impl CommentRef {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReactionGroup {
+    pub content: String,
+    pub count: u64,
+    pub viewer_has_reacted: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct Comment {
     pub reference: CommentRef,
     pub author: String,
+    pub author_avatar_url: Option<String>,
     pub body: String,
     pub created_at: String,
     pub updated_at: String,
     pub url: Option<String>,
     pub diff_hunk: Option<String>,
-    pub reactions: Vec<(String, u64)>,
+    pub reactions: Vec<ReactionGroup>,
 }
 
 impl Comment {
@@ -41,12 +49,13 @@ impl Comment {
         let reactions = groups
             .iter()
             .map(|group| {
-                Ok((
-                    text(group, "content")?.to_string(),
-                    group["users"]["totalCount"]
+                Ok(ReactionGroup {
+                    content: text(group, "content")?.to_string(),
+                    count: group["users"]["totalCount"]
                         .as_u64()
                         .ok_or(GitHubError::InvalidData)?,
-                ))
+                    viewer_has_reacted: group["viewerHasReacted"].as_bool().unwrap_or(false),
+                })
             })
             .collect::<Result<_, GitHubError>>()?;
         Ok(Self {
@@ -55,6 +64,7 @@ impl Comment {
                 id: id.into(),
             },
             author: actor(value),
+            author_avatar_url: actor_avatar_url(value),
             body: text(value, "body")?.into(),
             created_at: text(value, "createdAt")?.into(),
             updated_at: text(value, "updatedAt")?.into(),
@@ -69,6 +79,7 @@ impl Comment {
 pub struct Review {
     pub id: String,
     pub author: String,
+    pub author_avatar_url: Option<String>,
     pub state: String,
     pub body: String,
     pub submitted_at: Option<String>,
@@ -81,6 +92,7 @@ pub struct Commit {
     pub sha: String,
     pub message: String,
     pub author: String,
+    pub author_avatar_url: Option<String>,
     pub date: String,
     pub url: Option<String>,
 }
@@ -140,6 +152,13 @@ pub(crate) fn actor(value: &Value) -> String {
         .or_else(|| value["author"]["name"].as_str())
         .unwrap_or("Deleted account")
         .into()
+}
+
+pub(crate) fn actor_avatar_url(value: &Value) -> Option<String> {
+    web_url(&value["author"]["avatarUrl"])
+        .or_else(|| web_url(&value["author"]["avatar_url"]))
+        .or_else(|| web_url(&value["user"]["avatarUrl"]))
+        .or_else(|| web_url(&value["user"]["avatar_url"]))
 }
 
 pub(crate) fn is_safe_web_url(raw: &str) -> bool {
@@ -214,7 +233,7 @@ impl GitHubClient {
         let query = r#"query NativePullComments($owner:String!,$repo:String!,$number:Int!,$after:String) {
          repository(owner:$owner,name:$repo) {pullRequest(number:$number) {
           comments(first:100,after:$after) {pageInfo {hasNextPage endCursor} nodes {
-           id body createdAt updatedAt url author {login} reactionGroups {content users {totalCount}}
+           id body createdAt updatedAt url author {login avatarUrl(size: 64)} reactionGroups {content viewerHasReacted users {totalCount}}
           }}
          }}
         }"#;
@@ -240,7 +259,7 @@ impl GitHubClient {
         let query = r#"query NativePullReviews($owner:String!,$repo:String!,$number:Int!,$after:String) {
          repository(owner:$owner,name:$repo) {pullRequest(number:$number) {
           reviews(first:100,after:$after) {pageInfo {hasNextPage endCursor} nodes {
-           id body state submittedAt url author {login}
+           id body state submittedAt url author {login avatarUrl(size: 64)}
           }}
          }}
         }"#;
@@ -258,6 +277,7 @@ impl GitHubClient {
             Ok(Review {
                 id: text(&value, "id")?.into(),
                 author: actor(&value),
+                author_avatar_url: actor_avatar_url(&value),
                 state: text(&value, "state")?.into(),
                 body: value["body"].as_str().unwrap_or("").into(),
                 submitted_at: value["submittedAt"].as_str().map(Into::into),
@@ -277,7 +297,7 @@ impl GitHubClient {
         let query = r#"query NativePullCommits($owner:String!,$repo:String!,$number:Int!,$after:String) {
          repository(owner:$owner,name:$repo) {pullRequest(number:$number) {
           commits(first:100,after:$after) {pageInfo {hasNextPage endCursor} nodes {commit {
-           oid message committedDate url author {name user {login}}
+           oid message committedDate url author {name avatarUrl(size: 64) user {login avatarUrl(size: 64)}}
           }}}
          }}
         }"#;
@@ -305,6 +325,8 @@ impl GitHubClient {
                     .or_else(|| commit["author"]["name"].as_str())
                     .unwrap_or("Unknown author")
                     .into(),
+                author_avatar_url: web_url(&commit["author"]["user"]["avatarUrl"])
+                    .or_else(|| web_url(&commit["author"]["avatarUrl"])),
                 url: web_url(&commit["url"]),
             })
         })

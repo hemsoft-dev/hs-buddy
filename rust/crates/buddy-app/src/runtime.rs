@@ -48,6 +48,11 @@ impl Runtime {
         cx.global::<Self>()
     }
 
+    /// Whether real Tokio network/timer I/O is available (false under `Runtime::for_test`).
+    pub fn has_io_reactor(&self) -> bool {
+        matches!(self.executor, Executor::Io(_))
+    }
+
     /// Run a future on the I/O runtime; await the receiver from a GPUI task.
     pub fn spawn<F>(&self, future: F) -> oneshot::Receiver<F::Output>
     where

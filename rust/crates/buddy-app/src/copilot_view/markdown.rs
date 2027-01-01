@@ -1,18 +1,787 @@
-//! Assistant output is text. Media and raw HTML cannot initiate resource loads.
+//! Rich Markdown rendering for Copilot, Crew, and GitHub views.
+//!
+//! Supports `:emoji:` shortcodes, collapsible `<details>/<summary>` sections, and
+//! safe remote images validated and decoded through `buddy_core`'s SSRF-pinned,
+//! memory-bounded image pipeline while strictly blocking unsafe URL protocols,
+//! private/loopback hosts, and arbitrary raw HTML.
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+
+use buddy_core::bookmarks::favicon::{Favicon, ImageLimits, fetch_image_with_limits};
+use buddy_core::bookmarks::url::validate_url;
 use gpui_kit::base::Disableable as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::text::{
     MarkdownExtensions, MarkdownNode, MarkdownParseContext, MarkdownPlugin, TextView,
     TextViewStyle, markdown_ast,
 };
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    ClipboardItem, ElementId, IntoElement, ParentElement, StyleRefinement, Styled, div, px,
+    AnyElement, App, ClipboardItem, ElementId, Global, IntoElement, ParentElement, RenderImage,
+    StyleRefinement, Styled, Window, div, img, px,
 };
 
 #[cfg(test)]
 #[path = "markdown_copy_tests.rs"]
 mod copy_tests;
+
+const MAX_IN_FLIGHT_IMAGES: usize = 4;
+const MAX_CACHED_IMAGES: usize = 64;
+const MAX_RENDER_WIDTH: f32 = 680.0;
+const MAX_RENDER_HEIGHT: f32 = 460.0;
+const MAX_DETAILS_DEPTH: usize = 4;
+
+/// Strictly sorted `(shortcode, unicode)` table for GitHub `:gemoji:` expansion.
+const EMOJI_SHORTCODES: &[(&str, &str)] = &[
+    ("+1", "👍"),
+    ("-1", "👎"),
+    ("100", "💯"),
+    ("alarm_clock", "⏰"),
+    ("alien", "👽"),
+    ("anchor", "⚓"),
+    ("angry", "😠"),
+    ("arrow_down", "⬇️"),
+    ("arrow_left", "⬅️"),
+    ("arrow_right", "➡️"),
+    ("arrow_up", "⬆️"),
+    ("art", "🎨"),
+    ("bar_chart", "📊"),
+    ("beer", "🍺"),
+    ("bell", "🔔"),
+    ("blue_circle", "🔵"),
+    ("book", "📖"),
+    ("bookmark", "🔖"),
+    ("books", "📚"),
+    ("boom", "💥"),
+    ("brain", "🧠"),
+    ("broom", "🧹"),
+    ("bug", "🐛"),
+    ("bulb", "💡"),
+    ("calendar", "📅"),
+    ("chart_with_upwards_trend", "📈"),
+    ("checkered_flag", "🏁"),
+    ("checkmark", "✔️"),
+    ("clap", "👏"),
+    ("clipboard", "📋"),
+    ("clock1", "🕐"),
+    ("cloud", "☁️"),
+    ("coffee", "☕"),
+    ("compass", "🧭"),
+    ("computer", "💻"),
+    ("confused", "😕"),
+    ("construction", "🚧"),
+    ("crown", "👑"),
+    ("cry", "😢"),
+    ("dart", "🎯"),
+    ("desktop_computer", "🖥️"),
+    ("email", "📧"),
+    ("exclamation", "❗"),
+    ("exploding_head", "🤯"),
+    ("eyes", "👀"),
+    ("facepalm", "🤦"),
+    ("file_folder", "📁"),
+    ("fire", "🔥"),
+    ("gear", "⚙️"),
+    ("gem", "💎"),
+    ("ghost", "👻"),
+    ("globe_with_meridians", "🌐"),
+    ("green_circle", "🟢"),
+    ("hammer", "🔨"),
+    ("heart", "❤️"),
+    ("heavy_check_mark", "✔️"),
+    ("hooray", "🎉"),
+    ("hourglass", "⏳"),
+    ("inbox_tray", "📥"),
+    ("information_source", "ℹ️"),
+    ("innocent", "😇"),
+    ("joy", "😂"),
+    ("key", "🔑"),
+    ("keyboard", "⌨️"),
+    ("label", "🏷️"),
+    ("laughing", "😆"),
+    ("link", "🔗"),
+    ("lock", "🔒"),
+    ("loud_sound", "🔊"),
+    ("loudspeaker", "📢"),
+    ("mag", "🔍"),
+    ("magnet", "🧲"),
+    ("memo", "📝"),
+    ("microscope", "🔬"),
+    ("moneybag", "💰"),
+    ("monocle_face", "🧐"),
+    ("moon", "🌙"),
+    ("muscle", "💪"),
+    ("mute", "🔇"),
+    ("nerd_face", "🤓"),
+    ("no_entry", "⛔"),
+    ("ok_hand", "👌"),
+    ("orange_circle", "🟠"),
+    ("outbox_tray", "📤"),
+    ("package", "📦"),
+    ("page_facing_up", "📄"),
+    ("paperclip", "📎"),
+    ("partying_face", "🥳"),
+    ("pencil2", "✏️"),
+    ("pizza", "🍕"),
+    ("point_right", "👉"),
+    ("point_up", "☝️"),
+    ("poop", "💩"),
+    ("pray", "🙏"),
+    ("prohibited", "🚫"),
+    ("pushpin", "📌"),
+    ("question", "❓"),
+    ("raised_hands", "🙌"),
+    ("recycle", "♻️"),
+    ("red_circle", "🔴"),
+    ("robot", "🤖"),
+    ("rocket", "🚀"),
+    ("rofl", "🤣"),
+    ("rotating_light", "🚨"),
+    ("scissors", "✂️"),
+    ("scream", "😱"),
+    ("seedling", "🌱"),
+    ("shield", "🛡️"),
+    ("ship", "🚢"),
+    ("shipit", "🐿️"),
+    ("shrug", "🤷"),
+    ("skull", "💀"),
+    ("smile", "😄"),
+    ("sob", "😭"),
+    ("sound", "🔉"),
+    ("sparkles", "✨"),
+    ("speaker", "🔈"),
+    ("speech_balloon", "💬"),
+    ("star", "⭐"),
+    ("stethoscope", "🩺"),
+    ("stopwatch", "⏱️"),
+    ("sun_with_face", "🌞"),
+    ("sunglasses", "😎"),
+    ("sweat_smile", "😅"),
+    ("tada", "🎉"),
+    ("tag", "🏷️"),
+    ("test_tube", "🧪"),
+    ("thinking", "🤔"),
+    ("thumbsdown", "👎"),
+    ("thumbsup", "👍"),
+    ("ticket", "🎫"),
+    ("toolbox", "🧰"),
+    ("trophy", "🏆"),
+    ("warning", "⚠️"),
+    ("wastebasket", "🗑️"),
+    ("wave", "👋"),
+    ("white_check_mark", "✅"),
+    ("white_circle", "⚪"),
+    ("wink", "😉"),
+    ("wrench", "🔧"),
+    ("x", "❌"),
+    ("yellow_circle", "🟡"),
+    ("zap", "⚡"),
+];
+
+pub(crate) fn lookup_emoji_shortcode(name: &str) -> Option<&'static str> {
+    EMOJI_SHORTCODES
+        .binary_search_by_key(&name, |(key, _)| *key)
+        .ok()
+        .map(|idx| EMOJI_SHORTCODES[idx].1)
+}
+
+/// Replace `:shortcode:` emoji tokens in Markdown prose without altering fenced
+/// code blocks, inline code spans, Rust `::` paths, or `http(s)://` URLs.
+pub(crate) fn expand_emoji_shortcodes(source: &str) -> String {
+    if !source.contains(':') {
+        return source.to_string();
+    }
+    let mut out = String::with_capacity(source.len());
+    let mut in_fence: Option<(char, usize)> = None;
+    for chunk in source.split_inclusive('\n') {
+        let trimmed = chunk.trim_start_matches([' ', '\t']);
+        if let Some((fence_ch, fence_len)) = in_fence {
+            out.push_str(chunk);
+            if is_closing_fence(trimmed, fence_ch, fence_len) {
+                in_fence = None;
+            }
+            continue;
+        }
+        if let Some(opened) = opening_fence(trimmed) {
+            in_fence = Some(opened);
+            out.push_str(chunk);
+            continue;
+        }
+        expand_emoji_in_line(chunk, &mut out);
+    }
+    out
+}
+
+fn opening_fence(trimmed: &str) -> Option<(char, usize)> {
+    let first = trimmed.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let len = trimmed.chars().take_while(|&c| c == first).count();
+    if len < 3 {
+        return None;
+    }
+    if first == '`' && trimmed[len..].contains('`') {
+        return None;
+    }
+    Some((first, len))
+}
+
+fn is_closing_fence(trimmed: &str, fence_ch: char, fence_len: usize) -> bool {
+    let count = trimmed.chars().take_while(|&c| c == fence_ch).count();
+    count >= fence_len && trimmed[count..].trim().is_empty()
+}
+
+fn expand_emoji_in_line(line: &str, out: &mut String) {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        // Inline code span: preserve verbatim until matching backtick run.
+        if bytes[i] == b'`' {
+            let ticks = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            let start = i;
+            i += ticks;
+            let mut found_end = None;
+            let mut scan = i;
+            while scan < bytes.len() {
+                if bytes[scan] == b'`' {
+                    let run = bytes[scan..].iter().take_while(|&&b| b == b'`').count();
+                    if run == ticks {
+                        found_end = Some(scan + run);
+                        break;
+                    }
+                    scan += run;
+                } else {
+                    scan += 1;
+                }
+            }
+            if let Some(end) = found_end {
+                out.push_str(&line[start..end]);
+                i = end;
+            } else {
+                out.push_str(&line[start..start + ticks]);
+            }
+            continue;
+        }
+        // Skip http(s):// URLs so `:port` or path colons stay intact.
+        if line[i..].starts_with("http://") || line[i..].starts_with("https://") {
+            let start = i;
+            while i < bytes.len()
+                && !matches!(
+                    bytes[i],
+                    b' ' | b'\t' | b'\r' | b'\n' | b')' | b']' | b'>' | b'"' | b'\''
+                )
+            {
+                i += 1;
+            }
+            out.push_str(&line[start..i]);
+            continue;
+        }
+        if bytes[i] == b':' {
+            let prev_ok = i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b':');
+            if prev_ok {
+                let mut end = i + 1;
+                while end < bytes.len()
+                    && end - (i + 1) <= 36
+                    && (bytes[end].is_ascii_lowercase()
+                        || bytes[end].is_ascii_digit()
+                        || matches!(bytes[end], b'_' | b'+' | b'-'))
+                {
+                    end += 1;
+                }
+                if end > i + 1
+                    && end < bytes.len()
+                    && bytes[end] == b':'
+                    && (end + 1 == bytes.len() || bytes[end + 1] != b':')
+                {
+                    let key = &line[i + 1..end];
+                    if let Some(emoji) = lookup_emoji_shortcode(key) {
+                        out.push_str(emoji);
+                        i = end + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RichBlock {
+    Markdown(String),
+    Image {
+        url: String,
+        alt: String,
+    },
+    Details {
+        summary: String,
+        body: String,
+        default_open: bool,
+    },
+}
+
+/// Validate a remote image URL using the same SSRF/scheme checks as bookmark favicons,
+/// additionally rejecting embedded URL credentials.
+pub(crate) fn safe_remote_image_url(raw: &str) -> Option<String> {
+    let parsed = validate_url(raw.trim()).ok()?;
+    (parsed.username().is_empty() && parsed.password().is_none()).then(|| parsed.to_string())
+}
+
+/// Parse top-level collapsible `<details>/<summary>` blocks and safe remote images
+/// (`![alt](https://...)` or safe `<img src="https://...">`) outside fenced code blocks.
+pub(crate) fn parse_rich_blocks(source: &str) -> Vec<RichBlock> {
+    let mut blocks = Vec::new();
+    let mut md_buf = String::new();
+    let mut in_fence: Option<(char, usize)> = None;
+    let lines: Vec<&str> = source.split_inclusive('\n').collect();
+    let mut idx = 0;
+
+    while idx < lines.len() {
+        let line = lines[idx];
+        let trimmed = line.trim_start_matches([' ', '\t']);
+
+        if let Some((fence_ch, fence_len)) = in_fence {
+            md_buf.push_str(line);
+            if is_closing_fence(trimmed, fence_ch, fence_len) {
+                in_fence = None;
+            }
+            idx += 1;
+            continue;
+        }
+        if let Some(opened) = opening_fence(trimmed) {
+            in_fence = Some(opened);
+            md_buf.push_str(line);
+            idx += 1;
+            continue;
+        }
+
+        // Match `<details ...> ... </details>` block.
+        if let Some(default_open) = parse_details_open_tag(trimmed)
+            && let Some((summary, body, next_idx)) = consume_details_block(&lines, idx)
+        {
+            flush_markdown(&mut md_buf, &mut blocks);
+            blocks.push(RichBlock::Details {
+                summary,
+                body,
+                default_open,
+            });
+            idx = next_idx;
+            continue;
+        }
+
+        // Match standalone safe Markdown image line `![alt](url)` or safe `<img ...>` line.
+        if let Some((url, alt)) = parse_standalone_safe_image(trimmed) {
+            flush_markdown(&mut md_buf, &mut blocks);
+            blocks.push(RichBlock::Image { url, alt });
+            idx += 1;
+            continue;
+        }
+
+        md_buf.push_str(line);
+        idx += 1;
+    }
+
+    flush_markdown(&mut md_buf, &mut blocks);
+    blocks
+}
+
+fn flush_markdown(buf: &mut String, blocks: &mut Vec<RichBlock>) {
+    if !buf.trim().is_empty() {
+        blocks.push(RichBlock::Markdown(std::mem::take(buf)));
+    } else {
+        buf.clear();
+    }
+}
+
+fn parse_details_open_tag(trimmed: &str) -> Option<bool> {
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("<details") {
+        return None;
+    }
+    let after = &lower["<details".len()..];
+    let boundary = after.as_bytes().first().copied()?;
+    if !matches!(boundary, b'>' | b' ' | b'\t' | b'\r' | b'\n') {
+        return None;
+    }
+    let close_gt = trimmed.find('>')?;
+    let attrs = trimmed["<details".len()..close_gt].to_ascii_lowercase();
+    let default_open = attrs
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| tok == "open");
+    Some(default_open)
+}
+
+fn consume_details_block(lines: &[&str], start: usize) -> Option<(String, String, usize)> {
+    let mut raw = String::new();
+    let mut depth: usize = 0;
+    let mut in_fence: Option<(char, usize)> = None;
+    let mut end_idx = None;
+
+    for (idx, &line) in lines.iter().enumerate().skip(start) {
+        let trimmed = line.trim_start_matches([' ', '\t']);
+        if let Some((fc, fl)) = in_fence {
+            if is_closing_fence(trimmed, fc, fl) {
+                in_fence = None;
+            }
+            raw.push_str(line);
+            continue;
+        }
+        if let Some(opened) = opening_fence(trimmed) {
+            in_fence = Some(opened);
+            raw.push_str(line);
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        depth += count_tag_occurrences(&lower, "<details");
+        let closes = count_tag_occurrences(&lower, "</details");
+        depth = depth.saturating_sub(closes);
+        raw.push_str(line);
+        if depth == 0 {
+            end_idx = Some(idx + 1);
+            break;
+        }
+    }
+
+    let next_idx = end_idx?;
+    let open_end = raw.find('>')? + 1;
+    let lower_raw = raw.to_ascii_lowercase();
+    let close_start = lower_raw.rfind("</details")?;
+    if close_start < open_end {
+        return None;
+    }
+    let inner = raw[open_end..close_start].trim();
+    let (summary, body) = extract_summary_and_body(inner);
+    Some((summary, body, next_idx))
+}
+
+fn count_tag_occurrences(lower: &str, prefix: &str) -> usize {
+    let mut count = 0;
+    let mut rest = lower;
+    while let Some(pos) = rest.find(prefix) {
+        let after = &rest[pos + prefix.len()..];
+        if after
+            .as_bytes()
+            .first()
+            .is_some_and(|b| matches!(b, b'>' | b' ' | b'\t' | b'\r' | b'\n'))
+        {
+            count += 1;
+        }
+        rest = after;
+    }
+    count
+}
+
+fn extract_summary_and_body(inner: &str) -> (String, String) {
+    let lower = inner.to_ascii_lowercase();
+    if let Some(s_start) = lower.find("<summary")
+        && let Some(rel_gt) = inner[s_start..].find('>')
+        && let Some(rel_end) = lower[s_start + rel_gt + 1..].find("</summary>")
+    {
+        let content_start = s_start + rel_gt + 1;
+        let content_end = content_start + rel_end;
+        let summary_raw = &inner[content_start..content_end];
+        let summary_clean = expand_emoji_shortcodes(&strip_inline_html_tags(summary_raw))
+            .trim()
+            .to_string();
+        let after_summary = content_end + "</summary>".len();
+        let mut body = String::new();
+        let before = inner[..s_start].trim();
+        let after = inner[after_summary..].trim();
+        if !before.is_empty() {
+            body.push_str(before);
+            if !after.is_empty() {
+                body.push_str("\n\n");
+            }
+        }
+        body.push_str(after);
+        let summary = if summary_clean.is_empty() {
+            "Details".to_string()
+        } else {
+            summary_clean
+        };
+        return (summary, body);
+    }
+    ("Details".to_string(), inner.to_string())
+}
+
+fn strip_inline_html_tags(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_tag = false;
+    for ch in raw.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+}
+
+/// Match a standalone line containing a Markdown image `![alt](url)` (optionally
+/// with a title) or a safe HTML `<img src="..." alt="...">` / `<picture>...<img ...></picture>`.
+fn parse_standalone_safe_image(trimmed: &str) -> Option<(String, String)> {
+    let line = trimmed.trim();
+    if let Some(rest) = line.strip_prefix("![")
+        && let Some(bracket_end) = rest.find("](")
+        && line.ends_with(')')
+    {
+        let alt = rest[..bracket_end].trim();
+        let inside_parens = &rest[bracket_end + 2..rest.len() - 1].trim();
+        let raw_url = inside_parens
+            .strip_prefix('<')
+            .and_then(|s| s.split('>').next())
+            .unwrap_or_else(|| inside_parens.split_whitespace().next().unwrap_or(""));
+        let url = safe_remote_image_url(raw_url)?;
+        return Some((url, alt.chars().take(200).collect()));
+    }
+
+    // Safe single-line `<img ...>` (no script/event attributes).
+    let lower = line.to_ascii_lowercase();
+    if lower.starts_with("<img") && line.ends_with('>') {
+        let src = extract_html_attr(line, "src")?;
+        let url = safe_remote_image_url(&src)?;
+        let alt = extract_html_attr(line, "alt").unwrap_or_default();
+        return Some((url, alt.chars().take(200).collect()));
+    }
+
+    None
+}
+
+fn extract_html_attr(tag: &str, attr_name: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let needle = format!("{attr_name}=");
+    let mut offset = 0;
+    while let Some(pos) = lower[offset..].find(&needle) {
+        let abs = offset + pos;
+        let boundary_ok =
+            abs > 0 && matches!(tag.as_bytes()[abs - 1], b' ' | b'\t' | b'\r' | b'\n' | b'<');
+        if boundary_ok {
+            let val_start = abs + needle.len();
+            let rest = &tag[val_start..];
+            if let Some(first) = rest.as_bytes().first().copied() {
+                if first == b'"' || first == b'\'' {
+                    let quote = first as char;
+                    if let Some(end) = rest[1..].find(quote) {
+                        return Some(rest[1..1 + end].to_string());
+                    }
+                } else {
+                    let end = rest
+                        .find(|c: char| c.is_whitespace() || c == '>' || c == '/')
+                        .unwrap_or(rest.len());
+                    return Some(rest[..end].to_string());
+                }
+            }
+        }
+        offset = abs + needle.len();
+    }
+    None
+}
+
+struct CachedImage {
+    image: Arc<RenderImage>,
+    width: u32,
+    height: u32,
+}
+
+enum ImageState {
+    Waiting,
+    Loading,
+    Ready(CachedImage),
+    Failed,
+}
+
+#[derive(Default)]
+pub(crate) struct MarkdownMediaState {
+    details_open: HashMap<String, bool>,
+    images: HashMap<String, ImageState>,
+    order: VecDeque<String>,
+    queue: VecDeque<String>,
+    running: usize,
+    scheduled_urls: HashSet<String>,
+}
+
+impl Global for MarkdownMediaState {}
+
+impl MarkdownMediaState {
+    fn is_details_open(&self, key: &str, default_open: bool) -> bool {
+        self.details_open.get(key).copied().unwrap_or(default_open)
+    }
+
+    fn toggle_details(&mut self, key: String, default_open: bool) {
+        let next = !self.is_details_open(&key, default_open);
+        self.details_open.insert(key, next);
+    }
+
+    fn image(&self, url: &str) -> Option<(Arc<RenderImage>, f32, f32)> {
+        match self.images.get(url) {
+            Some(ImageState::Ready(entry)) => {
+                let (w, h) = fit_dimensions(entry.width, entry.height);
+                Some((entry.image.clone(), w, h))
+            }
+            _ => None,
+        }
+    }
+
+    fn is_failed(&self, url: &str) -> bool {
+        matches!(self.images.get(url), Some(ImageState::Failed))
+    }
+
+    fn needs_fetch(&self, url: &str) -> bool {
+        !self.images.contains_key(url) && !self.scheduled_urls.contains(url)
+    }
+
+    fn mark_scheduled(&mut self, url: &str) -> bool {
+        if self.images.contains_key(url) {
+            return false;
+        }
+        self.scheduled_urls.insert(url.to_string())
+    }
+
+    fn want(&mut self, url: &str) -> Vec<String> {
+        self.scheduled_urls.remove(url);
+        if !self.images.contains_key(url) && safe_remote_image_url(url).is_some() {
+            self.images.insert(url.to_string(), ImageState::Waiting);
+            self.queue.push_back(url.to_string());
+        }
+        self.start_pending()
+    }
+
+    fn finished(&mut self, url: &str, decoded: Option<Favicon>) -> Vec<String> {
+        self.running = self.running.saturating_sub(1);
+        match decoded {
+            Some(favicon) => {
+                let (width, height) = (favicon.image.width(), favicon.image.height());
+                let image = favicon_to_render_image(favicon);
+                self.images.insert(
+                    url.to_string(),
+                    ImageState::Ready(CachedImage {
+                        image,
+                        width,
+                        height,
+                    }),
+                );
+                self.order.push_back(url.to_string());
+                self.evict_excess();
+            }
+            None => {
+                self.images.insert(url.to_string(), ImageState::Failed);
+            }
+        }
+        self.start_pending()
+    }
+
+    fn start_pending(&mut self) -> Vec<String> {
+        let mut started = Vec::new();
+        while self.running < MAX_IN_FLIGHT_IMAGES
+            && let Some(url) = self.queue.pop_front()
+        {
+            self.images.insert(url.clone(), ImageState::Loading);
+            self.running += 1;
+            started.push(url);
+        }
+        started
+    }
+
+    fn evict_excess(&mut self) {
+        while self.order.len() > MAX_CACHED_IMAGES {
+            if let Some(oldest) = self.order.pop_front()
+                && !matches!(self.images.get(&oldest), Some(ImageState::Loading))
+            {
+                self.images.remove(&oldest);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_test_image(&mut self, url: &str, favicon: Favicon) {
+        let (width, height) = (favicon.image.width(), favicon.image.height());
+        let image = favicon_to_render_image(favicon);
+        self.images.insert(
+            url.to_string(),
+            ImageState::Ready(CachedImage {
+                image,
+                width,
+                height,
+            }),
+        );
+    }
+}
+
+pub(crate) fn favicon_to_render_image(favicon: Favicon) -> Arc<RenderImage> {
+    let mut pixels = favicon.image;
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    Arc::new(RenderImage::new([image::Frame::new(pixels)]))
+}
+
+fn fit_dimensions(width: u32, height: u32) -> (f32, f32) {
+    let (mut w, mut h) = (width.max(1) as f32, height.max(1) as f32);
+    if w > MAX_RENDER_WIDTH {
+        let scale = MAX_RENDER_WIDTH / w;
+        w *= scale;
+        h *= scale;
+    }
+    if h > MAX_RENDER_HEIGHT {
+        let scale = MAX_RENDER_HEIGHT / h;
+        w *= scale;
+        h *= scale;
+    }
+    (w.max(1.0), h.max(1.0))
+}
+
+fn spawn_image_fetches(urls: Vec<String>, cx: &mut App) {
+    if !cx
+        .try_global::<crate::runtime::Runtime>()
+        .is_some_and(crate::runtime::Runtime::has_io_reactor)
+    {
+        return;
+    }
+    for url in urls {
+        let fetch_url = url.clone();
+        let rx = crate::runtime::Runtime::global(cx).spawn(async move {
+            fetch_image_with_limits(&fetch_url, None, ImageLimits::MARKDOWN)
+                .await
+                .ok()
+        });
+        cx.spawn(async move |cx| {
+            let decoded = rx.await.ok().flatten();
+            cx.update(|cx| {
+                let next = cx
+                    .default_global::<MarkdownMediaState>()
+                    .finished(&url, decoded);
+                spawn_image_fetches(next, cx);
+                cx.refresh_windows();
+            });
+        })
+        .detach();
+    }
+}
+
+fn schedule_remote_image(url: String, cx: &mut App) {
+    if !cx
+        .try_global::<crate::runtime::Runtime>()
+        .is_some_and(crate::runtime::Runtime::has_io_reactor)
+    {
+        return;
+    }
+    let state = cx.default_global::<MarkdownMediaState>();
+    if !state.mark_scheduled(&url) {
+        return;
+    }
+    cx.defer(move |cx| {
+        let started = cx.default_global::<MarkdownMediaState>().want(&url);
+        spawn_image_fetches(started, cx);
+    });
+}
 
 struct SuppressedMedia {
     block: bool,
@@ -32,6 +801,7 @@ fn media_label(node: &markdown_ast::Node) -> Option<String> {
         _ => None,
     }
 }
+
 impl MarkdownPlugin for SuppressedMedia {
     fn is_block(&self) -> bool {
         self.block
@@ -61,7 +831,7 @@ fn web_link(value: &str) -> Option<String> {
     .then(|| parsed.to_string())
 }
 
-pub(crate) fn response(id: impl Into<ElementId>, source: String) -> impl IntoElement {
+fn base_markdown_view(id: impl Into<ElementId>, source: String) -> impl IntoElement {
     TextView::markdown(id, source)
         .selectable(true)
         .style(TextViewStyle::default().code_block(StyleRefinement::default().pt(px(44.))))
@@ -105,9 +875,275 @@ pub(crate) fn response(id: impl Into<ElementId>, source: String) -> impl IntoEle
         })
 }
 
+/// Render Markdown with `:emoji:` shortcodes, safe remote images, and interactive
+/// collapsible `<details>/<summary>` sections.
+pub(crate) fn response(id: impl Into<ElementId>, source: String) -> AnyElement {
+    let element_id: ElementId = id.into();
+    let id_key = match &element_id {
+        ElementId::Name(name) => name.to_string(),
+        other => format!("{other:?}"),
+    };
+    let blocks = parse_rich_blocks(&source);
+    if blocks.len() == 1
+        && let RichBlock::Markdown(md) = &blocks[0]
+    {
+        return base_markdown_view(element_id, expand_emoji_shortcodes(md)).into_any_element();
+    }
+    if blocks.is_empty() {
+        return base_markdown_view(element_id, expand_emoji_shortcodes(&source)).into_any_element();
+    }
+    render_rich_blocks(id_key, blocks, 0)
+}
+
+fn render_rich_blocks(id_key: String, blocks: Vec<RichBlock>, depth: usize) -> AnyElement {
+    let mut container = v_flex().gap_2();
+    for (idx, block) in blocks.into_iter().enumerate() {
+        match block {
+            RichBlock::Markdown(md) => {
+                container = container.child(base_markdown_view(
+                    format!("{id_key}-b-{depth}-{idx}"),
+                    expand_emoji_shortcodes(&md),
+                ));
+            }
+            RichBlock::Image { url, alt } => {
+                container = container.child(render_safe_image(
+                    format!("{id_key}-img-{depth}-{idx}"),
+                    url,
+                    alt,
+                ));
+            }
+            RichBlock::Details {
+                summary,
+                body,
+                default_open,
+            } => {
+                let details_key = format!("{id_key}:d:{depth}:{idx}:{summary}");
+                container = container.child(render_details_block(
+                    format!("{id_key}-details-{depth}-{idx}"),
+                    details_key,
+                    summary,
+                    body,
+                    default_open,
+                    depth,
+                ));
+            }
+        }
+    }
+    container.into_any_element()
+}
+
+fn render_safe_image(id: String, url: String, alt: String) -> AnyElement {
+    SafeMarkdownImage { id, url, alt }.into_any_element()
+}
+
+#[derive(gpui_kit::IntoElement)]
+struct SafeMarkdownImage {
+    id: String,
+    url: String,
+    alt: String,
+}
+
+impl gpui_kit::RenderOnce for SafeMarkdownImage {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let ready = cx
+            .try_global::<MarkdownMediaState>()
+            .and_then(|s| s.image(&self.url));
+        if let Some((render_image, w, h)) = ready {
+            let open_url = self.url.clone();
+            return v_flex()
+                .gap_1()
+                .child(
+                    img(render_image)
+                        .w(px(w))
+                        .h(px(h))
+                        .max_w_full()
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(cx.theme().border),
+                )
+                .children((!self.alt.is_empty()).then(|| {
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(self.alt.clone()),
+                        )
+                        .child(
+                            Button::new(format!("{}-open", self.id))
+                                .xsmall()
+                                .label("Open image")
+                                .on_click(move |_, _, cx| cx.open_url(&open_url)),
+                        )
+                }))
+                .into_any_element();
+        }
+
+        let failed = cx
+            .try_global::<MarkdownMediaState>()
+            .is_some_and(|s| s.is_failed(&self.url));
+        if !failed
+            && cx
+                .try_global::<MarkdownMediaState>()
+                .is_none_or(|s| s.needs_fetch(&self.url))
+        {
+            schedule_remote_image(self.url.clone(), cx);
+        }
+
+        let open_url = self.url.clone();
+        let label = if self.alt.is_empty() {
+            if failed {
+                "Image unavailable".to_string()
+            } else {
+                "Loading image…".to_string()
+            }
+        } else if failed {
+            format!("Image: {}", self.alt)
+        } else {
+            format!("Loading image: {}", self.alt)
+        };
+        h_flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded(px(4.0))
+            .bg(cx.theme().secondary)
+            .border_1()
+            .border_color(cx.theme().border)
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(label),
+            )
+            .child(
+                Button::new(format!("{}-open-fallback", self.id))
+                    .xsmall()
+                    .label("Open")
+                    .on_click(move |_, _, cx| cx.open_url(&open_url)),
+            )
+            .into_any_element()
+    }
+}
+
+fn render_details_block(
+    id: String,
+    details_key: String,
+    summary: String,
+    body: String,
+    default_open: bool,
+    depth: usize,
+) -> AnyElement {
+    DetailsBlockElement {
+        id,
+        details_key,
+        summary,
+        body,
+        default_open,
+        depth,
+    }
+    .into_any_element()
+}
+
+#[derive(gpui_kit::IntoElement)]
+struct DetailsBlockElement {
+    id: String,
+    details_key: String,
+    summary: String,
+    body: String,
+    default_open: bool,
+    depth: usize,
+}
+
+impl gpui_kit::RenderOnce for DetailsBlockElement {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let open = cx
+            .try_global::<MarkdownMediaState>()
+            .map_or(self.default_open, |state| {
+                state.is_details_open(&self.details_key, self.default_open)
+            });
+        let toggle_key = self.details_key.clone();
+        let default_open = self.default_open;
+        let chevron = if open { "▼" } else { "▶" };
+        let mut card = v_flex()
+            .gap_2()
+            .p_2()
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().secondary)
+            .child(
+                h_flex().items_center().child(
+                    Button::new(format!("{}-toggle", self.id))
+                        .small()
+                        .label(format!("{chevron} {}", self.summary))
+                        .on_click(move |_, window, cx| {
+                            cx.default_global::<MarkdownMediaState>()
+                                .toggle_details(toggle_key.clone(), default_open);
+                            window.refresh();
+                        }),
+                ),
+            );
+        if open && !self.body.trim().is_empty() {
+            let body_el = if self.depth < MAX_DETAILS_DEPTH {
+                let inner_blocks = parse_rich_blocks(&self.body);
+                if inner_blocks.len() == 1
+                    && let RichBlock::Markdown(md) = &inner_blocks[0]
+                {
+                    base_markdown_view(format!("{}-body", self.id), expand_emoji_shortcodes(md))
+                        .into_any_element()
+                } else if !inner_blocks.is_empty() {
+                    render_rich_blocks(format!("{}-inner", self.id), inner_blocks, self.depth + 1)
+                } else {
+                    base_markdown_view(
+                        format!("{}-body", self.id),
+                        expand_emoji_shortcodes(&self.body),
+                    )
+                    .into_any_element()
+                }
+            } else {
+                base_markdown_view(
+                    format!("{}-body", self.id),
+                    expand_emoji_shortcodes(&self.body),
+                )
+                .into_any_element()
+            };
+            card = card.child(div().pl_2().child(body_el));
+        }
+        card
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn emoji_shortcodes_table_is_strictly_sorted() {
+        for pair in EMOJI_SHORTCODES.windows(2) {
+            assert!(
+                pair[0].0 < pair[1].0,
+                "EMOJI_SHORTCODES out of order: {:?} >= {:?}",
+                pair[0].0,
+                pair[1].0
+            );
+        }
+    }
+
+    #[test]
+    fn emoji_shortcodes_expand_in_prose_but_not_code_paths_or_urls() {
+        let input = "Ship it :rocket: :white_check_mark: (`:rocket:` stays) std::fmt::Display https://example.com:8080/a:rocket:b\n```rust\nlet s = \":rocket:\";\n```\nDone :tada:";
+        let expanded = expand_emoji_shortcodes(input);
+        assert!(expanded.contains("Ship it 🚀 ✅ (`:rocket:` stays)"));
+        assert!(expanded.contains("std::fmt::Display"));
+        assert!(expanded.contains("https://example.com:8080/a:rocket:b"));
+        assert!(expanded.contains("let s = \":rocket:\";"));
+        assert!(expanded.ends_with("Done 🎉"));
+    }
+
     #[test]
     fn only_explicit_web_links_can_open() {
         for value in [
@@ -124,8 +1160,59 @@ mod tests {
             Some("https://github.com/owner/repo".into())
         );
     }
+
     #[test]
-    fn remote_images_and_raw_html_become_literal_labels() {
+    fn safe_remote_images_accept_public_https_and_reject_unsafe_protocols_and_internal_hosts() {
+        assert_eq!(
+            safe_remote_image_url("https://github.com/user-attachments/assets/abc-123"),
+            Some("https://github.com/user-attachments/assets/abc-123".into())
+        );
+        for unsafe_url in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:image/png;base64,iVBORw0KGgo=",
+            "http://127.0.0.1:8080/secret.png",
+            "http://localhost/secret.png",
+            "http://169.254.169.254/latest/meta-data",
+            "http://10.0.0.1/internal.png",
+            "https://user:pass@example.com/img.png",
+        ] {
+            assert!(
+                safe_remote_image_url(unsafe_url).is_none(),
+                "expected rejection for {unsafe_url}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_rich_blocks_extracts_details_and_safe_images_while_keeping_unsafe_html_suppressed() {
+        let md = "Intro :rocket:\n\n![Screenshot](https://example.com/shot.png)\n\n![Bad](javascript:alert(1))\n\n<details>\n<summary><strong>1 open issue</strong></summary>\n\n- Fixed item\n</details>\n\n<script>alert(1)</script>";
+        let blocks = parse_rich_blocks(md);
+        assert_eq!(blocks.len(), 5);
+        assert!(matches!(&blocks[0], RichBlock::Markdown(t) if t.contains("Intro :rocket:")));
+        assert_eq!(
+            blocks[1],
+            RichBlock::Image {
+                url: "https://example.com/shot.png".into(),
+                alt: "Screenshot".into(),
+            }
+        );
+        // Unsafe image stays inside Markdown so SuppressedMedia replaces it safely.
+        assert!(matches!(&blocks[2], RichBlock::Markdown(t) if t.contains("javascript:alert(1)")));
+        assert_eq!(
+            blocks[3],
+            RichBlock::Details {
+                summary: "1 open issue".into(),
+                body: "- Fixed item".into(),
+                default_open: false,
+            }
+        );
+        // Raw <script> stays inside Markdown where SuppressedMedia omits HTML.
+        assert!(matches!(&blocks[4], RichBlock::Markdown(t) if t.contains("<script>")));
+    }
+
+    #[test]
+    fn remote_images_and_raw_html_inside_textview_become_literal_labels() {
         let image = markdown_ast::Node::Image(markdown_ast::Image {
             alt: "Synthetic 界".into(),
             url: "https://private.invalid/tracker".into(),
@@ -134,9 +1221,73 @@ mod tests {
         });
         assert_eq!(media_label(&image), Some("Image: Synthetic 界".into()));
         let html = markdown_ast::Node::Html(markdown_ast::Html {
-            value: "<img src='https://private.invalid/tracker'>".into(),
+            value: "<script>alert(1)</script>".into(),
             position: None,
         });
         assert_eq!(media_label(&html), Some("HTML content omitted".into()));
+    }
+
+    #[gpui_kit::test]
+    fn details_block_toggles_open_and_closed_and_renders_cached_image(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use buddy_core::bookmarks::favicon::Format;
+        use gpui_kit::AppContext as _;
+        use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+
+        let source = "Check :white_check_mark:\n\n![Demo shot](https://example.com/demo.png)\n\n<details>\n<summary><strong>Hidden notes</strong></summary>\n\n```rust\nlet x = 1;\n```\n</details>";
+        let (handle, _) = cx
+            .foreground_executor()
+            .clone()
+            .block_test(cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::theme::install(&buddy_core::config::AppConfig::default(), cx);
+                let mut state = MarkdownMediaState::default();
+                state.insert_test_image(
+                    "https://example.com/demo.png",
+                    Favicon {
+                        format: Format::Png,
+                        image: image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 128, 255, 255])),
+                    },
+                );
+                cx.set_global(state);
+                gpui_kit::open_window(Default::default(), cx, move |_window, cx| {
+                    cx.new(|_| {
+                        struct Host(String);
+                        impl gpui_kit::Render for Host {
+                            fn render(
+                                &mut self,
+                                _: &mut Window,
+                                _: &mut gpui_kit::Context<Self>,
+                            ) -> impl IntoElement {
+                                response("md-rich-test", self.0.clone())
+                            }
+                        }
+                        Host(source.to_string())
+                    })
+                })
+            }))
+            .unwrap();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            // Image rendered (Open image button present), details initially collapsed (no Copy code button yet).
+            assert!(!window.find_all_by_label("Open image").is_empty());
+            assert!(!window.find_all_by_label("▶ Hidden notes").is_empty());
+            assert!(window.find_all_by_label("Copy code").is_empty());
+
+            // Click summary to expand <details>.
+            window.click("md-rich-test-details-0-2-toggle", cx);
+            window.render_frame(cx);
+            assert!(!window.find_all_by_label("▼ Hidden notes").is_empty());
+            assert_eq!(window.find_all_by_label("Copy code").len(), 1);
+
+            // Click again to collapse <details>.
+            window.click("md-rich-test-details-0-2-toggle", cx);
+            window.render_frame(cx);
+            assert!(!window.find_all_by_label("▶ Hidden notes").is_empty());
+            assert!(window.find_all_by_label("Copy code").is_empty());
+        })
+        .unwrap();
     }
 }

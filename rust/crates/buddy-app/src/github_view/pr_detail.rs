@@ -4,8 +4,8 @@
 use std::collections::HashMap;
 
 use buddy_core::github::{
-    self, Check, CheckKind, CheckRollup, Comment, FileDiff, PageCursor, PullSummary, Reaction,
-    Review, ReviewThread, WriteAction,
+    self, Check, CheckKind, CheckRollup, Comment, FileDiff, PageCursor, PullSummary, Review,
+    ReviewThread, WriteAction,
 };
 use gpui_kit::base::{Disableable as _, Selectable as _};
 use gpui_kit::component::button::Button;
@@ -17,7 +17,7 @@ use gpui_kit::{
 };
 
 use super::GitHubView;
-use super::controls::{initials_badge, label_chip, pill_badge, short_date};
+use super::controls::{label_chip, pill_badge, short_date};
 use super::data::{Route, ThreadRefKey};
 use crate::zoom::zpx;
 
@@ -875,7 +875,7 @@ impl GitHubView {
                         .bg(cx.theme().secondary)
                         .border_1()
                         .border_color(cx.theme().border)
-                        .child(initials_badge(&reviewer.login, cx))
+                        .child(self.avatar_or_initials(&reviewer.login, None, 18.0, cx))
                         .child(div().text_size(zpx(12.0)).child(reviewer.login))
                         .child(
                             div()
@@ -1090,7 +1090,12 @@ impl GitHubView {
                 h_flex()
                     .items_center()
                     .gap_2()
-                    .child(initials_badge(&comment.author, cx))
+                    .child(self.avatar_or_initials(
+                        &comment.author,
+                        comment.author_avatar_url.as_deref(),
+                        20.0,
+                        cx,
+                    ))
                     .child(
                         div()
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
@@ -1132,31 +1137,13 @@ impl GitHubView {
             ));
         }
 
-        let mut reactions_row = h_flex().flex_wrap().items_center().gap_1();
-        for (name, count) in comment.reactions.iter().filter(|(_, c)| *c > 0) {
-            reactions_row = reactions_row.child(pill_badge(format!("{name} {count}"), false, cx));
-        }
-        for (r_idx, reaction) in [Reaction::ThumbsUp, Reaction::Heart, Reaction::Rocket]
-            .into_iter()
-            .enumerate()
-        {
-            let reference = comment.reference.clone();
-            reactions_row = reactions_row.child(
-                Button::new(format!("{id_prefix}-react-{r_idx}"))
-                    .small()
-                    .label(reaction.label())
-                    .disabled(disabled)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.prepare(
-                            WriteAction::React {
-                                comment: reference.clone(),
-                                reaction,
-                            },
-                            cx,
-                        );
-                    })),
-            );
-        }
+        let reactions_row = self.render_reaction_bar(
+            &id_prefix,
+            &comment.reference,
+            &comment.reactions,
+            disabled,
+            cx,
+        );
         card.child(reactions_row)
     }
 
@@ -1175,7 +1162,12 @@ impl GitHubView {
                 h_flex()
                     .items_center()
                     .gap_2()
-                    .child(initials_badge(&review.author, cx))
+                    .child(self.avatar_or_initials(
+                        &review.author,
+                        review.author_avatar_url.as_deref(),
+                        20.0,
+                        cx,
+                    ))
                     .child(
                         div()
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
@@ -1362,7 +1354,12 @@ impl GitHubView {
                     h_flex()
                         .items_center()
                         .gap_2()
-                        .child(initials_badge(&comment.author, cx))
+                        .child(self.avatar_or_initials(
+                            &comment.author,
+                            comment.author_avatar_url.as_deref(),
+                            18.0,
+                            cx,
+                        ))
                         .child(
                             div()
                                 .text_size(zpx(12.0))
@@ -1383,6 +1380,13 @@ impl GitHubView {
                     cx,
                 ));
             }
+            c_box = c_box.child(self.render_reaction_bar(
+                &format!("{id_prefix}-c-{c_idx}"),
+                &comment.reference,
+                &comment.reactions,
+                disabled,
+                cx,
+            ));
             card = card.child(c_box);
         }
 
@@ -2050,5 +2054,191 @@ mod tests {
         assert_eq!(hidden, 0);
         assert_eq!(resolved_groups.len(), 1);
         assert_eq!(resolved_groups[0].items.len(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn conversation_and_inline_threads_render_all_8_reactions_toggle_and_avatar_fallback(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use buddy_core::bookmarks::favicon::{Favicon, Format};
+        use buddy_core::github::{
+            AccountScope, ApiRequest, ApiResponse, GitHubClients, PullRef, Reaction, RepositoryRef,
+            Transport,
+        };
+        use gpui_kit::AppContext as _;
+        use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+        use std::sync::Arc;
+
+        struct Fixture;
+        impl Transport for Fixture {
+            fn request<'a>(
+                &'a self,
+                _: &'a AccountScope,
+                request: ApiRequest,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<ApiResponse, buddy_core::github::GitHubError>,
+                        > + Send
+                        + 'a,
+                >,
+            > {
+                Box::pin(async move {
+                    let q = request
+                        .body
+                        .as_ref()
+                        .and_then(|v| v["query"].as_str())
+                        .unwrap_or("");
+                    let body = if q.contains("NativePullComments") {
+                        serde_json::json!({"data":{"repository":{"pullRequest":{"comments":{
+                            "pageInfo":{"hasNextPage":false,"endCursor":null},
+                            "nodes":[{
+                                "id":"IC_c1","body":"Nice :rocket:","createdAt":"2026-10-15T10:00:00Z",
+                                "updatedAt":"2026-10-15T10:00:00Z","url":null,
+                                "author":{"login":"alice","avatarUrl":"https://avatars.githubusercontent.com/u/1?v=4"},
+                                "reactionGroups":[
+                                    {"content":"THUMBS_UP","viewerHasReacted":true,"users":{"totalCount":2}},
+                                    {"content":"ROCKET","viewerHasReacted":false,"users":{"totalCount":1}}
+                                ]
+                            }]
+                        }}}}})
+                    } else if q.contains("NativePullThreads") {
+                        serde_json::json!({"data":{"repository":{"pullRequest":{"reviewThreads":{
+                            "pageInfo":{"hasNextPage":false,"endCursor":null},
+                            "nodes":[{
+                                "id":"PRRT_t1","isResolved":false,"isOutdated":false,
+                                "path":"src/lib.rs","line":10,"startLine":null,"diffSide":"RIGHT",
+                                "comments":{"totalCount":1,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{
+                                    "id":"PRRC_rc1","body":"Inline note","createdAt":"2026-10-15T11:00:00Z",
+                                    "updatedAt":"2026-10-15T11:00:00Z","url":null,"diffHunk":null,
+                                    "author":{"login":"bob","avatarUrl":"https://avatars.githubusercontent.com/u/2?v=4"},
+                                    "reactionGroups":[
+                                        {"content":"HEART","viewerHasReacted":true,"users":{"totalCount":1}}
+                                    ]
+                                }]}
+                            }]
+                        }}}}})
+                    } else {
+                        serde_json::json!({"data":{"repository":{"pullRequest":{"reviews":{
+                            "pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]
+                        }}}}})
+                    };
+                    Ok(ApiResponse {
+                        status: 200,
+                        headers: Default::default(),
+                        body,
+                    })
+                })
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let pull = PullRef::new(RepositoryRef::parse("team/demo").unwrap(), 7).unwrap();
+        let client = GitHubClients::with_transport(Arc::new(Fixture))
+            .for_account(AccountScope::new("First", "team").unwrap());
+        let (comments, threads) = rt.block_on(async {
+            (
+                client.pull_comments(&pull, None, true).await.unwrap(),
+                client.pull_threads(&pull, None, true).await.unwrap(),
+            )
+        });
+        assert_eq!(
+            comments.items[0].author_avatar_url.as_deref(),
+            Some("https://avatars.githubusercontent.com/u/1?v=4")
+        );
+        assert!(comments.items[0].reactions[0].viewer_has_reacted);
+
+        let pull_route = pull.clone();
+        let (handle, view) = cx
+            .foreground_executor()
+            .clone()
+            .block_test(cx.update(|cx| {
+                super::super::tests::setup(cx);
+                gpui_kit::open_window(Default::default(), cx, move |window, cx| {
+                    cx.new(|cx| {
+                        let mut view = GitHubView::new(window, cx);
+                        view.change_account(Some(super::super::tests::account("First")), cx);
+                        view.route = Route::Pull(
+                            pull_route.clone(),
+                            super::super::data::PullTab::Conversation,
+                        );
+                        view.selection.select(
+                            Some(super::super::tests::account("First")),
+                            pull_route.key(),
+                        );
+                        // Seed Alice's avatar as loaded, leave Bob uncached (initials fallback).
+                        view.avatars.insert_ready(
+                            "https://avatars.githubusercontent.com/u/1?v=4",
+                            Favicon {
+                                format: Format::Png,
+                                image: image::RgbaImage::from_pixel(
+                                    4,
+                                    4,
+                                    image::Rgba([0, 200, 100, 255]),
+                                ),
+                            },
+                        );
+                        view.data = Some(super::super::data::PageData {
+                            title: "#7 Demo".into(),
+                            pr_conversation: Some(PrConversationData {
+                                comments: comments.items,
+                                comments_next: None,
+                                reviews: Vec::new(),
+                                reviews_next: None,
+                                threads: threads.items,
+                                threads_next: None,
+                            }),
+                            ..Default::default()
+                        });
+                        view
+                    })
+                })
+            }))
+            .unwrap();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            // All 8 reactions exist on both the PR comment (`conv-0-0`) and inline thread (`conv-0-1-c-0`).
+            for idx in 0..8 {
+                assert!(window.try_find(format!("conv-0-0-react-{idx}")).is_some());
+                assert!(
+                    window
+                        .try_find(format!("conv-0-1-c-0-react-{idx}"))
+                        .is_some()
+                );
+            }
+            assert!(!window.find_all_by_label("👍 2").is_empty());
+            assert!(!window.find_all_by_label("❤️ 1").is_empty());
+
+            // Clicking viewer-reacted ThumbsUp on PR comment prepares removeReaction (`remove: true`).
+            window.click("conv-0-0-react-0", cx);
+            window.render_frame(cx);
+            assert!(matches!(
+                view.read(cx).pending.as_ref().map(|p| p.action()),
+                Some(WriteAction::React {
+                    reaction: Reaction::ThumbsUp,
+                    remove: true,
+                    ..
+                })
+            ));
+
+            // Cancel and click unreacted Eyes (`idx = 7`) on inline thread comment -> `remove: false`.
+            window.click("github-cancel", cx);
+            window.render_frame(cx);
+            window.click("conv-0-1-c-0-react-7", cx);
+            window.render_frame(cx);
+            assert!(matches!(
+                view.read(cx).pending.as_ref().map(|p| p.action()),
+                Some(WriteAction::React {
+                    reaction: Reaction::Eyes,
+                    remove: false,
+                    ..
+                })
+            ));
+        })
+        .unwrap();
     }
 }

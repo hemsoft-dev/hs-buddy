@@ -224,8 +224,12 @@ pub struct Row {
     /// multi-account list must bind the destination to that source account.
     pub account: Option<AccountScope>,
     pub author: Option<String>,
+    /// Validated GitHub avatar URL for `author` (or fallback login) when available.
+    pub avatar_url: Option<String>,
     pub url: Option<String>,
     pub comment: Option<CommentRef>,
+    /// Typed reaction groups for `Route::Thread` comment rows.
+    pub reactions: Vec<buddy_core::github::ReactionGroup>,
     pub thread: Option<ThreadRef>,
     pub resolved: bool,
     /// The PR a PR-list row can act on: approve, request reviews, copy its link.
@@ -343,8 +347,10 @@ impl Row {
             route: None,
             account: None,
             author: None,
+            avatar_url: None,
             url: None,
             comment: None,
+            reactions: Vec::new(),
             thread: None,
             resolved: false,
             listed: None,
@@ -434,6 +440,7 @@ pub(super) fn pull_row(account: AccountScope, pull: PullSummary) -> Row {
     );
     row.account = Some(account.clone());
     row.author = Some(pull.author);
+    row.avatar_url = pull.author_avatar_url;
     row.url = Some(pull.target.web_url());
     row.labels = pull.labels;
     row.pull_meta = Some(PullRowMeta {
@@ -513,6 +520,8 @@ fn repository_row(repo: RepositorySummary) -> Row {
 }
 fn user_row(user: UserSummary) -> Row {
     let mut row = Row::text(user.login.clone(), user.name.unwrap_or(user.kind));
+    row.author = Some(user.login.clone());
+    row.avatar_url = user.avatar_url;
     row.url = user.url;
     row.route = Some(Route::User(user.login, UserTab::Overview));
     row
@@ -523,6 +532,8 @@ fn commit_row(commit: Commit) -> Row {
         message.next().unwrap_or("").to_string(),
         format!("{} · {} · {}", commit.sha, commit.author, commit.date),
     );
+    row.author = Some(commit.author);
+    row.avatar_url = commit.author_avatar_url;
     let body = message.collect::<Vec<_>>().join("\n");
     if !body.trim().is_empty() {
         row.body = Some(body.trim_matches('\n').to_string());
@@ -537,17 +548,11 @@ fn comment_row(comment: Comment) -> Row {
         format!("{} · updated {}", comment.created_at, comment.updated_at),
     );
     row.author = Some(comment.author);
+    row.avatar_url = comment.author_avatar_url;
     row.diff_hunk = comment.diff_hunk;
     row.body = Some(comment.body);
     row.url = comment.url;
-    row.detail.push_str(
-        &comment
-            .reactions
-            .iter()
-            .filter(|(_, count)| *count > 0)
-            .map(|(name, count)| format!(" · {name} {count}"))
-            .collect::<String>(),
-    );
+    row.reactions = comment.reactions;
     row.comment = Some(comment.reference);
     row
 }
@@ -1161,6 +1166,7 @@ pub async fn load_with_cache(
                     let copilot_usage = usage_res.ok().flatten();
                     data.user_overview = Some(super::org_user::UserOverviewMeta {
                         login: login.clone(),
+                        avatar_url: profile.user.avatar_url.clone(),
                         org: client.account.organization().to_string(),
                         role,
                         commits_today,
@@ -1269,6 +1275,7 @@ mod tests {
                 sha: "a".repeat(40),
                 message: message.into(),
                 author: "fixture-author".into(),
+                author_avatar_url: None,
                 date: "2026-10-15T12:00:00Z".into(),
                 url: Some("https://github.com/fixture-org/native-demo/commit/example".into()),
             });
