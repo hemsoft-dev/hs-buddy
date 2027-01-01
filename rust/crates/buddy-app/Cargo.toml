@@ -37,15 +37,18 @@ wry = "0.57"
 rodio = { version = "=0.23.0", default-features = false, features = ["playback", "symphonia-all"] }
 
 [target.'cfg(windows)'.dependencies]
-# Child-frame navigation checks wry doesn't wire on WebView2 (`browser_view/wry_host.rs`).
+# Child-frame navigation checks wry doesn't wire on WebView2 (`browser_view/wry_host.rs`)
+# and OS-filtered audio file dialog (`settings_view/audio_dialog.rs`).
 webview2-com = "0.39"
-windows = "0.62"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Shell_Common"] }
 windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 x11rb = "0.14"
 # Records GTK as initialized for webkit2gtk (`browser_view/linux.rs`).
 tao = { version = "0.37", default-features = false }
+# XDG Desktop Portal file chooser with audio extension filter (`settings_view/audio_dialog.rs`).
+ashpd = { version = "0.13", default-features = false, features = ["async-io", "file_chooser"] }
 
 [dev-dependencies]
 tempfile = "3"
@@ -55,8 +58,9 @@ gpui-kit = { workspace = true, features = ["test-support"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = { version = "=0.6.2", default-features = false, features = ["alloc"] }
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "NSApplication", "NSEvent", "NSGraphics", "NSMenu", "NSMenuItem", "NSResponder", "NSView", "NSWindow"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSObject"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "NSApplication", "NSEvent", "NSGraphics", "NSMenu", "NSMenuItem", "NSOpenPanel", "NSResponder", "NSSavePanel", "NSView", "NSWindow", "objc2-uniform-type-identifiers"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSObject", "NSString", "NSURL"] }
+objc2-uniform-type-identifiers = { version = "0.3", default-features = false, features = ["std", "UTType"] }
 
 # Reads the built binary's resources (`tests/windows_icon.rs`).
 [target.'cfg(windows)'.dev-dependencies]

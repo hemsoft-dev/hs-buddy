@@ -1,11 +1,11 @@
 //! Pollen data (Google Pollen API) and label tables from `usePollen.ts` and
 //! `pollenHandlers.ts`.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::http::describe_error;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PollenType {
     Tree,
     Grass,
@@ -32,7 +32,7 @@ impl PollenType {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PollenSpecies {
     pub code: String,
     pub display_name: String,
@@ -42,7 +42,7 @@ pub struct PollenSpecies {
     pub kind: PollenType,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PollenData {
     pub tree: u8,
     pub grass: u8,

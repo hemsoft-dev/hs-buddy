@@ -100,6 +100,58 @@ impl SettingsView {
         }
         cx.notify();
     }
+    /// Opens an OS file chooser filtered to supported audio extensions and
+    /// validates + persists the selected file immediately without a second Save click.
+    pub(super) fn choose_sound_file(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let origin = self.panel;
+        let rx = super::audio_dialog::prompt_audio_file(cx);
+        cx.spawn(async move |this, cx| {
+            let result = rx.await;
+            this.update(cx, |this, cx| {
+                let current_feedback = this.status.clone();
+                match result {
+                    Ok(Ok(Some(path))) => {
+                        this.apply_chosen_sound_path(path, cx);
+                    }
+                    Ok(Ok(None)) => {}
+                    _ => {
+                        this.status = Some(
+                            "The file chooser could not open. Enter an absolute path instead."
+                                .into(),
+                        );
+                    }
+                }
+                if this.panel != origin {
+                    this.status = current_feedback;
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(super) fn apply_chosen_sound_path(
+        &mut self,
+        path: std::path::PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let display = path.display().to_string();
+        self.stop_preview();
+        self.pending_fields.push(("sound".into(), display.clone()));
+        if self.busy {
+            self.pending_sound_save = Some(display);
+            self.status =
+                Some("Audio file selected. Saving once the current operation finishes…".into());
+            cx.notify();
+        } else {
+            self.save_sound(display, cx);
+        }
+    }
+
     pub(super) fn choose_path(&mut self, field: String, directories: bool, cx: &mut Context<Self>) {
         let origin = self.panel;
         let rx = cx.prompt_for_paths(PathPromptOptions {
@@ -152,6 +204,7 @@ impl SettingsView {
         if self.busy {
             return;
         }
+        self.pending_sound_save = None;
         self.stop_preview();
         self.busy = true;
         let path = value.trim().to_string();

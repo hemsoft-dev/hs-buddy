@@ -34,7 +34,8 @@ describe('Aspire AppHost isolation', () => {
     expect(appHost).toContain("from './.aspire/modules/aspire.mjs'")
     expect(appHost.match(/\.add(?:JavaScript|Vite)App\('[^']+', '\.\.'\)/g)).toHaveLength(3)
     expect(appHost.match(/\.withBun\(\{ install: false \}\)/g)).toHaveLength(3)
-    expect(appHost).toContain("if (process.env.BUDDY_ASPIRE_NATIVE === '1')")
+    expect(appHost).toContain("if (process.env.BUDDY_ASPIRE_NATIVE !== '0' && !electronDebugOnly)")
+    expect(appHost).toContain("if (process.env.BUDDY_ASPIRE_ELECTRON === '1'")
     expect(appHost).toContain(".withRunScript('native:dev')")
   })
 

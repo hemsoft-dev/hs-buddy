@@ -5,6 +5,7 @@ mod activity;
 #[cfg(test)]
 mod activity_tests;
 mod appearance;
+mod audio_dialog;
 mod copilot;
 #[cfg(test)]
 mod parity_tests;
@@ -23,6 +24,7 @@ use gpui_kit::base::{Disableable, Selectable};
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::color_picker::{ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::searchable_list::SearchableVec;
@@ -66,6 +68,14 @@ pub struct SettingsView {
     panel: Panel,
     fields: BTreeMap<String, Entity<InputState>>,
     field_baselines: BTreeMap<String, String>,
+    color_pickers: BTreeMap<&'static str, Entity<ColorPickerState>>,
+    syncing_color_pickers: bool,
+    /// Color picker currently originating a drag/selection so `install_pending`
+    /// updates its `#RRGGBB` input without rewriting its HSLA sliders back from 8-bit hex.
+    skip_picker_sync: Option<&'static str>,
+    color_save_generation: u64,
+    /// Audio file chosen while another Settings operation was busy; saved once idle.
+    pending_sound_save: Option<String>,
     status: Option<String>,
     backend_warning: Option<String>,
     busy: bool,
@@ -150,6 +160,11 @@ impl SettingsView {
             },
             fields: BTreeMap::new(),
             field_baselines: BTreeMap::new(),
+            color_pickers: BTreeMap::new(),
+            syncing_color_pickers: false,
+            skip_picker_sync: None,
+            color_save_generation: 0,
+            pending_sound_save: None,
             status: None,
             backend_warning: None,
             busy: false,
@@ -181,6 +196,32 @@ impl SettingsView {
             cli_account_generation: 0,
             cache_stats: crate::data_cache::storage_stats(cx),
         };
+        for (id, field, initial) in [
+            ("accent", ColorField::Accent, config.ui.accent_color.clone()),
+            ("text", ColorField::Text, config.ui.font_color.clone()),
+            (
+                "background",
+                ColorField::Background,
+                config.ui.bg_primary.clone(),
+            ),
+            (
+                "secondary",
+                ColorField::SecondaryBackground,
+                config.ui.bg_secondary.clone(),
+            ),
+            (
+                "status-background",
+                ColorField::StatusBackground,
+                config.ui.status_bar_bg.clone(),
+            ),
+            (
+                "status-text",
+                ColorField::StatusText,
+                config.ui.status_bar_fg.clone(),
+            ),
+        ] {
+            this.add_color_picker(id, field, &initial, window, cx);
+        }
         for (id, value) in [
             ("username", String::new()),
             ("organization", String::new()),
@@ -203,6 +244,67 @@ impl SettingsView {
         this
     }
 
+    fn add_color_picker(
+        &mut self,
+        id: &'static str,
+        field: ColorField,
+        initial_hex: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let initial =
+            crate::theme::try_hex(initial_hex).unwrap_or_else(|| crate::theme::hex("#0e639c"));
+        let picker = cx.new(|cx| ColorPickerState::new(window, cx).default_value(initial));
+        cx.subscribe(&picker, move |this, _, event: &ColorPickerEvent, cx| {
+            if this.syncing_color_pickers {
+                return;
+            }
+            if let ColorPickerEvent::Change(Some(color)) = event {
+                let hex = appearance::hsla_to_hex(*color);
+                // Show the updated hex in the text input immediately without
+                // writing back into the picker's HSLA sliders during a drag.
+                this.skip_picker_sync = Some(id);
+                this.pending_fields.push((id.into(), hex.clone()));
+                this.color_save_generation = this.color_save_generation.wrapping_add(1);
+                let generation = this.color_save_generation;
+                cx.notify();
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(150))
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        if this.color_save_generation != generation {
+                            return;
+                        }
+                        this.skip_picker_sync = Some(id);
+                        this.local(LocalEdit::Color(field, hex), cx);
+                    });
+                })
+                .detach();
+            }
+        })
+        .detach();
+        self.color_pickers.insert(id, picker);
+    }
+
+    fn sync_color_picker(
+        &mut self,
+        id: &str,
+        hex: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(picker) = self.color_pickers.get(id).cloned() else {
+            return;
+        };
+        let Some(color) = crate::theme::try_hex(hex) else {
+            return;
+        };
+        self.syncing_color_pickers = true;
+        picker.update(cx, |state, cx| state.set_value(color, window, cx));
+        self.syncing_color_pickers = false;
+    }
+
     fn add_field(
         &mut self,
         id: impl Into<String>,
@@ -219,10 +321,20 @@ impl SettingsView {
             state
         });
         let stop_audio = id == "sound";
-        cx.subscribe_in(&input, window, move |this, _, event, _, cx| {
+        let color_id = self
+            .color_pickers
+            .contains_key(id.as_str())
+            .then(|| id.clone());
+        cx.subscribe_in(&input, window, move |this, _, event, window, cx| {
             if matches!(event, InputEvent::Change) {
                 if stop_audio {
                     this.stop_preview();
+                }
+                if let Some(color_id) = &color_id
+                    && this.skip_picker_sync != Some(color_id.as_str())
+                {
+                    let current = this.value(color_id, cx);
+                    this.sync_color_picker(color_id, &current, window, cx);
                 }
                 cx.notify();
             }
@@ -251,6 +363,11 @@ impl SettingsView {
                 this.update(cx, |this, cx| {
                     let current_feedback = this.status.clone();
                     apply(this, value, cx);
+                    if !this.busy
+                        && let Some(path) = this.pending_sound_save.take()
+                    {
+                        this.save_sound(path, cx);
+                    }
                     if this.panel != origin {
                         this.status = current_feedback;
                     }
@@ -483,9 +600,18 @@ impl SettingsView {
                 }
             }
         }
+        let skip_picker = self.skip_picker_sync.take();
         for (id, value) in std::mem::take(&mut self.pending_fields) {
             if let Some(field) = self.fields.get(&id) {
-                field.update(cx, |input, cx| input.set_value(value, window, cx));
+                let prev_skip = self.skip_picker_sync;
+                if skip_picker == Some(id.as_str()) {
+                    self.skip_picker_sync = skip_picker;
+                }
+                field.update(cx, |input, cx| input.set_value(value.clone(), window, cx));
+                self.skip_picker_sync = prev_skip;
+            }
+            if skip_picker != Some(id.as_str()) {
+                self.sync_color_picker(&id, &value, window, cx);
             }
         }
         if self.pending_key_clear {
@@ -1084,9 +1210,7 @@ impl SettingsView {
                             Button::new("choose-sound")
                                 .label("Choose audio file")
                                 .disabled(self.busy)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.choose_path("sound".into(), false, cx)
-                                })),
+                                .on_click(cx.listener(|this, _, _, cx| this.choose_sound_file(cx))),
                         )
                         .child(
                             Button::new("preview-sound")

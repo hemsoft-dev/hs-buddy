@@ -143,6 +143,7 @@ pub fn render(
         .collect();
     let mut strip = h_flex()
         .id("global-tabs")
+        .debug_selector(|| "global-tabs".into())
         .w_full()
         .h(zpx(TAB_BAR_HEIGHT))
         .flex_shrink_0()

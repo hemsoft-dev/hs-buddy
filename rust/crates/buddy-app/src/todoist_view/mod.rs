@@ -49,6 +49,36 @@ type ConnectionResult = Result<Option<(Planner, Option<String>)>, String>;
 /// not yet reflect it.
 type OperationResult = (Planner, Result<String, String>, bool);
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum InlineAddTarget {
+    /// Inline quick-add opened on the Overdue section; submits with today's due date.
+    Overdue(jiff::civil::Date),
+    /// Inline quick-add opened on a dated day section.
+    Day(jiff::civil::Date),
+}
+
+impl InlineAddTarget {
+    pub(super) fn due_date(self) -> jiff::civil::Date {
+        match self {
+            Self::Overdue(today) | Self::Day(today) => today,
+        }
+    }
+
+    pub(super) fn button_id(self) -> String {
+        match self {
+            Self::Overdue(_) => "todoist-day-add-overdue".to_owned(),
+            Self::Day(day) => format!("todoist-day-add-{day}"),
+        }
+    }
+
+    pub(super) fn accessibility_label(self) -> String {
+        match self {
+            Self::Overdue(_) => "Add task for Overdue".to_owned(),
+            Self::Day(day) => format!("Add task for {day}"),
+        }
+    }
+}
+
 pub struct TodoistView {
     pub(crate) shell_navigation: bool,
     planner: Option<Planner>,
@@ -60,8 +90,8 @@ pub struct TodoistView {
     collapsed_days: HashSet<String>,
     project: Option<Id>,
     editor: Option<editor::Editor>,
-    /// Inline day-section quick-add input (`+` button on Today / Upcoming day headers).
-    inline_add: Option<(jiff::civil::Date, Entity<InputState>)>,
+    /// Inline quick-add input (`+` button on Overdue / Today / Upcoming day headers).
+    inline_add: Option<(InlineAddTarget, Entity<InputState>)>,
     delete_target: Option<Id>,
     /// A task hidden from the list while its completion is in flight.
     completing: Option<Id>,
@@ -188,7 +218,7 @@ impl TodoistView {
 
     pub(super) fn open_inline_add(
         &mut self,
-        day: jiff::civil::Date,
+        target: InlineAddTarget,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -197,16 +227,15 @@ impl TodoistView {
         }
         self.delete_target = None;
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Task name…"));
-        let target_day = day;
         cx.subscribe(&input, move |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
-                this.submit_inline_add(target_day, cx);
+                this.submit_inline_add(target, cx);
             }
             cx.notify();
         })
         .detach();
         input.update(cx, |state, cx| state.focus(window, cx));
-        self.inline_add = Some((day, input));
+        self.inline_add = Some((target, input));
         cx.notify();
     }
 
@@ -215,14 +244,14 @@ impl TodoistView {
         cx.notify();
     }
 
-    pub(super) fn submit_inline_add(&mut self, day: jiff::civil::Date, cx: &mut Context<Self>) {
+    pub(super) fn submit_inline_add(&mut self, target: InlineAddTarget, cx: &mut Context<Self>) {
         if !self.can_create() {
             return;
         }
-        let Some((active_day, input)) = &self.inline_add else {
+        let Some((active_target, input)) = &self.inline_add else {
             return;
         };
-        if *active_day != day {
+        if *active_target != target {
             return;
         }
         let content = input.read(cx).value().trim().to_string();
@@ -239,7 +268,7 @@ impl TodoistView {
                 description: String::new(),
                 project: None,
                 priority: buddy_core::todoist::Priority::from_api(1).expect("P4"),
-                due: Some(day),
+                due: Some(target.due_date()),
             })),
             cx,
         );
