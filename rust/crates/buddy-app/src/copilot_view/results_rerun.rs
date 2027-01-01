@@ -164,10 +164,26 @@ impl ResultsView {
             category: None,
             rerun_of: Some(result.id.clone()),
         };
+        let prompt = if result.is_pr_review() {
+            match &policy {
+                ToolPolicy::ScopedRepo {
+                    read_only: true, ..
+                } => result.prompt.replace(
+                    buddy_core::copilot_review::NO_TOOLS_SENTENCE,
+                    buddy_core::copilot_review::SCOPED_READ_TOOLS_SENTENCE,
+                ),
+                _ => result.prompt.replace(
+                    buddy_core::copilot_review::SCOPED_READ_TOOLS_SENTENCE,
+                    buddy_core::copilot_review::NO_TOOLS_SENTENCE,
+                ),
+            }
+        } else {
+            result.prompt.clone()
+        };
         let started = start(
             RunOptions {
                 context,
-                prompt: result.prompt.clone(),
+                prompt,
                 saved: true,
                 review: None,
                 backend: self.backend.clone(),

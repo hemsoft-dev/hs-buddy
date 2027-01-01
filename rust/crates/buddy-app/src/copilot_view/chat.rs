@@ -680,8 +680,7 @@ impl ChatView {
     }
 
     fn send(&mut self, saved: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let (policy, tools_badge) = self.active_tool_policy(cx);
-        self.current_run_tools_badge = tools_badge;
+        let (policy, _) = self.active_tool_policy(cx);
         self.send_with(
             saved,
             window,
@@ -887,6 +886,11 @@ impl ChatView {
                 return;
             }
         };
+        let next_tools_badge = if queued {
+            None
+        } else {
+            self.active_tool_policy(cx).1
+        };
         if review_run {
             record_review_run(cx);
         }
@@ -908,6 +912,7 @@ impl ChatView {
         self.current_run_prompt_preview = prompt_preview;
         self.current_run_model = run_model;
         self.current_run_tab_tracked = false;
+        self.current_run_tools_badge = next_tools_badge;
         self.run_account = run_account.clone();
         self.maybe_track_current_result_tab(cx);
         if queued {
@@ -2737,16 +2742,28 @@ mod account_tests {
                 view.prompt.update(cx, |state, cx| {
                     state.set_value("First concurrent prompt", window, cx)
                 });
+                view.allow_tools = true;
                 view.send_with(true, window, cx, |opts, _| idle_run(opts, &temp), |_| {});
                 assert_eq!(view.background_runs.len(), 0);
                 assert_eq!(view.header_badge().as_deref(), Some("1 active"));
+                assert_eq!(
+                    view.current_run_tools_badge.as_deref(),
+                    Some("Copilot SDK tools enabled")
+                );
 
-                // Launch a second saved run while the first saved run is still busy.
+                // Toggle tools OFF and launch a second saved run while the first saved run is still busy.
+                // Promoted background run must retain its own tools badge while the new run has None.
+                view.allow_tools = false;
                 view.prompt.update(cx, |state, cx| {
                     state.set_value("Second concurrent prompt", window, cx)
                 });
                 view.send_with(true, window, cx, |opts, _| idle_run(opts, &temp), |_| {});
                 assert_eq!(view.background_runs.len(), 1);
+                assert_eq!(
+                    view.background_runs[0].tools_badge.as_deref(),
+                    Some("Copilot SDK tools enabled")
+                );
+                assert_eq!(view.current_run_tools_badge, None);
                 assert_eq!(view.header_badge().as_deref(), Some("2 active"));
             });
             window.render_frame(cx);

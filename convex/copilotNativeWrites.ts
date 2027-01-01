@@ -165,12 +165,24 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+const NO_TOOLS_SENTENCE = 'You have no tools and must not change files or post comments.'
+const SCOPED_READ_TOOLS_SENTENCE =
+  "Read-only repository file tools are enabled for this PR's local checkout. You may read repository files for additional context, and must not change files, run shell commands, or post comments."
+
+function normalizeReviewToolSentence(prompt: string): string {
+  return prompt.replaceAll(SCOPED_READ_TOOLS_SENTENCE, NO_TOOLS_SENTENCE)
+}
+
 // Electron's re-run sends the saved prompt, category and metadata again; the
 // metadata's ghAccount chooses the account.
 async function rerunSource(ctx: MutationCtx, args: BeginArgs, sourceId: Id<'copilotResults'>) {
   const source = await ctx.db.get(sourceId)
   if (!source) throw new Error('The result to re-run no longer exists.')
-  if (source.prompt !== args.prompt) throw new Error('A re-run must send the saved prompt.')
+  const promptMatches =
+    source.prompt === args.prompt ||
+    (source.category === 'pr-review' &&
+      normalizeReviewToolSentence(source.prompt) === normalizeReviewToolSentence(args.prompt))
+  if (!promptMatches) throw new Error('A re-run must send the saved prompt.')
   const metadata: unknown = source.metadata
   const raw = isRecord(metadata) ? metadata.ghAccount : undefined
   // A blank or padded saved login reads as the native client reads it:

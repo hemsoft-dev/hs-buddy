@@ -56,29 +56,43 @@ pub fn resolve_account_repo_path(
     }
     let account_trimmed = account.trim();
     let owner_trimmed = owner.map(str::trim).filter(|o| !o.is_empty());
-    let matched = config
-        .github
-        .accounts
-        .iter()
-        .find(|entry| {
-            !account_trimmed.is_empty()
-                && entry.username.eq_ignore_ascii_case(account_trimmed)
-                && entry
-                    .repo_root
-                    .as_deref()
-                    .is_some_and(|r| !r.trim().is_empty())
-        })
-        .or_else(|| {
-            owner_trimmed.and_then(|org| {
-                config.github.accounts.iter().find(|entry| {
-                    entry.org.eq_ignore_ascii_case(org)
-                        && entry
-                            .repo_root
-                            .as_deref()
-                            .is_some_and(|r| !r.trim().is_empty())
-                })
+    let has_root = |entry: &&crate::config::GitHubAccount| {
+        entry
+            .repo_root
+            .as_deref()
+            .is_some_and(|r| !r.trim().is_empty())
+    };
+    let matched = if let Some(org) = owner_trimmed {
+        // When a PR owner/org is known, require the org to match so a shared
+        // username across multiple orgs never resolves the wrong checkout.
+        config
+            .github
+            .accounts
+            .iter()
+            .filter(has_root)
+            .find(|entry| {
+                !account_trimmed.is_empty()
+                    && entry.username.eq_ignore_ascii_case(account_trimmed)
+                    && entry.org.eq_ignore_ascii_case(org)
             })
-        })?;
+            .or_else(|| {
+                config
+                    .github
+                    .accounts
+                    .iter()
+                    .filter(has_root)
+                    .find(|entry| entry.org.eq_ignore_ascii_case(org))
+            })
+    } else {
+        config
+            .github
+            .accounts
+            .iter()
+            .filter(has_root)
+            .find(|entry| {
+                !account_trimmed.is_empty() && entry.username.eq_ignore_ascii_case(account_trimmed)
+            })
+    }?;
     let root_raw = matched.repo_root.as_deref()?.trim();
     let canonical_root = std::fs::canonicalize(root_raw).ok()?;
     if !canonical_root.is_dir() {
@@ -139,7 +153,7 @@ impl ScopedRepoPermissionHandler {
                 if paths.is_empty()
                     || !paths
                         .iter()
-                        .all(|p| path_within_root(&self.canonical_root, p, false))
+                        .all(|p| path_within_root(&self.canonical_root, p, false, false))
                 {
                     return PermissionResult::reject(Some(
                         "Read denied: path is outside the scoped repository.".into(),
@@ -156,10 +170,11 @@ impl ScopedRepoPermissionHandler {
                 if paths.is_empty()
                     || !paths
                         .iter()
-                        .all(|p| path_within_root(&self.canonical_root, p, true))
+                        .all(|p| path_within_root(&self.canonical_root, p, true, true))
                 {
                     return PermissionResult::reject(Some(
-                        "Write denied: path is outside the scoped repository.".into(),
+                        "Write denied: path is outside the scoped repository or inside .git."
+                            .into(),
                     ));
                 }
                 PermissionResult::approve_once()
@@ -226,7 +241,41 @@ fn collect_request_paths(value: &serde_json::Value) -> Vec<String> {
     out
 }
 
-fn path_within_root(canonical_root: &Path, raw: &str, allow_nonexistent: bool) -> bool {
+fn contains_git_dir(path: &Path) -> bool {
+    path.components().any(|c| {
+        if let Component::Normal(segment) = c {
+            segment
+                .to_string_lossy()
+                .trim_end_matches(['.', ' '])
+                .eq_ignore_ascii_case(".git")
+        } else {
+            false
+        }
+    })
+}
+
+fn has_symlink_component(canonical_root: &Path, joined: &Path) -> bool {
+    let Ok(rel) = joined.strip_prefix(canonical_root) else {
+        return true;
+    };
+    let mut cursor = canonical_root.to_path_buf();
+    for comp in rel.components() {
+        cursor.push(comp);
+        if let Ok(meta) = std::fs::symlink_metadata(&cursor)
+            && meta.file_type().is_symlink()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn path_within_root(
+    canonical_root: &Path,
+    raw: &str,
+    allow_nonexistent: bool,
+    forbid_git_dir: bool,
+) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
         return false;
@@ -243,19 +292,32 @@ fn path_within_root(canonical_root: &Path, raw: &str, allow_nonexistent: bool) -
     } else {
         canonical_root.join(raw_path)
     };
+    if forbid_git_dir && contains_git_dir(&joined) {
+        return false;
+    }
     if let Ok(canon) = std::fs::canonicalize(&joined) {
+        if forbid_git_dir && contains_git_dir(&canon) {
+            return false;
+        }
         return canon.starts_with(canonical_root);
     }
     if !allow_nonexistent {
         return false;
     }
+    // Reject dangling symlinks on any component under `canonical_root`.
+    if has_symlink_component(canonical_root, &joined) {
+        return false;
+    }
     // Walk up to the nearest existing ancestor and confirm it sits inside
-    // `canonical_root` with no `..` components in the tail.
+    // `canonical_root` with no `..` components or `.git` directories.
     let mut cursor = joined.as_path();
     while let Some(parent) = cursor.parent() {
         if parent.exists() {
             return std::fs::canonicalize(parent)
-                .map(|canon| canon.starts_with(canonical_root))
+                .map(|canon| {
+                    canon.starts_with(canonical_root)
+                        && (!forbid_git_dir || !contains_git_dir(&canon))
+                })
                 .unwrap_or(false);
         }
         cursor = parent;
@@ -969,24 +1031,67 @@ mod tests {
             PermissionRequestKind::Shell,
             json!({"permissionRequest": {"fullCommandText": "cat ~/.ssh/id_rsa", "possiblePaths": [], "possibleUrls": []}})
         ))));
+        // Writes inside `.git` (config, hooks, case/trailing-dot variants) are always denied.
+        for git_target in [
+            ".git/config",
+            ".git/hooks/pre-commit",
+            ".GIT/config",
+            ".git./config",
+            "sub/.git/config",
+        ] {
+            assert!(
+                !is_approved(rw.evaluate(&req(
+                    PermissionRequestKind::Write,
+                    json!({"permissionRequest": {"fileName": git_target}})
+                ))),
+                "expected write to {git_target} to be denied"
+            );
+        }
+        // Dangling symlink pointing outside the repo must be rejected on write.
+        let dangling = root.path().join("escape-link");
+        let outside_missing = outside.path().join("created-outside.txt");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside_missing, &dangling).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&outside_missing, &dangling).is_ok();
+        if linked {
+            assert!(!is_approved(rw.evaluate(&req(
+                PermissionRequestKind::Write,
+                json!({"permissionRequest": {"fileName": "escape-link"}})
+            ))));
+        }
     }
 
     #[test]
     fn resolve_account_repo_path_rejects_traversal_and_matches_configured_root() {
-        let base = tempfile::tempdir().unwrap();
-        let repo_dir = base.path().join("hs-buddy");
-        std::fs::create_dir(&repo_dir).unwrap();
+        let base_a = tempfile::tempdir().unwrap();
+        let base_b = tempfile::tempdir().unwrap();
+        let repo_a = base_a.path().join("hs-buddy");
+        let repo_b = base_b.path().join("hs-buddy");
+        std::fs::create_dir(&repo_a).unwrap();
+        std::fs::create_dir(&repo_b).unwrap();
         let mut cfg = crate::config::AppConfig::default();
-        cfg.github.accounts = vec![crate::config::GitHubAccount {
-            username: "HemSoft".into(),
-            org: "hemsoft-dev".into(),
-            repo_root: Some(base.path().to_string_lossy().into_owned()),
-            usage_provider: None,
-            extra: Default::default(),
-        }];
-        let resolved =
-            resolve_account_repo_path(&cfg, "HemSoft", Some("hemsoft-dev"), "hs-buddy").unwrap();
-        assert_eq!(resolved, std::fs::canonicalize(&repo_dir).unwrap());
+        cfg.github.accounts = vec![
+            crate::config::GitHubAccount {
+                username: "HemSoft".into(),
+                org: "org-a".into(),
+                repo_root: Some(base_a.path().to_string_lossy().into_owned()),
+                usage_provider: None,
+                extra: Default::default(),
+            },
+            crate::config::GitHubAccount {
+                username: "HemSoft".into(),
+                org: "org-b".into(),
+                repo_root: Some(base_b.path().to_string_lossy().into_owned()),
+                usage_provider: None,
+                extra: Default::default(),
+            },
+        ];
+        // Shared username across two orgs must resolve the PR owner's org root.
+        let resolved_b =
+            resolve_account_repo_path(&cfg, "HemSoft", Some("org-b"), "hs-buddy").unwrap();
+        assert_eq!(resolved_b, std::fs::canonicalize(&repo_b).unwrap());
+        assert!(resolve_account_repo_path(&cfg, "HemSoft", Some("org-c"), "hs-buddy").is_none());
         assert!(resolve_account_repo_path(&cfg, "HemSoft", None, "../escape").is_none());
         assert!(resolve_account_repo_path(&cfg, "HemSoft", None, "sub/dir").is_none());
         assert!(resolve_account_repo_path(&cfg, "HemSoft", None, "missing-repo").is_none());
