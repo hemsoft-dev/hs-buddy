@@ -10,6 +10,7 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, Window, canvas, div,
 };
 
+use super::host::FindMode;
 use super::{
     BrowserView, CONTEXT, CloseFindBar, CloseTab, FindInPage, NextTab, Notice, PreviousTab,
     ZOOM_DELTA, ZOOM_FAILED,
@@ -221,7 +222,9 @@ impl BrowserView {
                     .ghost()
                     .small()
                     .tooltip("Previous match (Shift+Enter)")
-                    .on_click(cx.listener(|this, _, _, cx| this.find_in_page(false, cx))),
+                    .on_click(
+                        cx.listener(|this, _, _, cx| this.find_in_page(FindMode::Previous, cx)),
+                    ),
             )
             .child(
                 Button::new("browser-find-next")
@@ -229,7 +232,7 @@ impl BrowserView {
                     .ghost()
                     .small()
                     .tooltip("Next match (Enter)")
-                    .on_click(cx.listener(|this, _, _, cx| this.find_in_page(true, cx))),
+                    .on_click(cx.listener(|this, _, _, cx| this.find_in_page(FindMode::Next, cx))),
             )
             .child(div().flex_1())
             .child(
@@ -247,7 +250,10 @@ impl BrowserView {
         let live = tab.page.is_some();
         let can_back = tab.can_go_back();
         let can_forward = tab.can_go_forward();
-        let trusted_host = tab.allowed_internal_host.clone();
+        let trusted_host = tab
+            .allowed_internal
+            .as_ref()
+            .map(|entry| entry.host.clone());
         let theme = cx.theme();
         h_flex()
             .w_full()
@@ -279,7 +285,7 @@ impl BrowserView {
                     .disabled(!can_forward)
                     .on_click(cx.listener(|this, _, _, cx| this.forward(cx))),
             )
-            .child(if tab.loading && live {
+            .child(if tab.loading {
                 Button::new("browser-stop")
                     .debug_selector(|| "browser-stop".into())
                     .icon(IconName::X)

@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use buddy_core::browser::{Blocked, Step, Url};
+use buddy_core::browser::{Blocked, Step, TrustedHost, Url};
 use futures::channel::mpsc::UnboundedSender;
 use gpui_kit::{Bounds, Pixels};
 use raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle, WindowHandle};
@@ -15,7 +15,7 @@ use wry::{
     NewWindowResponse, PageLoadEvent, PermissionResponse, Rect, WebContext, WebView, WebViewBuilder,
 };
 
-use super::host::{Host, Page, PageConfig, PageEvent, Unavailable, no_window};
+use super::host::{FindMode, Host, Page, PageConfig, PageEvent, Unavailable, no_window};
 
 #[cfg(target_os = "linux")]
 use super::linux as platform;
@@ -121,7 +121,7 @@ impl Host for WryHost {
             url,
             bounds,
             checker,
-            allowed_internal_host,
+            allowed_internal,
             events,
             visible,
             shortcuts,
@@ -132,11 +132,7 @@ impl Host for WryHost {
         };
 
         #[cfg(windows)]
-        let frames = (
-            checker.clone(),
-            allowed_internal_host.clone(),
-            events.clone(),
-        );
+        let frames = (checker.clone(), allowed_internal.clone(), events.clone());
         #[cfg(windows)]
         let history_events = events.clone();
         #[cfg(any(windows, target_os = "macos"))]
@@ -154,11 +150,16 @@ impl Host for WryHost {
             .with_bounds(rect(bounds))
             .with_visible(visible)
             .with_focused(false)
-            .with_clipboard(true)
+            // Keep script-initiated clipboard reads disabled on every platform
+            // (`wry` maps `true` to ungated DOM paste on WebKitGTK and an
+            // allow-all CLIPBOARD_READ handler on WebView2). Standard user
+            // copy/cut/paste continues to work via keyboard shortcuts and the
+            // filtered right-click context menu.
+            .with_clipboard(false)
             .with_devtools(false)
             .with_back_forward_navigation_gestures(false)
             .with_navigation_handler(move |raw| {
-                let step = checker.navigation_for_tab(&raw, allowed_internal_host.as_deref());
+                let step = checker.navigation_for_tab(&raw, allowed_internal.as_ref());
                 match step {
                     Step::Allow => {
                         requests.record(&raw, &nav);
@@ -233,7 +234,7 @@ impl Host for WryHost {
             Unavailable::new("The web engine couldn't start.")
         })?;
         #[cfg(target_os = "linux")]
-        platform::hand_back(parent.0, shortcuts);
+        let linux_webview = platform::hand_back(parent.0, shortcuts);
         // Without the frame guard a frame could reach the network unchecked, so
         // no page is shown at all.
         #[cfg(windows)]
@@ -260,6 +261,8 @@ impl Host for WryHost {
             webview,
             #[cfg(target_os = "macos")]
             _monitor: monitor,
+            #[cfg(target_os = "linux")]
+            linux_webview,
         }))
     }
 
@@ -287,7 +290,7 @@ impl Host for WryHost {
 fn guard_frames(
     webview: &WebView,
     checker: std::sync::Arc<buddy_core::browser::Checker>,
-    allowed_internal_host: Option<String>,
+    allowed_internal: Option<TrustedHost>,
     events: futures::channel::mpsc::UnboundedSender<PageEvent>,
 ) -> windows::core::Result<()> {
     use webview2_com::{NavigationStartingEventHandler, take_pwstr};
@@ -305,7 +308,7 @@ fn guard_frames(
             args.Uri(&mut uri)?;
             take_pwstr(uri)
         };
-        let step = checker.navigation_for_tab(&raw, allowed_internal_host.as_deref());
+        let step = checker.navigation_for_tab(&raw, allowed_internal.as_ref());
         if step != Step::Allow {
             // SAFETY: a plain COM call on the live event arguments.
             unsafe { args.SetCancel(true)? };
@@ -646,6 +649,8 @@ struct WryPage {
     webview: WebView,
     #[cfg(target_os = "macos")]
     _monitor: Option<MacShortcutMonitor>,
+    #[cfg(target_os = "linux")]
+    linux_webview: Option<platform::LinuxWebView>,
 }
 
 fn logged(action: &str, result: wry::Result<()>) {
@@ -660,29 +665,11 @@ impl Page for WryPage {
     }
 
     fn back(&self) {
-        #[cfg(windows)]
-        {
-            use wry::WebViewExtWindows as _;
-            // SAFETY: plain COM call on the live WebView2 object.
-            if let Err(err) = unsafe { self.webview.webview().GoBack() } {
-                log::warn!("browser: back failed: {err}");
-            }
-        }
-        #[cfg(not(windows))]
-        logged("back", self.webview.evaluate_script("history.back()"));
+        logged("back", self.webview.go_back());
     }
 
     fn forward(&self) {
-        #[cfg(windows)]
-        {
-            use wry::WebViewExtWindows as _;
-            // SAFETY: plain COM call on the live WebView2 object.
-            if let Err(err) = unsafe { self.webview.webview().GoForward() } {
-                log::warn!("browser: forward failed: {err}");
-            }
-        }
-        #[cfg(not(windows))]
-        logged("forward", self.webview.evaluate_script("history.forward()"));
+        logged("forward", self.webview.go_forward());
     }
 
     fn reload(&self) {
@@ -698,20 +685,48 @@ impl Page for WryPage {
                 log::warn!("browser: stop failed: {err}");
             }
         }
-        #[cfg(not(windows))]
-        logged("stop", self.webview.evaluate_script("window.stop()"));
+        #[cfg(target_os = "macos")]
+        {
+            use wry::WebViewExtMacOS as _;
+            // SAFETY: `stopLoading` is a standard no-arg selector on `WKWebView`.
+            unsafe {
+                let _: () = objc2::msg_send![&*self.webview.webview(), stopLoading];
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(webview) = &self.linux_webview {
+            webview.stop_loading();
+        } else {
+            logged("stop", self.webview.evaluate_script("window.stop()"));
+        }
     }
 
-    fn find(&self, query: &str, forward: bool) {
+    fn find(&self, query: &str, mode: FindMode) {
         let script = if query.is_empty() {
             "window.getSelection && window.getSelection().removeAllRanges()".to_owned()
         } else if let Ok(encoded) = serde_json::to_string(query) {
-            let backwards = if forward { "false" } else { "true" };
-            format!("window.find({encoded}, false, {backwards}, true, false, false, false)")
+            match mode {
+                FindMode::Incremental => format!(
+                    "(function(){{var s=window.getSelection&&window.getSelection();if(s&&s.rangeCount){{s.collapseToStart();}}window.find({encoded},false,false,true,false,false,false);}})()"
+                ),
+                FindMode::Next => {
+                    format!("window.find({encoded}, false, false, true, false, false, false)")
+                }
+                FindMode::Previous => {
+                    format!("window.find({encoded}, false, true, true, false, false, false)")
+                }
+            }
         } else {
             return;
         };
         logged("find", self.webview.evaluate_script(&script));
+    }
+
+    fn nav_state(&self) -> Option<(bool, bool)> {
+        Some((
+            self.webview.can_go_back().ok()?,
+            self.webview.can_go_forward().ok()?,
+        ))
     }
 
     fn set_bounds(&self, bounds: Bounds<Pixels>) {

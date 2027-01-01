@@ -38,6 +38,35 @@ pub fn validate_url(text: &str) -> Result<Url, UrlError> {
     Ok(parsed)
 }
 
+/// Validates a URL saved in the Bookmarks editor. Permits public `http`/`https`
+/// URLs plus trustable internal localhost, private LAN, and Tailscale hosts
+/// (which the embedded browser still refuses by default until explicitly opted
+/// in). Always refuses non-http(s) schemes, credentials, and non-trustable
+/// internal ranges (cloud metadata `169.254/16`, `fd00:ec2::254`, `fe80::/10`,
+/// `0.0.0.0`, broadcast, multicast).
+pub fn validate_bookmark_url(text: &str) -> Result<Url, UrlError> {
+    let parsed = Url::parse(text).map_err(|_| UrlError::Invalid)?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(UrlError::Protocol);
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(UrlError::Invalid);
+    }
+    let host = parsed
+        .host_str()
+        .filter(|host| !host.is_empty())
+        .ok_or(UrlError::Invalid)?
+        .to_ascii_lowercase();
+    if is_internal_hostname(&host) || ip_literal(&host).is_some_and(is_private_ip) {
+        return if crate::browser::trustable_internal_host(text).is_some() {
+            Ok(parsed)
+        } else {
+            Err(UrlError::Internal)
+        };
+    }
+    Ok(parsed)
+}
+
 /// `isInternalHostname`: loopback names, private IPv4 prefixes, `.local` and `.internal`.
 pub fn is_internal_hostname(hostname: &str) -> bool {
     BLOCKED_HOSTNAMES.contains(&hostname)

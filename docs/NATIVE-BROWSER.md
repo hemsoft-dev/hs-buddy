@@ -71,13 +71,14 @@ window. They live in `rust/crates/buddy-core/src/browser.rs`:
   and carrier-grade NAT ranges (which includes Tailscale), multicast, and IPv4
   written as IPv6. When you directly open a bookmarked localhost, private LAN,
   or Tailscale host, Buddy offers an explicit **Trust `<host>` & open** opt-in
-  button and persists that host in `native.browser.trusted_hosts` (reversible
-  from the toolbar's **Trusted local** control). Trust is scoped strictly to
-  the single tab opened on that host: untrusted public tabs can never navigate,
-  redirect, or iframe to a trusted internal host, trusted tabs cannot pivot to
-  any other internal host, DNS rebinding remains blocked, and link-local /
-  cloud metadata ranges (`169.254.0.0/16`, `fe80::/10`, `0.0.0.0`, multicast)
-  are never trustable.
+  button, pins that host to its approved IP addresses, and persists the entry in
+  `native.browser.trusted_hosts` (reversible from the toolbar's **Trusted local**
+  control). Trust is scoped strictly to the single tab opened on that host:
+  untrusted public tabs can never navigate, redirect, or iframe to a trusted
+  internal host, trusted tabs cannot pivot to any other internal host or rebind
+  to a different private IP, and link-local / cloud metadata ranges
+  (`169.254.0.0/16`, `fd00:ec2::254`, `fe80::/10`, `0.0.0.0`, multicast) are
+  never trustable.
 - Every navigation, in the page or in a frame, including a link click or a
   redirect, is decided before the engine sends any request: the scheme and host
   check, then a DNS lookup. If any address the name resolves to is internal, the
@@ -98,15 +99,16 @@ window. They live in `rust/crates/buddy-core/src/browser.rs`:
   Downloads have no Electron equivalent; the download notice's Open externally
   button (or the toolbar's) is the way to download. A refused pop-up's notice
   offers its address the same way, when the policy admits it.
-- Pages get no bridge to the app: no IPC handler, no injected scripts, and no
-  developer tools. Standard clipboard copy/cut/paste, safe right-click context
-  menu commands (Back, Forward, Reload, Copy, Cut, Paste, Select All, Copy Link,
-  Copy Image; DevTools, Save As, View Source, Print, Share, and Open in New
-  Window/Tab are stripped on WebView2), and in-page `Ctrl+F` / `Cmd+F` search
-  are enabled while Buddy's claimed tab/window shortcuts stay forwarded to Buddy
-  and unsafe browser shortcuts (`F12`, `Ctrl+Shift+I/J/C`, `Ctrl+U/S/O/P/N/T/W`)
-  are suppressed. Credentials stay in the app process; the engines run their
-  pages in their own sandboxed processes.
+- Pages get no bridge to the app: no IPC handler, no injected scripts, no
+  developer tools, and no script-initiated clipboard reads (`with_clipboard(false)`
+  stays off on every platform). User-initiated copy/cut/paste, safe right-click
+  context menu commands (Back, Forward, Reload, Copy, Cut, Paste, Select All,
+  Copy Link, Copy Image; DevTools, Save As, View Source, Print, Share, and Open
+  in New Window/Tab are stripped on WebView2), and in-page `Ctrl+F` / `Cmd+F`
+  search are enabled while Buddy's claimed tab/window shortcuts stay forwarded
+  to Buddy and unsafe browser shortcuts (`F12`, `Ctrl+Shift+I/J/C`,
+  `Ctrl+U/S/O/P/N/T/W`) are suppressed. Credentials stay in the app process;
+  the engines run their pages in their own sandboxed processes.
 
 ## Platform notes
 
@@ -126,8 +128,8 @@ window. They live in `rust/crates/buddy-core/src/browser.rs`:
   delegates unconditionally to X11 and rejects `RawWindowHandle::Wayland` with
   `Error::UnsupportedWindowHandle` because GTK3/WebKitGTK has no cross-process
   Wayland child-surface embedding protocol equivalent to X11 `XReparentWindow`
-  (tracked upstream at <https://github.com/tauri-apps/wry/issues/934>). Buddy
-  automatically opens validated pages in the system browser on Wayland and
+  (tracked upstream at <https://github.com/tauri-apps/wry/issues/1197>). Buddy
+  automatically opens validated pages in the system browser once on Wayland and
   shows a clear notice with the tracking link and a manual Open externally
   button. The `.deb` depends on `libwebkit2gtk-4.1-0`,
   `libjavascriptcoregtk-4.1-0`, `libsoup-3.0-0` and `libgtk-3-0t64`; building

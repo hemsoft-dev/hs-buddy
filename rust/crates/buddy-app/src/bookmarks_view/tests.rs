@@ -410,7 +410,7 @@ fn the_editor_validates_then_creates_and_updates(cx: &mut gpui_kit::TestAppConte
     type_in(&title, "New page", &mut visual);
     let category = editor_input(&view, &mut visual, |e| e.category.clone());
     type_in(&category, "Dev", &mut visual);
-    type_in(&url, "http://localhost:3000", &mut visual);
+    type_in(&url, "http://169.254.169.254/latest/meta-data", &mut visual);
     visual.update(|window, cx| view.update(cx, |view, cx| view.save(window, cx)));
     assert_eq!(
         editor_error(&view, &mut visual).as_deref(),

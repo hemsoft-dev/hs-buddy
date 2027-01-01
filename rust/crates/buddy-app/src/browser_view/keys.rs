@@ -6,19 +6,40 @@
 
 use gpui_kit::{Action, App, Keystroke};
 
+#[cfg(any(not(windows), test))]
+use super::FindInPage;
 use crate::app::{CloseGlobalTab, NextGlobalTab, PreviousGlobalTab};
 
 /// Every app-wide binding (quit, full screen, zoom) and the tab bindings:
-/// keys no page needs. Bindings tied to one view's context, such as Paste in
-/// Bookmarks, stay with the page.
+/// keys no page needs. On macOS and Linux (where WKWebView/WebKitGTK have no
+/// built-in find bar), `FindInPage` (`Cmd+F` / `Ctrl+F`) is also handed back
+/// to Buddy so pressing it inside a focused page opens Buddy's Find bar; on
+/// Windows, `Ctrl+F` stays with WebView2's native Chromium find bar.
 pub fn claimed(cx: &App) -> Vec<Keystroke> {
+    claimed_with_find(cx, cfg!(not(windows)))
+}
+
+fn claimed_with_find(cx: &App, include_find: bool) -> Vec<Keystroke> {
     let tabs: [&dyn Action; 3] = [&NextGlobalTab, &PreviousGlobalTab, &CloseGlobalTab];
+    #[cfg(any(not(windows), test))]
+    let find_action: &dyn Action = &FindInPage;
     cx.key_bindings()
         .borrow()
         .bindings()
         .filter(|binding| {
             binding.predicate().is_none()
                 || tabs.iter().any(|tab| binding.action().partial_eq(*tab))
+                || {
+                    #[cfg(any(not(windows), test))]
+                    {
+                        include_find && binding.action().partial_eq(find_action)
+                    }
+                    #[cfg(all(windows, not(test)))]
+                    {
+                        let _ = include_find;
+                        false
+                    }
+                }
         })
         .filter_map(|binding| match binding.keystrokes() {
             [one] => Some(one.inner().clone()),
@@ -239,6 +260,14 @@ mod tests {
                     "{spec}"
                 );
             }
+            // FindInPage is claimed on macOS/Linux (include_find = true) so
+            // Ctrl+F / Cmd+F works while a native page has focus, and stays
+            // unclaimed on Windows (include_find = false) for WebView2's own Find.
+            crate::browser_view::init(cx);
+            let find_stroke =
+                Keystroke::parse_with_os("secondary-f", cx.platform_info().os).unwrap();
+            assert!(claimed_with_find(cx, true).contains(&find_stroke));
+            assert!(!claimed_with_find(cx, false).contains(&find_stroke));
         });
     }
 

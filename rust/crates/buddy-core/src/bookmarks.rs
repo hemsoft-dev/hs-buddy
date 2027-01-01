@@ -124,7 +124,7 @@ impl Form {
         if category.is_empty() {
             return Err("Category is required".into());
         }
-        url::validate_url(url).map_err(|error| error.to_string())?;
+        url::validate_bookmark_url(url).map_err(|error| error.to_string())?;
         if category.split('/').any(|part| part.trim().is_empty()) {
             return Err("Each part of a category needs a name (e.g. Development/Frontend)".into());
         }
