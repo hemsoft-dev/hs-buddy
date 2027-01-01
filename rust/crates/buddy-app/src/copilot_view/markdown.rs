@@ -372,15 +372,10 @@ pub(crate) fn parse_rich_blocks(source: &str) -> Vec<RichBlock> {
             continue;
         }
 
-        // Match standalone safe Markdown image line `![alt](url)` or safe `<img ...>` line.
-        if let Some((url, alt)) = parse_standalone_safe_image(trimmed) {
-            flush_markdown(&mut md_buf, &mut blocks);
-            blocks.push(RichBlock::Image { url, alt });
-            idx += 1;
-            continue;
+        // Match one or more safe Markdown images `![alt](url)` or safe `<img ...>` in this line.
+        if !split_safe_images_in_line(line, &mut md_buf, &mut blocks) {
+            md_buf.push_str(line);
         }
-
-        md_buf.push_str(line);
         idx += 1;
     }
 
@@ -525,34 +520,99 @@ fn strip_inline_html_tags(raw: &str) -> String {
         .replace("&#39;", "'")
 }
 
-/// Match a standalone line containing a Markdown image `![alt](url)` (optionally
-/// with a title) or a safe HTML `<img src="..." alt="...">` / `<picture>...<img ...></picture>`.
-fn parse_standalone_safe_image(trimmed: &str) -> Option<(String, String)> {
-    let line = trimmed.trim();
-    if let Some(rest) = line.strip_prefix("![")
-        && let Some(bracket_end) = rest.find("](")
-        && line.ends_with(')')
+/// Extract standalone or inline safe Markdown images (`![alt](https://...)`)
+/// and safe single-line `<img src="https://...">` tags outside inline code spans.
+/// Returns `true` if at least one safe image was extracted.
+fn split_safe_images_in_line(line: &str, md_buf: &mut String, blocks: &mut Vec<RichBlock>) -> bool {
+    let trimmed = line.trim();
+    // Safe single-line `<img ...>`
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("<img")
+        && trimmed.ends_with('>')
+        && let Some(src) = extract_html_attr(trimmed, "src")
+        && let Some(url) = safe_remote_image_url(&src)
     {
-        let alt = rest[..bracket_end].trim();
-        let inside_parens = &rest[bracket_end + 2..rest.len() - 1].trim();
-        let raw_url = inside_parens
-            .strip_prefix('<')
-            .and_then(|s| s.split('>').next())
-            .unwrap_or_else(|| inside_parens.split_whitespace().next().unwrap_or(""));
-        let url = safe_remote_image_url(raw_url)?;
-        return Some((url, alt.chars().take(200).collect()));
+        let alt = extract_html_attr(trimmed, "alt")
+            .unwrap_or_default()
+            .chars()
+            .take(200)
+            .collect();
+        flush_markdown(md_buf, blocks);
+        blocks.push(RichBlock::Image { url, alt });
+        return true;
     }
 
-    // Safe single-line `<img ...>` (no script/event attributes).
-    let lower = line.to_ascii_lowercase();
-    if lower.starts_with("<img") && line.ends_with('>') {
-        let src = extract_html_attr(line, "src")?;
-        let url = safe_remote_image_url(&src)?;
-        let alt = extract_html_attr(line, "alt").unwrap_or_default();
-        return Some((url, alt.chars().take(200).collect()));
+    if !line.contains("![") {
+        return false;
     }
 
-    None
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut seg_start = 0;
+    let mut found = false;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let ticks = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            i += ticks;
+            let mut scan = i;
+            let mut closed = None;
+            while scan < bytes.len() {
+                if bytes[scan] == b'`' {
+                    let run = bytes[scan..].iter().take_while(|&&b| b == b'`').count();
+                    if run == ticks {
+                        closed = Some(scan + run);
+                        break;
+                    }
+                    scan += run;
+                } else {
+                    scan += 1;
+                }
+            }
+            if let Some(end) = closed {
+                i = end;
+            }
+            continue;
+        }
+        if bytes[i] == b'!'
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'['
+            && let Some((alt, url, end_idx)) = parse_markdown_image_at(line, i)
+        {
+            if i > seg_start {
+                md_buf.push_str(&line[seg_start..i]);
+            }
+            flush_markdown(md_buf, blocks);
+            blocks.push(RichBlock::Image { url, alt });
+            found = true;
+            i = end_idx;
+            seg_start = end_idx;
+            continue;
+        }
+        i += 1;
+    }
+    if found {
+        if seg_start < line.len() {
+            md_buf.push_str(&line[seg_start..]);
+        }
+        return true;
+    }
+    false
+}
+
+fn parse_markdown_image_at(line: &str, start: usize) -> Option<(String, String, usize)> {
+    let rest = line.get(start + 2..)?;
+    let bracket_end = rest.find("](")?;
+    let alt = rest[..bracket_end].trim();
+    let after_open = &rest[bracket_end + 2..];
+    let paren_end = after_open.find(')')?;
+    let inside = after_open[..paren_end].trim();
+    let raw_url = inside
+        .strip_prefix('<')
+        .and_then(|s| s.split('>').next())
+        .unwrap_or_else(|| inside.split_whitespace().next().unwrap_or(""));
+    let url = safe_remote_image_url(raw_url)?;
+    let end_idx = start + 2 + bracket_end + 2 + paren_end + 1;
+    Some((alt.chars().take(200).collect(), url, end_idx))
 }
 
 fn extract_html_attr(tag: &str, attr_name: &str) -> Option<String> {
@@ -797,9 +857,37 @@ fn media_label(node: &markdown_ast::Node) -> Option<String> {
             "Image: {}",
             image.alt.chars().take(200).collect::<String>()
         )),
-        markdown_ast::Node::Html(_) => Some("HTML content omitted".into()),
+        markdown_ast::Node::Html(html) => Some(safe_html_fallback(&html.value)),
         _ => None,
     }
+}
+
+fn safe_html_fallback(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("<!--") && trimmed.ends_with("-->") {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(lower.as_str(), "<br>" | "<br/>" | "<br />") {
+        return " · ".to_string();
+    }
+    if matches!(
+        lower.as_str(),
+        "<sub>"
+            | "</sub>"
+            | "<sup>"
+            | "</sup>"
+            | "<strong>"
+            | "</strong>"
+            | "<em>"
+            | "</em>"
+            | "<picture>"
+            | "</picture>"
+    ) || lower.starts_with("<source ")
+    {
+        return String::new();
+    }
+    "HTML content omitted".into()
 }
 
 impl MarkdownPlugin for SuppressedMedia {
