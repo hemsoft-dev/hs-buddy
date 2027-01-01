@@ -721,61 +721,75 @@ fn bound_powershell_lookup_enforces_timeout_and_never_executes_unix_nul_hooks() 
 #[test]
 fn template_launcher_exposes_ralph_function_under_noprofile_and_repo_templates_declare_params() {
     let root = tempfile::tempdir().unwrap();
-    let bundled_ralph = root.path().join("bundled ralph").join("ralph.ps1");
+    let bundled_ralph = root.path().join("O'Brien ralph").join("ralph.ps1");
     std::fs::create_dir_all(bundled_ralph.parent().unwrap()).unwrap();
     std::fs::write(
         &bundled_ralph,
-        "param([string]$Prompt)\nWrite-Output \"RALPH:$Prompt\"\n",
+        "param([string]$Prompt, [string]$Branch, [int]$Max, [switch]$CleanupWorktree, [switch]$Autopilot, [switch]$NoAudio, [switch]$MergeWhenClean)\nWrite-Output \"RALPH:$Prompt\"\n",
     )
     .unwrap();
 
-    let override_script = root.path().join("repo-template.ps1");
-    std::fs::write(
-        &override_script,
-        r#"param([string]$Prompt)
-$_ralphCmd = Get-Command ralph -ErrorAction SilentlyContinue
-$_ralph = if ($_ralphCmd.CommandType -eq 'Function' -and $_ralphCmd.ScriptBlock -match "'([^']+\.ps1)'") {
-    $matches[1]
-} elseif ($_ralphCmd.Source) { $_ralphCmd.Source } else { $null }
-if (-not $_ralph -or -not (Test-Path $_ralph)) { throw "Cannot resolve ralph.ps1 from 'ralph' command" }
-& $_ralph -Prompt $Prompt
-"#,
-    )
-    .unwrap();
-
+    // 1. Apostrophe path in RALPH_SCRIPT_PATH and `function global:ralph` resolves cleanly under -NoProfile.
+    let repo_scripts = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../scripts");
     let pwsh_bin = super::launch::locate("pwsh")
         .expect("PowerShell 7 (pwsh) is required to test the Ralph launcher");
-    let plan = super::launch::Plan {
-        program: pwsh_bin.clone(),
-        git: PathBuf::new(),
-        gh: PathBuf::new(),
-        account: None,
-        base: None,
-        bound: None,
-        script: override_script,
-        ralph_script: Some(bundled_ralph),
-        arguments: vec!["-Prompt".into(), "override-ok".into()],
-        directory: root.path().to_path_buf(),
-        path: Default::default(),
-        cycles: 1,
-    };
-    let launcher = root.path().join("launch.ps1");
-    std::fs::write(&launcher, plan.launcher()).unwrap();
-    let output = Command::new(pwsh_bin)
-        .args(plan.command_line(&launcher))
-        .current_dir(root.path())
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success(),
-        "launcher failed: {stdout}{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(stdout.trim(), "RALPH:override-ok");
+    for quality_script in [
+        repo_scripts.join("ralph-improve-quality.ps1"),
+        repo_scripts.join("ralph-loops/scripts/ralph-improve-quality.ps1"),
+    ] {
+        // For the bundled quality script, copy it next to a sibling stub ralph.ps1
+        // so its relative `Join-Path $PSScriptRoot '..' 'ralph.ps1'` also hits our stub.
+        let run_script = if quality_script.to_string_lossy().contains("ralph-loops") {
+            let sub = root.path().join("O'Brien ralph").join("scripts");
+            std::fs::create_dir_all(&sub).unwrap();
+            let copy = sub.join("ralph-improve-quality.ps1");
+            std::fs::copy(&quality_script, &copy).unwrap();
+            copy
+        } else {
+            quality_script.clone()
+        };
+        let plan = super::launch::Plan {
+            program: pwsh_bin.clone(),
+            git: PathBuf::new(),
+            gh: PathBuf::new(),
+            account: None,
+            base: None,
+            bound: None,
+            script: run_script,
+            ralph_script: Some(bundled_ralph.clone()),
+            arguments: vec![
+                "-Prompt".into(),
+                "user-custom-prompt".into(),
+                "-Max".into(),
+                "2".into(),
+            ],
+            directory: root.path().to_path_buf(),
+            path: Default::default(),
+            cycles: 1,
+        };
+        let launcher = root.path().join("launch.ps1");
+        std::fs::write(&launcher, plan.launcher()).unwrap();
+        let output = Command::new(&pwsh_bin)
+            .args(plan.command_line(&launcher))
+            .current_dir(root.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "launcher failed for {}: {stdout}{}",
+            quality_script.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            stdout.trim(),
+            "RALPH:user-custom-prompt",
+            "{} must forward explicit -Prompt instead of overwriting it",
+            quality_script.display()
+        );
+    }
 
-    // Verify hs-buddy's own repo-local template overrides declare Max, Branch, Prompt, MergeWhenClean.
-    let repo_scripts = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../scripts");
+    // 2. Verify hs-buddy's own repo-local template overrides declare Max, Branch, Prompt, MergeWhenClean.
     for file in [
         "ralph-improve-crap-score.ps1",
         "ralph-improve-quality.ps1",

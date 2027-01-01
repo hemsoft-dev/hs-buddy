@@ -94,14 +94,18 @@ switch ($Stack) {
     }
 }
 
-$prompt = $promptParts -join ' '
+$defaultPrompt = $promptParts -join ' '
 $branchSuffix = if ($Stack -eq 'all') { 'quality' } else { "quality-$Stack" }
 
-# Resolve ralph.ps1 — direct call needed; splatting doesn't survive the alias's @args forwarding
-$_ralphCmd = Get-Command ralph -ErrorAction SilentlyContinue
-$_ralph = if ($_ralphCmd.CommandType -eq 'Function' -and $_ralphCmd.ScriptBlock -match "'([^']+\.ps1)'") {
-    $matches[1]
-} elseif ($_ralphCmd.Source) { $_ralphCmd.Source } else { $null }
+# Resolve ralph.ps1 — prefer Buddy's launcher env var, then ralph command
+$_ralph = if ($env:RALPH_SCRIPT_PATH -and (Test-Path $env:RALPH_SCRIPT_PATH)) {
+    $env:RALPH_SCRIPT_PATH
+} else {
+    $_ralphCmd = Get-Command ralph -ErrorAction SilentlyContinue
+    if ($_ralphCmd.CommandType -eq 'Function' -and $_ralphCmd.ScriptBlock -match "'((?:[^']|'')+\.ps1)'") {
+        $matches[1] -replace "''", "'"
+    } elseif ($_ralphCmd.Source) { $_ralphCmd.Source } else { $null }
+}
 if (-not $_ralph -or -not (Test-Path $_ralph)) { throw "Cannot resolve ralph.ps1 from 'ralph' command" }
 
 $passThru = @{}
@@ -116,7 +120,7 @@ if ($ReviewMode) { $passThru['ReviewMode'] = $ReviewMode }
 if ($Agents) { $passThru['Agents'] = $Agents }
 if ($WorkUntil) { $passThru['WorkUntil'] = $WorkUntil }
 if ($Once) { $passThru['Once'] = $true }
-$effectivePrompt = if ($Prompt) { $Prompt } else { $prompt }
+$effectivePrompt = if ($Prompt) { $Prompt } else { $defaultPrompt }
 $effectiveBranch = if ($Branch) { $Branch } else { "feature/improve-$branchSuffix" }
 $effectiveMax = if ($Max -gt 0) { $Max } else { 10 }
 & $_ralph -Prompt $effectivePrompt -Branch $effectiveBranch -CleanupWorktree -Max $effectiveMax @passThru

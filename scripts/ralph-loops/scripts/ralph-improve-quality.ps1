@@ -91,7 +91,7 @@ switch ($Stack) {
     }
 }
 
-$prompt = $promptParts -join ' '
+$defaultPrompt = $promptParts -join ' '
 $branchSuffix = if ($Stack -eq 'all') { 'quality' } else { "quality-$Stack" }
 
 # Resolve ralph.ps1 — relative path first (works in -NoProfile), fallback to alias
@@ -115,7 +115,7 @@ if ($Provider) { $passThru['Provider'] = $Provider }
 if ($Agents) { $passThru['Agents'] = $Agents }
 if ($WorkUntil) { $passThru['WorkUntil'] = $WorkUntil }
 if ($Once) { $passThru['Once'] = $true }
-$effectivePrompt = if ($Prompt) { $Prompt } else { $prompt }
+$effectivePrompt = if ($Prompt) { $Prompt } else { $defaultPrompt }
 $effectiveBranch = if ($Branch) { $Branch } else { "feature/improve-$branchSuffix" }
 $effectiveMax = if ($Max -gt 0) { $Max } else { 10 }
 & $_ralph -Prompt $effectivePrompt -Branch $effectiveBranch -CleanupWorktree -Max $effectiveMax @passThru

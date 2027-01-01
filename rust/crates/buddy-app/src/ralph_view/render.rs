@@ -515,20 +515,16 @@ impl RalphView {
             return;
         };
         let repository = self.last_repository();
-        let mut templates = self.templates.clone();
-        if let (Script::Template(file), Some(scripts_root)) = (&script, &self.scripts_root)
-            && !repository.trim().is_empty()
-            && let Some(resolved) = buddy_core::ralph::scripts::Scripts::at(scripts_root.clone())
-                .template_for_repository(Some(std::path::Path::new(&repository)), file)
-        {
-            if let Some(existing) = templates.iter_mut().find(|item| item.file == *file) {
-                *existing = resolved;
-            } else {
-                templates.push(resolved);
-            }
-        }
+        let templates = self.templates.clone();
         let form = Form::new(
-            script, previous, repository, &catalog, &templates, window, cx,
+            script,
+            previous,
+            repository,
+            &catalog,
+            &templates,
+            self.scripts_root.clone(),
+            window,
+            cx,
         );
         self.open_launch(form, cx);
     }
@@ -1374,25 +1370,28 @@ impl RalphView {
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = paths.await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                match result {
-                    Ok(Ok(Some(paths))) => {
-                        if let (Some(path), Some(form)) = (paths.into_iter().next(), &this.form) {
-                            form.fields["repository"].update(cx, |input, cx| {
-                                input.set_value(path.display().to_string(), window, cx)
-                            });
+            let _ =
+                this.update_in(cx, |this, window, cx| {
+                    match result {
+                        Ok(Ok(Some(paths))) => {
+                            if let (Some(path), Some(mut form)) =
+                                (paths.into_iter().next(), this.form.take())
+                            {
+                                form.fields["repository"].update(cx, |input, cx| {
+                                    input.set_value(path.display().to_string(), window, cx)
+                                });
+                                form.sync_repository_prompt(window, cx);
+                                this.form = Some(form);
+                            }
                         }
-                    }
-                    Ok(Ok(None)) => {}
-                    _ => {
-                        this.error = Some(
+                        Ok(Ok(None)) => {}
+                        _ => this.error = Some(
                             "The folder chooser is unavailable. Enter the repository path instead."
                                 .into(),
-                        )
+                        ),
                     }
-                }
-                cx.notify();
-            });
+                    cx.notify();
+                });
         })
         .detach();
     }

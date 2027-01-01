@@ -69,8 +69,9 @@ pub(crate) fn prepare_with(
     launch.prompt = launch.effective_prompt(&scripts, &script);
     let ralph_script =
         matches!(launch.script, launch::Script::Template(_)).then(|| scripts.path("ralph.ps1"));
-    // Recorded with Default spelled out, so Retry repeats the same choices.
-    let mut launch = launch.resolved(&catalog);
+    // Recorded with Default spelled out for parameters the script accepts, so
+    // Retry repeats the same choices without failing on minimal overrides.
+    let mut launch = launch.resolved_for(&catalog, &declared);
     let tools = discover()?;
     let (repository_key, base, bound) = if let Some(binding) = launch.github_binding.clone() {
         let deadline = Instant::now() + lookup_budget;

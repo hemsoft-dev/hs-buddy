@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use buddy_core::ralph::binding::GitHubBinding;
 use buddy_core::ralph::launch::{Launch, MAX_CYCLES, MAX_ITERATIONS, ReviewAgent, Script};
-use buddy_core::ralph::scripts::{Catalog, Template};
+use buddy_core::ralph::scripts::{Catalog, Scripts, Template};
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::searchable_list::SearchableListItem;
@@ -153,6 +153,15 @@ pub(super) struct Form {
     pub script: Script,
     pub fields: BTreeMap<&'static str, Entity<InputState>>,
     pub prompt: Entity<TextareaState>,
+    /// Prompt text last pre-filled from the resolved template (repo-local or bundled).
+    prefilled_prompt: String,
+    /// True once the user edits the prompt away from the pre-filled default (or retries a run with an explicit prompt).
+    prompt_edited: bool,
+    /// Guards programmatic prompt refreshes on repository change from flipping `prompt_edited`.
+    syncing_prompt: bool,
+    /// Prepared scripts root and bundled templates for re-resolving repo-local overrides.
+    scripts_root: Option<PathBuf>,
+    templates: Vec<Template>,
     pub provider: Picker,
     pub model: Picker,
     pub agent: Picker,
@@ -216,26 +225,45 @@ fn selected(picker: &Picker, cx: &gpui_kit::App) -> String {
 
 impl Form {
     /// A form for `script`, filled from `previous` (a retried run) or the defaults.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         script: Script,
         previous: Option<&Launch>,
         repository: String,
         catalog: &Catalog,
         templates: &[Template],
+        scripts_root: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<RalphView>,
     ) -> Self {
+        let initial_repo = if let Some(prev) = previous {
+            prev.repository.display().to_string()
+        } else {
+            repository.clone()
+        };
+        let initial_template_prompt = match &script {
+            Script::Template(file) => {
+                template_default_prompt(scripts_root.as_deref(), templates, &initial_repo, file)
+            }
+            _ => String::new(),
+        };
+        let prompt_edited = previous.is_some_and(|prev| !prev.prompt.is_empty());
         let base = previous.cloned().unwrap_or_else(|| Launch {
-            prompt: match &script {
-                Script::Template(file) => templates
-                    .iter()
-                    .find(|template| &template.file == file)
-                    .and_then(|template| template.default_prompt.clone())
-                    .unwrap_or_default(),
-                _ => String::new(),
-            },
+            prompt: initial_template_prompt.clone(),
             ..Launch::default()
         });
+        let prefilled_prompt = if prompt_edited {
+            String::new()
+        } else if previous.is_some() && matches!(script, Script::Template(_)) {
+            initial_template_prompt.clone()
+        } else {
+            base.prompt.clone()
+        };
+        let displayed_prompt = if base.prompt.is_empty() && matches!(script, Script::Template(_)) {
+            prefilled_prompt.clone()
+        } else {
+            base.prompt.clone()
+        };
         let mut fields = BTreeMap::new();
         for (name, value) in [
             (
@@ -274,8 +302,31 @@ impl Form {
                 }
             });
             input.update(cx, |input, cx| input.set_value(value, window, cx));
-            cx.subscribe(&input, |_, _, _: &InputEvent, cx| cx.notify())
+            if name == "repository"
+                && let Script::Template(template_file) = &script
+            {
+                let template_file = template_file.clone();
+                cx.subscribe_in(
+                    &input,
+                    window,
+                    move |this, _, event: &InputEvent, window, cx| {
+                        if !matches!(event, InputEvent::Change) {
+                            return;
+                        }
+                        if let Some(mut form) = this.form.take() {
+                            if form.script == Script::Template(template_file.clone()) {
+                                form.sync_repository_prompt(window, cx);
+                            }
+                            this.form = Some(form);
+                        }
+                        cx.notify();
+                    },
+                )
                 .detach();
+            } else {
+                cx.subscribe(&input, |_, _, _: &InputEvent, cx| cx.notify())
+                    .detach();
+            }
             fields.insert(name, input);
         }
         // At least five lines, as Electron's rows=5 textarea, growing with a
@@ -291,10 +342,24 @@ impl Form {
                 })
         });
         prompt.update(cx, |input, cx| {
-            input.set_value(base.prompt.clone(), window, cx)
+            input.set_value(displayed_prompt, window, cx)
         });
-        cx.subscribe(&prompt, |_, _, _: &InputEvent, cx| cx.notify())
-            .detach();
+        let prompt_script = script.clone();
+        cx.subscribe(
+            &prompt,
+            move |this, prompt_input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change)
+                    && let Some(form) = &mut this.form
+                    && form.script == prompt_script
+                    && !form.syncing_prompt
+                {
+                    let current = prompt_input.read(cx).value();
+                    form.prompt_edited = current.as_str() != form.prefilled_prompt.as_str();
+                }
+                cx.notify()
+            },
+        )
+        .detach();
         let provider = picker(provider_choices(catalog), &base.provider, window, cx);
         let model = picker(
             model_choices(catalog, &base.provider),
@@ -333,6 +398,11 @@ impl Form {
             script,
             fields,
             prompt,
+            prefilled_prompt,
+            prompt_edited,
+            syncing_prompt: false,
+            scripts_root,
+            templates: templates.to_vec(),
             provider,
             model,
             agent,
@@ -378,6 +448,32 @@ impl Form {
 
     pub fn value(&self, name: &str, cx: &gpui_kit::App) -> String {
         self.fields[name].read(cx).value().to_string()
+    }
+
+    /// Re-resolves the default prompt for a template when the repository path
+    /// changes, unless the user has explicitly edited the prompt text.
+    pub fn sync_repository_prompt(&mut self, window: &mut Window, cx: &mut Context<RalphView>) {
+        let Script::Template(file) = &self.script else {
+            return;
+        };
+        if self.prompt_edited {
+            return;
+        }
+        let next_repo = self.value("repository", cx);
+        let next_prompt = template_default_prompt(
+            self.scripts_root.as_deref(),
+            &self.templates,
+            &next_repo,
+            file,
+        );
+        if self.prefilled_prompt != next_prompt {
+            self.prefilled_prompt = next_prompt.clone();
+            self.syncing_prompt = true;
+            self.prompt.update(cx, |textarea, cx| {
+                textarea.set_value(next_prompt, window, cx)
+            });
+            self.syncing_prompt = false;
+        }
     }
 
     /// The launch this form describes, or the first input that cannot be read.
@@ -433,7 +529,11 @@ impl Form {
             iterations,
             cycles,
             branch: self.value("branch", cx).trim().to_owned(),
-            prompt: self.prompt.read(cx).value().to_string(),
+            prompt: if matches!(self.script, Script::Template(_)) && !self.prompt_edited {
+                String::new()
+            } else {
+                self.prompt.read(cx).value().to_string()
+            },
             pr_number,
             labels: if issues {
                 self.value("labels", cx).trim().to_owned()
@@ -470,4 +570,26 @@ pub(super) fn offers_skip_review(script: &Script) -> bool {
 /// and the bundled templates hand their work to ralph-pr.ps1 without that switch.
 pub(super) fn offers_no_pr(script: &Script) -> bool {
     *script == Script::Ralph
+}
+
+fn template_default_prompt(
+    scripts_root: Option<&std::path::Path>,
+    templates: &[Template],
+    repository: &str,
+    file: &str,
+) -> String {
+    if let Some(root) = scripts_root {
+        let repo = repository.trim();
+        let repo_opt = (!repo.is_empty()).then(|| std::path::Path::new(repo));
+        if let Some(template) =
+            Scripts::at(root.to_path_buf()).template_for_repository(repo_opt, file)
+        {
+            return template.default_prompt.unwrap_or_default();
+        }
+    }
+    templates
+        .iter()
+        .find(|template| template.file == file)
+        .and_then(|template| template.default_prompt.clone())
+        .unwrap_or_default()
 }

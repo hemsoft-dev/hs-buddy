@@ -405,9 +405,9 @@ impl Plan {
             .ralph_script
             .as_ref()
             .map(|ralph| {
+                let literal = quoted(&ralph.to_string_lossy());
                 format!(
-                    "function global:ralph {{ & {} @args }}\n",
-                    quoted(&ralph.to_string_lossy())
+                    "$env:RALPH_SCRIPT_PATH = {literal}\nfunction global:ralph {{ & {literal} @args }}\n"
                 )
             })
             .unwrap_or_default();
@@ -682,6 +682,26 @@ impl Launch {
             agent.model = name
                 .and_then(|name| catalog.model(&name))
                 .map(|model| format!("{provider}:{}", model.key));
+        }
+        launch
+    }
+
+    /// Like [`Self::resolved`], but for template overrides clears resolved
+    /// defaults for parameters the script does not declare (`Model`,
+    /// `Provider`, `Agents`) so retrying the recorded launch validates cleanly.
+    pub fn resolved_for(&self, catalog: &Catalog, declared: &BTreeSet<String>) -> Self {
+        let mut launch = self.resolved(catalog);
+        if matches!(launch.script, Script::Template(_)) {
+            if !declared.contains("Model") {
+                launch.model.clear();
+            }
+            if !declared.contains("Provider") {
+                launch.provider.clear();
+            }
+            if !declared.contains("Agents") {
+                launch.dev_agent.clear();
+                launch.review_agents.clear();
+            }
         }
         launch
     }
@@ -1575,10 +1595,17 @@ mod tests {
                 .unwrap_err()
                 .contains("-MergeWhenClean")
         );
-        // Single-cycle without merge runs the repo-local override cleanly.
+        // Single-cycle without merge runs the repo-local override cleanly, and
+        // recording resolved defaults via `resolved_for` keeps Retry valid even
+        // when the override omits -Model, -Provider, and -Agents.
         launch.cycles = 1;
         launch.merge = false;
-        let (override_path, _) = launch.validate(&catalog, &scripts).unwrap();
+        let (override_path, override_declared) = launch.validate(&catalog, &scripts).unwrap();
+        let retried = launch.resolved_for(&catalog, &override_declared);
+        assert!(retried.model.is_empty());
+        assert!(retried.provider.is_empty());
+        assert!(retried.dev_agent.is_empty());
+        assert!(retried.validate(&catalog, &scripts).is_ok());
         assert_eq!(
             override_path.file_name().unwrap(),
             "ralph-simplisticate.ps1"

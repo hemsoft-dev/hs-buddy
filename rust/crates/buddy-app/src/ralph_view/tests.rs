@@ -1475,3 +1475,95 @@ fn template_launch_form_enables_repeat_cycles_and_renders_progress_and_stats(
         );
     }
 }
+
+#[gpui_kit::test]
+fn template_form_refreshes_override_prompt_when_repository_changes(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let repo_a = root.path().join("repo-a");
+    let repo_b = root.path().join("repo-b");
+    std::fs::create_dir_all(repo_a.join(".git")).unwrap();
+    std::fs::create_dir_all(repo_a.join("scripts")).unwrap();
+    std::fs::create_dir_all(repo_b.join(".git")).unwrap();
+    std::fs::write(
+        repo_a.join("scripts/ralph-simplisticate.ps1"),
+        "# ralph-simplisticate.ps1 — Repo A override.\nparam([int]$Max)\n$customPrompt = @'\nRepo A custom prompt\n'@\n",
+    )
+    .unwrap();
+
+    let (window, view) = open(cx, 1200., 820.);
+    let mut visual = VisualTestContext::from_window(window, cx);
+    attach(&view, root.path(), &mut visual);
+
+    let (repo_field, prompt_field) = visual.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.new_form(
+                Script::Template("ralph-simplisticate.ps1".into()),
+                None,
+                window,
+                cx,
+            );
+            let form = view.form.as_ref().unwrap();
+            let bundled_prompt = form.prompt.read(cx).value().to_string();
+            assert!(!bundled_prompt.is_empty());
+            // Unedited template form emits an empty prompt so overrides use their own prompt.
+            assert!(form.launch(cx).unwrap().prompt.is_empty());
+            (form.fields["repository"].clone(), form.prompt.clone())
+        })
+    });
+    // Switching repository to Repo A refreshes the visible prompt to Repo A's override.
+    visual.update(|window, cx| {
+        repo_field.update(cx, |input, cx| {
+            input.set_value(repo_a.display().to_string(), window, cx);
+            cx.emit(gpui_kit::component::input::InputEvent::Change);
+        });
+    });
+    visual.run_until_parked();
+    visual.update(|_, cx| {
+        let form = view.read(cx).form.as_ref().unwrap();
+        assert_eq!(
+            form.prompt.read(cx).value().as_str(),
+            "Repo A custom prompt"
+        );
+        assert!(form.launch(cx).unwrap().prompt.is_empty());
+    });
+    // Switching to Repo B (no override) restores the bundled prompt instead of leaking Repo A's prompt.
+    visual.update(|window, cx| {
+        repo_field.update(cx, |input, cx| {
+            input.set_value(repo_b.display().to_string(), window, cx);
+            cx.emit(gpui_kit::component::input::InputEvent::Change);
+        });
+    });
+    visual.run_until_parked();
+    visual.update(|_, cx| {
+        let form = view.read(cx).form.as_ref().unwrap();
+        assert_ne!(
+            form.prompt.read(cx).value().as_str(),
+            "Repo A custom prompt"
+        );
+        assert!(form.launch(cx).unwrap().prompt.is_empty());
+    });
+    // Explicitly editing the prompt keeps the edit across repository changes and sends it.
+    visual.update(|window, cx| {
+        prompt_field.update(cx, |textarea, cx| {
+            textarea.set_value("User custom override prompt", window, cx);
+            cx.emit(gpui_kit::component::input::InputEvent::Change);
+        });
+    });
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        repo_field.update(cx, |input, cx| {
+            input.set_value(repo_a.display().to_string(), window, cx);
+            cx.emit(gpui_kit::component::input::InputEvent::Change);
+        });
+    });
+    visual.run_until_parked();
+    visual.update(|_, cx| {
+        let form = view.read(cx).form.as_ref().unwrap();
+        assert_eq!(
+            form.launch(cx).unwrap().prompt,
+            "User custom override prompt"
+        );
+    });
+}
