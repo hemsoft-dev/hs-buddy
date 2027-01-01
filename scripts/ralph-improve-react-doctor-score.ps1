@@ -4,12 +4,16 @@ param(
     [switch]$Autopilot,
     [switch]$NoAudio,
     [switch]$SkipReview,
+    [switch]$MergeWhenClean,
     [string]$Model,
     [string]$Provider,
     [string]$ReviewProduct,
     [string]$ReviewMode,
     [string[]]$Agents,
     [string]$WorkUntil,
+    [int]$Max,
+    [string]$Branch,
+    [string]$Prompt,
     [switch]$Once,
     [switch]$Help
 )
@@ -54,6 +58,7 @@ $passThru = @{}
 if ($Autopilot) { $passThru['Autopilot'] = $true }
 if ($NoAudio) { $passThru['NoAudio'] = $true }
 if ($SkipReview) { $passThru['SkipReview'] = $true }
+if ($MergeWhenClean) { $passThru['MergeWhenClean'] = $true }
 if ($Model) { $passThru['Model'] = $Model }
 if ($Provider) { $passThru['Provider'] = $Provider }
 if ($ReviewProduct) { $passThru['ReviewProduct'] = $ReviewProduct }
@@ -61,7 +66,10 @@ if ($ReviewMode) { $passThru['ReviewMode'] = $ReviewMode }
 if ($Agents) { $passThru['Agents'] = $Agents }
 if ($WorkUntil) { $passThru['WorkUntil'] = $WorkUntil }
 if ($Once) { $passThru['Once'] = $true }
-& $_ralph -Prompt "Improve the react-doctor results to return 100" -Branch "feature/improve-react-doctor" -CleanupWorktree -Max 10 @passThru
+$effectivePrompt = if ($Prompt) { $Prompt } else { "Improve the react-doctor results to return 100" }
+$effectiveBranch = if ($Branch) { $Branch } else { "feature/improve-react-doctor" }
+$effectiveMax = if ($Max -gt 0) { $Max } else { 10 }
+& $_ralph -Prompt $effectivePrompt -Branch $effectiveBranch -CleanupWorktree -Max $effectiveMax @passThru
 if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }

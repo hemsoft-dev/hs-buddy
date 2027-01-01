@@ -65,6 +65,7 @@ fn a_host_inside_a_kill_on_close_job_says_what_ends_it() {
             base: None,
             bound: None,
             script: script.clone(),
+            ralph_script: None,
             arguments: vec![],
             directory: repository.clone(),
             path: std::env::var_os("PATH").unwrap(),

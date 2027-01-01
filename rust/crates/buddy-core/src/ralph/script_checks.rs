@@ -717,3 +717,80 @@ fn bound_powershell_lookup_enforces_timeout_and_never_executes_unix_nul_hooks() 
         "bound mode must write the recovery marker"
     );
 }
+
+#[test]
+fn template_launcher_exposes_ralph_function_under_noprofile_and_repo_templates_declare_params() {
+    let root = tempfile::tempdir().unwrap();
+    let bundled_ralph = root.path().join("bundled ralph").join("ralph.ps1");
+    std::fs::create_dir_all(bundled_ralph.parent().unwrap()).unwrap();
+    std::fs::write(
+        &bundled_ralph,
+        "param([string]$Prompt)\nWrite-Output \"RALPH:$Prompt\"\n",
+    )
+    .unwrap();
+
+    let override_script = root.path().join("repo-template.ps1");
+    std::fs::write(
+        &override_script,
+        r#"param([string]$Prompt)
+$_ralphCmd = Get-Command ralph -ErrorAction SilentlyContinue
+$_ralph = if ($_ralphCmd.CommandType -eq 'Function' -and $_ralphCmd.ScriptBlock -match "'([^']+\.ps1)'") {
+    $matches[1]
+} elseif ($_ralphCmd.Source) { $_ralphCmd.Source } else { $null }
+if (-not $_ralph -or -not (Test-Path $_ralph)) { throw "Cannot resolve ralph.ps1 from 'ralph' command" }
+& $_ralph -Prompt $Prompt
+"#,
+    )
+    .unwrap();
+
+    let pwsh_bin = super::launch::locate("pwsh")
+        .expect("PowerShell 7 (pwsh) is required to test the Ralph launcher");
+    let plan = super::launch::Plan {
+        program: pwsh_bin.clone(),
+        git: PathBuf::new(),
+        gh: PathBuf::new(),
+        account: None,
+        base: None,
+        bound: None,
+        script: override_script,
+        ralph_script: Some(bundled_ralph),
+        arguments: vec!["-Prompt".into(), "override-ok".into()],
+        directory: root.path().to_path_buf(),
+        path: Default::default(),
+        cycles: 1,
+    };
+    let launcher = root.path().join("launch.ps1");
+    std::fs::write(&launcher, plan.launcher()).unwrap();
+    let output = Command::new(pwsh_bin)
+        .args(plan.command_line(&launcher))
+        .current_dir(root.path())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "launcher failed: {stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(stdout.trim(), "RALPH:override-ok");
+
+    // Verify hs-buddy's own repo-local template overrides declare Max, Branch, Prompt, MergeWhenClean.
+    let repo_scripts = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../scripts");
+    for file in [
+        "ralph-improve-crap-score.ps1",
+        "ralph-improve-quality.ps1",
+        "ralph-improve-react-doctor-score.ps1",
+        "ralph-improve-scorecard-score.ps1",
+        "ralph-improve-test-coverage.ps1",
+        "ralph-simplisticate.ps1",
+    ] {
+        let text = std::fs::read_to_string(repo_scripts.join(file)).unwrap();
+        let params = super::scripts::declared_parameters(&text);
+        for required in ["Max", "Branch", "Prompt", "MergeWhenClean"] {
+            assert!(
+                params.contains(required),
+                "scripts/{file} must declare -{required}"
+            );
+        }
+    }
+}

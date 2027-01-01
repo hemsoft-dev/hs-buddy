@@ -43,6 +43,7 @@ fn write_run(root: &Path, id: &str, created: i64, status: Option<Status>, lines:
             base: None,
             bound: None,
             script: folder.join("ralph-pr.ps1"),
+            ralph_script: None,
             arguments: vec![],
             directory: root.to_path_buf(),
             path: Default::default(),

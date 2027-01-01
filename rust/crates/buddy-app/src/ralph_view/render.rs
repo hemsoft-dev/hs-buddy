@@ -515,7 +515,18 @@ impl RalphView {
             return;
         };
         let repository = self.last_repository();
-        let templates = self.templates.clone();
+        let mut templates = self.templates.clone();
+        if let (Script::Template(file), Some(scripts_root)) = (&script, &self.scripts_root)
+            && !repository.trim().is_empty()
+            && let Some(resolved) = buddy_core::ralph::scripts::Scripts::at(scripts_root.clone())
+                .template_for_repository(Some(std::path::Path::new(&repository)), file)
+        {
+            if let Some(existing) = templates.iter_mut().find(|item| item.file == *file) {
+                *existing = resolved;
+            } else {
+                templates.push(resolved);
+            }
+        }
         let form = Form::new(
             script, previous, repository, &catalog, &templates, window, cx,
         );

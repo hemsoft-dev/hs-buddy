@@ -150,6 +150,8 @@ pub struct RalphView {
     store: Option<Arc<Mutex<Store>>>,
     /// `native-ralph/runs`, for showing log paths without locking the store.
     runs_root: Option<PathBuf>,
+    /// Prepared scripts root, used to inspect repo-local template overrides.
+    scripts_root: Option<PathBuf>,
     executable: Option<PathBuf>,
     catalog: Option<Catalog>,
     templates: Vec<Template>,
@@ -181,6 +183,8 @@ pub struct RalphView {
     refreshing: bool,
     /// Another refresh was asked for while one was in flight.
     refresh_again: bool,
+    /// Wall-clock minute (`now_ms / 60_000`) of the last relative-time redraw.
+    last_time_tick_min: i64,
 }
 
 impl RalphView {
@@ -205,6 +209,7 @@ impl RalphView {
             auto_expanded_runs: false,
             store: None,
             runs_root: None,
+            scripts_root: None,
             executable: std::env::current_exe().ok(),
             catalog: None,
             templates: vec![],
@@ -226,6 +231,7 @@ impl RalphView {
             active: true,
             refreshing: false,
             refresh_again: false,
+            last_time_tick_min: buddy_core::ralph::store::now_ms() / 60_000,
         }
     }
 
@@ -263,14 +269,16 @@ impl RalphView {
         let task = cx.background_executor().spawn(async move {
             Scripts::prepare(&root).and_then(|scripts| {
                 let catalog = scripts.catalog()?;
-                Ok((catalog, scripts.templates()))
+                let templates = scripts.templates();
+                Ok((scripts.root().to_path_buf(), catalog, templates))
             })
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 match result {
-                    Ok((catalog, templates)) => {
+                    Ok((scripts_root, catalog, templates)) => {
+                        this.scripts_root = Some(scripts_root);
                         this.catalog = Some(catalog);
                         this.templates = templates;
                     }
@@ -372,8 +380,14 @@ impl RalphView {
             self.notice_run = None;
             changed = true;
         }
-        // Durations of active runs advance between status writes.
-        if changed || self.runs.iter().any(|run| run.state.is_active()) {
+        // Durations of active runs advance every tick, and recent-run relative
+        // times (`just now`, `5m ago`) refresh once per minute while idle.
+        let minute = buddy_core::ralph::store::now_ms() / 60_000;
+        let minute_advanced = !self.runs.is_empty() && minute != self.last_time_tick_min;
+        if minute_advanced {
+            self.last_time_tick_min = minute;
+        }
+        if changed || minute_advanced || self.runs.iter().any(|run| run.state.is_active()) {
             cx.notify();
         }
     }

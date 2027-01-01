@@ -4,12 +4,16 @@ param(
     [switch]$Autopilot,
     [switch]$NoAudio,
     [switch]$SkipReview,
+    [switch]$MergeWhenClean,
     [string]$Model,
     [string]$Provider,
     [string]$ReviewProduct,
     [string]$ReviewMode,
     [string[]]$Agents,
     [string]$WorkUntil,
+    [int]$Max,
+    [string]$Branch,
+    [string]$Prompt,
     [switch]$Once,
     [switch]$Help
 )
@@ -54,6 +58,7 @@ $passThru = @{}
 if ($Autopilot) { $passThru['Autopilot'] = $true }
 if ($NoAudio) { $passThru['NoAudio'] = $true }
 if ($SkipReview) { $passThru['SkipReview'] = $true }
+if ($MergeWhenClean) { $passThru['MergeWhenClean'] = $true }
 if ($Model) { $passThru['Model'] = $Model }
 if ($Provider) { $passThru['Provider'] = $Provider }
 if ($ReviewProduct) { $passThru['ReviewProduct'] = $ReviewProduct }
@@ -61,7 +66,10 @@ if ($ReviewMode) { $passThru['ReviewMode'] = $ReviewMode }
 if ($Agents) { $passThru['Agents'] = $Agents }
 if ($WorkUntil) { $passThru['WorkUntil'] = $WorkUntil }
 if ($Once) { $passThru['Once'] = $true }
-& $_ralph -Prompt "Improve the scorecard score for this repo. Your report is at this url: https://upgraded-adventure-j192emp.pages.github.io/scorecard-summary.html" -Branch "feature/improve-scorecard" -CleanupWorktree -Max 10 @passThru
+$effectivePrompt = if ($Prompt) { $Prompt } else { "Improve the scorecard score for this repo. Your report is at this url: https://upgraded-adventure-j192emp.pages.github.io/scorecard-summary.html" }
+$effectiveBranch = if ($Branch) { $Branch } else { "feature/improve-scorecard" }
+$effectiveMax = if ($Max -gt 0) { $Max } else { 10 }
+& $_ralph -Prompt $effectivePrompt -Branch $effectiveBranch -CleanupWorktree -Max $effectiveMax @passThru
 if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }

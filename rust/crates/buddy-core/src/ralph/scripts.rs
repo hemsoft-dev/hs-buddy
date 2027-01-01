@@ -120,6 +120,26 @@ impl Scripts {
             .fold(self.root.clone(), |path, part| path.join(part))
     }
 
+    /// Returns the bundled template matching `file`, if any.
+    pub fn bundled_template(&self, file: &str) -> Option<Template> {
+        self.templates()
+            .into_iter()
+            .find(|template| template.file == file)
+    }
+
+    /// Reads template metadata (`description`, `default_prompt`) for `file`,
+    /// preferring `<repository>/scripts/<file>` when valid and falling back to
+    /// the bundled template.
+    pub fn template_for_repository(
+        &self,
+        repository: Option<&Path>,
+        file: &str,
+    ) -> Option<Template> {
+        let path = self.resolve_template(repository, file).ok()?;
+        let text = std::fs::read_to_string(path).ok()?;
+        Some(Template::parse(file, &text))
+    }
+
     /// Resolves a template script by checking `<repository>/scripts/<file>` first
     /// (with strict canonical path-containment inside the repository) and falling
     /// back to the bundled script when no repo-local override exists.
@@ -150,13 +170,13 @@ impl Scripts {
     }
 }
 
-/// Whether `file` is a single safe `.ps1` file name without path separators or
-/// traversal components.
+/// Whether `file` is a single safe `.ps1` file name without path separators,
+/// drive specifiers (`:`), or traversal components.
 fn is_safe_template_filename(file: &str) -> bool {
     if file.is_empty()
         || !file.ends_with(".ps1")
         || file.starts_with('.')
-        || file.contains(['/', '\\', '\0'])
+        || file.contains(['/', '\\', ':', '\0'])
     {
         return false;
     }
@@ -165,6 +185,21 @@ fn is_safe_template_filename(file: &str) -> bool {
         (components.next(), components.next()),
         (Some(Component::Normal(name)), None) if name == OsStr::new(file)
     )
+}
+
+/// Strips Windows' `\\?\` local-drive verbatim prefix after canonical containment
+/// checks so PowerShell receives a standard path (UNC verbatim paths stay intact).
+fn normalize_local_path(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(text) = path.to_str()
+            && let Some(stripped) = text.strip_prefix("\\\\?\\")
+            && !stripped.starts_with("UNC\\")
+        {
+            return PathBuf::from(stripped);
+        }
+    }
+    path
 }
 
 /// Whether `file` is a single safe `.ps1` template file name without path
@@ -223,7 +258,7 @@ fn resolve_repo_template(repository: &Path, file: &str) -> Result<Option<PathBuf
     if !candidate_canon.is_file() {
         return Err(format!("Template script is not a file: {file}"));
     }
-    Ok(Some(candidate_canon))
+    Ok(Some(normalize_local_path(candidate_canon)))
 }
 
 fn extract(state: &Path, files: &[(&str, &str)]) -> io::Result<Scripts> {
@@ -847,13 +882,23 @@ mod tests {
         let override_file = repo_scripts.join("ralph-simplisticate.ps1");
         std::fs::write(
             &override_file,
-            "# custom override\nparam([switch]$Autopilot)\n",
+            "# ralph-simplisticate.ps1 — Custom repo simplifier.\nparam([switch]$Autopilot)\n$customPrompt = @'\nRepo custom prompt\n'@\n",
         )
         .unwrap();
         let resolved = bundled
             .resolve_template(Some(repo.path()), "ralph-simplisticate.ps1")
             .unwrap();
-        assert_eq!(resolved, override_file.canonicalize().unwrap());
+        assert_eq!(
+            resolved,
+            normalize_local_path(override_file.canonicalize().unwrap())
+        );
+        #[cfg(windows)]
+        assert!(!resolved.to_string_lossy().starts_with("\\\\?\\"));
+        let meta = bundled
+            .template_for_repository(Some(repo.path()), "ralph-simplisticate.ps1")
+            .unwrap();
+        assert_eq!(meta.description, "Custom repo simplifier");
+        assert_eq!(meta.default_prompt.as_deref(), Some("Repo custom prompt"));
 
         // 3. Other templates without an override still fall back to bundled.
         let other = bundled
@@ -867,7 +912,10 @@ mod tests {
         let custom = bundled
             .resolve_template(Some(repo.path()), "ralph-custom-check.ps1")
             .unwrap();
-        assert_eq!(custom, custom_file.canonicalize().unwrap());
+        assert_eq!(
+            custom,
+            normalize_local_path(custom_file.canonicalize().unwrap())
+        );
 
         // 5. Bound/no-repo calls ignore repo-local overrides and use bundled only.
         assert_eq!(

@@ -674,6 +674,7 @@ mod tests {
             base: None,
             bound: None,
             script: folder.join("ralph.ps1"),
+            ralph_script: None,
             arguments: vec![],
             directory: folder.to_path_buf(),
             path: Default::default(),

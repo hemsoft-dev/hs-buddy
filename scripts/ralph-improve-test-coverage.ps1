@@ -4,12 +4,16 @@ param(
     [switch]$Autopilot,
     [switch]$NoAudio,
     [switch]$SkipReview,
+    [switch]$MergeWhenClean,
     [string]$Model,
     [string]$Provider,
     [string]$ReviewProduct,
     [string]$ReviewMode,
     [string[]]$Agents,
     [string]$WorkUntil,
+    [int]$Max,
+    [string]$Branch,
+    [string]$Prompt,
     [switch]$Once,
     [switch]$Help
 )
@@ -54,6 +58,7 @@ $passThru = @{}
 if ($Autopilot) { $passThru['Autopilot'] = $true }
 if ($NoAudio) { $passThru['NoAudio'] = $true }
 if ($SkipReview) { $passThru['SkipReview'] = $true }
+if ($MergeWhenClean) { $passThru['MergeWhenClean'] = $true }
 if ($Model) { $passThru['Model'] = $Model }
 if ($Provider) { $passThru['Provider'] = $Provider }
 if ($ReviewProduct) { $passThru['ReviewProduct'] = $ReviewProduct }
@@ -126,7 +131,10 @@ This file serves as a living record so improvements are visible across runs and 
 
 CRITICAL: Every change must leave tests green. Run 'bun run test:coverage' after each round of changes to verify coverage did not regress and all tests pass.
 '@
-& $_ralph -Prompt $coveragePrompt -Branch "feature/increase-coverage" -CleanupWorktree -Max 20 @passThru
+$effectivePrompt = if ($Prompt) { $Prompt } else { $coveragePrompt }
+$effectiveBranch = if ($Branch) { $Branch } else { "feature/increase-coverage" }
+$effectiveMax = if ($Max -gt 0) { $Max } else { 20 }
+& $_ralph -Prompt $effectivePrompt -Branch $effectiveBranch -CleanupWorktree -Max $effectiveMax @passThru
 if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }

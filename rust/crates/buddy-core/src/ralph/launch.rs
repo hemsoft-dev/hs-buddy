@@ -354,6 +354,11 @@ pub struct Plan {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bound: Option<BoundPlan>,
     pub script: PathBuf,
+    /// Bundled `ralph.ps1` exposed as `function global:ralph` inside the
+    /// `-NoProfile` launcher so repo-local template scripts calling
+    /// `Get-Command ralph` resolve Buddy's `ralph.ps1` without a profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ralph_script: Option<PathBuf>,
     /// Everything after `-File <script>`.
     pub arguments: Vec<String>,
     pub directory: PathBuf,
@@ -396,11 +401,21 @@ impl Plan {
                 call.push_str(&quoted(argument));
             }
         }
+        let ralph_helper = self
+            .ralph_script
+            .as_ref()
+            .map(|ralph| {
+                format!(
+                    "function global:ralph {{ & {} @args }}\n",
+                    quoted(&ralph.to_string_lossy())
+                )
+            })
+            .unwrap_or_default();
         // `$?` is false only when the script itself ends with a non-zero `exit`. A script
         // that ends normally succeeded, even if a native command it handled failed last
         // and left its code in $LASTEXITCODE.
         format!(
-            "# Written by Buddy for this run.\n[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n$global:LASTEXITCODE = 0\n{call}\nif ($?) {{ exit 0 }}\nif ($LASTEXITCODE) {{ exit $LASTEXITCODE }}\nexit 1\n"
+            "# Written by Buddy for this run.\n[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n$global:LASTEXITCODE = 0\n{ralph_helper}{call}\nif ($?) {{ exit 0 }}\nif ($LASTEXITCODE) {{ exit $LASTEXITCODE }}\nexit 1\n"
         )
     }
 
@@ -671,6 +686,24 @@ impl Launch {
         launch
     }
 
+    /// Effective prompt for `resolved_script`. When a template resolves to a
+    /// repo-local override and the launch still holds the unedited bundled
+    /// default prompt, omit it so the repo-local script uses its own prompt.
+    pub fn effective_prompt(&self, scripts: &Scripts, resolved_script: &Path) -> String {
+        if let Script::Template(file) = &self.script {
+            let bundled = scripts.path(&format!("scripts/{file}"));
+            if resolved_script != bundled
+                && scripts
+                    .bundled_template(file)
+                    .and_then(|template| template.default_prompt)
+                    .is_some_and(|bundled_prompt| bundled_prompt == self.prompt)
+            {
+                return String::new();
+            }
+        }
+        self.prompt.clone()
+    }
+
     /// Checks every input against the catalog and the scripts folder.
     pub fn validate(
         &self,
@@ -820,8 +853,11 @@ impl Launch {
             return Err("The prompt must be under 64 KB.".into());
         }
         let declared = declared_parameters(&text);
-        // PowerShell refuses a parameter the script does not declare, so Electron's launch
-        // failed there; native says which option the chosen script lacks before starting.
+        let is_template = matches!(self.script, Script::Template(_));
+        let effective_prompt = self.effective_prompt(scripts, &script);
+        // PowerShell refuses a parameter the script does not declare, and a
+        // repo-local template override must not silently discard requested
+        // launch inputs (iterations, branch, prompt, model, provider, agents).
         for (chosen, parameter, option) in [
             (!self.work_until.is_empty(), "WorkUntil", "Work until"),
             (self.skip_review, "SkipReview", "Skip review"),
@@ -830,6 +866,28 @@ impl Launch {
                 self.merge && matches!(self.script, Script::Ralph | Script::Template(_)),
                 "MergeWhenClean",
                 "Merge the PR when clean",
+            ),
+            (is_template, "Max", "Work iterations"),
+            (
+                is_template && !self.branch.is_empty(),
+                "Branch",
+                "Branch prefix",
+            ),
+            (
+                is_template && !effective_prompt.trim().is_empty(),
+                "Prompt",
+                "Prompt",
+            ),
+            (is_template && !self.model.is_empty(), "Model", "Model"),
+            (
+                is_template && !self.provider.is_empty(),
+                "Provider",
+                "Provider",
+            ),
+            (
+                is_template && (!self.dev_agent.is_empty() || !self.review_agents.is_empty()),
+                "Agents",
+                "Agents",
             ),
         ] {
             if chosen && !declared.contains(parameter) {
@@ -1352,6 +1410,7 @@ mod tests {
             base: None,
             bound: None,
             script: PathBuf::from("D:/scripts/it's/ralph.ps1"),
+            ralph_script: None,
             arguments: [
                 "-Autopilot",
                 "-Branch",
@@ -1521,11 +1580,60 @@ mod tests {
         launch.merge = false;
         let (override_path, _) = launch.validate(&catalog, &scripts).unwrap();
         assert_eq!(
-            override_path,
-            repo_scripts
-                .join("ralph-simplisticate.ps1")
-                .canonicalize()
-                .unwrap()
+            override_path.file_name().unwrap(),
+            "ralph-simplisticate.ps1"
+        );
+        assert!(
+            override_path.starts_with(
+                repository
+                    .path()
+                    .canonicalize()
+                    .unwrap()
+                    .to_string_lossy()
+                    .trim_start_matches("\\\\?\\")
+            )
+        );
+
+        // Repo-local override without -Branch or -Prompt refuses explicit branch/prompt
+        // rather than silently discarding them, while ignoring an unedited bundled default prompt.
+        let bundled_prompt = scripts
+            .bundled_template("ralph-simplisticate.ps1")
+            .unwrap()
+            .default_prompt
+            .unwrap();
+        launch.prompt = bundled_prompt;
+        assert_eq!(launch.effective_prompt(&scripts, &override_path), "");
+        assert!(launch.validate(&catalog, &scripts).is_ok());
+
+        launch.prompt = "User edited prompt".into();
+        assert!(
+            launch
+                .validate(&catalog, &scripts)
+                .unwrap_err()
+                .contains("-Prompt")
+        );
+        launch.prompt.clear();
+        launch.branch = "feature/custom".into();
+        assert!(
+            launch
+                .validate(&catalog, &scripts)
+                .unwrap_err()
+                .contains("-Branch")
+        );
+        launch.branch.clear();
+
+        // A repo-local template without -Max is refused because Buddy cannot enforce iterations.
+        std::fs::write(
+            repo_scripts.join("ralph-no-max.ps1"),
+            "param([switch]$Autopilot)\n",
+        )
+        .unwrap();
+        launch.script = Script::Template("ralph-no-max.ps1".into());
+        assert!(
+            launch
+                .validate(&catalog, &scripts)
+                .unwrap_err()
+                .contains("-Max")
         );
 
         // Ralph Issues and Ralph PR still reject repeat cycles > 1.
