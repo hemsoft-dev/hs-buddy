@@ -10,6 +10,7 @@ param(
     [switch]$Autopilot,
     [switch]$NoAudio,
     [switch]$SkipReview,
+    [switch]$MergeWhenClean,
     [string]$Model,
     [string]$Provider,
     [string[]]$Agents,
@@ -38,6 +39,7 @@ if ($Help) {
     Write-Host "  -Autopilot             Enable autopilot mode (auto-merge PRs)"
     Write-Host "  -NoAudio               Suppress audio feedback"
     Write-Host "  -SkipReview            Skip Copilot PR review requests"
+    Write-Host "  -MergeWhenClean        Merge the PR when checks and reviews are clean"
     Write-Host "  -Once                  Run only one work iteration"
     Write-Host "  -Help                  Show this help message"
     Write-Host ""
@@ -107,6 +109,7 @@ $passThru = @{}
 if ($Autopilot) { $passThru['Autopilot'] = $true }
 if ($NoAudio) { $passThru['NoAudio'] = $true }
 if ($SkipReview) { $passThru['SkipReview'] = $true }
+if ($MergeWhenClean) { $passThru['MergeWhenClean'] = $true }
 if ($Model) { $passThru['Model'] = $Model }
 if ($Provider) { $passThru['Provider'] = $Provider }
 if ($Agents) { $passThru['Agents'] = $Agents }

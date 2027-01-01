@@ -145,6 +145,8 @@ pub(super) enum Page {
 pub struct RalphView {
     script_columns: u16,
     expanded: [bool; 3],
+    /// Auto-expands the Runs sidebar section once when runs first appear.
+    auto_expanded_runs: bool,
     store: Option<Arc<Mutex<Store>>>,
     /// `native-ralph/runs`, for showing log paths without locking the store.
     runs_root: Option<PathBuf>,
@@ -200,6 +202,7 @@ impl RalphView {
         Self {
             script_columns: 1,
             expanded: [false, true, false],
+            auto_expanded_runs: false,
             store: None,
             runs_root: None,
             executable: std::env::current_exe().ok(),
@@ -335,6 +338,11 @@ impl RalphView {
         let mut changed = !self.loaded || runs != self.runs;
         self.loaded = true;
         self.runs = runs;
+        if !self.runs.is_empty() && !self.auto_expanded_runs {
+            self.auto_expanded_runs = true;
+            self.expanded[2] = true;
+            changed = true;
+        }
         let output = output
             .filter(|(id, _)| self.detail_id().as_ref() == Some(id))
             .map(|(_, output)| output);

@@ -41,14 +41,15 @@ impl Script {
     pub fn uses_iterations(&self) -> bool {
         !matches!(self, Self::Pr)
     }
-    /// Only a Ralph Loop can merge its pull request (`-MergeWhenClean`), and a further
-    /// cycle builds on the previous one only once that pull request is merged.
+    /// Ralph Loop and template scripts can merge their pull request
+    /// (`-MergeWhenClean`), so further repeat cycles build cleanly on each
+    /// merged pull request.
     pub fn uses_cycles(&self) -> bool {
-        matches!(self, Self::Ralph)
+        matches!(self, Self::Ralph | Self::Template(_))
     }
     /// The scripts that can merge their pull request when it is clean.
     pub fn can_merge(&self) -> bool {
-        matches!(self, Self::Ralph | Self::Pr)
+        matches!(self, Self::Ralph | Self::Pr | Self::Template(_))
     }
 }
 
@@ -718,15 +719,17 @@ impl Launch {
                 return Err(super::binding::BindingError::MissingIdentity.into());
             }
         }
-        if let Script::Template(file) = &self.script
-            && !scripts
-                .templates()
-                .iter()
-                .any(|template| &template.file == file)
-        {
-            return Err(format!("Template script not found: {file}"));
-        }
-        let script = scripts.path(&self.script.relative_path());
+        let script = match &self.script {
+            Script::Template(file) => {
+                // GitHub-bound runs always execute bundled scripts inside an isolated clone.
+                let repo = self
+                    .github_binding
+                    .is_none()
+                    .then_some(repository.as_path());
+                scripts.resolve_template(repo, file)?
+            }
+            _ => scripts.path(&self.script.relative_path()),
+        };
         let text = std::fs::read_to_string(&script)
             .map_err(|_| format!("Script not found: {}", script.display()))?;
         if !self.provider.is_empty() && catalog.provider(&self.provider).is_none() {
@@ -823,6 +826,11 @@ impl Launch {
             (!self.work_until.is_empty(), "WorkUntil", "Work until"),
             (self.skip_review, "SkipReview", "Skip review"),
             (self.no_pr, "NoPR", "No pull request"),
+            (
+                self.merge && matches!(self.script, Script::Ralph | Script::Template(_)),
+                "MergeWhenClean",
+                "Merge the PR when clean",
+            ),
         ] {
             if chosen && !declared.contains(parameter) {
                 return Err(format!(
@@ -927,7 +935,7 @@ impl Launch {
                     // A merge Buddy was asked for that did not happen is a failed run.
                     add("RequireMerge", None);
                 }
-                Script::Ralph => add("MergeWhenClean", None),
+                Script::Ralph | Script::Template(_) => add("MergeWhenClean", None),
                 _ => {}
             }
         } else if self.auto_approve && self.script == Script::Pr {
@@ -1451,7 +1459,7 @@ mod tests {
     }
 
     #[test]
-    fn repeat_cycles_need_merging_and_only_ralph_loops_repeat() {
+    fn repeat_cycles_need_merging_and_work_for_ralph_and_templates() {
         let repository = repository();
         let scripts = scripts();
         let catalog = scripts.catalog().unwrap();
@@ -1465,7 +1473,64 @@ mod tests {
         );
         launch.merge = true;
         assert!(launch.validate(&catalog, &scripts).is_ok());
+
+        // Bundled templates support Repeat Cycles 1..50 under the same merge safety rules.
         launch.script = Script::Template("ralph-simplisticate.ps1".into());
+        launch.cycles = 50;
+        let (path, declared) = launch.validate(&catalog, &scripts).unwrap();
+        assert_eq!(path, scripts.path("scripts/ralph-simplisticate.ps1"));
+        assert!(declared.contains("MergeWhenClean"));
+        let args = launch.arguments(&declared, None);
+        assert!(args.contains(&"-MergeWhenClean".into()));
+
+        // Templates still require merge=true when cycles > 1, and reject cycles > 50.
+        launch.merge = false;
+        assert!(
+            launch
+                .validate(&catalog, &scripts)
+                .unwrap_err()
+                .starts_with("Repeat cycles build on each merged pull request.")
+        );
+        launch.merge = true;
+        launch.cycles = 51;
+        assert!(
+            launch
+                .validate(&catalog, &scripts)
+                .unwrap_err()
+                .starts_with("Repeat cycles must be")
+        );
+
+        // A repo-local template without -MergeWhenClean cannot run with merge or repeat cycles.
+        let repo_scripts = repository.path().join("scripts");
+        std::fs::create_dir(&repo_scripts).unwrap();
+        std::fs::write(
+            repo_scripts.join("ralph-simplisticate.ps1"),
+            "param([switch]$Autopilot, [int]$Max)\n",
+        )
+        .unwrap();
+        launch.cycles = 2;
+        launch.merge = true;
+        assert!(
+            launch
+                .validate(&catalog, &scripts)
+                .unwrap_err()
+                .contains("-MergeWhenClean")
+        );
+        // Single-cycle without merge runs the repo-local override cleanly.
+        launch.cycles = 1;
+        launch.merge = false;
+        let (override_path, _) = launch.validate(&catalog, &scripts).unwrap();
+        assert_eq!(
+            override_path,
+            repo_scripts
+                .join("ralph-simplisticate.ps1")
+                .canonicalize()
+                .unwrap()
+        );
+
+        // Ralph Issues and Ralph PR still reject repeat cycles > 1.
+        launch.script = Script::Issues;
+        launch.cycles = 2;
         assert!(
             launch
                 .validate(&catalog, &scripts)
