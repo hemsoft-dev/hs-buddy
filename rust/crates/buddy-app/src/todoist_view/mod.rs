@@ -59,8 +59,6 @@ pub struct TodoistView {
     pane: Pane,
     collapsed_days: HashSet<String>,
     project: Option<Id>,
-    task_page: usize,
-    project_page: usize,
     editor: Option<editor::Editor>,
     /// Inline day-section quick-add input (`+` button on Today / Upcoming day headers).
     inline_add: Option<(jiff::civil::Date, Entity<InputState>)>,
@@ -88,8 +86,7 @@ impl TodoistView {
             InputState::new(window, cx).placeholder("Task name, description, label or project")
         });
         for input in [&token, &filter] {
-            cx.subscribe(input, |this, _, _: &InputEvent, cx| {
-                this.task_page = 0;
+            cx.subscribe(input, |_, _, _: &InputEvent, cx| {
                 cx.notify();
             })
             .detach();
@@ -118,8 +115,6 @@ impl TodoistView {
             pane: Pane::Today,
             collapsed_days: HashSet::new(),
             project: None,
-            task_page: 0,
-            project_page: 0,
             editor: None,
             inline_add: None,
             delete_target: None,
@@ -468,8 +463,6 @@ impl TodoistView {
                         this.connection_form = false;
                         this.clear_token = true;
                         this.day_refresh_attempted = None;
-                        this.task_page = 0;
-                        this.project_page = 0;
                         this.error = problem;
                     }
                     Ok(Ok(None)) => {
@@ -547,7 +540,6 @@ impl TodoistView {
                         if result.is_ok() && let Some((pane, project)) = navigation {
                             this.pane = pane;
                             this.project = project;
-                            this.task_page = 0;
                             this.delete_target = None;
                         }
                         if submitted && (result.is_ok() || planner.pending().is_some()) {
@@ -993,7 +985,6 @@ impl TodoistView {
                 entity.update(cx, |view, cx| {
                     view.pane = pane;
                     view.project = project.clone();
-                    view.task_page = 0;
                     cx.notify();
                 });
             }),

@@ -25,6 +25,9 @@ mod rerun;
 #[path = "results_tests.rs"]
 mod tests;
 
+/// Maximum batch size validated by `copilot_backend::history` (25 rows per fetch).
+const RESULTS_BATCH_SIZE: u8 = 25;
+
 #[derive(Clone, Copy)]
 enum Loading {
     List(uuid::Uuid),
@@ -318,11 +321,14 @@ impl ResultsView {
         self.list_error = None;
         self.list_ticket = uuid::Uuid::new_v4();
         let ticket = self.list_ticket;
+        let append = !newest && cursor.is_some();
         self.run(
             cx,
             Loading::List(ticket),
             async move {
-                let page = backend.history(cursor.as_deref(), 10, &filter).await?;
+                let page = backend
+                    .history(cursor.as_deref(), RESULTS_BATCH_SIZE, &filter)
+                    .await?;
                 let page = if page.can_append() {
                     page
                 } else {
@@ -341,15 +347,7 @@ impl ResultsView {
                 this.initialized = true;
                 match result {
                     Ok(page) => {
-                        this.shown_filter = shown_filter;
-                        this.rows = page.rows;
-                        this.next = Some(page.continue_cursor);
-                        this.done = page.is_done;
-                        this.skipped = page.skipped;
-                        this.selected = None;
-                        this.selected_id = None;
-                        this.detail_error = None;
-                        this.delete_confirm = false;
+                        this.apply_history_page(shown_filter, page, append);
                         this.schedule_live_refresh(cx);
                     }
                     Err(error) => {
@@ -362,6 +360,33 @@ impl ResultsView {
             },
         );
         cx.notify();
+    }
+    fn apply_history_page(
+        &mut self,
+        shown_filter: HistoryFilter,
+        page: buddy_core::copilot_results::summaries::Page<ResultSummary>,
+        append: bool,
+    ) {
+        self.shown_filter = shown_filter;
+        if append {
+            let mut seen: std::collections::HashSet<String> =
+                self.rows.iter().map(|r| r.id.clone()).collect();
+            for row in page.rows {
+                if seen.insert(row.id.clone()) {
+                    self.rows.push(row);
+                }
+            }
+            self.skipped = self.skipped.saturating_add(page.skipped);
+        } else {
+            self.rows = page.rows;
+            self.skipped = page.skipped;
+            self.selected = None;
+            self.selected_id = None;
+            self.detail_error = None;
+            self.delete_confirm = false;
+        }
+        self.next = Some(page.continue_cursor);
+        self.done = page.is_done;
     }
     fn filter(&mut self, filter: HistoryFilter, cx: &mut Context<Self>) {
         if self.busy() {
@@ -826,24 +851,33 @@ impl Render for ResultsView {
         }
         let paging = h_flex()
             .flex_wrap()
+            .items_center()
             .gap_2()
             .child(
                 Button::new("copilot-results-newest")
-                    .label("Newest results")
+                    .label("Refresh")
                     .disabled(self.busy())
                     .on_click(cx.listener(|this, _, _, cx| this.load(true, cx))),
             )
-            .child(
+            .children((!self.done && self.next.is_some()).then(|| {
                 Button::new("copilot-results-older")
-                    .label("Older results")
-                    .disabled(self.busy() || self.done || self.next.is_none())
-                    .on_click(cx.listener(|this, _, _, cx| this.load(false, cx))),
-            )
-            .child(
-                div()
-                    .text_color(muted)
-                    .child(format!("{} results on this page", self.rows.len())),
-            );
+                    .label("Load more")
+                    .disabled(self.busy())
+                    .on_click(cx.listener(|this, _, _, cx| this.load(false, cx)))
+            }))
+            .child(div().text_color(muted).child(if self.done {
+                format!(
+                    "{} {}",
+                    self.rows.len(),
+                    if self.rows.len() == 1 {
+                        "result"
+                    } else {
+                        "results"
+                    }
+                )
+            } else {
+                format!("{} results loaded", self.rows.len())
+            }));
         let mut list = v_flex()
             .id("copilot-results-list")
             .w(zpx(260.0))

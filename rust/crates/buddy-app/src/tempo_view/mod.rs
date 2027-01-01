@@ -83,7 +83,6 @@ pub struct TempoView {
     from: Entity<InputState>,
     to: Entity<InputState>,
     pane: Pane,
-    page: usize,
     initialized: bool,
     busy: bool,
     generation: uuid::Uuid,
@@ -146,7 +145,6 @@ impl TempoView {
             from: cx.new(|cx| InputState::new(window, cx).placeholder("YYYY-MM-DD")),
             to: cx.new(|cx| InputState::new(window, cx).placeholder("YYYY-MM-DD")),
             pane,
-            page: 0,
             initialized: false,
             busy: false,
             generation: uuid::Uuid::new_v4(),
@@ -256,7 +254,7 @@ impl TempoView {
                             this.editor_binding=Some(connection.binding());
                             this.set_notice(Tone::Warning,"Connection checked. Your draft was retained. Look up its issue and billing accounts again before saving.");
                         } else {this.editor_binding=None;}
-                        this.connection=Some(connection);this.saved=Some(true);this.connection_form=false;this.clear_credentials=true;this.populate_range=true;this.scroll_to_today=true;this.page=0;
+                        this.connection=Some(connection);this.saved=Some(true);this.connection_form=false;this.clear_credentials=true;this.populate_range=true;this.scroll_to_today=true;
                         // The recheck dropped the old connection's catalog.
                         // A draft that never looked up its issue reads it
                         // again, as when it opened.

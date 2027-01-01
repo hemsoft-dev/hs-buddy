@@ -200,7 +200,6 @@ impl TempoView {
         self.populate_range = true;
         self.scroll_to_today = true;
         self.cell_filter = None;
-        self.page = 0;
     }
     pub(super) fn operate(&mut self, operation: Operation, cx: &mut Context<Self>) {
         #[cfg(test)]
@@ -283,7 +282,6 @@ impl TempoView {
                 self.set_notice(tone, message);
                 self.populate_range = true;
                 self.scroll_to_today = true;
-                self.page = 0;
                 self.cell_filter = None;
             }
             Ok(Update::CopyReady(plan)) => {

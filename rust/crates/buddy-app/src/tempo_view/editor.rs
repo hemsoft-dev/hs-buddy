@@ -21,6 +21,9 @@ mod keyboard_tests;
 mod state_model_tests;
 use gpui_kit::component::input::{InputEvent, TextareaState};
 
+/// Debounce delay before auto-looking up a typed Jira issue key (matches Electron's 400 ms).
+pub(super) const AUTO_LOOKUP_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(400);
+
 pub(super) struct Editor {
     pub id: uuid::Uuid,
     pub original: Option<Worklog>,
@@ -166,6 +169,9 @@ impl Editor {
                 }
                 InputEvent::Change if is_create => {
                     this.schedule_issue_lookup(cx);
+                }
+                InputEvent::Blur if is_create => {
+                    this.trigger_immediate_issue_lookup(cx);
                 }
                 _ => {}
             }
@@ -533,9 +539,7 @@ impl TempoView {
         let token = editor.lookup_debounce;
         let editor_id = editor.id;
         cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(600))
-                .await;
+            cx.background_executor().timer(AUTO_LOOKUP_DEBOUNCE).await;
             let _ = this.update(cx, |this, cx| {
                 let matches = this.editor.as_ref().is_some_and(|editor| {
                     editor.id == editor_id
@@ -548,6 +552,27 @@ impl TempoView {
             });
         })
         .detach();
+    }
+
+    /// Leaving the issue field with a valid key kicks off the non-blocking
+    /// lookup right away instead of waiting out the remainder of the debounce.
+    fn trigger_immediate_issue_lookup(&mut self, cx: &mut Context<Self>) {
+        if !cx.has_global::<Runtime>() || self.connection.is_none() || self.busy {
+            return;
+        }
+        let Some(editor) = &mut self.editor else {
+            return;
+        };
+        if editor.original.is_some() || editor.has_current_issue(cx) {
+            return;
+        }
+        let query = editor.issue.read(cx).value().to_string();
+        if !looks_like_issue_key(&query) {
+            return;
+        }
+        editor.invalidate_auto_lookup();
+        let editor_id = editor.id;
+        self.background_lookup_editor(editor_id, query, cx);
     }
 
     fn cancel_editor(&mut self, editor_id: uuid::Uuid, cx: &mut Context<Self>) -> bool {
@@ -1033,5 +1058,6 @@ mod tests {
         assert!(looks_like_issue_key("12345"));
         assert!(!looks_like_issue_key("FIX-"));
         assert!(!looks_like_issue_key("hello"));
+        assert_eq!(AUTO_LOOKUP_DEBOUNCE, std::time::Duration::from_millis(400));
     }
 }

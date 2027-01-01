@@ -600,8 +600,8 @@ def qualify(executable, output, session, version, source, backend):
                     ('wait_scroll_text', 'Show all worklogs', 'Load date range'),
                     ('capture', 'filtered-cell-dark'), ('click', 'Show all worklogs'),
                     ('wheel', -7200),
-                    ('wait_scroll_text', 'Next rows', 'Load date range'), ('click', 'Next rows'),
-                    ('wait_text', 'page 2'), ('capture', 'second-page-dark'),
+                    ('wait_scroll_text', 'Synthetic page row 21', 'Load date range'),
+                    ('capture', 'second-page-dark'),
                 ])
                 if require_writes(api, 0)['records'] != initial['records']:
                     raise RuntimeError('Read-only grid and filtered Timeline navigation changed worklogs')

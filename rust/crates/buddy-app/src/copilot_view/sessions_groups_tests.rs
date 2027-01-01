@@ -215,11 +215,9 @@ fn grouping_controls_are_reachable_by_pointer_and_keyboard_without_changing_sele
             view.loaded_source = None;
             view.selected = None;
             view.detail = None;
-            view.page = 8;
         });
         (destination.restore)(window, cx);
         let state = view.read(cx);
-        assert_eq!(state.page, 0);
         assert_eq!(state.groups.groups.len(), 2);
         assert_eq!(state.selected, Some(2));
         assert_eq!(
@@ -320,4 +318,37 @@ fn buckets_are_fixed_at_scan_time_like_electrons_memoized_groups() {
     assert_eq!(groups.page(0, 20)[1], Row::Bucket(DateBucket::Today));
     groups.reconcile(&scan.sessions, true, &tomorrow);
     assert_eq!(groups.page(0, 20)[1], Row::Bucket(DateBucket::Yesterday));
+}
+
+#[test]
+fn all_rows_returns_every_workspace_bucket_and_session_past_old_twenty_row_cap() {
+    let midnight = now().start_of_day().unwrap().timestamp().as_millisecond() as u64;
+    let items: Vec<(String, String, u64)> = (0..26)
+        .map(|i| {
+            (
+                if i < 13 { "ws-a" } else { "ws-b" }.to_owned(),
+                format!("sess-{i:02}"),
+                midnight + (i as u64 + 1) * 1000,
+            )
+        })
+        .collect();
+    let refs: Vec<(&str, &str, u64)> = items
+        .iter()
+        .map(|(w, s, t)| (w.as_str(), s.as_str(), *t))
+        .collect();
+    let (_temp, _root, scan) = fixture(&refs);
+    let mut groups = Groups::default();
+    groups.reconcile(&scan.sessions, false, &now());
+    let rows = groups.all_rows();
+    let session_count = rows
+        .iter()
+        .filter(|row| matches!(row, Row::Session(_)))
+        .count();
+    let group_count = rows
+        .iter()
+        .filter(|row| matches!(row, Row::Group(_)))
+        .count();
+    assert_eq!(group_count, 2);
+    assert_eq!(session_count, 26);
+    assert!(rows.len() > 26);
 }

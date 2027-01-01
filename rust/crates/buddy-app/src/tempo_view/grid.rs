@@ -138,7 +138,6 @@ impl TempoView {
                 [_, ..] => {
                     self.cell_filter = Some((date, issue));
                     self.pane = Pane::Timeline;
-                    self.page = 0;
                     cx.notify();
                 }
                 _ => {}

@@ -96,6 +96,12 @@ impl Groups {
         }
         rows
     }
+    /// All visible workspace groups, date bucket headings, and expanded sessions
+    /// in continuous scroll order without a small fixed page cap.
+    pub fn all_rows(&self) -> Vec<Row> {
+        self.with_headings(self.rows())
+    }
+    #[cfg(test)]
     pub fn row_count(&self) -> usize {
         self.groups.len()
             + self
@@ -106,6 +112,7 @@ impl Groups {
                 .map(|(_, group)| group.sessions.len())
                 .sum::<usize>()
     }
+    #[cfg(test)]
     pub fn page(&self, page: usize, size: usize) -> Vec<Row> {
         let rows = self.rows();
         let start = page.saturating_mul(size).min(rows.len());

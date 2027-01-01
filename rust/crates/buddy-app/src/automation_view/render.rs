@@ -14,9 +14,19 @@ use gpui_kit::{AnyElement, App, SharedString};
 
 use super::*;
 
-pub(super) const PAGE: usize = 8;
-/// Long outputs show their end, where results and errors usually are.
+/// Preview length for long run outputs before the user clicks "Show full output".
 const OUTPUT_LIMIT: usize = 16 * 1024;
+
+/// Minute options offered by the Cron Builder dropdown (all `00..59` minutes).
+pub(super) fn cron_minute_options(frequency: CronFrequency) -> Vec<u8> {
+    match frequency {
+        CronFrequency::Hourly
+        | CronFrequency::Daily
+        | CronFrequency::Weekly
+        | CronFrequency::Monthly => (0u8..60).collect(),
+        CronFrequency::Minute | CronFrequency::Custom => Vec::new(),
+    }
+}
 
 pub(super) fn phase_label(phase: Phase) -> &'static str {
     match phase {
@@ -146,10 +156,6 @@ pub(super) fn job_summary(job: &Job) -> String {
         summary.push('…');
     }
     summary
-}
-
-fn page_bounds(count: usize, page: usize) -> usize {
-    page.min(count.saturating_sub(1) / PAGE)
 }
 
 impl AutomationView {
@@ -1039,6 +1045,7 @@ impl AutomationView {
                 }
                 if show_minute {
                     let cur_min = builder.minute;
+                    let minutes = cron_minute_options(builder.frequency);
                     let view = cx.entity().downgrade();
                     picker_row = picker_row.child(
                         Button::new("automation-cron-minute")
@@ -1046,7 +1053,9 @@ impl AutomationView {
                             .label(format!("Min: :{:02}", cur_min))
                             .disabled(busy)
                             .dropdown_menu(move |mut menu, _, _| {
-                                for m in (0u8..60).step_by(5) {
+                                menu = menu.scrollable(true).max_h(gpui_kit::px(280.));
+                                for m in &minutes {
+                                    let m = *m;
                                     let view = view.clone();
                                     menu = menu.item(
                                         PopupMenuItem::new(format!(":{m:02}"))
@@ -1316,55 +1325,6 @@ impl AutomationView {
         )
     }
 
-    fn pager(
-        &self,
-        id: &'static str,
-        count: usize,
-        page: usize,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        if count <= PAGE {
-            return None;
-        }
-        let pages = count.div_ceil(PAGE);
-        let jobs = id == "automation-jobs";
-        Some(
-            h_flex()
-                .gap_2()
-                .items_center()
-                .child(
-                    Button::new((id, 0usize))
-                        .label("Previous")
-                        .disabled(page == 0)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let target = if jobs {
-                                &mut this.job_page
-                            } else {
-                                &mut this.page
-                            };
-                            *target = page.saturating_sub(1);
-                            cx.notify();
-                        })),
-                )
-                .child(div().child(format!("Page {} of {pages}", page + 1)))
-                .child(
-                    Button::new((id, 1usize))
-                        .label("Next")
-                        .disabled(page + 1 >= pages)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let target = if jobs {
-                                &mut this.job_page
-                            } else {
-                                &mut this.page
-                            };
-                            *target = page + 1;
-                            cx.notify();
-                        })),
-                )
-                .into_any_element(),
-        )
-    }
-
     fn row(index: usize, prefix: &'static str, cx: &App) -> gpui_kit::Div {
         v_flex()
             .debug_selector(move || format!("{prefix}-{index}"))
@@ -1388,7 +1348,6 @@ impl AutomationView {
             })
             .cloned()
             .collect();
-        let page = page_bounds(jobs.len(), self.job_page);
         let mut list = v_flex().gap_3();
         if jobs.is_empty() {
             list = list.child(
@@ -1402,7 +1361,7 @@ impl AutomationView {
             );
         }
         let locked = self.locked() || self.form.is_some();
-        for (index, job) in jobs.iter().skip(page * PAGE).take(PAGE).enumerate() {
+        for (index, job) in jobs.iter().enumerate() {
             let schedules = self
                 .snapshot
                 .schedules
@@ -1566,8 +1525,7 @@ impl AutomationView {
             }
             list = list.child(row);
         }
-        list.children(self.pager("automation-jobs", jobs.len(), page, cx))
-            .into_any_element()
+        list.into_any_element()
     }
 
     /// A schedule's summary and actions; the list adds Details, the detail
@@ -1713,7 +1671,6 @@ impl AutomationView {
             })
             .cloned()
             .collect();
-        let page = page_bounds(schedules.len(), self.page);
         let mut list = v_flex().gap_3();
         if self.snapshot.schedules.is_empty() {
             return self.render_forecast(cx);
@@ -1725,13 +1682,11 @@ impl AutomationView {
                     .child("No schedules match the filter."),
             );
         }
-        for (index, schedule) in schedules.iter().skip(page * PAGE).take(PAGE).enumerate() {
+        for (index, schedule) in schedules.iter().enumerate() {
             let row = self.schedule_row(index, schedule, cx);
             list = list.child(row);
         }
-        list.children(self.pager("automation-schedules", schedules.len(), page, cx))
-            .child(self.render_forecast(cx))
-            .into_any_element()
+        list.child(self.render_forecast(cx)).into_any_element()
     }
 
     /// Electron's `ViewModeToggle`: Card view and List view, the chosen one selected.
@@ -1760,9 +1715,10 @@ impl AutomationView {
             .into_any_element()
     }
 
-    /// The run's output as Show output reveals it: the end of stdout and stderr, live for
-    /// the active run.
-    fn render_run_output(&self, run: &Run, cx: &App) -> gpui_kit::Div {
+    /// The run's output as Show output reveals it: trailing 16 KB preview by
+    /// default for large outputs, with an explicit "Show full output" expansion
+    /// so earlier bytes are never dropped.
+    fn render_run_output(&self, run: &Run, cx: &mut Context<Self>) -> gpui_kit::Div {
         let live = self
             .snapshot
             .output
@@ -1770,7 +1726,15 @@ impl AutomationView {
             .filter(|(id, _)| id == &run.id)
             .map(|(_, text)| text.clone());
         let text = live.or_else(|| run_output(run)).unwrap_or_default();
-        let (shown, cut) = bounded_output(&text);
+        let expanded = self.expanded_outputs.contains(&run.id);
+        let (shown, cut) = if expanded {
+            (text.clone(), false)
+        } else {
+            bounded_output(&text)
+        };
+        let is_long = text.len() > OUTPUT_LIMIT;
+        let run_id_for_toggle = run.id.clone();
+        let total_size_label = buddy_core::data_cache::format_bytes(text.len() as u64);
         let completed = run
             .extra
             .get("completedAt")
@@ -1813,10 +1777,41 @@ impl AutomationView {
                             .child(SharedString::from(json)),
                     )
             }))
-            .children(cut.then(|| {
-                div()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Earlier output is not shown.")
+            .children(is_long.then(|| {
+                let run_id = run_id_for_toggle.clone();
+                h_flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(if cut {
+                                format!("Showing trailing 16 KB of {total_size_label}.")
+                            } else {
+                                format!("Showing full output ({total_size_label}).")
+                            }),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!(
+                            "automation-toggle-full-output-{}",
+                            run.id
+                        )))
+                        .small()
+                        .label(if cut {
+                            format!("Show full output ({total_size_label})")
+                        } else {
+                            "Show recent 16 KB".into()
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !this.expanded_outputs.remove(&run_id) {
+                                this.expanded_outputs.insert(run_id.clone());
+                            }
+                            cx.notify();
+                        })),
+                    )
             }))
             .child(if shown.is_empty() {
                 div()
@@ -1826,12 +1821,26 @@ impl AutomationView {
                     } else {
                         "No output."
                     }))
+                    .into_any_element()
+            } else if expanded {
+                div()
+                    .id(SharedString::from(format!(
+                        "automation-run-full-output-{}",
+                        run.id
+                    )))
+                    .max_h(zpx(480.))
+                    .overflow_y_scroll()
+                    .whitespace_normal()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .child(SharedString::from(shown))
+                    .into_any_element()
             } else {
                 // Shell output is data: show it in the theme's monospace face.
                 div()
                     .whitespace_normal()
                     .font_family(cx.theme().mono_font_family.clone())
                     .child(SharedString::from(shown))
+                    .into_any_element()
             })
     }
 
@@ -1845,7 +1854,12 @@ impl AutomationView {
     }
 
     pub(super) fn toggle_output(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.selected_run = (self.selected_run.as_deref() != Some(id)).then(|| id.to_owned());
+        if self.selected_run.as_deref() == Some(id) {
+            self.selected_run = None;
+            self.expanded_outputs.remove(id);
+        } else {
+            self.selected_run = Some(id.to_owned());
+        }
         cx.notify();
     }
 
@@ -2078,7 +2092,6 @@ impl AutomationView {
                         .on_click(move |_, _, cx| {
                             let _ = view.update(cx, |this, cx| {
                                 this.status_filter = None;
-                                this.page = 0;
                                 cx.notify();
                             });
                         }),
@@ -2091,7 +2104,6 @@ impl AutomationView {
                             .on_click(move |_, _, cx| {
                                 let _ = view.update(cx, |this, cx| {
                                     this.status_filter = Some(status);
-                                    this.page = 0;
                                     cx.notify();
                                 });
                             }),
@@ -2116,7 +2128,6 @@ impl AutomationView {
             })
             .cloned()
             .collect();
-        let page = page_bounds(runs.len(), self.page);
         let view = self.run_view(cx);
         // `RunList`'s header actions; the server keeps active runs.
         let mut list = v_flex().gap_3().child(
@@ -2145,7 +2156,7 @@ impl AutomationView {
                 "No runs match the filter."
             }));
         }
-        let shown = runs.iter().skip(page * PAGE).take(PAGE).enumerate();
+        let shown = runs.iter().enumerate();
         match view {
             ViewMode::Card => {
                 for (index, run) in shown {
@@ -2165,8 +2176,7 @@ impl AutomationView {
                 list = list.child(table);
             }
         }
-        list.children(self.pager("automation-history", runs.len(), page, cx))
-            .into_any_element()
+        list.into_any_element()
     }
 }
 

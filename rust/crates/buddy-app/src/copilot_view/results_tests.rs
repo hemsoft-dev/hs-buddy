@@ -455,3 +455,44 @@ fn a_pr_review_can_be_re_run_with_opt_in_read_only_repo_tools(cx: &mut gpui_kit:
         ]
     );
 }
+
+#[gpui_kit::test]
+fn saved_results_append_batches_continuously_without_dropping_earlier_rows_or_selection(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use buddy_core::copilot_results::summaries::parse_results;
+    let view = setup(cx);
+    let make_page = |start: usize, count: usize, done: bool, cursor: &str| {
+        let rows: Vec<_> = (start..start + count)
+            .map(|i| {
+                serde_json::json!({
+                    "_id": format!("res-{i}"),
+                    "promptPreview": format!("Prompt {i}"),
+                    "status": "completed",
+                    "categoryLabel": "general",
+                    "createdAt": 1700000000000.0 - (i as f64 * 1000.0),
+                    "hasOutput": true
+                })
+            })
+            .collect();
+        let wire = serde_json::json!({
+            "page": rows,
+            "isDone": done,
+            "continueCursor": cursor
+        });
+        parse_results(&serde_json::to_vec(&wire).unwrap()).unwrap()
+    };
+    cx.update(|cx| {
+        view.update(cx, |view, _| {
+            view.apply_history_page(HistoryFilter::All, make_page(0, 15, false, "c1"), false);
+            view.selected_id = Some("res-2".into());
+            // Second batch overlaps res-14 and appends res-15..res-29 without clearing selection.
+            view.apply_history_page(HistoryFilter::All, make_page(14, 16, true, ""), true);
+            assert_eq!(view.rows.len(), 30);
+            assert_eq!(view.rows.first().unwrap().id, "res-0");
+            assert_eq!(view.rows.last().unwrap().id, "res-29");
+            assert_eq!(view.selected_id.as_deref(), Some("res-2"));
+            assert!(view.done);
+        });
+    });
+}
