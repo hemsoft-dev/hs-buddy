@@ -43,6 +43,42 @@ struct CachedAccountUsage {
     billing: Option<BillingSnapshot>,
     codex: Option<UsageSnapshot>,
     error: Option<String>,
+    fetched_at: Option<Timestamp>,
+}
+
+fn format_timestamp_utc(ts: Timestamp) -> String {
+    ts.strftime("%Y-%m-%d %H:%M UTC").to_string()
+}
+
+fn plan_badge_label(account: &GitHubAccount, billing: Option<&BillingSnapshot>) -> &'static str {
+    if let Some(b) = billing {
+        match b.usage.seat_plan.as_str() {
+            "enterprise" => return "Enterprise",
+            "business" => return "Business",
+            _ => {}
+        }
+    }
+    if account.username.eq_ignore_ascii_case(&account.org) || account.org.trim().is_empty() {
+        "Individual"
+    } else {
+        "Org Pool"
+    }
+}
+
+fn format_fetched_badge(
+    fetched_at: Option<Timestamp>,
+    billing: Option<&BillingSnapshot>,
+    codex: Option<&UsageSnapshot>,
+) -> Option<String> {
+    if let Some(ts) = billing.map(|b| b.fetched_at).or(fetched_at) {
+        return Some(format!("Updated {}", ts.strftime("%H:%M UTC")));
+    }
+    if let Some(ms) = codex.map(|c| c.fetched_at).filter(|&ms| ms > 0)
+        && let Ok(ts) = Timestamp::from_millisecond(ms)
+    {
+        return Some(format!("Updated {}", ts.strftime("%H:%M UTC")));
+    }
+    None
 }
 
 pub(super) struct UsageView {
@@ -69,6 +105,18 @@ pub(super) struct UsageView {
     #[cfg(test)]
     test_fetcher: Option<TestUsageFetcher>,
 }
+struct UsageCardData<'a> {
+    card_index: usize,
+    account: Option<&'a GitHubAccount>,
+    pool: Option<&'a UsagePool>,
+    billing: Option<&'a BillingSnapshot>,
+    codex: Option<&'a UsageSnapshot>,
+    error: Option<&'a str>,
+    fetched_at: Option<Timestamp>,
+    is_selected: bool,
+    show_stale_fallback: bool,
+}
+
 impl UsageView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (now_year, now_month) = copilot_usage::utc_year_month(Timestamp::now());
@@ -252,6 +300,7 @@ impl UsageView {
                             billing: None,
                             codex,
                             error,
+                            fetched_at: Some(now),
                         },
                     ));
                 } else {
@@ -281,6 +330,7 @@ impl UsageView {
                             billing,
                             codex: None,
                             error: (!errors.is_empty()).then(|| errors.join(" ")),
+                            fetched_at: Some(now),
                         },
                     ));
                 }
@@ -436,6 +486,7 @@ impl UsageView {
                             billing: self.billing.clone(),
                             codex: self.codex.clone(),
                             error: self.error.clone(),
+                            fetched_at: Some(Timestamp::now()),
                         },
                     );
                 }
@@ -515,6 +566,636 @@ impl UsageView {
         .detach();
         cx.notify();
     }
+    fn render_copilot_card(
+        &self,
+        data: UsageCardData<'_>,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
+        let UsageCardData {
+            card_index,
+            account,
+            pool,
+            billing,
+            error,
+            fetched_at,
+            is_selected,
+            ..
+        } = data;
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let danger = theme.danger;
+        let border = if is_selected {
+            theme.primary
+        } else {
+            theme.border
+        };
+        let now = Timestamp::now();
+        let username = account
+            .map(|a| a.username.as_str())
+            .filter(|u| !u.is_empty())
+            .unwrap_or("Active account");
+        let org = account.map(|a| a.org.as_str()).unwrap_or("");
+        let plan_label = account
+            .map(|a| plan_badge_label(a, billing))
+            .unwrap_or("Copilot");
+        let fetched_label = format_fetched_badge(fetched_at, billing, None);
+
+        let mut card =
+            v_flex()
+                .min_w(zpx(340.0))
+                .flex_1()
+                .gap_3()
+                .p_3()
+                .rounded(zpx(10.0))
+                .border_1()
+                .border_color(border)
+                .bg(theme.secondary)
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Icon::new(IconName::Zap)
+                                        .size(zpx(15.0))
+                                        .text_color(theme.info),
+                                )
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_size(zpx(14.0))
+                                        .child(format!("@{username}")),
+                                )
+                                .children((!org.is_empty()).then(|| {
+                                    div()
+                                        .px_2()
+                                        .py(zpx(1.0))
+                                        .rounded(zpx(4.0))
+                                        .bg(theme.background)
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .text_size(zpx(11.0))
+                                        .text_color(muted)
+                                        .child(org.to_string())
+                                }))
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .py(zpx(1.0))
+                                        .rounded(zpx(4.0))
+                                        .bg(theme.primary.opacity(0.15))
+                                        .text_size(zpx(10.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.primary)
+                                        .child(plan_label),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .children(fetched_label.map(|ts| {
+                                    div().text_size(zpx(10.0)).text_color(muted).child(ts)
+                                }))
+                                .children(account.map(|_| {
+                                    Button::new(("copilot-card-select", card_index))
+                                        .label(if is_selected { "Selected" } else { "History" })
+                                        .selected(is_selected)
+                                        .disabled(self.busy)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.select_account(card_index, cx);
+                                        }))
+                                })),
+                        ),
+                );
+
+        if let Some(pool) = pool {
+            let metrics = copilot_usage::compute_pool_metrics(pool, now);
+            let used_color = if metrics.used_percent >= 90.0 {
+                danger
+            } else if metrics.used_percent >= 70.0 {
+                theme.warning
+            } else {
+                theme.success
+            };
+            let used_ring = ProgressCircle::new(("copilot-used-ring", card_index))
+                .size(zpx(88.0))
+                .color(used_color)
+                .value(metrics.used_percent.clamp(0.0, 100.0) as f32)
+                .accessibility_label(format!(
+                    "{username} Copilot used {:.1}%",
+                    metrics.used_percent
+                ))
+                .text_color(used_color)
+                .child(
+                    v_flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .font_family(theme.mono_font_family.clone())
+                                .font_weight(FontWeight::BOLD)
+                                .text_size(zpx(15.0))
+                                .child(format!("{:.0}%", metrics.used_percent)),
+                        )
+                        .child(div().text_size(zpx(9.0)).text_color(muted).child("USED")),
+                );
+
+            let proj_ring = metrics.projected_percent.map(|proj_pct| {
+                let proj_color = if proj_pct >= 100.0 {
+                    danger
+                } else if proj_pct >= 80.0 {
+                    theme.warning
+                } else {
+                    theme.info
+                };
+                ProgressCircle::new(("copilot-proj-ring", card_index))
+                    .size(zpx(88.0))
+                    .color(proj_color)
+                    .value(proj_pct.clamp(0.0, 100.0) as f32)
+                    .accessibility_label(format!("{username} Copilot projected {proj_pct:.1}%"))
+                    .text_color(proj_color)
+                    .child(
+                        v_flex()
+                            .items_center()
+                            .child(
+                                div()
+                                    .font_family(theme.mono_font_family.clone())
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_size(zpx(15.0))
+                                    .child(format!("{proj_pct:.0}%")),
+                            )
+                            .child(div().text_size(zpx(9.0)).text_color(muted).child("PROJ.")),
+                    )
+            });
+
+            let burn_label = metrics
+                .daily_burn_rate
+                .map(|rate| format!("{rate:.1} / day"))
+                .unwrap_or_else(|| "—".into());
+            let reset_days_label = if metrics.days_until_reset == 1 {
+                "1 day left".to_string()
+            } else {
+                format!("{} days left", metrics.days_until_reset)
+            };
+
+            let metrics_box = v_flex()
+                .flex_1()
+                .gap_1()
+                .child(div().text_size(zpx(12.0)).font_weight(FontWeight::MEDIUM).child(format!(
+                    "AI Credits: {} used / {} included · {} remaining",
+                    metrics.used, metrics.allotment, metrics.remaining
+                )))
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_3()
+                        .text_size(zpx(11.0))
+                        .text_color(muted)
+                        .child(format!("Burn: {burn_label}"))
+                        .child(format!("Reset: {reset_days_label}"))
+                        .child(format!("Overage: ${:.2}", metrics.overage_cost)),
+                )
+                .children(metrics.projected_total.map(|proj_total| {
+                    let est_ov = metrics.projected_overage_cost.unwrap_or(0.0);
+                    div()
+                        .text_size(zpx(11.0))
+                        .text_color(if est_ov > 0.0 { theme.warning } else { muted })
+                        .child(format!(
+                            "Projected period total: {proj_total} credits · Est. overage: ${est_ov:.2}"
+                        ))
+                }))
+                .child(
+                    div()
+                        .text_size(zpx(10.0))
+                        .text_color(muted)
+                        .child(format!("Resets {}", format_timestamp_utc(pool.reset_at))),
+                );
+
+            card = card
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_3()
+                        .child(used_ring)
+                        .children(proj_ring)
+                        .child(metrics_box),
+                )
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .text_size(zpx(10.0))
+                                .text_color(muted)
+                                .child(
+                                    if account.is_some_and(|a| {
+                                        !a.username.eq_ignore_ascii_case(&a.org)
+                                            && !a.org.is_empty()
+                                    }) {
+                                        "Org Pool"
+                                    } else {
+                                        "Allowance Pool"
+                                    },
+                                )
+                                .child(format!("{:.1}%", metrics.used_percent)),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(zpx(6.0))
+                                .rounded_sm()
+                                .bg(theme.muted)
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(zpx((300.0
+                                            * (metrics.used_percent.clamp(0.0, 100.0) / 100.0))
+                                            as f32))
+                                        .bg(used_color),
+                                ),
+                        ),
+                );
+        }
+
+        if let Some(billing) = billing {
+            if let Some(personal) = billing.personal_used {
+                let org_total = pool
+                    .map(|p| p.used as f64)
+                    .unwrap_or(billing.usage.premium_requests as f64);
+                let share = billing.share_of_org_percent(org_total).unwrap_or(0.0);
+                card = card.child(
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .text_size(zpx(11.0))
+                                .child(format!("My share: {personal:.0} credits"))
+                                .child(
+                                    div().text_color(muted).child(format!("{share:.1}% of org")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(zpx(6.0))
+                                .rounded_sm()
+                                .bg(theme.muted)
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(zpx((300.0 * (share.clamp(0.0, 100.0) / 100.0)) as f32))
+                                        .bg(theme.info),
+                                ),
+                        ),
+                );
+            }
+            let proj_spend = copilot_usage::budget::projected_spend(
+                billing.usage.net_cost,
+                billing.year,
+                billing.month,
+                billing.fetched_at,
+            );
+            card = card.child(
+                v_flex()
+                    .gap_1()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .child(div().text_size(zpx(11.0)).child(format!(
+                        "Billing {}-{:02} · Gross ${:.2} · Discount ${:.2} · Net ${:.2} · {:.0} seats",
+                        billing.year,
+                        billing.month,
+                        billing.usage.gross_cost,
+                        billing.usage.discount,
+                        billing.usage.net_cost,
+                        billing.usage.business_seats + 0.0
+                    )))
+                    .children(proj_spend.map(|proj| {
+                        let over = billing
+                            .budget_amount
+                            .filter(|&b| proj > b)
+                            .map(|b| proj - b);
+                        div()
+                            .text_size(zpx(11.0))
+                            .text_color(if over.is_some() { theme.warning } else { muted })
+                            .child(match over {
+                                Some(diff) => format!(
+                                    "Projected spend: ${proj:.2} (over budget by ${diff:.2})"
+                                ),
+                                None => format!("Projected period spend: ${proj:.2}"),
+                            })
+                    }))
+                    .child(div().text_size(zpx(11.0)).text_color(muted).child(
+                        match billing.budget_amount {
+                            Some(amount) => format!("Monthly Copilot budget: ${amount:.2}"),
+                            None if billing.budget_unavailable => {
+                                "Budget unavailable. Billing spend remains available.".into()
+                            }
+                            None => "No Copilot budget was returned.".into(),
+                        },
+                    ))
+                    .children(billing.budget_amount.filter(|&b| b > 0.0).map(|budget| {
+                        let spent_pct =
+                            ((billing.usage.net_cost / budget) * 100.0).clamp(0.0, 100.0);
+                        div()
+                            .w_full()
+                            .h(zpx(6.0))
+                            .rounded_sm()
+                            .bg(theme.muted)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(zpx((300.0 * (spent_pct / 100.0)) as f32))
+                                    .bg(if spent_pct >= 90.0 { danger } else { theme.info }),
+                            )
+                    }))
+                    .children(billing.prevent_further_usage.then(|| {
+                        div()
+                            .text_size(zpx(10.0))
+                            .text_color(muted)
+                            .child("This budget prevents further usage when its limit is reached.")
+                    })),
+            );
+        }
+
+        if let Some(err) = error {
+            card = card.child(
+                div()
+                    .text_size(zpx(11.0))
+                    .text_color(danger)
+                    .child(err.to_string()),
+            );
+        } else if pool.is_none() && billing.is_none() {
+            card = card.child(
+                div()
+                    .text_size(zpx(11.0))
+                    .text_color(muted)
+                    .child(if self.busy {
+                        "Loading Copilot usage…"
+                    } else {
+                        "No usage loaded yet. Click Refresh all accounts."
+                    }),
+            );
+        }
+
+        if pool.is_some() {
+            let settings_btn = if is_selected {
+                Button::new("copilot-usage-github-settings")
+            } else {
+                Button::new(("copilot-usage-github-settings", card_index))
+            };
+            card = card.child(
+                h_flex().justify_end().child(
+                    settings_btn
+                        .label("Open Copilot settings on GitHub")
+                        .icon(IconName::ExternalLink)
+                        .tooltip("Open Copilot settings on GitHub")
+                        .on_click(|_, _, cx| cx.open_url(COPILOT_SETTINGS_URL)),
+                ),
+            );
+        }
+        card
+    }
+
+    fn render_codex_card(&self, data: UsageCardData<'_>, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let UsageCardData {
+            card_index,
+            account,
+            codex,
+            error,
+            fetched_at,
+            is_selected,
+            show_stale_fallback,
+            ..
+        } = data;
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let danger = theme.danger;
+        let border = if is_selected {
+            theme.primary
+        } else {
+            theme.border
+        };
+        let username = account
+            .map(|a| a.username.as_str())
+            .filter(|u| !u.is_empty())
+            .unwrap_or("Local Codex");
+        let org = account.map(|a| a.org.as_str()).unwrap_or("");
+        let plan_label = codex
+            .and_then(|c| c.plan_type.as_deref())
+            .unwrap_or("Codex");
+        let fetched_label = format_fetched_badge(fetched_at, None, codex);
+
+        let mut card =
+            v_flex()
+                .min_w(zpx(340.0))
+                .flex_1()
+                .gap_3()
+                .p_3()
+                .rounded(zpx(10.0))
+                .border_1()
+                .border_color(border)
+                .bg(theme.secondary)
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Icon::new(IconName::Sparkles)
+                                        .size(zpx(15.0))
+                                        .text_color(theme.primary),
+                                )
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_size(zpx(14.0))
+                                        .child(format!("@{username}")),
+                                )
+                                .children((!org.is_empty()).then(|| {
+                                    div()
+                                        .px_2()
+                                        .py(zpx(1.0))
+                                        .rounded(zpx(4.0))
+                                        .bg(theme.background)
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .text_size(zpx(11.0))
+                                        .text_color(muted)
+                                        .child(org.to_string())
+                                }))
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .py(zpx(1.0))
+                                        .rounded(zpx(4.0))
+                                        .bg(theme.primary.opacity(0.15))
+                                        .text_size(zpx(10.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.primary)
+                                        .child(format!("Codex · {plan_label}")),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .children(fetched_label.map(|ts| {
+                                    div().text_size(zpx(10.0)).text_color(muted).child(ts)
+                                }))
+                                .children(account.map(|_| {
+                                    Button::new(("codex-card-select", card_index))
+                                        .label(if is_selected { "Selected" } else { "Select" })
+                                        .selected(is_selected)
+                                        .disabled(self.busy)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.select_account(card_index, cx);
+                                        }))
+                                })),
+                        ),
+                );
+
+        if let Some(codex) = codex {
+            for (i, window) in codex.windows.iter().enumerate() {
+                let metric = |label: &'static str, value: f64| {
+                    v_flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .font_family(theme.mono_font_family.clone())
+                                .font_weight(FontWeight::BOLD)
+                                .text_size(zpx(16.0))
+                                .child(format!("{value:.1}%")),
+                        )
+                        .child(div().text_size(zpx(10.0)).text_color(muted).child(label))
+                };
+                let gauge = |label: &'static str, value: f64| {
+                    let color = if value >= 85.0 { danger } else { theme.success };
+                    ProgressCircle::new((label, card_index * 16 + i))
+                        .size(zpx(88.0))
+                        .color(color)
+                        .value(value.clamp(0.0, 100.0) as f32)
+                        .accessibility_label(format!("{} {label} {value:.1}%", window.label))
+                        .text_color(color)
+                        .child(metric(label, value))
+                };
+                card = card.child(
+                    v_flex()
+                        .p_2()
+                        .gap_2()
+                        .rounded(zpx(8.0))
+                        .bg(theme.primary.opacity(0.08))
+                        .border_1()
+                        .border_color(theme.primary.opacity(0.24))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(zpx(12.0))
+                                .child(window.label.clone()),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_wrap()
+                                .justify_around()
+                                .gap_2()
+                                .child(gauge("USED", window.used_percent))
+                                .child(metric("REMAINING", window.remaining_percent))
+                                .child(gauge("PROJECTED", window.projected_percent)),
+                        )
+                        .child(
+                            div()
+                                .text_color(muted)
+                                .text_size(zpx(10.0))
+                                .child(format!("Resets {}", window.reset_at)),
+                        ),
+                );
+            }
+            let settings_btn = if is_selected {
+                Button::new("codex-usage-settings")
+            } else {
+                Button::new(("codex-usage-settings", card_index))
+            };
+            card = card.child(
+                h_flex().justify_end().child(
+                    settings_btn
+                        .label("Usage settings")
+                        .icon(IconName::ExternalLink)
+                        .on_click(|_, _, cx| cx.open_url(CODEX_USAGE_SETTINGS_URL)),
+                ),
+            );
+        } else if show_stale_fallback
+            && let Some(stale) = &self.last_codex
+            && error.is_some()
+        {
+            let stale_el = if is_selected {
+                div()
+                    .id("copilot-usage-codex-stale")
+                    .role(gpui_kit::Role::Status)
+                    .aria_label("Showing last successful Codex usage (refresh failed):")
+                    .test_support()
+                    .text_color(theme.warning)
+                    .text_size(zpx(11.0))
+                    .child("Showing last successful Codex usage (refresh failed):")
+                    .into_any_element()
+            } else {
+                div()
+                    .id(("copilot-usage-codex-stale-card", card_index))
+                    .role(gpui_kit::Role::Status)
+                    .aria_label("Showing last successful Codex usage (refresh failed):")
+                    .text_color(theme.warning)
+                    .text_size(zpx(11.0))
+                    .child("Showing last successful Codex usage (refresh failed):")
+                    .into_any_element()
+            };
+            card = card.child(stale_el);
+            for window in &stale.windows {
+                card = card.child(div().text_size(zpx(11.0)).text_color(muted).child(format!(
+                    "{}: {:.1}% used · {:.1}% remaining · Resets {}",
+                    window.label, window.used_percent, window.remaining_percent, window.reset_at
+                )));
+            }
+        } else if error.is_none() {
+            card = card.child(
+                div()
+                    .text_size(zpx(11.0))
+                    .text_color(muted)
+                    .child(if self.busy {
+                        "Loading Codex allowance…"
+                    } else {
+                        "No Codex allowance loaded yet."
+                    }),
+            );
+        }
+
+        if let Some(err) = error {
+            card = card.child(
+                div()
+                    .text_size(zpx(11.0))
+                    .text_color(danger)
+                    .child(err.to_string()),
+            );
+        }
+        card
+    }
 }
 impl Render for UsageView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -548,12 +1229,12 @@ impl Render for UsageView {
         let mut view = v_flex()
             .id("copilot-usage-scroll")
             .size_full()
-            .gap_2()
+            .gap_3()
             .overflow_y_scroll()
             .child(
                 h_flex()
                     .gap_3()
-                    .pb_2()
+                    .pb_1()
                     .child(
                         h_flex()
                             .justify_center()
@@ -573,18 +1254,22 @@ impl Render for UsageView {
                                 div()
                                     .text_size(zpx(16.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(if codex_account {
+                                    .child(if codex_account && self.config.accounts.len() == 1 {
                                         "Codex Usage"
                                     } else {
                                         "Usage and billing"
                                     }),
                             )
-                            .children(codex_account.then(|| {
+                            .child(
                                 div()
                                     .text_color(muted)
                                     .text_size(zpx(12.))
-                                    .child("Rolling allowance windows from the local Codex sign-in")
-                            })),
+                                    .child(if codex_account && self.config.accounts.len() == 1 {
+                                        "Rolling allowance windows from the local Codex sign-in"
+                                    } else {
+                                        "Multi-account Copilot AI Credits, org pools, and Codex rolling windows"
+                                    }),
+                            ),
                     ),
             )
             .child(accounts)
@@ -618,8 +1303,11 @@ impl Render for UsageView {
                             })),
                     ),
             );
-        if self.account_snapshots.len() > 1 {
+
+        // Header Org Pool & aggregate summary bar across all loaded accounts.
+        if !self.account_snapshots.is_empty() {
             let mut total_used = 0i64;
+            let mut total_allotment = 0i64;
             let mut total_overage = 0.0f64;
             let mut total_spend = 0.0f64;
             let mut total_projected_spend = 0.0f64;
@@ -627,15 +1315,19 @@ impl Render for UsageView {
             let mut total_est_overage = 0.0f64;
             let now = Timestamp::now();
             let mut seen_orgs = std::collections::HashSet::new();
+            let mut org_names: Vec<String> = Vec::new();
             for (index, cached) in &self.account_snapshots {
                 if let Some(account) = self.config.accounts.get(*index)
                     && !account.org.trim().is_empty()
-                    && !seen_orgs.insert(account.org.to_ascii_lowercase())
                 {
-                    continue;
+                    if !seen_orgs.insert(account.org.to_ascii_lowercase()) {
+                        continue;
+                    }
+                    org_names.push(account.org.clone());
                 }
                 if let Some(pool) = &cached.pool {
                     total_used += pool.used;
+                    total_allotment += pool.allotment;
                     total_overage += pool.overage_cost();
                     if let Some(proj) = copilot_usage::compute_projection(pool, now) {
                         total_projected_credits += proj.projected_total;
@@ -654,275 +1346,186 @@ impl Render for UsageView {
                     }
                 }
             }
-            view = view.child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_3()
-                    .p_2()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(theme.border)
-                    .child(format!("Total Used: {total_used}"))
-                    .child(format!("Total Overage: ${total_overage:.2}"))
-                    .child(format!("Total Spend: ${total_spend:.2}"))
-                    .child(format!("Proj. Spend: ${total_projected_spend:.2}"))
-                    .child(format!("Projected: {total_projected_credits}"))
-                    .child(format!("Est. Overage: ${total_est_overage:.2}")),
-            );
+            if total_allotment > 0 || total_spend > 0.0 || self.account_snapshots.len() > 1 {
+                let pool_pct = if total_allotment > 0 {
+                    ((total_used as f64 / total_allotment as f64) * 100.0).clamp(0.0, 100.0)
+                } else {
+                    0.0
+                };
+                let pool_bar_color = if pool_pct >= 90.0 {
+                    danger
+                } else if pool_pct >= 70.0 {
+                    theme.warning
+                } else {
+                    theme.success
+                };
+                view = view.child(
+                    v_flex()
+                        .gap_2()
+                        .p_3()
+                        .rounded(zpx(8.0))
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.secondary)
+                        .child(
+                            h_flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_size(zpx(12.0))
+                                        .child(if total_allotment > 0 {
+                                            format!(
+                                                "Org Pool Summary · {total_used} / {total_allotment} credits ({pool_pct:.0}%)"
+                                            )
+                                        } else {
+                                            "Accounts Summary".to_string()
+                                        }),
+                                )
+                                .children((!org_names.is_empty()).then(|| {
+                                    div()
+                                        .text_size(zpx(11.0))
+                                        .text_color(muted)
+                                        .child(format!("Orgs: {}", org_names.join(", ")))
+                                })),
+                        )
+                        .children((total_allotment > 0).then(|| {
+                            div()
+                                .w_full()
+                                .h(zpx(6.0))
+                                .rounded_sm()
+                                .bg(theme.muted)
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(zpx((560.0 * (pool_pct / 100.0)) as f32))
+                                        .bg(pool_bar_color),
+                                )
+                        }))
+                        .child(
+                            h_flex()
+                                .flex_wrap()
+                                .gap_3()
+                                .text_size(zpx(11.0))
+                                .child(format!("Total Used: {total_used}"))
+                                .child(format!("Total Overage: ${total_overage:.2}"))
+                                .child(format!("Total Spend: ${total_spend:.2}"))
+                                .child(format!("Proj. Spend: ${total_projected_spend:.2}"))
+                                .child(format!("Projected: {total_projected_credits}"))
+                                .child(format!("Est. Overage: ${total_est_overage:.2}")),
+                        ),
+                );
+            }
         }
+
         if self.config.accounts.is_empty() {
             view = view.child(div().text_color(muted).child(
                 "Add GitHub accounts and choose their usage provider in Settings → Accounts.",
             ));
-        }
-        if let Some(pool) = &self.pool {
-            let remaining = (pool.allotment - pool.used).max(0);
-            let pct = if pool.allotment > 0 {
-                ((pool.used as f64 / pool.allotment as f64) * 100.0).clamp(0.0, 100.0)
-            } else {
-                0.0
-            };
-            let bar_color = if pct >= 90.0 {
-                theme.danger
-            } else if pct >= 70.0 {
-                theme.warning
-            } else {
-                theme.success
-            };
-            view = view
-                .child(format!(
-                    "AI Credits: {} used / {} included · {} remaining ({pct:.0}%) · Estimated overage: ${:.2}",
-                    pool.used,
-                    pool.allotment,
-                    remaining,
-                    pool.overage_cost()
-                ))
-                .child(
-                    div()
-                        .w(zpx(320.))
-                        .h(zpx(8.))
-                        .rounded_sm()
-                        .bg(theme.muted)
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .h_full()
-                                .w(zpx((320.0 * (pct / 100.0)) as f32))
-                                .bg(bar_color),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_3()
-                        .child(div().text_color(muted).child(format!(
-                            "Resets {}",
-                            pool.reset_at.strftime("%Y-%m-%d %H:%M UTC")
-                        )))
-                        .child(
-                            Button::new("copilot-usage-github-settings")
-                                .label("Open Copilot settings on GitHub")
-                                .icon(IconName::ExternalLink)
-                                .tooltip("Open Copilot settings on GitHub")
-                                .on_click(|_, _, cx| cx.open_url(COPILOT_SETTINGS_URL)),
-                        ),
-                );
-            if let Some(projection) = copilot_usage::compute_projection(pool, Timestamp::now()) {
-                view = view.child(format!(
-                    "Projected period total: {} credits · Projected overage: ${:.2}",
-                    projection.projected_total, projection.projected_overage_cost
+            // Support direct single-account rendering when live values are seeded without config accounts.
+            if self.pool.is_some() || self.billing.is_some() {
+                view = view.child(self.render_copilot_card(
+                    UsageCardData {
+                        card_index: 0,
+                        account: None,
+                        pool: self.pool.as_ref(),
+                        billing: self.billing.as_ref(),
+                        codex: None,
+                        error: self.error.as_deref(),
+                        fetched_at: None,
+                        is_selected: true,
+                        show_stale_fallback: false,
+                    },
+                    cx,
                 ));
             }
-        }
-        if let Some(billing) = &self.billing {
-            if let Some(personal) = billing.personal_used {
-                let org_total = self
-                    .pool
-                    .as_ref()
-                    .map(|p| p.used as f64)
-                    .unwrap_or(billing.usage.premium_requests as f64);
-                let share = billing.share_of_org_percent(org_total).unwrap_or(0.0);
-                view = view
-                    .child(format!(
-                        "Personal credits: {personal:.0} · Share of org: {share:.1}%"
-                    ))
-                    .child(
-                        div()
-                            .w(zpx(320.))
-                            .h(zpx(6.))
-                            .rounded_sm()
-                            .bg(theme.muted)
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .h_full()
-                                    .w(zpx((320.0 * (share / 100.0)) as f32))
-                                    .bg(theme.info),
-                            ),
-                    );
-            }
-            if let Some(projection) = copilot_usage::budget::projected_spend(
-                billing.usage.net_cost,
-                billing.year,
-                billing.month,
-                billing.fetched_at,
-            ) {
-                view = view.child(format!("Projected period spend: ${projection:.2}"));
-                if let Some(budget) = billing.budget_amount
-                    && projection > budget
-                {
-                    view = view.child(div().text_color(theme.warning).child(format!(
-                        "Projected over budget by ${:.2}",
-                        projection - budget
-                    )));
-                }
-            }
-            if billing.prevent_further_usage {
+            if self.codex.is_some() {
+                view = view.child(self.render_codex_card(
+                    UsageCardData {
+                        card_index: 0,
+                        account: None,
+                        pool: None,
+                        billing: None,
+                        codex: self.codex.as_ref(),
+                        error: self.error.as_deref(),
+                        fetched_at: None,
+                        is_selected: true,
+                        show_stale_fallback: false,
+                    },
+                    cx,
+                ));
+            } else if self.error.is_some() && self.pool.is_none() && self.billing.is_none() {
                 view = view.child(
                     div()
-                        .text_color(muted)
-                        .child("This budget prevents further usage when its limit is reached."),
+                        .text_color(danger)
+                        .child(self.error.clone().unwrap_or_default()),
                 );
             }
-            if let Some(budget) = billing.budget_amount
-                && budget > 0.0
-            {
-                let spent_pct = ((billing.usage.net_cost / budget) * 100.0).clamp(0.0, 100.0);
-                view = view.child(
-                    div()
-                        .w(zpx(320.))
-                        .h(zpx(8.))
-                        .rounded_sm()
-                        .bg(theme.muted)
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .h_full()
-                                .w(zpx((320.0 * (spent_pct / 100.0)) as f32))
-                                .bg(if spent_pct >= 90.0 {
-                                    theme.danger
-                                } else {
-                                    theme.info
-                                }),
-                        ),
-                );
-            }
-            // An empty floating-point sum can be negative zero. Normalize its
-            // display sign without changing the captured or stored value.
-            view=view.child(format!("Billing period {}-{:02} · Gross ${:.2} · Discount ${:.2} · Net spend ${:.2} · {:.0} seats",billing.year,billing.month,billing.usage.gross_cost,billing.usage.discount,billing.usage.net_cost,billing.usage.business_seats + 0.0))
-                .child(match billing.budget_amount {Some(amount)=>format!("Monthly Copilot budget: ${amount:.2}"),None if billing.budget_unavailable=>"Budget unavailable. Billing spend remains available.".into(),None=>"No Copilot budget was returned.".into()});
-        }
-        if let Some(codex) = &self.codex {
-            let mut card = v_flex()
-                .gap_3()
-                .p_4()
-                .rounded(zpx(12.))
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.secondary)
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .child(Icon::new(IconName::Sparkles))
-                        .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_size(zpx(15.))
-                                .child("Codex allowance"),
-                        )
-                        .child(div().text_color(muted).text_size(zpx(11.)).child(format!(
-                            "Local Codex login · Plan: {}",
-                            codex.plan_type.as_deref().unwrap_or("Unknown")
-                        ))),
-                );
-            for (i, window) in codex.windows.iter().enumerate() {
-                let metric = |label: &'static str, value: f64| {
-                    v_flex()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            div()
-                                .font_family(theme.mono_font_family.clone())
-                                .font_weight(FontWeight::BOLD)
-                                .text_size(zpx(18.))
-                                .child(format!("{value:.1}%")),
-                        )
-                        .child(div().text_size(zpx(10.)).text_color(muted).child(label))
+        } else {
+            // Responsive multi-account card grid rendering all configured Copilot and Codex accounts.
+            let mut grid = h_flex().flex_wrap().items_start().gap_3();
+            let first_codex = self.config.accounts.iter().position(|a| {
+                self.config.effective_usage_provider(a) == Some(UsageProvider::Codex)
+            });
+            for (index, account) in self.config.accounts.iter().enumerate() {
+                let is_selected = self.selected == index;
+                let is_codex =
+                    self.config.effective_usage_provider(account) == Some(UsageProvider::Codex);
+                let cached = self.account_snapshots.get(&index);
+                let pool = if is_selected {
+                    self.pool
+                        .as_ref()
+                        .or_else(|| cached.and_then(|c| c.pool.as_ref()))
+                } else {
+                    cached.and_then(|c| c.pool.as_ref())
                 };
-                let gauge = |label: &'static str, value: f64| {
-                    let color = if value >= 85. { danger } else { theme.success };
-                    ProgressCircle::new((label, i))
-                        .size(zpx(96.))
-                        .color(color)
-                        .value(value.clamp(0., 100.) as f32)
-                        .accessibility_label(format!("{} {label} {value:.1}%", window.label))
-                        .text_color(color)
-                        .child(metric(label, value))
+                let billing = if is_selected {
+                    self.billing
+                        .as_ref()
+                        .or_else(|| cached.and_then(|c| c.billing.as_ref()))
+                } else {
+                    cached.and_then(|c| c.billing.as_ref())
                 };
-                card = card.child(
-                    v_flex()
-                        .p_3()
-                        .gap_2()
-                        .rounded(zpx(8.))
-                        .bg(theme.primary.opacity(0.10))
-                        .border_1()
-                        .border_color(theme.primary.opacity(0.28))
-                        .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(window.label.clone()),
-                        )
-                        .child(
-                            h_flex()
-                                .flex_wrap()
-                                .justify_around()
-                                .gap_2()
-                                .child(gauge("USED", window.used_percent))
-                                .child(metric("REMAINING", window.remaining_percent))
-                                .child(gauge("PROJECTED", window.projected_percent)),
-                        )
-                        .child(
-                            div()
-                                .text_color(muted)
-                                .text_size(zpx(11.))
-                                .child(format!("Resets {}", window.reset_at)),
-                        ),
-                );
+                let codex = if is_selected {
+                    self.codex
+                        .as_ref()
+                        .or_else(|| cached.and_then(|c| c.codex.as_ref()))
+                } else {
+                    cached.and_then(|c| c.codex.as_ref())
+                };
+                let card_error = if is_selected {
+                    self.error
+                        .as_deref()
+                        .or_else(|| cached.and_then(|c| c.error.as_deref()))
+                } else {
+                    cached.and_then(|c| c.error.as_deref())
+                };
+                let fetched_at = cached.and_then(|c| c.fetched_at);
+                let card_data = UsageCardData {
+                    card_index: index,
+                    account: Some(account),
+                    pool,
+                    billing,
+                    codex,
+                    error: card_error,
+                    fetched_at,
+                    is_selected,
+                    show_stale_fallback: first_codex == Some(index),
+                };
+                let card = if is_codex {
+                    self.render_codex_card(card_data, cx)
+                } else {
+                    self.render_copilot_card(card_data, cx)
+                };
+                grid = grid.child(card);
             }
-            view = view.child(
-                card.child(
-                    h_flex().justify_end().child(
-                        Button::new("codex-usage-settings")
-                            .label("Usage settings")
-                            .icon(IconName::ExternalLink)
-                            .on_click(|_, _, cx| cx.open_url(CODEX_USAGE_SETTINGS_URL)),
-                    ),
-                ),
-            );
-        } else if self.selected_owns_codex_login()
-            && let Some(stale) = &self.last_codex
-            && self.error.is_some()
-        {
-            view = view.child(
-                div()
-                    .id("copilot-usage-codex-stale")
-                    .role(gpui_kit::Role::Status)
-                    .aria_label("Showing last successful Codex usage (refresh failed):")
-                    .test_support()
-                    .text_color(theme.warning)
-                    .child("Showing last successful Codex usage (refresh failed):"),
-            );
-            for window in &stale.windows {
-                view = view.child(div().text_color(muted).child(format!(
-                    "{}: {:.1}% used · {:.1}% remaining · Resets {}",
-                    window.label, window.used_percent, window.remaining_percent, window.reset_at
-                )));
-            }
+            view = view.child(grid);
         }
-        if let Some(error) = &self.error {
-            view = view.child(div().text_color(danger).child(error.clone()));
-        }
+
         if let Some(notice) = &self.notice {
             view = view.child(div().text_color(muted).child(notice.clone()));
         }

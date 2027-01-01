@@ -726,14 +726,12 @@ class CopilotQualificationTests(unittest.TestCase):
                 for action in actions:
                     if action == ('content', 'Review with Buddy assistant'):
                         self.context = True
-                    elif action == ('content', 'Load available models'):
+                        # Opening a captured review auto-loads models for its account.
                         self.catalog = True
                     elif action == ('wait_models', 'Synthetic offline model'):
                         if not self.catalog:
                             raise AssertionError('Model discovery was not requested')
-                    elif action == ('content', 'Synthetic offline model'):
-                        if not self.catalog:
-                            raise AssertionError('Cannot select a model before discovery')
+                        # Auto-fallback replaces an unavailable configured model with the offline model.
                         self.model = 'gpt-4.1'
                     elif action == ('content', 'Run and save'):
                         if not self.context or self.model != 'gpt-4.1':

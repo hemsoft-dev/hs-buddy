@@ -246,8 +246,8 @@ def headless(executable, output, config, backend):
 
 def chat_turns(driver):
     dark = driver.drive('chat-dark', [
-        ('input', 'GitHub account', 'synthetic-account'), ('content', 'Load available models'),
-        ('wait_models', 'Synthetic offline model'), ('content', 'Synthetic offline model'), ('input', 'Message', 'BUDDYSTREAM61527'),
+        ('input', 'GitHub account', 'synthetic-account'),
+        ('wait_models', 'Synthetic offline model'), ('input', 'Message', 'BUDDYSTREAM61527'),
         # Electron's category is chosen before the run and stored on the result.
         ('content', 'Documentation'),
         ('content', 'Run and save'), ('wait_text', 'Assistant is responding'), ('wait_text', '1 active'), ('capture', 'streaming-dark'),
@@ -344,8 +344,7 @@ def code_copy(driver, appearance):
     scene = driver.drive(name, [
         ('input', 'GitHub account', 'synthetic-account'),
         *([('wait_text', USAGE_BADGE), ('capture', badge)] if appearance == 'light' else []),
-        ('content', 'Load available models'),
-        ('wait_models', 'Synthetic offline model'), ('content', 'Synthetic offline model'),
+        ('wait_models', 'Synthetic offline model'),
         ('input', 'Message', 'BUDDYSTREAM61527 ' + CODE_MARKER), ('content', 'Run and save'),
         ('wait_scroll_text', 'Saved to results'), *reveal, ('content', 'Copy code'),
     ], record=appearance == 'dark')
@@ -391,7 +390,7 @@ def review_pull_request(driver):
     review = driver.drive('review-dark', [
         ('content', '#7 Second private navigation review'), ('content', 'Review with Buddy assistant'),
         ('wait_text', 'Reviewing fixture-org/native-demo'),
-        ('content', 'Load available models'), ('wait_models', 'Synthetic offline model'), ('content', 'Synthetic offline model'),
+        ('wait_models', 'Synthetic offline model'),
         ('capture', 'review-context-dark'),
         ('content', 'Run and save'), ('wait_scroll_text', 'Saved to results'),
         ('reveal_text', 'Inspect saved result', 'Saved to results'), ('content', 'Inspect saved result'),
@@ -417,8 +416,8 @@ def review_pull_request(driver):
 def review_publication_unconfirmed(driver):
     review = driver.drive('review-unconfirmed-light', [
         ('content', '#7 Second private navigation review'), ('content', 'Review with Buddy assistant'),
-        ('wait_text', 'Reviewing fixture-org/native-demo'), ('content', 'Load available models'),
-        ('wait_models', 'Synthetic offline model'), ('content', 'Synthetic offline model'),
+        ('wait_text', 'Reviewing fixture-org/native-demo'),
+        ('wait_models', 'Synthetic offline model'),
         ('capture', 'review-prompt-light'),
         ('content', 'Run and save'), ('wait_scroll_text', 'Saved to results'),
         ('reveal_text', 'Inspect saved result', 'Saved to results'), ('content', 'Inspect saved result'),

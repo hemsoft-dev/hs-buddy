@@ -230,9 +230,21 @@ pub struct Projection {
     pub projected_overage_cost: f64,
 }
 
-/// `computeProjection`: linear month-end projection in UTC with the elapsed
-/// window floored at one day and capped at the full period.
-pub fn compute_projection(pool: &UsagePool, now: Timestamp) -> Option<Projection> {
+#[derive(Debug, Clone, PartialEq)]
+pub struct PoolMetrics {
+    pub used: i64,
+    pub allotment: i64,
+    pub remaining: i64,
+    pub used_percent: f64,
+    pub overage_cost: f64,
+    pub days_until_reset: i64,
+    pub daily_burn_rate: Option<f64>,
+    pub projected_total: Option<i64>,
+    pub projected_percent: Option<f64>,
+    pub projected_overage_cost: Option<f64>,
+}
+
+fn period_window_seconds(pool: &UsagePool, now: Timestamp) -> Option<(f64, f64)> {
     let reset = Offset::UTC.to_datetime(pool.reset_at);
     let (year, month) = if reset.month() == 1 {
         (i32::from(reset.year()) - 1, 12)
@@ -248,6 +260,13 @@ pub fn compute_projection(pool: &UsagePool, now: Timestamp) -> Option<Projection
         return None;
     }
     let effective_elapsed = elapsed_seconds.max(SECONDS_PER_DAY).min(total_seconds);
+    Some((effective_elapsed, total_seconds))
+}
+
+/// `computeProjection`: linear month-end projection in UTC with the elapsed
+/// window floored at one day and capped at the full period.
+pub fn compute_projection(pool: &UsagePool, now: Timestamp) -> Option<Projection> {
+    let (effective_elapsed, total_seconds) = period_window_seconds(pool, now)?;
     let used = pool.used.max(0) as f64;
     let projected_total = (used / effective_elapsed * total_seconds).round() as i64;
     let projected_overage = (projected_total - pool.allotment).max(0);
@@ -255,6 +274,52 @@ pub fn compute_projection(pool: &UsagePool, now: Timestamp) -> Option<Projection
         projected_total,
         projected_overage_cost: projected_overage as f64 * OVERAGE_COST_PER_CREDIT,
     })
+}
+
+/// Compute ring percentages, remaining credits, per-day burn rate, days until
+/// reset, and projected month-end figures for a `UsagePool` card.
+pub fn compute_pool_metrics(pool: &UsagePool, now: Timestamp) -> PoolMetrics {
+    let used = pool.used.max(0);
+    let allotment = pool.allotment.max(0);
+    let remaining = (allotment - used).max(0);
+    let used_percent = if allotment > 0 {
+        (used as f64 / allotment as f64) * 100.0
+    } else {
+        0.0
+    };
+    let secs_until_reset = pool.reset_at.duration_since(now).as_secs_f64();
+    let days_until_reset = if secs_until_reset <= 0.0 {
+        0
+    } else {
+        (secs_until_reset / SECONDS_PER_DAY).ceil() as i64
+    };
+    let (daily_burn_rate, projected_total, projected_percent, projected_overage_cost) =
+        if let Some((effective_elapsed, total_seconds)) = period_window_seconds(pool, now) {
+            let elapsed_days = (effective_elapsed / SECONDS_PER_DAY).max(1.0);
+            let burn = used as f64 / elapsed_days;
+            let proj_total = (used as f64 / effective_elapsed * total_seconds).round() as i64;
+            let proj_overage = (proj_total - allotment).max(0) as f64 * OVERAGE_COST_PER_CREDIT;
+            let proj_pct = if allotment > 0 {
+                Some((proj_total as f64 / allotment as f64) * 100.0)
+            } else {
+                None
+            };
+            (Some(burn), Some(proj_total), proj_pct, Some(proj_overage))
+        } else {
+            (None, None, None, None)
+        };
+    PoolMetrics {
+        used,
+        allotment,
+        remaining,
+        used_percent,
+        overage_cost: pool.overage_cost(),
+        days_until_reset,
+        daily_burn_rate,
+        projected_total,
+        projected_percent,
+        projected_overage_cost,
+    }
 }
 
 /// `computeAggregateTotals` + `computeAggregateProjections` over one
@@ -943,5 +1008,26 @@ mod tests {
         assert!(summary.projected_overage_cost.unwrap() > 0.0);
         let empty = aggregate(&[], 0, now);
         assert_eq!(empty.projected_total, None);
+    }
+
+    #[test]
+    fn compute_pool_metrics_computes_burn_rate_days_until_reset_and_percentages() {
+        let now = utc(2026, 10, 11, 0);
+        let pool = UsagePool {
+            used: 1950,
+            allotment: 3900,
+            overage_count: 0,
+            reset_at: first_of_next_month_utc(2026, 10),
+        };
+        let metrics = compute_pool_metrics(&pool, now);
+        assert_eq!(metrics.used, 1950);
+        assert_eq!(metrics.allotment, 3900);
+        assert_eq!(metrics.remaining, 1950);
+        assert!((metrics.used_percent - 50.0).abs() < 1e-6);
+        assert_eq!(metrics.days_until_reset, 21);
+        assert!((metrics.daily_burn_rate.unwrap() - 195.0).abs() < 1e-6);
+        assert_eq!(metrics.projected_total, Some(6045));
+        assert!(metrics.projected_percent.unwrap() > 150.0);
+        assert!(metrics.projected_overage_cost.unwrap() > 20.0);
     }
 }

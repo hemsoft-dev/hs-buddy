@@ -131,15 +131,22 @@ impl Eq for Origin {}
 /// The model catalogue each account was last offered, loaded by any chat:
 /// the Copilot section's Load available models fills it for the sidebar too.
 #[derive(Default)]
-pub(super) struct ModelCatalogue(HashMap<String, Vec<Model>>);
+pub(crate) struct ModelCatalogue(HashMap<String, Vec<Model>>);
 
 impl gpui_kit::Global for ModelCatalogue {}
 
 impl ModelCatalogue {
-    pub(super) fn store(cx: &mut App, account: &str, models: Vec<Model>) {
+    pub(crate) fn store(cx: &mut App, account: &str, models: Vec<Model>) {
         cx.default_global::<Self>()
             .0
             .insert(account.to_ascii_lowercase(), models);
+    }
+
+    pub(crate) fn get(cx: &App, account: &str) -> Option<Vec<Model>> {
+        cx.try_global::<Self>()?
+            .0
+            .get(&account.to_ascii_lowercase())
+            .cloned()
     }
 
     fn offers(cx: &App, account: &str, model: &str) -> Option<bool> {

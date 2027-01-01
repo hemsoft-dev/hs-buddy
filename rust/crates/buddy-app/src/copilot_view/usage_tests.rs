@@ -202,6 +202,7 @@ fn switching_accounts_restores_cached_snapshots_without_clearing_and_fetches_unc
                     billing: None,
                     codex: None,
                     error: None,
+                    fetched_at: None,
                 },
             );
             view.account_snapshots.insert(
@@ -211,6 +212,7 @@ fn switching_accounts_restores_cached_snapshots_without_clearing_and_fetches_unc
                     billing: None,
                     codex: None,
                     error: Some("billing partial".into()),
+                    fetched_at: None,
                 },
             );
 
@@ -282,6 +284,7 @@ fn activate_auto_loads_usage_and_enterprise_and_refresh_all_reloads_enterprise(
                             billing: None,
                             codex: None,
                             error: None,
+                            fetched_at: None,
                         }
                     }));
                     view.enterprise.update(cx, |enterprise, cx| {
@@ -460,6 +463,7 @@ fn stale_codex_fallback_shows_only_for_primary_codex_account(cx: &mut gpui_kit::
                     billing: None,
                     codex: None,
                     error: Some("Copilot billing error".into()),
+                    fetched_at: None,
                 },
             );
             view.account_snapshots.insert(
@@ -469,6 +473,7 @@ fn stale_codex_fallback_shows_only_for_primary_codex_account(cx: &mut gpui_kit::
                     billing: None,
                     codex: None,
                     error: Some("Codex refresh error".into()),
+                    fetched_at: None,
                 },
             );
             view.account_snapshots.insert(
@@ -478,6 +483,7 @@ fn stale_codex_fallback_shows_only_for_primary_codex_account(cx: &mut gpui_kit::
                     billing: None,
                     codex: None,
                     error: Some("Secondary Codex error".into()),
+                    fetched_at: None,
                 },
             );
             view.selected = 0;
@@ -581,5 +587,101 @@ fn enterprise_reload_preserves_selected_user_by_login_and_clamps_page(
         let ent = view.read(cx).enterprise.read(cx);
         assert_eq!(ent.selected_login(), Some("member-01"));
         assert_eq!(ent.current_page(), 0);
+    });
+}
+
+#[gpui_kit::test]
+fn multi_account_usage_grid_renders_copilot_and_codex_cards_simultaneously(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+
+    let mut config = buddy_core::config::AppConfig::default();
+    config.github.accounts = vec![
+        account("alice", "acme-org", UsageProvider::Copilot),
+        account("bob", "beta-org", UsageProvider::Codex),
+    ];
+    let (handle, view) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&config, cx);
+            cx.set_global(Settings::new(config.clone()));
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| UsageView::new(window, cx))
+            })
+        }))
+        .unwrap();
+    let mut visual = gpui_kit::VisualTestContext::from_window(handle, cx);
+    let now = Timestamp::now();
+    visual.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.config = config.github.clone();
+            view.selected = 0;
+            view.pool = Some(UsagePool {
+                used: 1500,
+                allotment: 3900,
+                overage_count: 0,
+                reset_at: "2027-02-01T00:00:00Z".parse().unwrap(),
+            });
+            view.billing = Some(BillingSnapshot {
+                usage: copilot_usage::ParsedBillingUsage {
+                    premium_requests: 1500,
+                    gross_cost: 30.0,
+                    discount: 15.0,
+                    net_cost: 15.0,
+                    business_seats: 2.0,
+                    seat_plan: "enterprise".into(),
+                },
+                personal_used: Some(450.0),
+                budget_amount: Some(100.0),
+                budget_unavailable: false,
+                prevent_further_usage: false,
+                fetched_at: now,
+                year: 2027,
+                month: 1,
+            });
+            view.account_snapshots.insert(
+                0,
+                CachedAccountUsage {
+                    pool: view.pool.clone(),
+                    billing: view.billing.clone(),
+                    codex: None,
+                    error: None,
+                    fetched_at: Some(now),
+                },
+            );
+            view.account_snapshots.insert(
+                1,
+                CachedAccountUsage {
+                    pool: None,
+                    billing: None,
+                    codex: Some(UsageSnapshot {
+                        plan_type: Some("pro".into()),
+                        windows: vec![codex_usage::UsageWindow {
+                            kind: codex_usage::WindowKind::FiveHour,
+                            label: "5h window".into(),
+                            used_percent: 32.5,
+                            remaining_percent: 67.5,
+                            projected_percent: 58.0,
+                            reset_at: "2027-01-01 23:00 UTC".into(),
+                            duration_seconds: 18_000.0,
+                            period_start: "2027-01-01 18:00 UTC".into(),
+                        }],
+                        fetched_at: now.as_millisecond(),
+                    }),
+                    error: None,
+                    fetched_at: Some(now),
+                },
+            );
+            cx.notify();
+        });
+        window.render_frame(cx);
+        // Both Copilot (account 0) and Codex (account 1) cards render simultaneously in the grid.
+        assert!(window.try_find("copilot-usage-github-settings").is_some());
+        assert!(!window.find_all_by_label("Usage settings").is_empty());
+        assert!(!window.find_all_by_label("Selected").is_empty());
+        assert!(!window.find_all_by_label("Select").is_empty());
     });
 }

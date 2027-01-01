@@ -705,7 +705,7 @@ pub async fn load_with_cache(
             data.org_overview = Some(super::org_user::OrgOverviewMeta {
                 repo_count: org.repositories.len(),
                 stars: org.stars,
-                insights: Default::default(),
+                ..Default::default()
             });
             data.rows = org
                 .repositories

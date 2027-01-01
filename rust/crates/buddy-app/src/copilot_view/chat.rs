@@ -1,5 +1,6 @@
 //! Copilot's native workspace. User execution and backend refresh are explicit.
 use super::markdown;
+use super::model_picker::{self, ModelPickerProps};
 use super::premium_badge::{self, Badge, QuotaCache};
 use super::recent::{self, Recent};
 use gpui_kit::EventEmitter;
@@ -9,16 +10,18 @@ use buddy_core::copilot_assistant::{self, Activity, Progress, RunHandle, RunOpti
 use buddy_core::copilot_backend::{CopilotBackend, RecordOptions};
 use buddy_core::copilot_results::Category;
 use buddy_core::copilot_runs::{Context as RunContext, Phase};
+use gpui_kit::assets::IconName;
 use gpui_kit::base::{Disableable, Selectable};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AppContext as _, ClipboardItem, Context, Entity, InteractiveElement, IntoElement,
+    AppContext as _, ClipboardItem, Context, Entity, FontWeight, InteractiveElement, IntoElement,
     ParentElement, Render, Styled, Window, div,
 };
+use std::rc::Rc;
 
 use crate::runtime::Runtime;
 use crate::settings::Settings;
@@ -75,8 +78,10 @@ pub(crate) struct ChatView {
     notice: Option<String>,
     models: Vec<buddy_core::copilot_models::Model>,
     models_account: String,
+    models_auto_attempted_account: String,
     models_loading: bool,
-    models_page: usize,
+    models_error: Option<String>,
+    model_search: Entity<InputState>,
     review: Option<buddy_core::copilot_review::CapturedReview>,
     review_loading: bool,
     apply_review: bool,
@@ -112,7 +117,7 @@ mod inject;
 mod review_prompt;
 #[path = "chat_review_since.rs"]
 pub(crate) mod review_since;
-pub(crate) use inject::{AssistantPrompt, InjectOutcome, Origin};
+pub(crate) use inject::{AssistantPrompt, InjectOutcome, ModelCatalogue, Origin};
 #[cfg(test)]
 pub(crate) use inject::{Loader, Starter, Submission};
 
@@ -157,12 +162,13 @@ impl ChatView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let account = cx.new(|cx| InputState::new(window, cx).placeholder("Enter a GitHub login"));
         let model = cx.new(|cx| InputState::new(window, cx).placeholder("Copilot model ID"));
+        let model_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search models…"));
         let prompt = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .submit_on_enter(true)
                 .placeholder("Ask a question or enter a prompt")
         });
-        for input in [&account, &model] {
+        for input in [&account, &model, &model_search] {
             cx.subscribe(input, |_, _, _: &InputEvent, cx| cx.notify())
                 .detach();
         }
@@ -199,8 +205,10 @@ impl ChatView {
             notice: None,
             models: Vec::new(),
             models_account: String::new(),
+            models_auto_attempted_account: String::new(),
             models_loading: false,
-            models_page: 0,
+            models_error: None,
+            model_search,
             review: None,
             review_loading: false,
             apply_review: false,
@@ -274,6 +282,11 @@ impl ChatView {
     #[cfg(test)]
     pub(super) fn recent_mut(&mut self) -> &mut Recent {
         &mut self.recent
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enable_sidebar_for_test(&mut self) {
+        self.sidebar_context = Some(crate::assistant_context::AssistantContext::section(None));
     }
 
     /// Follows the account field: a configured account shows its quota from
@@ -778,7 +791,63 @@ impl ChatView {
         self.populate = true;
         cx.notify();
     }
+    /// Hydrate available models from the shared `ModelCatalogue` or auto-load
+    /// them once per selected account when the IO runtime is active.
+    pub(crate) fn sync_models_for_account(&mut self, cx: &mut Context<Self>) {
+        let account = self.account.read(cx).value().trim().to_string();
+        if account.is_empty() || self.models_account.eq_ignore_ascii_case(&account) {
+            return;
+        }
+        if let Some(cached) = ModelCatalogue::get(cx, &account) {
+            let current = self.model.read(cx).value().trim().to_string();
+            let needs_fallback = current.is_empty()
+                || cached
+                    .iter()
+                    .any(|m| m.is_disabled && m.id.eq_ignore_ascii_case(&current));
+            if needs_fallback && let Some(fallback) = cached.iter().find(|m| !m.is_disabled) {
+                self.pending_model_fallback = Some(fallback.id.clone());
+            }
+            self.models = cached;
+            self.models_account = account.clone();
+            self.models_auto_attempted_account = account;
+            self.models_error = None;
+            return;
+        }
+        let is_known_account = self
+            .review
+            .as_ref()
+            .is_some_and(|r| r.snapshot.account.eq_ignore_ascii_case(&account))
+            || self
+                .default_account
+                .as_deref()
+                .is_some_and(|d| d.eq_ignore_ascii_case(&account))
+            || (cx.has_global::<Settings>()
+                && Settings::global(cx)
+                    .config
+                    .github
+                    .accounts
+                    .iter()
+                    .any(|a| a.username.eq_ignore_ascii_case(&account)));
+        if !is_known_account
+            || self.models_loading
+            || self
+                .models_auto_attempted_account
+                .eq_ignore_ascii_case(&account)
+            || !cx
+                .try_global::<Runtime>()
+                .is_some_and(Runtime::has_io_reactor)
+        {
+            return;
+        }
+        self.models_auto_attempted_account = account;
+        self.load_models_internal(false, cx);
+    }
+
     fn load_models(&mut self, cx: &mut Context<Self>) {
+        self.load_models_internal(true, cx);
+    }
+
+    fn load_models_internal(&mut self, manual: bool, cx: &mut Context<Self>) {
         if self.models_loading
             || !cx.has_global::<Runtime>()
             || self.run.as_ref().is_some_and(|run| run.snapshot().busy)
@@ -787,12 +856,20 @@ impl ChatView {
         }
         let account = self.account.read(cx).value().trim().to_string();
         if account.is_empty() {
-            self.error = Some("Choose a GitHub account before loading models.".into());
+            let msg = "Choose a GitHub account before loading models.".to_string();
+            self.models_error = Some(msg.clone());
+            if manual {
+                self.error = Some(msg);
+            }
             cx.notify();
             return;
         }
         self.models_loading = true;
-        self.error = None;
+        self.models_error = None;
+        self.models_auto_attempted_account = account.clone();
+        if manual {
+            self.error = None;
+        }
         let rx = Runtime::global(cx).spawn((self.catalogue)(account.clone()));
         cx.spawn(async move |this, cx| {
             let result = rx.await;
@@ -802,7 +879,13 @@ impl ChatView {
                 if let Ok(Ok(models)) = &result {
                     inject::ModelCatalogue::store(cx, &account, models.clone());
                 }
-                if this.account.read(cx).value().trim() == account {
+                if this
+                    .account
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .eq_ignore_ascii_case(&account)
+                {
                     match result {
                         Ok(Ok(models)) => {
                             let current = this.model.read(cx).value().trim().to_string();
@@ -817,12 +900,20 @@ impl ChatView {
                             }
                             this.models = models;
                             this.models_account = account;
-                            this.models_page = 0;
+                            this.models_error = None;
                         }
-                        Ok(Err(error)) => this.error = Some(error.into()),
+                        Ok(Err(error)) => {
+                            this.models_error = Some(error.into());
+                            if manual {
+                                this.error = Some(error.into());
+                            }
+                        }
                         Err(_) => {
-                            this.error =
-                                Some("Model discovery stopped. Try loading models again.".into())
+                            let msg = "Model discovery stopped. Try loading models again.";
+                            this.models_error = Some(msg.into());
+                            if manual {
+                                this.error = Some(msg.into());
+                            }
                         }
                     }
                 }
@@ -974,6 +1065,7 @@ impl Render for ChatView {
             self.apply_review = false;
         }
         self.apply_defaults(window, cx);
+        self.sync_models_for_account(cx);
         if let Some(fallback) = self.pending_model_fallback.take() {
             self.model
                 .update(cx, |state, cx| state.set_value(fallback, window, cx));
@@ -983,6 +1075,7 @@ impl Render for ChatView {
         let muted = theme.muted_foreground;
         let border = theme.border;
         let danger = theme.danger;
+        let is_sidebar = self.sidebar_context.is_some();
         let snapshot = self.run.as_ref().map(RunHandle::snapshot);
         let busy = snapshot.as_ref().is_some_and(|state| state.busy);
         let can_cancel = snapshot.as_ref().is_some_and(|state| {
@@ -996,79 +1089,42 @@ impl Render for ChatView {
             .as_ref()
             .is_some_and(|state| state.save == SaveState::Unconfirmed);
         let empty = self.review.is_none() && self.prompt.read(cx).value().trim().is_empty();
-        let mut models = h_flex().flex_wrap().gap_2().child(
-            Button::new("copilot-load-models")
-                .label(if self.models_loading {
-                    "Loading models…"
-                } else {
-                    "Load available models"
-                })
-                .disabled(busy || self.models_loading || self.review_loading)
-                .on_click(cx.listener(|this, _, _, cx| this.load_models(cx))),
-        );
-        if self.models_account == self.account.read(cx).value().trim() {
-            let enabled: Vec<_> = self
-                .models
-                .iter()
-                .enumerate()
-                .filter(|(_, m)| !m.is_disabled)
-                .collect();
-            let disabled_models: Vec<_> = self
-                .models
-                .iter()
-                .enumerate()
-                .filter(|(_, m)| m.is_disabled)
-                .collect();
-            for (index, model) in enabled.iter().skip(self.models_page * 8).take(8) {
-                let id = model.id.clone();
-                let label = format!("{}{}", model.name, model.billing_label());
-                models = models.child(
-                    Button::new(("copilot-model", *index))
-                        .label(label)
-                        .disabled(busy || self.models_loading)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.model
-                                .update(cx, |model, cx| model.set_value(id.clone(), window, cx))
-                        })),
-                );
-            }
-            if enabled.len() > 8 {
-                models = models.child(
-                    Button::new("copilot-models-more")
-                        .label("More models")
-                        .disabled(self.models_loading)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let enabled_count =
-                                this.models.iter().filter(|m| !m.is_disabled).count();
-                            this.models_page = if (this.models_page + 1) * 8 >= enabled_count {
-                                0
-                            } else {
-                                this.models_page + 1
-                            };
-                            cx.notify();
-                        })),
-                );
-            }
-            if !disabled_models.is_empty() {
-                models = models.child(
-                    div()
-                        .text_xs()
-                        .text_color(muted)
-                        .child("Disabled by policy:"),
-                );
-                for (index, model) in disabled_models.into_iter().take(4) {
-                    models = models.child(
-                        Button::new(("copilot-model-disabled", index))
-                            .label(format!(
-                                "{}{} (disabled)",
-                                model.name,
-                                model.billing_label()
-                            ))
-                            .disabled(true),
-                    );
-                }
-            }
-        }
+
+        let current_account = self.account.read(cx).value().trim().to_string();
+        let current_model = self.model.read(cx).value().trim().to_string();
+        let active_models = if self.models_account.eq_ignore_ascii_case(&current_account) {
+            self.models.clone()
+        } else {
+            Vec::new()
+        };
+        let view_for_select = cx.entity().downgrade();
+        let view_for_refresh = cx.entity().downgrade();
+        let model_picker = model_picker::render_model_picker(ModelPickerProps {
+            id_prefix: if is_sidebar {
+                "assistant-model-picker"
+            } else {
+                "copilot-model-picker"
+            },
+            current: current_model,
+            models: active_models,
+            search: self.model_search.clone(),
+            loading: self.models_loading,
+            disabled: busy || self.review_loading,
+            compact: is_sidebar,
+            error: self.models_error.clone(),
+            on_select: Rc::new(move |id, window, cx| {
+                let _ = view_for_select.update(cx, |this, cx| {
+                    this.model
+                        .update(cx, |state, cx| state.set_value(id, window, cx));
+                    cx.notify();
+                });
+            }),
+            on_refresh: Rc::new(move |_, cx| {
+                let _ = view_for_refresh.update(cx, |this, cx| {
+                    this.load_models(cx);
+                });
+            }),
+        });
         // The category row and Recent sit below the prompt; the conversation
         // keeps room for the exchange and its status line however much they take.
         let mut body = v_flex()
@@ -1217,139 +1273,184 @@ impl Render for ChatView {
             }
             body = body.child(answer);
         }
+        let configured_accounts: Vec<(String, String)> = if cx.has_global::<Settings>() {
+            Settings::global(cx)
+                .config
+                .github
+                .accounts
+                .iter()
+                .filter(|a| !a.username.is_empty())
+                .map(|a| (a.username.clone(), a.org.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let account_locked = self.account_locked(busy);
+        let account_dropdown = (!configured_accounts.is_empty()).then(|| {
+            let accounts = configured_accounts.clone();
+            let current = current_account.clone();
+            let view = cx.entity().downgrade();
+            let label = if current.is_empty() {
+                "Account ▾".to_string()
+            } else {
+                format!("@{current} ▾")
+            };
+            let mut btn = Button::new("copilot-account-picker")
+                .outline()
+                .icon(Icon::new(IconName::User).size(zpx(12.0)))
+                .label(label)
+                .tooltip("GitHub account for Copilot")
+                .disabled(account_locked);
+            btn = if is_sidebar {
+                btn.xsmall()
+            } else {
+                btn.small()
+            };
+            btn.dropdown_menu(move |mut menu, _, _| {
+                for (user, org) in &accounts {
+                    let u = user.clone();
+                    let label = if org.is_empty() {
+                        format!("@{u}")
+                    } else {
+                        format!("@{u} ({org})")
+                    };
+                    let view = view.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(label)
+                            .checked(current.eq_ignore_ascii_case(&u))
+                            .on_click(move |_, window, cx| {
+                                let u = u.clone();
+                                let _ = view.update(cx, |this, cx| {
+                                    this.account
+                                        .update(cx, |state, cx| state.set_value(u, window, cx));
+                                    this.models_auto_attempted_account.clear();
+                                    this.load_models(cx);
+                                });
+                            }),
+                    );
+                }
+                menu
+            })
+        });
+
+        let header = if is_sidebar {
+            v_flex()
+                .gap_2()
+                .pb_2()
+                .border_b_1()
+                .border_color(border)
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Icon::new(IconName::Sparkles)
+                                        .size(zpx(15.0))
+                                        .text_color(theme.primary),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(zpx(14.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child("Copilot Assistant"),
+                                )
+                                .children(
+                                    self.header_badge().map(|badge| {
+                                        div().text_xs().text_color(muted).child(badge)
+                                    }),
+                                ),
+                        )
+                        .child(
+                            Button::new("copilot-new-conversation")
+                                .xsmall()
+                                .label("Clear")
+                                .on_click(cx.listener(|this, _, _, cx| this.new_conversation(cx))),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1()
+                        .children(account_dropdown)
+                        .child(model_picker),
+                )
+        } else {
+            v_flex()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(div().text_lg().child("Conversation"))
+                                .children(
+                                    self.header_badge().map(|badge| {
+                                        div().text_sm().text_color(muted).child(badge)
+                                    }),
+                                ),
+                        )
+                        .child(
+                            Button::new("copilot-new-conversation")
+                                .label("New conversation")
+                                .disabled(busy || uncertain || self.review_loading)
+                                .on_click(cx.listener(|this, _, _, cx| this.new_conversation(cx))),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .items_end()
+                        .gap_3()
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .w(zpx(200.0))
+                                .child("GitHub account")
+                                .child(Input::new(&self.account).disabled(account_locked)),
+                        )
+                        .children(account_dropdown)
+                        .children(self.shown_quota().map(|quota| {
+                            v_flex()
+                                .justify_end()
+                                .child(premium_badge::render(quota, cx))
+                        }))
+                        .child(v_flex().gap_1().child("Model").child(model_picker)),
+                )
+        };
+
         let mut content = v_flex()
             .size_full()
-            .gap_3()
-            .child(
-                h_flex()
-                    .justify_between()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(div().text_lg().child(if self.sidebar_context.is_some() {
-                                "Copilot Assistant"
-                            } else {
-                                "Conversation"
-                            }))
-                            .children(
-                                self.header_badge()
-                                    .map(|badge| div().text_sm().text_color(muted).child(badge)),
-                            ),
-                    )
-                    .child(
-                        Button::new("copilot-new-conversation")
-                            .label(if self.sidebar_context.is_some() {
-                                "Clear"
-                            } else {
-                                "New conversation"
-                            })
-                            .disabled(
-                                self.sidebar_context.is_none()
-                                    && (busy || uncertain || self.review_loading),
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| this.new_conversation(cx))),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_3()
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .w(zpx(if self.sidebar_context.is_some() {
-                                130.0
-                            } else {
-                                220.0
-                            }))
-                            .child("GitHub account")
-                            .child(Input::new(&self.account).disabled(self.account_locked(busy))),
-                    )
-                    .children(
-                        (!self.account_locked(busy) && cx.has_global::<Settings>())
-                            .then(|| {
-                                let accounts: Vec<(String, String)> = Settings::global(cx)
-                                    .config
-                                    .github
-                                    .accounts
-                                    .iter()
-                                    .filter(|a| !a.username.is_empty())
-                                    .map(|a| (a.username.clone(), a.org.clone()))
-                                    .collect();
-                                let current = self.account.read(cx).value().trim().to_string();
-                                let view = cx.entity().downgrade();
-                                (!accounts.is_empty()).then(|| {
-                                    v_flex().justify_end().child(
-                                        Button::new("copilot-account-picker")
-                                            .label("Pick account")
-                                            .dropdown_menu(move |mut menu, _, _| {
-                                                for (user, org) in &accounts {
-                                                    let u = user.clone();
-                                                    let label = if org.is_empty() {
-                                                        u.clone()
-                                                    } else {
-                                                        format!("{u} ({org})")
-                                                    };
-                                                    let view = view.clone();
-                                                    menu = menu.item(
-                                                        PopupMenuItem::new(label)
-                                                            .checked(
-                                                                current.eq_ignore_ascii_case(&u),
-                                                            )
-                                                            .on_click(move |_, window, cx| {
-                                                                let u = u.clone();
-                                                                let _ =
-                                                                    view.update(cx, |this, cx| {
-                                                                        this.account.update(
-                                                                            cx,
-                                                                            |state, cx| {
-                                                                                state.set_value(
-                                                                                    u, window, cx,
-                                                                                )
-                                                                            },
-                                                                        );
-                                                                        this.load_models(cx);
-                                                                    });
-                                                            }),
-                                                    );
-                                                }
-                                                menu
-                                            }),
-                                    )
-                                })
-                            })
-                            .flatten(),
-                    )
-                    .children(self.shown_quota().map(|quota| {
-                        v_flex()
-                            .justify_end()
-                            .child(premium_badge::render(quota, cx))
-                    }))
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .flex_1()
-                            .min_w(zpx(if self.sidebar_context.is_some() {
-                                100.0
-                            } else {
-                                160.0
-                            }))
-                            .child("Model")
-                            .child(Input::new(&self.model).disabled(busy)),
-                    ),
-            )
-            .children(self.sidebar_context.is_none().then_some(models))
+            .gap_2()
+            .child(header)
             .child(body)
-            .children(
-                self.sidebar_context
-                    .as_ref()
-                    .map(|context| div().text_color(muted).child(context.summary.clone())),
-            )
+            .children(self.sidebar_context.as_ref().map(|context| {
+                div()
+                    .px_2()
+                    .py_1()
+                    .rounded(zpx(4.0))
+                    .bg(theme.secondary)
+                    .border_1()
+                    .border_color(border)
+                    .text_xs()
+                    .text_color(muted)
+                    .child(context.summary.clone())
+            }))
             .children(self.queued_block(busy, cx))
-            .child(div().text_color(muted).child(if self.review.is_some() {
-                "Review prompt"
-            } else {
-                "Message"
+            .children((!is_sidebar).then(|| {
+                div().text_color(muted).child(if self.review.is_some() {
+                    "Review prompt"
+                } else {
+                    "Message"
+                })
             }))
             .child(
                 div()
@@ -1366,11 +1467,11 @@ impl Render for ChatView {
                             }
                         },
                     ))
-                    .h(zpx(72.0))
+                    .h(zpx(if is_sidebar { 58.0 } else { 72.0 }))
                     .child(Textarea::new(&self.prompt).disabled(busy || self.review_loading)),
             )
             .children(self.review_prompt_actions(busy, cx))
-            .child(
+            .children((!is_sidebar).then(|| {
                 h_flex()
                     .flex_wrap()
                     .items_center()
@@ -1390,54 +1491,75 @@ impl Render for ChatView {
                                 this.allow_tools = *checked;
                                 cx.notify();
                             }))
-                    })),
-            )
-            .children(self.sidebar_context.is_none().then(|| {
+                    }))
+            }))
+            .children((!is_sidebar).then(|| {
                 self.category_picker(busy || self.models_loading || self.review_loading, cx)
             }))
             .child(
                 h_flex()
                     .flex_wrap()
+                    .items_center()
+                    .justify_between()
                     .gap_2()
                     .child(
-                        Button::new("copilot-send")
-                            .label("Send message")
-                            .primary()
-                            .disabled(
-                                busy || self.models_loading
-                                    || self.review_loading
-                                    || self.review.is_some()
-                                    || uncertain
-                                    || empty,
-                            )
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.send(false, window, cx)),
-                            ),
-                    )
-                    .children(self.sidebar_context.is_none().then(|| {
-                        Button::new("copilot-run-save")
-                            .label("Run and save")
-                            .disabled(
-                                busy || self.models_loading
-                                    || self.review_loading
-                                    || uncertain
-                                    || empty,
-                            )
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.send(true, window, cx)),
-                            )
-                    }))
-                    .child(
-                        Button::new("copilot-cancel")
-                            .label("Cancel response")
-                            .disabled(!can_cancel)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(run) = &this.run {
-                                    run.cancel();
+                        h_flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child({
+                                let mut send_btn = Button::new("copilot-send")
+                                    .label(if is_sidebar { "Send" } else { "Send message" })
+                                    .primary()
+                                    .disabled(
+                                        busy || self.models_loading
+                                            || self.review_loading
+                                            || self.review.is_some()
+                                            || uncertain
+                                            || empty,
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.send(false, window, cx)
+                                    }));
+                                if is_sidebar {
+                                    send_btn = send_btn.small();
                                 }
-                                cx.notify();
-                            })),
-                    ),
+                                send_btn
+                            })
+                            .children((!is_sidebar).then(|| {
+                                Button::new("copilot-run-save")
+                                    .label("Run and save")
+                                    .disabled(
+                                        busy || self.models_loading
+                                            || self.review_loading
+                                            || uncertain
+                                            || empty,
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.send(true, window, cx)
+                                    }))
+                            }))
+                            .child({
+                                let mut cancel_btn = Button::new("copilot-cancel")
+                                    .label(if is_sidebar { "Stop" } else { "Cancel response" })
+                                    .disabled(!can_cancel)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(run) = &this.run {
+                                            run.cancel();
+                                        }
+                                        cx.notify();
+                                    }));
+                                if is_sidebar {
+                                    cancel_btn = cancel_btn.small();
+                                }
+                                cancel_btn
+                            }),
+                    )
+                    .children(is_sidebar.then(|| {
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("Enter to send · Shift+Enter newline")
+                    })),
             )
             .border_color(border);
         if self.review_loading {
