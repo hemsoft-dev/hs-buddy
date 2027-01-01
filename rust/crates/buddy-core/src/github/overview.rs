@@ -47,6 +47,18 @@ pub struct OrganizationOverview {
     pub partial: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CommitActivityCoverage {
+    /// Today's commit search has not loaded yet or failed (for example, rate limited).
+    #[default]
+    Unavailable,
+    /// Every matching commit for today was aggregated into `commits_today_by_login`.
+    Complete,
+    /// Only a prefix of today's commits was aggregated (hit page cap, `incomplete_results`,
+    /// or a later page failed).
+    Partial { sampled: u64, total: u64 },
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct OrganizationInsights {
     pub members: Vec<UserSummary>,
@@ -55,7 +67,23 @@ pub struct OrganizationInsights {
     pub commits_today: Option<u64>,
     /// Today's commit counts keyed by lowercased GitHub login (from `/search/commits`).
     pub commits_today_by_login: BTreeMap<String, u64>,
+    /// Completeness of `commits_today_by_login` relative to all matching commits today.
+    pub commits_today_coverage: CommitActivityCoverage,
     pub top_contributors: Vec<(String, u64)>,
+}
+
+const MAX_COMMIT_SEARCH_PAGES: usize = 10;
+
+fn tally_commit_authors(items: &[serde_json::Value], by_login: &mut BTreeMap<String, u64>) {
+    for item in items {
+        let login = item["author"]["login"]
+            .as_str()
+            .or_else(|| item["committer"]["login"].as_str());
+        if let Some(login) = login.filter(|s| !s.is_empty()) {
+            let entry = by_login.entry(login.to_ascii_lowercase()).or_insert(0);
+            *entry = entry.saturating_add(1);
+        }
+    }
 }
 
 impl GitHubClient {
@@ -272,13 +300,89 @@ impl GitHubClient {
             ),
             force,
         );
-        let commits_today_fut = self.request(
-            ApiRequest::get(format!(
-                "/search/commits?q={}&per_page=100",
-                crate::http::encode_component(&commit_query)
-            )),
-            force,
-        );
+        let encoded_commit_query = crate::http::encode_component(&commit_query);
+        let commits_today_fut = async {
+            let mut by_login: BTreeMap<String, u64> = BTreeMap::new();
+            let first = match self
+                .request(
+                    ApiRequest::get(format!(
+                        "/search/commits?q={encoded_commit_query}&per_page=100&page=1"
+                    )),
+                    force,
+                )
+                .await
+            {
+                Ok(loaded) => loaded,
+                Err(err @ (GitHubError::Authentication | GitHubError::CliUnavailable)) => {
+                    return Err(err);
+                }
+                Err(_) => {
+                    return Ok((None, by_login, CommitActivityCoverage::Unavailable));
+                }
+            };
+            let Some(total) = first.value.body["total_count"].as_u64() else {
+                return Ok((None, by_login, CommitActivityCoverage::Unavailable));
+            };
+            let mut incomplete = first.value.body["incomplete_results"]
+                .as_bool()
+                .unwrap_or(false);
+            let mut sampled: u64 = 0;
+            let mut last_count: usize = 0;
+            if let Some(items) = first.value.body["items"].as_array() {
+                tally_commit_authors(items, &mut by_login);
+                last_count = items.len();
+                sampled = sampled.saturating_add(last_count as u64);
+            } else if total > 0 {
+                incomplete = true;
+            }
+            for page in 2..=MAX_COMMIT_SEARCH_PAGES {
+                if sampled >= total || last_count < 100 {
+                    break;
+                }
+                match self
+                    .request(
+                        ApiRequest::get(format!(
+                            "/search/commits?q={encoded_commit_query}&per_page=100&page={page}"
+                        )),
+                        force,
+                    )
+                    .await
+                {
+                    Ok(loaded) => {
+                        if loaded.value.body["incomplete_results"]
+                            .as_bool()
+                            .unwrap_or(false)
+                        {
+                            incomplete = true;
+                        }
+                        if let Some(items) = loaded.value.body["items"].as_array() {
+                            if items.is_empty() {
+                                break;
+                            }
+                            tally_commit_authors(items, &mut by_login);
+                            last_count = items.len();
+                            sampled = sampled.saturating_add(last_count as u64);
+                        } else {
+                            incomplete = true;
+                            break;
+                        }
+                    }
+                    Err(err @ (GitHubError::Authentication | GitHubError::CliUnavailable)) => {
+                        return Err(err);
+                    }
+                    Err(_) => {
+                        incomplete = true;
+                        break;
+                    }
+                }
+            }
+            let coverage = if incomplete || sampled < total {
+                CommitActivityCoverage::Partial { sampled, total }
+            } else {
+                CommitActivityCoverage::Complete
+            };
+            Ok((Some(total), by_login, coverage))
+        };
         let (members_res, open_prs_res, commits_today_res) =
             futures::join!(members_fut, open_prs_fut, commits_today_fut);
 
@@ -296,28 +400,7 @@ impl GitHubClient {
             }
             Err(_) => None,
         };
-        let (commits_today, commits_today_by_login) = match commits_today_res {
-            Ok(loaded) => {
-                let total = loaded.value.body["total_count"].as_u64();
-                let mut by_login: BTreeMap<String, u64> = BTreeMap::new();
-                if let Some(items) = loaded.value.body["items"].as_array() {
-                    for item in items {
-                        let login = item["author"]["login"]
-                            .as_str()
-                            .or_else(|| item["committer"]["login"].as_str());
-                        if let Some(login) = login.filter(|s| !s.is_empty()) {
-                            let entry = by_login.entry(login.to_ascii_lowercase()).or_insert(0);
-                            *entry = entry.saturating_add(1);
-                        }
-                    }
-                }
-                (total, by_login)
-            }
-            Err(err @ (GitHubError::Authentication | GitHubError::CliUnavailable)) => {
-                return Err(err);
-            }
-            Err(_) => (None, BTreeMap::new()),
-        };
+        let (commits_today, commits_today_by_login, commits_today_coverage) = commits_today_res?;
 
         // Aggregate top contributors from up to 3 most-recently-pushed repos.
         let mut active_repos: Vec<&RepositorySummary> =
@@ -351,6 +434,7 @@ impl GitHubClient {
             open_prs_count,
             commits_today,
             commits_today_by_login,
+            commits_today_coverage,
             top_contributors,
         })
     }
@@ -411,7 +495,203 @@ mod tests {
         assert!(!insights.members_truncated);
         assert_eq!(insights.open_prs_count, Some(3));
         assert_eq!(insights.commits_today, Some(3));
+        assert_eq!(
+            insights.commits_today_coverage,
+            CommitActivityCoverage::Complete
+        );
         assert_eq!(insights.commits_today_by_login.get("alice"), Some(&2));
         assert_eq!(insights.commits_today_by_login.get("bob"), Some(&1));
+    }
+
+    #[tokio::test]
+    async fn organization_insights_paginates_commits_and_reports_partial_or_unavailable_coverage() {
+        struct PaginatedFixture {
+            mode: &'static str,
+        }
+        impl Transport for PaginatedFixture {
+            fn request<'a>(
+                &'a self,
+                _: &'a AccountScope,
+                request: ApiRequest,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<ApiResponse, GitHubError>> + Send + 'a>,
+            > {
+                let mode = self.mode;
+                Box::pin(async move {
+                    if request.path == "/users/team" {
+                        return Ok(ApiResponse {
+                            status: 200,
+                            headers: BTreeMap::new(),
+                            body: serde_json::json!({"login": "team", "type": "Organization"}),
+                        });
+                    }
+                    if request.path.starts_with("/orgs/team/members") {
+                        let page = request
+                            .path
+                            .split("&page=")
+                            .nth(1)
+                            .and_then(|s| s.split('&').next())
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .unwrap_or(1);
+                        let mut headers = BTreeMap::new();
+                        if mode == "members_truncated" {
+                            headers.insert(
+                                "link".into(),
+                                format!(
+                                    "<https://api.github.com/orgs/team/members?per_page=100&page={}>; rel=\"next\"",
+                                    page + 1
+                                ),
+                            );
+                        }
+                        return Ok(ApiResponse {
+                            status: 200,
+                            headers,
+                            body: serde_json::json!([
+                                {"login": format!("member-p{page}"), "type": "User"}
+                            ]),
+                        });
+                    }
+                    if request.path == "/graphql" {
+                        return Ok(ApiResponse {
+                            status: 200,
+                            headers: BTreeMap::new(),
+                            body: serde_json::json!({"data": {"search": {"issueCount": 0}}}),
+                        });
+                    }
+                    if request.path.starts_with("/search/commits") {
+                        if mode == "unavailable" {
+                            return Err(GitHubError::RateLimited {
+                                retry_after_seconds: 60,
+                            });
+                        }
+                        let page = request
+                            .path
+                            .split("&page=")
+                            .nth(1)
+                            .and_then(|s| s.split('&').next())
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .unwrap_or(1);
+                        if mode == "multi_page_complete" {
+                            let items: Vec<_> = if page == 1 {
+                                (0..100)
+                                    .map(|_| serde_json::json!({"author": {"login": "Alice"}}))
+                                    .collect()
+                            } else {
+                                (0..25)
+                                    .map(|_| serde_json::json!({"author": {"login": "Bob"}}))
+                                    .collect()
+                            };
+                            return Ok(ApiResponse {
+                                status: 200,
+                                headers: BTreeMap::new(),
+                                body: serde_json::json!({
+                                    "total_count": 125,
+                                    "incomplete_results": false,
+                                    "items": items
+                                }),
+                            });
+                        }
+                        if mode == "partial_page_error" {
+                            if page == 1 {
+                                let items: Vec<_> = (0..100)
+                                    .map(|_| serde_json::json!({"author": {"login": "Alice"}}))
+                                    .collect();
+                                return Ok(ApiResponse {
+                                    status: 200,
+                                    headers: BTreeMap::new(),
+                                    body: serde_json::json!({
+                                        "total_count": 250,
+                                        "incomplete_results": false,
+                                        "items": items
+                                    }),
+                                });
+                            }
+                            return Err(GitHubError::RateLimited {
+                                retry_after_seconds: 60,
+                            });
+                        }
+                        // Default for members_truncated mode: empty complete commits.
+                        return Ok(ApiResponse {
+                            status: 200,
+                            headers: BTreeMap::new(),
+                            body: serde_json::json!({
+                                "total_count": 0,
+                                "incomplete_results": false,
+                                "items": []
+                            }),
+                        });
+                    }
+                    Ok(ApiResponse {
+                        status: 200,
+                        headers: BTreeMap::new(),
+                        body: serde_json::json!([]),
+                    })
+                })
+            }
+        }
+
+        // 1. Multi-page commit search (>100 commits) paginates and marks coverage Complete.
+        let complete_client = GitHubClients::with_transport(Arc::new(PaginatedFixture {
+            mode: "multi_page_complete",
+        }))
+        .for_account(AccountScope::new("alice", "team").unwrap());
+        let complete = complete_client
+            .organization_insights(&[], true)
+            .await
+            .unwrap();
+        assert_eq!(complete.commits_today, Some(125));
+        assert_eq!(
+            complete.commits_today_coverage,
+            CommitActivityCoverage::Complete
+        );
+        assert_eq!(complete.commits_today_by_login.get("alice"), Some(&100));
+        assert_eq!(complete.commits_today_by_login.get("bob"), Some(&25));
+
+        // 2. Partial failure on page 2 preserves page 1 counts and reports Partial coverage.
+        let partial_client = GitHubClients::with_transport(Arc::new(PaginatedFixture {
+            mode: "partial_page_error",
+        }))
+        .for_account(AccountScope::new("alice", "team").unwrap());
+        let partial = partial_client
+            .organization_insights(&[], true)
+            .await
+            .unwrap();
+        assert_eq!(partial.commits_today, Some(250));
+        assert_eq!(
+            partial.commits_today_coverage,
+            CommitActivityCoverage::Partial {
+                sampled: 100,
+                total: 250
+            }
+        );
+        assert_eq!(partial.commits_today_by_login.get("alice"), Some(&100));
+
+        // 3. Initial commit search error reports Unavailable coverage.
+        let unavailable_client = GitHubClients::with_transport(Arc::new(PaginatedFixture {
+            mode: "unavailable",
+        }))
+        .for_account(AccountScope::new("alice", "team").unwrap());
+        let unavailable = unavailable_client
+            .organization_insights(&[], true)
+            .await
+            .unwrap();
+        assert_eq!(unavailable.commits_today, None);
+        assert_eq!(
+            unavailable.commits_today_coverage,
+            CommitActivityCoverage::Unavailable
+        );
+        assert!(unavailable.commits_today_by_login.is_empty());
+
+        // 4. More than 5 pages of members sets members_truncated = true.
+        let truncated_client = GitHubClients::with_transport(Arc::new(PaginatedFixture {
+            mode: "members_truncated",
+        }))
+        .for_account(AccountScope::new("alice", "team").unwrap());
+        let truncated = truncated_client
+            .organization_insights(&[], true)
+            .await
+            .unwrap();
+        assert_eq!(truncated.members.len(), 5);
+        assert!(truncated.members_truncated);
     }
 }

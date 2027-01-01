@@ -37,7 +37,8 @@ pub use models::{
     favorite_logins_for_org, is_favorite_user, normalize_hex_color, toggle_favorite_user,
 };
 pub use overview::{
-    Contributor, OrganizationInsights, OrganizationOverview, RepositoryDetail, WorkflowSummary,
+    CommitActivityCoverage, Contributor, OrganizationInsights, OrganizationOverview,
+    RepositoryDetail, WorkflowSummary,
 };
 pub use pagination::{Page, PageCursor};
 pub use profiles::{

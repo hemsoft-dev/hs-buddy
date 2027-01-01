@@ -4,9 +4,10 @@
 use std::collections::{BTreeMap, HashSet};
 
 use buddy_core::github::{
-    OrganizationInsights, RepositoryRef, UserCopilotSeat, UserCopilotUsage, UserSummary,
+    CommitActivityCoverage, OrganizationInsights, RepositoryRef, UserCopilotSeat, UserCopilotUsage,
+    UserSummary,
 };
-use gpui_kit::base::Selectable as _;
+use gpui_kit::base::{Disableable as _, Selectable as _};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
@@ -42,6 +43,31 @@ pub(super) struct RosterCounts {
     pub active: usize,
     pub configured: usize,
     pub idle: usize,
+}
+
+pub(super) fn roster_notices(insights: &OrganizationInsights) -> Vec<String> {
+    let mut notices = Vec::new();
+    match insights.commits_today_coverage {
+        CommitActivityCoverage::Complete => {}
+        CommitActivityCoverage::Partial { sampled, total } => {
+            notices.push(format!(
+                "Activity reflects {sampled} of {total} commits today; Active/Idle counts and Commits sort may be incomplete."
+            ));
+        }
+        CommitActivityCoverage::Unavailable => {
+            notices.push(
+                "Today's commit activity is unavailable; Active/Idle filters and Commits sort require commit search data."
+                    .to_string(),
+            );
+        }
+    }
+    if insights.members_truncated {
+        notices.push(
+            "Showing the first 500 organization members. Open GitHub for the complete directory."
+                .to_string(),
+        );
+    }
+    notices
 }
 
 pub(super) fn compute_roster_counts(
@@ -367,11 +393,28 @@ impl GitHubView {
                 commits_by_login: &meta.insights.commits_today_by_login,
                 configured_logins: &configured_logins,
             };
+            let coverage = meta.insights.commits_today_coverage;
+            let activity_unavailable = coverage == CommitActivityCoverage::Unavailable;
+            let effective_filter = if activity_unavailable
+                && matches!(
+                    self.org_roster_filter,
+                    RosterFilter::Active | RosterFilter::Idle
+                ) {
+                RosterFilter::All
+            } else {
+                self.org_roster_filter
+            };
+            let effective_sort =
+                if activity_unavailable && self.org_roster_sort == RosterSort::Commits {
+                    RosterSort::NameAsc
+                } else {
+                    self.org_roster_sort
+                };
             let visible = filter_and_sort_members(
                 &meta.insights.members,
                 &query,
-                self.org_roster_filter,
-                self.org_roster_sort,
+                effective_filter,
+                effective_sort,
                 &roster_ctx,
             );
 
@@ -410,10 +453,12 @@ impl GitHubView {
                     .into_iter()
                     .enumerate()
                     .map(|(idx, (sort, label))| {
+                        let disabled = activity_unavailable && sort == RosterSort::Commits;
                         Button::new(format!("github-roster-sort-{idx}"))
                             .small()
                             .label(label)
-                            .selected(self.org_roster_sort == sort)
+                            .disabled(disabled)
+                            .selected(effective_sort == sort)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.org_roster_sort = sort;
                                 cx.notify();
@@ -421,23 +466,38 @@ impl GitHubView {
                     }),
                 );
 
+            let (active_label, idle_label) = match coverage {
+                CommitActivityCoverage::Complete => (
+                    format!("Active ({})", counts.active),
+                    format!("Idle ({})", counts.idle),
+                ),
+                CommitActivityCoverage::Partial { .. } => (
+                    format!("Active ({}+)", counts.active),
+                    format!("Idle (≤{})", counts.idle),
+                ),
+                CommitActivityCoverage::Unavailable => {
+                    ("Active (—)".to_string(), "Idle (—)".to_string())
+                }
+            };
             let filter_bar = h_flex().flex_wrap().items_center().gap_1().children(
                 [
-                    (RosterFilter::All, format!("All ({})", counts.all)),
-                    (RosterFilter::Active, format!("Active ({})", counts.active)),
+                    (RosterFilter::All, format!("All ({})", counts.all), false),
+                    (RosterFilter::Active, active_label, activity_unavailable),
                     (
                         RosterFilter::Configured,
                         format!("Configured ({})", counts.configured),
+                        false,
                     ),
-                    (RosterFilter::Idle, format!("Idle ({})", counts.idle)),
+                    (RosterFilter::Idle, idle_label, activity_unavailable),
                 ]
                 .into_iter()
                 .enumerate()
-                .map(|(idx, (filter, label))| {
+                .map(|(idx, (filter, label, disabled))| {
                     Button::new(format!("github-roster-filter-{idx}"))
                         .small()
                         .label(label)
-                        .selected(self.org_roster_filter == filter)
+                        .disabled(disabled)
+                        .selected(effective_filter == filter)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.org_roster_filter = filter;
                             cx.notify();
@@ -554,6 +614,14 @@ impl GitHubView {
                 .border_color(cx.theme().border)
                 .child(controls)
                 .child(filter_bar);
+            for notice in roster_notices(&meta.insights) {
+                roster_card = roster_card.child(
+                    div()
+                        .text_size(zpx(11.0))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(notice),
+                );
+            }
             if visible_empty {
                 roster_card = roster_card.child(
                     div()
@@ -563,16 +631,6 @@ impl GitHubView {
                 );
             } else {
                 roster_card = roster_card.child(roster_chips);
-            }
-            if meta.insights.members_truncated {
-                roster_card = roster_card.child(
-                    div()
-                        .text_size(zpx(11.0))
-                        .text_color(cx.theme().muted_foreground)
-                        .child(
-                            "Showing the first 500 organization members. Open GitHub for the complete directory.",
-                        ),
-                );
             }
             section = section.child(roster_card);
         }
@@ -926,7 +984,7 @@ mod tests {
         cx: &mut gpui_kit::TestAppContext,
     ) {
         use gpui_kit::AppContext as _;
-        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 
         let mut members: Vec<UserSummary> = (1..=55)
             .map(|i| member(&format!("member-{i:02}"), Some(&format!("Member {i:02}"))))
@@ -958,6 +1016,7 @@ mod tests {
                                     open_prs_count: Some(2),
                                     commits_today: Some(15),
                                     commits_today_by_login: commits,
+                                    commits_today_coverage: CommitActivityCoverage::Complete,
                                     top_contributors: vec![("member-55".into(), 9)],
                                 },
                             }),
@@ -1004,6 +1063,45 @@ mod tests {
             window.render_frame(cx);
             assert_eq!(view.read(cx).org_roster_filter, RosterFilter::All);
             assert_eq!(view.read(cx).org_roster_sort, RosterSort::Commits);
+            assert!(window.try_find("github-roster-member-55").is_some());
+            assert!(!window.find_all_by_label("Active (3)").is_empty());
+            assert!(!window.find_all_by_label("Idle (53)").is_empty());
+
+            // Partial commit coverage and >500 member truncation update labels and emit notices.
+            view.update(cx, |this, cx| {
+                let meta = this.data.as_mut().unwrap().org_overview.as_mut().unwrap();
+                meta.insights.commits_today_coverage = CommitActivityCoverage::Partial {
+                    sampled: 1000,
+                    total: 1250,
+                };
+                meta.insights.members_truncated = true;
+                let notices = roster_notices(&meta.insights);
+                assert_eq!(notices.len(), 2);
+                assert!(notices[0].contains("1000 of 1250"));
+                assert!(notices[1].contains("first 500"));
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(!window.find_all_by_label("Active (3+)").is_empty());
+            assert!(!window.find_all_by_label("Idle (≤53)").is_empty());
+
+            // Unavailable commit coverage marks Active/Idle unknown, disables them, and falls back
+            // to All instead of mislabeling every member as Idle.
+            view.update(cx, |this, cx| {
+                let meta = this.data.as_mut().unwrap().org_overview.as_mut().unwrap();
+                meta.insights.commits_today = None;
+                meta.insights.commits_today_by_login.clear();
+                meta.insights.commits_today_coverage = CommitActivityCoverage::Unavailable;
+                meta.insights.members_truncated = false;
+                let notices = roster_notices(&meta.insights);
+                assert_eq!(notices.len(), 1);
+                assert!(notices[0].contains("unavailable"));
+                this.org_roster_filter = RosterFilter::Active;
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(!window.find_all_by_label("Active (—)").is_empty());
+            assert!(!window.find_all_by_label("Idle (—)").is_empty());
             assert!(window.try_find("github-roster-member-55").is_some());
         })
         .unwrap();
