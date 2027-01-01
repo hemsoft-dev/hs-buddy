@@ -43,11 +43,24 @@ pub struct CopilotView {
     /// Electron's sidebar "Recent Results" section starts collapsed.
     recent_expanded: bool,
 }
+pub(crate) enum CopilotEvent {
+    /// A saved prompt run received its result ID; open a tracked result tab in
+    /// the global tab bar without interrupting the user's current chat view.
+    TrackResultTab { id: String, label: String },
+}
+impl gpui_kit::EventEmitter<CopilotEvent> for CopilotView {}
+
 impl CopilotView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let chat = cx.new(|cx| chat::ChatView::new(window, cx));
         cx.subscribe(&chat, |this, _, event: &chat::ChatEvent, cx| match event {
             chat::ChatEvent::OpenResult(id) => this.open_result(id.clone(), cx),
+            chat::ChatEvent::TrackResultTab { id, label } => {
+                cx.emit(CopilotEvent::TrackResultTab {
+                    id: id.clone(),
+                    label: label.clone(),
+                });
+            }
             chat::ChatEvent::RecentChanged => cx.notify(),
         })
         .detach();
@@ -56,6 +69,12 @@ impl CopilotView {
             &review,
             |this, _, event: &chat::ChatEvent, cx| match event {
                 chat::ChatEvent::OpenResult(id) => this.open_result(id.clone(), cx),
+                chat::ChatEvent::TrackResultTab { id, label } => {
+                    cx.emit(CopilotEvent::TrackResultTab {
+                        id: id.clone(),
+                        label: label.clone(),
+                    });
+                }
                 chat::ChatEvent::RecentChanged => {
                     this.chat.update(cx, |chat, cx| chat.refresh_recent(cx));
                     cx.notify();
@@ -327,6 +346,23 @@ impl CopilotView {
             ));
         }
         sidebar::panel("Copilot", cx).child(list).into_any_element()
+    }
+
+    /// Build a global tab destination for a tracked saved Copilot result.
+    pub(crate) fn result_destination(
+        &self,
+        entity: gpui_kit::Entity<Self>,
+        id: String,
+        label: String,
+    ) -> crate::shell::navigation::Destination {
+        let mut destination =
+            crate::shell::navigation::Destination::section(Some(crate::app::Section::Copilot));
+        destination.key = format!("copilot:result:{id}");
+        destination.label = label;
+        destination.restore = std::rc::Rc::new(move |_, cx| {
+            entity.update(cx, |view, cx| view.open_result(id.clone(), cx));
+        });
+        destination
     }
 
     pub(crate) fn destination(

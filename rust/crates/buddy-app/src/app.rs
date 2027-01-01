@@ -1160,6 +1160,21 @@ impl BuddyApp {
             }
         })
         .detach();
+        cx.subscribe(
+            &self.copilot_view,
+            |this, entity, event: &crate::copilot_view::CopilotEvent, cx| match event {
+                crate::copilot_view::CopilotEvent::TrackResultTab { id, label } => {
+                    let dest = entity.read(cx).result_destination(
+                        entity.clone(),
+                        id.clone(),
+                        label.clone(),
+                    );
+                    this.tabs.open_background(dest);
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
         cx.observe(&self.copilot_view, |this, entity, cx| {
             if this.active_section == Some(Section::Copilot)
                 && !this.folder_open
@@ -1210,7 +1225,11 @@ impl BuddyApp {
                 && this.tabs.active.is_some()
             {
                 let _ = entity;
-                this.tabs.open(this.destination(this.active_section, cx));
+                let dest = this.destination(this.active_section, cx);
+                if dest.key != "crew:home" && this.tabs.active.as_deref() == Some("crew:home") {
+                    this.tabs.close("crew:home");
+                }
+                this.tabs.open(dest);
                 cx.notify();
             }
         })

@@ -91,7 +91,7 @@ struct Shared {
     updates: watch::Sender<()>,
     request: Option<Arc<NativeRequest>>,
     backend: Option<CopilotBackend>,
-    allow_tools: bool,
+    tool_policy: crate::copilot_sdk::ToolPolicy,
 }
 
 struct OwnedRuntime {
@@ -290,7 +290,37 @@ pub fn start_with_tools(
     record: RecordOptions,
     allow_tools: bool,
 ) -> Result<(RunHandle, impl Future<Output = ()> + Send), Failure> {
+    let policy = if allow_tools && options.review.is_none() {
+        crate::copilot_sdk::ToolPolicy::AllowAll
+    } else {
+        crate::copilot_sdk::ToolPolicy::Disabled
+    };
+    start_with_policy(options, record, policy)
+}
+
+/// Like [`start_with`], with an explicit [`crate::copilot_sdk::ToolPolicy`].
+/// Captured PR reviews (`options.review.is_some()`) only permit `Disabled` or
+/// `ScopedRepo { read_only: true, .. }`, failing closed otherwise.
+pub fn start_with_policy(
+    options: RunOptions,
+    record: RecordOptions,
+    tool_policy: crate::copilot_sdk::ToolPolicy,
+) -> Result<(RunHandle, impl Future<Output = ()> + Send), Failure> {
     if !options.saved && record != RecordOptions::default() {
+        return Err(Failure::InvalidContext);
+    }
+    if options.review.is_some() {
+        match &tool_policy {
+            crate::copilot_sdk::ToolPolicy::Disabled => {}
+            crate::copilot_sdk::ToolPolicy::ScopedRepo {
+                read_only: true, ..
+            } => {}
+            _ => return Err(Failure::InvalidContext),
+        }
+    }
+    if let crate::copilot_sdk::ToolPolicy::ScopedRepo { repo_root, .. } = &tool_policy
+        && !std::fs::canonicalize(repo_root).is_ok_and(|p| p.is_dir())
+    {
         return Err(Failure::InvalidContext);
     }
     let fixture = crate::copilot_fixture::load(&options.owned_directory)?;
@@ -343,7 +373,7 @@ pub fn start_with_tools(
         updates,
         request,
         backend: options.backend,
-        allow_tools: allow_tools && options.review.is_none(),
+        tool_policy,
     });
     let (abort, registration) = AbortHandle::new_pair();
     let handle = RunHandle {
@@ -552,7 +582,7 @@ async fn run_transport(
     let session = tokio::select! {
         biased;
         _=cancelled(cancel)=>{shared.confirm_cancel();return Ok(());}
-        result=runtime.create_session_with_tools(&send.context.account,&send.context.model,shared.allow_tools)=>result?,
+        result=runtime.create_session_with_policy(&send.context.account,&send.context.model,&shared.tool_policy)=>result?,
     };
     let mut events = session.subscribe();
     dispatch(shared);

@@ -363,30 +363,95 @@ fn a_re_run_without_an_account_explains_why_and_starts_nothing(cx: &mut gpui_kit
 }
 
 #[gpui_kit::test]
-fn a_pr_review_is_not_re_run_from_saved_results(cx: &mut gpui_kit::TestAppContext) {
+fn a_pr_review_can_be_re_run_with_opt_in_read_only_repo_tools(cx: &mut gpui_kit::TestAppContext) {
     let view = setup(cx);
     let window = cx.update(|cx| cx.windows()[0]);
+    let base = tempfile::tempdir().unwrap();
+    let repo_dir = base.path().join("demo-repo");
+    std::fs::create_dir(&repo_dir).unwrap();
+    let canonical_repo = std::fs::canonicalize(&repo_dir).unwrap();
+
+    let mut cfg = buddy_core::config::AppConfig::default();
+    cfg.github.accounts = vec![buddy_core::config::GitHubAccount {
+        username: "saved-account".into(),
+        org: "demo-org".into(),
+        repo_root: Some(base.path().to_string_lossy().into_owned()),
+        usage_provider: None,
+        extra: Default::default(),
+    }];
+    cx.update(|cx| {
+        cx.set_global(crate::settings::Settings::new(cfg));
+    });
+
     cx.update(|cx| {
         view.update(cx, |view, cx| {
             let mut review = saved_result(
                 "failed",
-                serde_json::json!({"ghAccount": "saved-account"}),
+                serde_json::json!({
+                    "ghAccount": "saved-account",
+                    "owner": "demo-org",
+                    "repo": "demo-repo",
+                    "prNumber": 7
+                }),
                 Some("saved-model"),
             );
             review.category = Some("pr-review".into());
             view.selected_id = Some("saved-result".into());
             view.selected = Some(review);
-            // Even a direct call starts nothing: the native session can't see the diff.
-            view.rerun_with(cx, |_, _| never_started());
-            assert!(rerun::test_run(&view.rerun).is_none());
             cx.notify();
         })
     });
     cx.run_until_parked();
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        assert!(window.try_find("copilot-rerun-saved-prompt").is_none());
-        assert!(window.try_find("copilot-retry-failed-result").is_none());
+        assert!(window.try_find("copilot-rerun-saved-prompt").is_some());
+        assert!(window.try_find("copilot-retry-failed-result").is_some());
+        assert!(window.try_find("copilot-rerun-allow-tools").is_some());
+        // Tools stay off by default until explicitly enabled.
+        assert!(window.try_find("copilot-rerun-tools-badge").is_none());
     })
     .unwrap();
+
+    // Default PR review re-run uses ToolPolicy::Disabled.
+    let temp = tempfile::tempdir().unwrap();
+    let policies = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let policies_a = policies.clone();
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.rerun_with_policy(cx, |_, _, policy| {
+                policies_a.borrow_mut().push(policy);
+                idle_run(&temp)
+            });
+            // Clear active run handle so we can test opted-in scoped repo tools next.
+            view.rerun = rerun::State::default();
+            view.allow_review_tools = true;
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("copilot-rerun-tools-badge").is_some());
+    })
+    .unwrap();
+
+    let policies_b = policies.clone();
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.rerun_with_policy(cx, |_, _, policy| {
+                policies_b.borrow_mut().push(policy);
+                idle_run(&temp)
+            });
+        });
+    });
+    assert_eq!(
+        *policies.borrow(),
+        vec![
+            buddy_core::copilot_sdk::ToolPolicy::Disabled,
+            buddy_core::copilot_sdk::ToolPolicy::ScopedRepo {
+                repo_root: canonical_repo,
+                read_only: true,
+            },
+        ]
+    );
 }

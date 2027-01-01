@@ -2,15 +2,258 @@
 //! and a dedicated owned state directory, separate from the session reader.
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
-use github_copilot_sdk::handler::{ApproveAllHandler, DenyAllHandler};
+use async_trait::async_trait;
+use github_copilot_sdk::handler::{
+    ApproveAllHandler, DenyAllHandler, PermissionHandler, PermissionResult,
+};
 use github_copilot_sdk::session::Session;
-use github_copilot_sdk::types::{SessionConfig, SessionEvent};
+use github_copilot_sdk::types::{
+    PermissionRequestData, PermissionRequestKind, RequestId, SessionConfig, SessionEvent, SessionId,
+};
 use github_copilot_sdk::{CliProgram, Client, ClientMode, ClientOptions, LogLevel, Transport};
 
 use crate::copilot_runs::{Execution, Failure, Phase, RunKey};
+
+/// Explicit Copilot SDK tool permission policy for a session.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ToolPolicy {
+    /// Default read-only mode: `DenyAllHandler` and empty `available_tools`.
+    #[default]
+    Disabled,
+    /// Interactive opt-in mode (`ApproveAllHandler`), matching Electron chat.
+    AllowAll,
+    /// Repository-scoped opt-in mode for PR reviews (`read_only: true`) and Crew
+    /// sessions (`read_only: false`). Pins `working_directory` to the canonical
+    /// repository root and enforces path containment in [`ScopedRepoPermissionHandler`].
+    ScopedRepo { repo_root: PathBuf, read_only: bool },
+}
+
+/// Resolves a local repository checkout under a configured GitHub account's
+/// `repo_root`, ensuring `repo` is a single normal path segment and the resolved
+/// directory stays canonically contained inside `repo_root`.
+pub fn resolve_account_repo_path(
+    config: &crate::config::AppConfig,
+    account: &str,
+    owner: Option<&str>,
+    repo: &str,
+) -> Option<PathBuf> {
+    let repo = repo.trim();
+    if repo.is_empty()
+        || repo.chars().any(char::is_control)
+        || repo.contains('/')
+        || repo.contains('\\')
+    {
+        return None;
+    }
+    let mut comps = Path::new(repo).components();
+    if !matches!(comps.next(), Some(Component::Normal(_))) || comps.next().is_some() {
+        return None;
+    }
+    let account_trimmed = account.trim();
+    let owner_trimmed = owner.map(str::trim).filter(|o| !o.is_empty());
+    let matched = config
+        .github
+        .accounts
+        .iter()
+        .find(|entry| {
+            !account_trimmed.is_empty()
+                && entry.username.eq_ignore_ascii_case(account_trimmed)
+                && entry
+                    .repo_root
+                    .as_deref()
+                    .is_some_and(|r| !r.trim().is_empty())
+        })
+        .or_else(|| {
+            owner_trimmed.and_then(|org| {
+                config.github.accounts.iter().find(|entry| {
+                    entry.org.eq_ignore_ascii_case(org)
+                        && entry
+                            .repo_root
+                            .as_deref()
+                            .is_some_and(|r| !r.trim().is_empty())
+                })
+            })
+        })?;
+    let root_raw = matched.repo_root.as_deref()?.trim();
+    let canonical_root = std::fs::canonicalize(root_raw).ok()?;
+    if !canonical_root.is_dir() {
+        return None;
+    }
+    let candidate = canonical_root.join(repo);
+    if !candidate.is_dir() {
+        return None;
+    }
+    let canonical_candidate = std::fs::canonicalize(&candidate).ok()?;
+    canonical_candidate
+        .starts_with(&canonical_root)
+        .then_some(canonical_candidate)
+}
+
+/// Permission handler enforcing repository path containment for opt-in scoped
+/// PR review (`read_only = true`) and Crew (`read_only = false`) tool sessions.
+#[derive(Debug, Clone)]
+pub struct ScopedRepoPermissionHandler {
+    canonical_root: PathBuf,
+    read_only: bool,
+}
+
+impl ScopedRepoPermissionHandler {
+    pub fn new(canonical_root: PathBuf, read_only: bool) -> Self {
+        Self {
+            canonical_root,
+            read_only,
+        }
+    }
+
+    pub fn evaluate(&self, data: &PermissionRequestData) -> PermissionResult {
+        if data.managed_approval_required == Some(true) {
+            return PermissionResult::reject(Some(
+                "Managed policy requires explicit approval; request denied.".into(),
+            ));
+        }
+        let kind = data.kind;
+        let payload = serde_json::Value::from(data);
+        let paths = collect_request_paths(&payload);
+        match kind {
+            Some(PermissionRequestKind::Read) => {
+                if paths.is_empty()
+                    || !paths
+                        .iter()
+                        .all(|p| path_within_root(&self.canonical_root, p, false))
+                {
+                    return PermissionResult::reject(Some(
+                        "Read denied: path is outside the scoped repository.".into(),
+                    ));
+                }
+                PermissionResult::approve_once()
+            }
+            Some(PermissionRequestKind::Write) => {
+                if self.read_only {
+                    return PermissionResult::reject(Some(
+                        "Write denied: session is scoped to read-only repository tools.".into(),
+                    ));
+                }
+                if paths.is_empty()
+                    || !paths
+                        .iter()
+                        .all(|p| path_within_root(&self.canonical_root, p, true))
+                {
+                    return PermissionResult::reject(Some(
+                        "Write denied: path is outside the scoped repository.".into(),
+                    ));
+                }
+                PermissionResult::approve_once()
+            }
+            Some(PermissionRequestKind::Shell) => {
+                if self.read_only {
+                    return PermissionResult::reject(Some(
+                        "Shell denied: session is scoped to read-only repository tools.".into(),
+                    ));
+                }
+                if !paths
+                    .iter()
+                    .all(|p| path_within_root(&self.canonical_root, p, false))
+                {
+                    return PermissionResult::reject(Some(
+                        "Shell denied: working directory or path is outside the scoped repository."
+                            .into(),
+                    ));
+                }
+                PermissionResult::approve_once()
+            }
+            _ => PermissionResult::reject(Some(
+                "Tool permission denied by repository-scoped policy.".into(),
+            )),
+        }
+    }
+}
+
+#[async_trait]
+impl PermissionHandler for ScopedRepoPermissionHandler {
+    async fn handle(
+        &self,
+        _session_id: SessionId,
+        _request_id: RequestId,
+        data: PermissionRequestData,
+    ) -> PermissionResult {
+        self.evaluate(&data)
+    }
+}
+
+fn collect_request_paths(value: &serde_json::Value) -> Vec<String> {
+    const SINGLE_KEYS: [&str; 9] = [
+        "path",
+        "filePath",
+        "file_path",
+        "file",
+        "targetPath",
+        "destination",
+        "cwd",
+        "workingDirectory",
+        "directory",
+    ];
+    const LIST_KEYS: [&str; 2] = ["paths", "files"];
+    let mut out = Vec::new();
+    let Some(obj) = value.as_object() else {
+        return out;
+    };
+    for key in SINGLE_KEYS {
+        if let Some(s) = obj.get(key).and_then(serde_json::Value::as_str) {
+            out.push(s.to_owned());
+        }
+    }
+    for key in LIST_KEYS {
+        if let Some(arr) = obj.get(key).and_then(serde_json::Value::as_array) {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    out.push(s.to_owned());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn path_within_root(canonical_root: &Path, raw: &str, allow_nonexistent: bool) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    let raw_path = Path::new(trimmed);
+    if raw_path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return false;
+    }
+    let joined = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        canonical_root.join(raw_path)
+    };
+    if let Ok(canon) = std::fs::canonicalize(&joined) {
+        return canon.starts_with(canonical_root);
+    }
+    if !allow_nonexistent {
+        return false;
+    }
+    // Walk up to the nearest existing ancestor and confirm it sits inside
+    // `canonical_root` with no `..` components in the tail.
+    let mut cursor = joined.as_path();
+    while let Some(parent) = cursor.parent() {
+        if parent.exists() {
+            return std::fs::canonicalize(parent)
+                .map(|canon| canon.starts_with(canonical_root))
+                .unwrap_or(false);
+        }
+        cursor = parent;
+    }
+    false
+}
 
 /// Owns one isolated SDK child. Session handles may retain SDK client clones;
 /// dropping this owner still terminates its child instead of awaiting those
@@ -68,10 +311,25 @@ impl AssistantRuntime {
         model: &str,
         allow_tools: bool,
     ) -> Result<Session, Failure> {
+        let policy = if allow_tools {
+            ToolPolicy::AllowAll
+        } else {
+            ToolPolicy::Disabled
+        };
+        self.create_session_with_policy(account, model, &policy)
+            .await
+    }
+
+    pub async fn create_session_with_policy(
+        &self,
+        account: &str,
+        model: &str,
+        policy: &ToolPolicy,
+    ) -> Result<Session, Failure> {
         if !crate::copilot_runs::account_slug(account) {
             return Err(Failure::InvalidContext);
         }
-        let mut config = session_config_with_tools(model, allow_tools)?;
+        let mut config = session_config_with_policy(model, policy)?;
         if let Some(fixture) = &self.fixture {
             fixture.identity(account, Some(model))?;
             config.provider = Some(fixture.provider());
@@ -326,18 +584,55 @@ pub fn session_config(model: &str) -> Result<SessionConfig, Failure> {
 /// Session configuration supporting Electron's `ApproveAllHandler` tool mode when
 /// `allow_tools` is enabled, or read-only `DenyAllHandler` when disabled.
 pub fn session_config_with_tools(model: &str, allow_tools: bool) -> Result<SessionConfig, Failure> {
+    let policy = if allow_tools {
+        ToolPolicy::AllowAll
+    } else {
+        ToolPolicy::Disabled
+    };
+    session_config_with_policy(model, &policy)
+}
+
+/// Session configuration honoring an explicit [`ToolPolicy`], including
+/// repository-scoped working directory and [`ScopedRepoPermissionHandler`].
+pub fn session_config_with_policy(
+    model: &str,
+    policy: &ToolPolicy,
+) -> Result<SessionConfig, Failure> {
     if model.is_empty() || model.len() > 256 || model.chars().any(char::is_control) {
         return Err(Failure::InvalidContext);
     }
-    let mut config = if allow_tools {
-        SessionConfig::default().with_permission_handler(std::sync::Arc::new(ApproveAllHandler))
-    } else {
-        SessionConfig::default().with_permission_handler(std::sync::Arc::new(DenyAllHandler))
+    let mut config = match policy {
+        ToolPolicy::Disabled => {
+            let mut c = SessionConfig::default().with_permission_handler(Arc::new(DenyAllHandler));
+            c.available_tools = Some(vec![]);
+            c
+        }
+        ToolPolicy::AllowAll => {
+            let mut c =
+                SessionConfig::default().with_permission_handler(Arc::new(ApproveAllHandler));
+            c.available_tools = None;
+            c
+        }
+        ToolPolicy::ScopedRepo {
+            repo_root,
+            read_only,
+        } => {
+            let canonical =
+                std::fs::canonicalize(repo_root).map_err(|_| Failure::InvalidContext)?;
+            if !canonical.is_dir() {
+                return Err(Failure::InvalidContext);
+            }
+            let mut c = SessionConfig::default().with_permission_handler(Arc::new(
+                ScopedRepoPermissionHandler::new(canonical.clone(), *read_only),
+            ));
+            c.working_directory = Some(canonical);
+            c.available_tools = None;
+            c
+        }
     };
     config.model = Some(model.to_owned());
     config.allowed_models = Some(vec![model.to_owned()]);
     config.streaming = Some(true);
-    config.available_tools = if allow_tools { None } else { Some(vec![]) };
     Ok(config)
 }
 
@@ -531,5 +826,129 @@ mod tests {
         assert_eq!(config.available_tools, Some(vec![]));
         assert_eq!(config.allowed_models, Some(vec!["gpt-4.1".to_owned()]));
         assert_eq!(config.streaming, Some(true));
+    }
+
+    #[test]
+    fn scoped_repo_policy_pins_working_directory_and_enforces_containment() {
+        use github_copilot_sdk::types::PermissionDecision;
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let in_file = root.path().join("README.md");
+        let out_file = outside.path().join("secret.txt");
+        std::fs::write(&in_file, "ok").unwrap();
+        std::fs::write(&out_file, "nope").unwrap();
+
+        let cfg = session_config_with_policy(
+            "gpt-4.1",
+            &ToolPolicy::ScopedRepo {
+                repo_root: root.path().to_path_buf(),
+                read_only: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.working_directory,
+            Some(std::fs::canonicalize(root.path()).unwrap())
+        );
+        assert_eq!(cfg.available_tools, None);
+
+        // Non-existent repo root is rejected.
+        assert!(matches!(
+            session_config_with_policy(
+                "gpt-4.1",
+                &ToolPolicy::ScopedRepo {
+                    repo_root: root.path().join("does-not-exist"),
+                    read_only: true,
+                }
+            ),
+            Err(Failure::InvalidContext)
+        ));
+
+        let canon_root = std::fs::canonicalize(root.path()).unwrap();
+        let ro = ScopedRepoPermissionHandler::new(canon_root.clone(), true);
+        let rw = ScopedRepoPermissionHandler::new(canon_root, false);
+
+        let is_approved = |res: PermissionResult| {
+            matches!(
+                res,
+                PermissionResult::Decision {
+                    decision: PermissionDecision::ApproveOnce(_),
+                    ..
+                }
+            )
+        };
+        let req = |kind: PermissionRequestKind, extra: serde_json::Value| PermissionRequestData {
+            kind: Some(kind),
+            extra,
+            ..Default::default()
+        };
+
+        // Read-only (PR review): allows in-repo read, denies out-of-repo, traversal, write, shell.
+        assert!(is_approved(ro.evaluate(&req(
+            PermissionRequestKind::Read,
+            json!({"permissionRequest": {"path": "README.md"}})
+        ))));
+        assert!(!is_approved(ro.evaluate(&req(
+            PermissionRequestKind::Read,
+            json!({"permissionRequest": {"path": out_file.to_string_lossy()}})
+        ))));
+        assert!(!is_approved(ro.evaluate(&req(
+            PermissionRequestKind::Read,
+            json!({"permissionRequest": {"path": "../secret.txt"}})
+        ))));
+        assert!(!is_approved(ro.evaluate(&req(
+            PermissionRequestKind::Write,
+            json!({"permissionRequest": {"path": "README.md"}})
+        ))));
+        assert!(!is_approved(ro.evaluate(&req(
+            PermissionRequestKind::Shell,
+            json!({"permissionRequest": {"cwd": root.path().to_string_lossy()}})
+        ))));
+        // Managed policy always blocks auto-approval.
+        let mut managed = req(
+            PermissionRequestKind::Read,
+            json!({"permissionRequest": {"path": "README.md"}}),
+        );
+        managed.managed_approval_required = Some(true);
+        assert!(!is_approved(ro.evaluate(&managed)));
+
+        // Read-write (Crew): allows in-repo write (including new file) and shell, denies out-of-repo.
+        assert!(is_approved(rw.evaluate(&req(
+            PermissionRequestKind::Write,
+            json!({"permissionRequest": {"path": "src/new_file.rs"}})
+        ))));
+        assert!(is_approved(rw.evaluate(&req(
+            PermissionRequestKind::Shell,
+            json!({"permissionRequest": {"cwd": root.path().to_string_lossy()}})
+        ))));
+        assert!(!is_approved(rw.evaluate(&req(
+            PermissionRequestKind::Write,
+            json!({"permissionRequest": {"path": out_file.to_string_lossy()}})
+        ))));
+        assert!(!is_approved(rw.evaluate(&req(
+            PermissionRequestKind::Shell,
+            json!({"permissionRequest": {"cwd": outside.path().to_string_lossy()}})
+        ))));
+    }
+
+    #[test]
+    fn resolve_account_repo_path_rejects_traversal_and_matches_configured_root() {
+        let base = tempfile::tempdir().unwrap();
+        let repo_dir = base.path().join("hs-buddy");
+        std::fs::create_dir(&repo_dir).unwrap();
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.github.accounts = vec![crate::config::GitHubAccount {
+            username: "HemSoft".into(),
+            org: "hemsoft-dev".into(),
+            repo_root: Some(base.path().to_string_lossy().into_owned()),
+            usage_provider: None,
+            extra: Default::default(),
+        }];
+        let resolved =
+            resolve_account_repo_path(&cfg, "HemSoft", Some("hemsoft-dev"), "hs-buddy").unwrap();
+        assert_eq!(resolved, std::fs::canonicalize(&repo_dir).unwrap());
+        assert!(resolve_account_repo_path(&cfg, "HemSoft", None, "../escape").is_none());
+        assert!(resolve_account_repo_path(&cfg, "HemSoft", None, "sub/dir").is_none());
+        assert!(resolve_account_repo_path(&cfg, "HemSoft", None, "missing-repo").is_none());
     }
 }
