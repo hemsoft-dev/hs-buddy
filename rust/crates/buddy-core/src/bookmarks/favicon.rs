@@ -90,6 +90,32 @@ pub enum Format {
     Bmp,
 }
 
+/// Bounded size/dimension limits for fetching and decoding a remote image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageLimits {
+    pub max_bytes: usize,
+    pub max_side: u32,
+    pub max_decode_bytes: u64,
+    pub fit_side: u32,
+}
+
+impl ImageLimits {
+    /// Strict limits for small bookmark favicons and 64px user avatars.
+    pub const FAVICON: Self = Self {
+        max_bytes: MAX_BYTES,
+        max_side: MAX_SIDE,
+        max_decode_bytes: MAX_DECODE_BYTES,
+        fit_side: ICON_SIDE,
+    };
+    /// Bounded limits for inline Markdown images (screenshots/diagrams).
+    pub const MARKDOWN: Self = Self {
+        max_bytes: 4 * 1024 * 1024,
+        max_side: 2048,
+        max_decode_bytes: 24 * 1024 * 1024,
+        fit_side: 800,
+    };
+}
+
 /// A decoded favicon: one frame of RGBA pixels, at most [`ICON_SIDE`] a side.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Favicon {
@@ -118,12 +144,32 @@ pub async fn fetch_favicon(
     url: &str,
     fixture: Option<&FixtureOrigin>,
 ) -> Result<Favicon, FaviconError> {
-    fetch_favicon_with(url, fixture, &public_resolver()).await
+    fetch_image_with_limits_and_resolver(url, fixture, ImageLimits::FAVICON, &public_resolver())
+        .await
 }
 
 pub async fn fetch_favicon_with(
     url: &str,
     fixture: Option<&FixtureOrigin>,
+    resolver: &Resolver,
+) -> Result<Favicon, FaviconError> {
+    fetch_image_with_limits_and_resolver(url, fixture, ImageLimits::FAVICON, resolver).await
+}
+
+/// Fetch and sanitize a remote image under explicit download/decode bounds,
+/// enforcing the same SSRF-pinned host, redirect, and format checks as favicons.
+pub async fn fetch_image_with_limits(
+    url: &str,
+    fixture: Option<&FixtureOrigin>,
+    limits: ImageLimits,
+) -> Result<Favicon, FaviconError> {
+    fetch_image_with_limits_and_resolver(url, fixture, limits, &public_resolver()).await
+}
+
+pub async fn fetch_image_with_limits_and_resolver(
+    url: &str,
+    fixture: Option<&FixtureOrigin>,
+    limits: ImageLimits,
     resolver: &Resolver,
 ) -> Result<Favicon, FaviconError> {
     let mut current = checked(url.trim(), fixture)?;
@@ -149,8 +195,8 @@ pub async fn fetch_favicon_with(
         if !status.is_success() {
             return Err(FaviconError::Status(status.as_u16()));
         }
-        let bytes = read_capped(response).await?;
-        return sanitize(&bytes);
+        let bytes = read_capped(response, limits.max_bytes).await?;
+        return sanitize_with_limits(&bytes, limits);
     }
     Err(FaviconError::TooManyRedirects)
 }
@@ -164,20 +210,35 @@ pub async fn fetch_favicon_with(
 /// the header. An ICO is never handed to the ICO decoder whole: [`decode_icon`]
 /// reads its directory, and the one entry it picks is decoded on its own.
 pub fn sanitize(bytes: &[u8]) -> Result<Favicon, FaviconError> {
+    sanitize_with_limits(bytes, ImageLimits::FAVICON)
+}
+
+/// Sanitize and decode an image under caller-chosen [`ImageLimits`].
+pub fn sanitize_with_limits(bytes: &[u8], limits: ImageLimits) -> Result<Favicon, FaviconError> {
     let format = sniff(bytes).ok_or(FaviconError::NotAnImage)?;
+    let gif_max_alloc = limits.max_decode_bytes / 4 * 3;
     let decoded = match format {
-        Format::Png => decode_png(bytes)?,
-        Format::Ico => decode_icon(bytes)?,
-        Format::Jpeg => decode(bytes, ImageFormat::Jpeg)?,
-        Format::Gif => decode_within(bytes, ImageFormat::Gif, MAX_GIF_DECODE_BYTES)?,
-        Format::Bmp => decode(bytes, ImageFormat::Bmp)?,
+        Format::Png => decode_png(bytes, limits)?,
+        Format::Ico => decode_icon(bytes, limits)?,
+        Format::Jpeg => decode_within(
+            bytes,
+            ImageFormat::Jpeg,
+            limits.max_side,
+            limits.max_decode_bytes,
+        )?,
+        Format::Gif => decode_within(bytes, ImageFormat::Gif, limits.max_side, gif_max_alloc)?,
+        Format::Bmp => decode_within(
+            bytes,
+            ImageFormat::Bmp,
+            limits.max_side,
+            limits.max_decode_bytes,
+        )?,
     };
     if decoded.width() == 0 || decoded.height() == 0 {
         return Err(FaviconError::NotAnImage);
     }
-    let fitted = if decoded.width() > ICON_SIDE || decoded.height() > ICON_SIDE {
-        // Keeps the aspect ratio; the result fits inside ICON_SIDE a side.
-        decoded.resize(ICON_SIDE, ICON_SIDE, FilterType::Triangle)
+    let fitted = if decoded.width() > limits.fit_side || decoded.height() > limits.fit_side {
+        decoded.resize(limits.fit_side, limits.fit_side, FilterType::Triangle)
     } else {
         decoded
     };
@@ -187,21 +248,17 @@ pub fn sanitize(bytes: &[u8]) -> Result<Favicon, FaviconError> {
     })
 }
 
-/// One decode of `bytes` as `format`, within the limits.
-fn decode(bytes: &[u8], format: ImageFormat) -> Result<DynamicImage, FaviconError> {
-    decode_within(bytes, format, MAX_DECODE_BYTES)
-}
-
-/// One decode of `bytes` as `format`, at most [`MAX_SIDE`] a side, with
+/// One decode of `bytes` as `format`, at most `max_side` a side, with
 /// `max_alloc` the most `image` may count as allocated.
 fn decode_within(
     bytes: &[u8],
     format: ImageFormat,
+    max_side: u32,
     max_alloc: u64,
 ) -> Result<DynamicImage, FaviconError> {
     let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_SIDE);
-    limits.max_image_height = Some(MAX_SIDE);
+    limits.max_image_width = Some(max_side);
+    limits.max_image_height = Some(max_side);
     limits.max_alloc = Some(max_alloc);
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     reader.limits(limits);
@@ -211,8 +268,13 @@ fn decode_within(
     })
 }
 
-fn decode_png(bytes: &[u8]) -> Result<DynamicImage, FaviconError> {
-    decode(&filter_png(bytes)?, ImageFormat::Png)
+fn decode_png(bytes: &[u8], limits: ImageLimits) -> Result<DynamicImage, FaviconError> {
+    decode_within(
+        &filter_png(bytes)?,
+        ImageFormat::Png,
+        limits.max_side,
+        limits.max_decode_bytes,
+    )
 }
 
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
@@ -330,7 +392,7 @@ struct IconEntry<'a> {
 /// entry goes through [`filter_png`] like any PNG. A bitmap entry is decoded
 /// alone, from a one-entry icon built around it, so the ICO decoder never
 /// meets a PNG.
-fn decode_icon(bytes: &[u8]) -> Result<DynamicImage, FaviconError> {
+fn decode_icon(bytes: &[u8], limits: ImageLimits) -> Result<DynamicImage, FaviconError> {
     let count = bytes
         .get(4..ICON_DIRECTORY)
         .map(|count| usize::from(u16::from_le_bytes([count[0], count[1]])))
@@ -360,7 +422,7 @@ fn decode_icon(bytes: &[u8]) -> Result<DynamicImage, FaviconError> {
             let side = |byte: u8| if byte == 0 { 256 } else { u32::from(byte) };
             (side(raw[0]), side(raw[1]))
         };
-        if width > MAX_SIDE || height > MAX_SIDE {
+        if width > limits.max_side || height > limits.max_side {
             too_large = true;
             continue;
         }
@@ -385,7 +447,7 @@ fn decode_icon(bytes: &[u8]) -> Result<DynamicImage, FaviconError> {
         });
     };
     if entry.png {
-        return decode_png(entry.image);
+        return decode_png(entry.image, limits);
     }
     let image_at = ICON_DIRECTORY + ICON_ENTRY;
     let mut single = Vec::with_capacity(image_at + entry.image.len());
@@ -393,7 +455,12 @@ fn decode_icon(bytes: &[u8]) -> Result<DynamicImage, FaviconError> {
     single.extend_from_slice(&entry.raw[..12]);
     single.extend_from_slice(&(image_at as u32).to_le_bytes());
     single.extend_from_slice(entry.image);
-    decode(&single, ImageFormat::Ico)
+    decode_within(
+        &single,
+        ImageFormat::Ico,
+        limits.max_side,
+        limits.max_decode_bytes,
+    )
 }
 
 /// The width and height an embedded PNG's IHDR declares.
@@ -407,19 +474,22 @@ fn png_size(png: &[u8]) -> Option<(u32, u32)> {
     (width > 0 && height > 0).then_some((width, height))
 }
 
-/// The whole body, refused once it passes [`MAX_BYTES`].
-async fn read_capped(mut response: reqwest::Response) -> Result<Vec<u8>, FaviconError> {
+/// The whole body, refused once it passes `max_bytes`.
+async fn read_capped(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, FaviconError> {
     let declared = response
         .headers()
         .get(CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<usize>().ok());
-    if declared.is_some_and(|length| length > MAX_BYTES) {
+    if declared.is_some_and(|length| length > max_bytes) {
         return Err(FaviconError::TooLarge);
     }
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| FaviconError::Network)? {
-        if body.len() + chunk.len() > MAX_BYTES {
+        if body.len() + chunk.len() > max_bytes {
             return Err(FaviconError::TooLarge);
         }
         body.extend_from_slice(&chunk);

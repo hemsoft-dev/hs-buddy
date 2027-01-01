@@ -34,7 +34,7 @@ pub struct ReviewThread {
     pub comments: Page<Comment>,
 }
 
-const COMMENT_FIELDS: &str = "id body createdAt updatedAt url diffHunk author {login} reactionGroups {content users {totalCount}}";
+const COMMENT_FIELDS: &str = "id body createdAt updatedAt url diffHunk author {login avatarUrl(size: 64)} reactionGroups {content viewerHasReacted users {totalCount}}";
 
 impl GitHubClient {
     pub async fn pull_threads(

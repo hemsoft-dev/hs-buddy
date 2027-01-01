@@ -41,6 +41,31 @@ impl Reaction {
             Self::Eyes => "EYES",
         }
     }
+    pub fn emoji(self) -> &'static str {
+        match self {
+            Self::ThumbsUp => "👍",
+            Self::ThumbsDown => "👎",
+            Self::Laugh => "😄",
+            Self::Hooray => "🎉",
+            Self::Confused => "😕",
+            Self::Heart => "❤️",
+            Self::Rocket => "🚀",
+            Self::Eyes => "👀",
+        }
+    }
+    pub fn from_graphql(content: &str) -> Option<Self> {
+        match content {
+            "THUMBS_UP" => Some(Self::ThumbsUp),
+            "THUMBS_DOWN" => Some(Self::ThumbsDown),
+            "LAUGH" => Some(Self::Laugh),
+            "HOORAY" => Some(Self::Hooray),
+            "CONFUSED" => Some(Self::Confused),
+            "HEART" => Some(Self::Heart),
+            "ROCKET" => Some(Self::Rocket),
+            "EYES" => Some(Self::Eyes),
+            _ => None,
+        }
+    }
     pub fn label(self) -> &'static str {
         match self {
             Self::ThumbsUp => "Thumbs up",
@@ -82,6 +107,7 @@ pub enum WriteAction {
     React {
         comment: CommentRef,
         reaction: Reaction,
+        remove: bool,
     },
 }
 
@@ -108,7 +134,8 @@ impl WriteAction {
             Self::Resolve {
                 resolved: false, ..
             } => "Reopen thread",
-            Self::React { .. } => "Add reaction",
+            Self::React { remove: true, .. } => "Remove reaction",
+            Self::React { remove: false, .. } => "Add reaction",
         }
     }
 
@@ -210,7 +237,8 @@ impl GitHubClient {
             WriteAction::Resolve {
                 resolved: false, ..
             } => "Thread reopened",
-            WriteAction::React { .. } => "Reaction added",
+            WriteAction::React { remove: true, .. } => "Reaction removed",
+            WriteAction::React { remove: false, .. } => "Reaction added",
         };
         let path = pull.repository.api_path();
         let (request, ack) = match &action {
@@ -273,15 +301,29 @@ impl GitHubClient {
                     },
                 )
             }
-            WriteAction::React { comment, reaction } => {
-                let query = "mutation NativeReact($id:ID!,$content:ReactionContent!) {addReaction(input:{subjectId:$id,content:$content}) {reaction {content}}}";
+            WriteAction::React {
+                comment,
+                reaction,
+                remove,
+            } => {
+                let operation = if *remove {
+                    "removeReaction"
+                } else {
+                    "addReaction"
+                };
+                let query = format!(
+                    "mutation NativeReact($id:ID!,$content:ReactionContent!) {{{operation}(input:{{subjectId:$id,content:$content}}) {{reaction {{content}}}}}}"
+                );
                 (
                     ApiRequest::graphql(
-                        query,
+                        &query,
                         json!({"id":comment.id(),"content":reaction.graphql()}),
                         true,
                     ),
-                    Ack::Reaction(*reaction),
+                    Ack::Reaction {
+                        operation,
+                        reaction: *reaction,
+                    },
                 )
             }
         };
@@ -302,7 +344,10 @@ enum Ack {
         id: String,
         resolved: bool,
     },
-    Reaction(Reaction),
+    Reaction {
+        operation: &'static str,
+        reaction: Reaction,
+    },
 }
 
 impl Ack {
@@ -336,9 +381,11 @@ impl Ack {
                 let thread = &value["data"][operation]["thread"];
                 (thread["id"] == id && thread["isResolved"] == resolved).then_some(id)
             }
-            Self::Reaction(reaction) => (value["data"]["addReaction"]["reaction"]["content"]
-                == reaction.graphql())
-            .then(|| reaction.graphql().into()),
+            Self::Reaction {
+                operation,
+                reaction,
+            } => (value["data"][operation]["reaction"]["content"] == reaction.graphql())
+                .then(|| reaction.graphql().into()),
             _ => None,
         };
         id.ok_or(GitHubError::UnknownWriteResult)
@@ -593,10 +640,20 @@ mod tests {
             ),
             (
                 WriteAction::React {
-                    comment,
+                    comment: comment.clone(),
                     reaction: Reaction::Heart,
+                    remove: false,
                 },
                 json!({"data":{"addReaction":{"reaction":{"content":"HEART"}}}}),
+                json!({"id":"IC_bound","content":"HEART"}),
+            ),
+            (
+                WriteAction::React {
+                    comment,
+                    reaction: Reaction::Heart,
+                    remove: true,
+                },
+                json!({"data":{"removeReaction":{"reaction":{"content":"HEART"}}}}),
                 json!({"id":"IC_bound","content":"HEART"}),
             ),
         ];

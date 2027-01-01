@@ -109,6 +109,8 @@ pub struct UserSummary {
     pub kind: String,
     #[serde(default, deserialize_with = "deserialize_optional_web_url")]
     pub url: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_web_url")]
+    pub avatar_url: Option<String>,
 }
 
 impl UserSummary {
@@ -120,8 +122,20 @@ impl UserSummary {
             name: value["name"].as_str().map(Into::into),
             kind: text(value, "type")?.into(),
             url: web_url(&value["html_url"]),
+            avatar_url: web_url(&value["avatar_url"]),
         })
     }
+}
+
+/// Safe public GitHub avatar fallback URL for a validated non-bot username
+/// when a cached or summary payload omits an explicit `avatarUrl`.
+pub fn github_avatar_url_for_login(login: &str) -> Option<String> {
+    if login.ends_with("[bot]") {
+        return None;
+    }
+    valid_login(login)
+        .ok()
+        .map(|()| format!("https://github.com/{login}.png?size=64"))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -165,15 +179,21 @@ impl Commit {
     ) -> Result<Self, GitHubError> {
         let sha = text(value, "sha")?;
         valid_sha(sha)?;
+        let author_login = value["author"]["login"].as_str().map(str::to_string);
         Ok(Self {
             repository: repository.clone(),
             sha: sha.into(),
             message: text(&value["commit"], "message")?.into(),
-            author: value["author"]["login"]
-                .as_str()
-                .or_else(|| value["commit"]["author"]["name"].as_str())
-                .unwrap_or("Unknown author")
-                .into(),
+            author: author_login
+                .clone()
+                .or_else(|| {
+                    value["commit"]["author"]["name"]
+                        .as_str()
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| "Unknown author".into()),
+            author_login,
+            author_avatar_url: web_url(&value["author"]["avatar_url"]),
             date: text(&value["commit"]["committer"], "date")?.into(),
             url: web_url(&value["html_url"]),
         })

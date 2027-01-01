@@ -14,7 +14,7 @@ use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{App, Context, IntoElement, ParentElement as _, Styled as _, div};
 
 use super::GitHubView;
-use super::controls::{initials_badge, pill_badge, short_date};
+use super::controls::{pill_badge, short_date};
 use super::data::{RepoTab, Route, UserTab};
 use crate::settings::Settings;
 use crate::zoom::zpx;
@@ -108,6 +108,7 @@ pub struct OrgOverviewMeta {
 #[derive(Debug, Clone, Default)]
 pub struct UserOverviewMeta {
     pub login: String,
+    pub avatar_url: Option<String>,
     pub org: String,
     pub role: Option<String>,
     pub commits_today: u64,
@@ -256,6 +257,7 @@ impl GitHubView {
                         && let Some(meta) = &mut data.org_overview
                     {
                         meta.insights = insights;
+                        this.prefetch_visible_avatars(cx);
                         cx.notify();
                     }
                 });
@@ -347,7 +349,7 @@ impl GitHubView {
                     h_flex()
                         .items_center()
                         .gap_1()
-                        .child(initials_badge(login, cx))
+                        .child(self.avatar_or_initials(login, None, 18.0, cx))
                         .child(
                             Button::new(format!("github-org-contrib-{idx}"))
                                 .small()
@@ -546,7 +548,12 @@ impl GitHubView {
                         .bg(cx.theme().secondary)
                         .border_1()
                         .border_color(cx.theme().border)
-                        .child(initials_badge(&member.login, cx))
+                        .child(self.avatar_or_initials(
+                            &member.login,
+                            member.avatar_url.as_deref(),
+                            20.0,
+                            cx,
+                        ))
                         .child(div().text_size(zpx(12.0)).child(spotlight_label))
                         .child(
                             Button::new("github-roster-spotlight-open")
@@ -584,25 +591,36 @@ impl GitHubView {
                     (false, false) => format!("@{}", member.login),
                 };
                 roster_chips = roster_chips.child(
-                    Button::new(format!("github-roster-member-{idx}"))
-                        .small()
-                        .label(chip_label)
-                        .selected(is_spotlight)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if this
-                                .org_spotlight_member
-                                .as_deref()
-                                .is_some_and(|s| s.eq_ignore_ascii_case(&spotlight_login))
-                            {
-                                this.open(
-                                    Route::User(spotlight_login.clone(), UserTab::Overview),
-                                    cx,
-                                );
-                            } else {
-                                this.org_spotlight_member = Some(spotlight_login.clone());
-                                cx.notify();
-                            }
-                        })),
+                    h_flex()
+                        .items_center()
+                        .gap_1()
+                        .child(self.avatar_or_initials(
+                            &member.login,
+                            member.avatar_url.as_deref(),
+                            18.0,
+                            cx,
+                        ))
+                        .child(
+                            Button::new(format!("github-roster-member-{idx}"))
+                                .small()
+                                .label(chip_label)
+                                .selected(is_spotlight)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this
+                                        .org_spotlight_member
+                                        .as_deref()
+                                        .is_some_and(|s| s.eq_ignore_ascii_case(&spotlight_login))
+                                    {
+                                        this.open(
+                                            Route::User(spotlight_login.clone(), UserTab::Overview),
+                                            cx,
+                                        );
+                                    } else {
+                                        this.org_spotlight_member = Some(spotlight_login.clone());
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
                 );
             }
 
@@ -650,7 +668,7 @@ impl GitHubView {
                 .flex_wrap()
                 .items_center()
                 .gap_2()
-                .child(initials_badge(&meta.login, cx))
+                .child(self.avatar_or_initials(&meta.login, meta.avatar_url.as_deref(), 32.0, cx))
                 .children(
                     meta.role
                         .as_deref()
@@ -841,6 +859,7 @@ mod tests {
             name: name.map(Into::into),
             kind: "User".into(),
             url: None,
+            avatar_url: None,
         }
     }
 

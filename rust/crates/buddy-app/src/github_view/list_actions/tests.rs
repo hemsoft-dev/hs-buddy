@@ -21,6 +21,7 @@ fn summary(state: &str, i_approved: bool) -> PullSummary {
         repository_id: Some(101),
         title: "Listed fixture review".into(),
         author: "fixture-author".into(),
+        author_avatar_url: None,
         body: None,
         state: state.into(),
         created_at: "2026-10-15T12:00:00Z".into(),

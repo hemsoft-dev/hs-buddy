@@ -1,9 +1,9 @@
 use super::*;
-use buddy_core::github::{BookmarkTarget, GitHubLabel, Reaction, RepositoryRef};
-use gpui_kit::ClipboardItem;
+use buddy_core::github::{BookmarkTarget, GitHubLabel, Reaction, ReactionGroup, RepositoryRef};
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
+use gpui_kit::{AnyElement, ClipboardItem, img};
 
 const LIST_COL_AUTHOR: f32 = 135.0;
 const LIST_COL_REPO: f32 = 145.0;
@@ -34,6 +34,88 @@ pub(super) fn initials_badge(name: &str, cx: &App) -> gpui_kit::Div {
         .text_size(zpx(10.0))
         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
         .child(initials_for(name))
+}
+
+impl GitHubView {
+    /// Render a cached GitHub avatar image for `login`, falling back to
+    /// `initials_badge` when offline, loading, or unavailable.
+    pub(super) fn avatar_or_initials(
+        &self,
+        login: &str,
+        avatar_url: Option<&str>,
+        size: f32,
+        cx: &App,
+    ) -> AnyElement {
+        let fallback_url;
+        let lookup_url = match avatar_url {
+            Some(url) => Some(url),
+            None => {
+                fallback_url = github::github_avatar_url_for_login(login);
+                fallback_url.as_deref()
+            }
+        };
+        if let Some(url) = lookup_url
+            && let Some(image) = self.avatars.image(url)
+        {
+            return img(image)
+                .flex_shrink_0()
+                .size(zpx(size))
+                .rounded(zpx(999.0))
+                .border_1()
+                .border_color(cx.theme().border)
+                .into_any_element();
+        }
+        initials_badge(login, cx).into_any_element()
+    }
+
+    /// Render all 8 GitHub reaction buttons with live counts and viewer-reacted
+    /// highlight; clicking toggles `addReaction` / `removeReaction`.
+    pub(super) fn render_reaction_bar(
+        &self,
+        id_prefix: &str,
+        comment: &github::CommentRef,
+        reactions: &[ReactionGroup],
+        disabled: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
+        let mut row = h_flex().flex_wrap().items_center().gap_1();
+        for (r_idx, reaction) in Reaction::ALL.into_iter().enumerate() {
+            let group = reactions.iter().find(|g| g.content == reaction.graphql());
+            let count = group.map_or(0, |g| g.count);
+            let viewer_reacted = group.is_some_and(|g| g.viewer_has_reacted);
+            let label = if count > 0 {
+                format!("{} {count}", reaction.emoji())
+            } else {
+                reaction.emoji().to_string()
+            };
+            let tooltip = if viewer_reacted {
+                format!("Remove {}", reaction.label())
+            } else {
+                format!("Add {}", reaction.label())
+            };
+            let reference = comment.clone();
+            row = row.child(
+                Button::new(format!("{id_prefix}-react-{r_idx}"))
+                    .small()
+                    .label(label)
+                    .tooltip(tooltip)
+                    .selected(viewer_reacted)
+                    .toggled(viewer_reacted)
+                    .disabled(disabled)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.prepare(
+                            WriteAction::React {
+                                comment: reference.clone(),
+                                reaction,
+                                remove: viewer_reacted,
+                            },
+                            cx,
+                        );
+                    })),
+            );
+        }
+        row
+    }
 }
 
 fn parse_rgb_hex(hex: &str) -> Option<(u32, bool)> {
@@ -238,6 +320,7 @@ impl GitHubView {
             } else {
                 "Approve…"
             };
+            let more_refresh_disabled = self.write_busy || self.loading;
             let mut primary_row = h_flex()
                 .flex_wrap()
                 .gap_2()
@@ -270,10 +353,17 @@ impl GitHubView {
                             let approve_action = approve_for_menu.clone();
                             let copy_url = more_copy_url.clone();
                             let open_url = more_open_url.clone();
-                            menu.item(PopupMenuItem::new("Refresh").on_click(move |_, _, cx| {
-                                let _ =
-                                    refresh_view.update(cx, |this, cx| this.load(true, false, cx));
-                            }))
+                            menu.item(
+                                PopupMenuItem::new("Refresh")
+                                    .disabled(more_refresh_disabled)
+                                    .on_click(move |_, _, cx| {
+                                        let _ = refresh_view.update(cx, |this, cx| {
+                                            if !this.write_busy {
+                                                this.load(true, false, cx);
+                                            }
+                                        });
+                                    }),
+                            )
                             .item(
                                 PopupMenuItem::new(approve_label)
                                     .disabled(approve_disabled)
@@ -945,19 +1035,21 @@ impl GitHubView {
         if let Some(author) = &row.author {
             let login = author.clone();
             let row_account = row.account.clone();
-            author_cell = author_cell.child(initials_badge(author, cx)).child(
-                Button::new(format!("github-item-author-{index}"))
-                    .ghost()
-                    .small()
-                    .label(format!("@{login}"))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_in_account(
-                            row_account.clone(),
-                            Route::User(login.clone(), UserTab::Overview),
-                            cx,
-                        )
-                    })),
-            );
+            author_cell = author_cell
+                .child(self.avatar_or_initials(author, row.avatar_url.as_deref(), 18.0, cx))
+                .child(
+                    Button::new(format!("github-item-author-{index}"))
+                        .ghost()
+                        .small()
+                        .label(format!("@{login}"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_in_account(
+                                row_account.clone(),
+                                Route::User(login.clone(), UserTab::Overview),
+                                cx,
+                            )
+                        })),
+                );
         }
 
         let mut line = h_flex()
@@ -1128,7 +1220,7 @@ impl GitHubView {
         if let Some(meta) = &row.pull_meta
             && let Some((org, _)) = meta.repo_display.split_once('/')
         {
-            header_row = header_row.child(initials_badge(org, cx));
+            header_row = header_row.child(self.avatar_or_initials(org, None, 18.0, cx));
         }
         if let Some(route) = &row.route {
             let route = route.clone();
@@ -1215,8 +1307,14 @@ impl GitHubView {
                     | Route::Pull(_, PullTab::Reviews | PullTab::Threads)
             ) && !body.trim().is_empty()
             {
+                let stable_row_id = row
+                    .comment
+                    .as_ref()
+                    .map(|r| r.id().to_string())
+                    .or_else(|| row.url.clone())
+                    .unwrap_or_else(|| index.to_string());
                 item = item.child(super::pr_detail::render_markdown_with_suggestions(
-                    format!("github-row-body-{}-{index}", self.route.key()),
+                    format!("github-row-body-{}-{stable_row_id}", self.route.key()),
                     body,
                     cx,
                 ));
@@ -1239,10 +1337,19 @@ impl GitHubView {
                 || row.issue_meta.is_some()
                 || matches!(
                     self.route,
-                    Route::Thread(_) | Route::Issue(_, _) | Route::Pull(_, PullTab::Reviews)
+                    Route::Thread(_)
+                        | Route::Issue(_, _)
+                        | Route::Pull(_, PullTab::Reviews | PullTab::Commits)
+                        | Route::Repository(_, RepoTab::Commits)
+                        | Route::Members
                 )
             {
-                links = links.child(initials_badge(author, cx));
+                links = links.child(self.avatar_or_initials(
+                    author,
+                    row.avatar_url.as_deref(),
+                    18.0,
+                    cx,
+                ));
             }
             links = links.child(
                 Button::new(format!("github-item-author-{index}"))
@@ -1332,23 +1439,13 @@ impl GitHubView {
             );
         }
         if let Some(comment) = &row.comment {
-            for (reaction_index, reaction) in Reaction::ALL.into_iter().enumerate() {
-                let comment = comment.clone();
-                links = links.child(
-                    Button::new(format!("github-reaction-{index}-{reaction_index}"))
-                        .label(reaction.label())
-                        .disabled(self.write_busy || self.must_reload || self.loading)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.prepare(
-                                WriteAction::React {
-                                    comment: comment.clone(),
-                                    reaction,
-                                },
-                                cx,
-                            )
-                        })),
-                );
-            }
+            links = links.child(self.render_reaction_bar(
+                &format!("github-reaction-{index}"),
+                comment,
+                &row.reactions,
+                self.write_busy || self.must_reload || self.loading,
+                cx,
+            ));
         }
         let item = item.child(links);
         self.wrap_row_menu(index, item, row, listed, cx)

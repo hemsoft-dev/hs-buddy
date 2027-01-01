@@ -27,10 +27,12 @@ mod writes;
 pub use activity::{
     ActiveRepository, ActivityItem, ActivityState, RepositoryActivity, all_activity_url,
 };
-pub use browsing::{CommitDetail, RepositorySummary, TeamSummary, UserSummary};
+pub use browsing::{
+    CommitDetail, RepositorySummary, TeamSummary, UserSummary, github_avatar_url_for_login,
+};
 pub use cache::{GitHubClient, GitHubClients, Loaded};
 pub use checks::{Check, CheckCounts, CheckKind, CheckRollup, HistoryEntry};
-pub use details::{Comment, CommentRef, Commit, FileDiff, Review};
+pub use details::{Comment, CommentRef, Commit, FileDiff, ReactionGroup, Review};
 pub use issues::{IssueComment, IssueDetail, IssueSummary};
 pub use models::{
     AccountScope, BookmarkTarget, GitHubLabel, PrMode, PullRef, RepositoryRef, ViewMode,
