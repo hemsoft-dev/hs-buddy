@@ -50,8 +50,11 @@ pub struct OrganizationOverview {
 #[derive(Debug, Clone, Default)]
 pub struct OrganizationInsights {
     pub members: Vec<UserSummary>,
+    pub members_truncated: bool,
     pub open_prs_count: Option<u64>,
     pub commits_today: Option<u64>,
+    /// Today's commit counts keyed by lowercased GitHub login (from `/search/commits`).
+    pub commits_today_by_login: BTreeMap<String, u64>,
     pub top_contributors: Vec<(String, u64)>,
 }
 
@@ -237,10 +240,11 @@ impl GitHubClient {
 
         let members_fut = async {
             if personal {
-                Ok(Vec::new())
+                Ok((Vec::new(), false))
             } else {
                 let mut all = Vec::new();
                 let mut cursor = None;
+                let mut truncated = false;
                 for _ in 0..5 {
                     let page = self.organization_members(cursor.as_ref(), force).await?;
                     all.extend(page.items);
@@ -248,10 +252,16 @@ impl GitHubClient {
                         Some(next) if cursor.as_ref() != Some(&next) => {
                             cursor = Some(next);
                         }
-                        _ => break,
+                        _ => {
+                            cursor = None;
+                            break;
+                        }
                     }
                 }
-                Ok(all)
+                if cursor.is_some() {
+                    truncated = true;
+                }
+                Ok((all, truncated))
             }
         };
         let open_prs_fut = self.request(
@@ -264,7 +274,7 @@ impl GitHubClient {
         );
         let commits_today_fut = self.request(
             ApiRequest::get(format!(
-                "/search/commits?q={}&per_page=1",
+                "/search/commits?q={}&per_page=100",
                 crate::http::encode_component(&commit_query)
             )),
             force,
@@ -272,12 +282,12 @@ impl GitHubClient {
         let (members_res, open_prs_res, commits_today_res) =
             futures::join!(members_fut, open_prs_fut, commits_today_fut);
 
-        let members = match members_res {
-            Ok(items) => items,
+        let (members, members_truncated) = match members_res {
+            Ok(pair) => pair,
             Err(err @ (GitHubError::Authentication | GitHubError::CliUnavailable)) => {
                 return Err(err);
             }
-            Err(_) => Vec::new(),
+            Err(_) => (Vec::new(), false),
         };
         let open_prs_count = match open_prs_res {
             Ok(loaded) => loaded.value.body["data"]["search"]["issueCount"].as_u64(),
@@ -286,12 +296,27 @@ impl GitHubClient {
             }
             Err(_) => None,
         };
-        let commits_today = match commits_today_res {
-            Ok(loaded) => loaded.value.body["total_count"].as_u64(),
+        let (commits_today, commits_today_by_login) = match commits_today_res {
+            Ok(loaded) => {
+                let total = loaded.value.body["total_count"].as_u64();
+                let mut by_login: BTreeMap<String, u64> = BTreeMap::new();
+                if let Some(items) = loaded.value.body["items"].as_array() {
+                    for item in items {
+                        let login = item["author"]["login"]
+                            .as_str()
+                            .or_else(|| item["committer"]["login"].as_str());
+                        if let Some(login) = login.filter(|s| !s.is_empty()) {
+                            let entry = by_login.entry(login.to_ascii_lowercase()).or_insert(0);
+                            *entry = entry.saturating_add(1);
+                        }
+                    }
+                }
+                (total, by_login)
+            }
             Err(err @ (GitHubError::Authentication | GitHubError::CliUnavailable)) => {
                 return Err(err);
             }
-            Err(_) => None,
+            Err(_) => (None, BTreeMap::new()),
         };
 
         // Aggregate top contributors from up to 3 most-recently-pushed repos.
@@ -322,9 +347,71 @@ impl GitHubClient {
 
         Ok(OrganizationInsights {
             members,
+            members_truncated,
             open_prs_count,
             commits_today,
+            commits_today_by_login,
             top_contributors,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::github::{AccountScope, ApiRequest, ApiResponse, GitHubClients, Transport};
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn organization_insights_aggregates_commits_today_by_login_and_keeps_members() {
+        struct OrgInsightsFixture;
+        impl Transport for OrgInsightsFixture {
+            fn request<'a>(
+                &'a self,
+                _: &'a AccountScope,
+                request: ApiRequest,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<ApiResponse, GitHubError>> + Send + 'a>,
+            > {
+                Box::pin(async move {
+                    let body = if request.path == "/users/team" {
+                        serde_json::json!({"login": "team", "type": "Organization"})
+                    } else if request.path.starts_with("/orgs/team/members") {
+                        serde_json::json!([
+                            {"login": "Alice", "type": "User"},
+                            {"login": "bob", "type": "User"}
+                        ])
+                    } else if request.path == "/graphql" {
+                        serde_json::json!({"data": {"search": {"issueCount": 3}}})
+                    } else if request.path.starts_with("/search/commits") {
+                        serde_json::json!({
+                            "total_count": 3,
+                            "items": [
+                                {"author": {"login": "Alice"}},
+                                {"author": {"login": "Alice"}},
+                                {"author": null, "committer": {"login": "Bob"}}
+                            ]
+                        })
+                    } else {
+                        serde_json::json!([])
+                    };
+                    Ok(ApiResponse {
+                        status: 200,
+                        headers: BTreeMap::new(),
+                        body,
+                    })
+                })
+            }
+        }
+
+        let client = GitHubClients::with_transport(Arc::new(OrgInsightsFixture))
+            .for_account(AccountScope::new("alice", "team").unwrap());
+        let insights = client.organization_insights(&[], true).await.unwrap();
+        assert_eq!(insights.members.len(), 2);
+        assert!(!insights.members_truncated);
+        assert_eq!(insights.open_prs_count, Some(3));
+        assert_eq!(insights.commits_today, Some(3));
+        assert_eq!(insights.commits_today_by_login.get("alice"), Some(&2));
+        assert_eq!(insights.commits_today_by_login.get("bob"), Some(&1));
     }
 }

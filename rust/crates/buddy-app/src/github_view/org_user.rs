@@ -1,6 +1,8 @@
 //! Organization overview dashboard (metrics, top contributors, filterable/sortable
 //! member roster with spotlight, configured accounts) and User detail dashboard
 //! (hero, metric cards, active repositories, and Copilot seat / premium usage).
+use std::collections::{BTreeMap, HashSet};
+
 use buddy_core::github::{
     OrganizationInsights, RepositoryRef, UserCopilotSeat, UserCopilotUsage, UserSummary,
 };
@@ -17,11 +19,57 @@ use crate::settings::Settings;
 use crate::zoom::zpx;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum RosterFilter {
+    #[default]
+    All,
+    Active,
+    Configured,
+    Idle,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum RosterSort {
     #[default]
     NameAsc,
     NameDesc,
+    Commits,
     FavoritesFirst,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct RosterCounts {
+    pub all: usize,
+    pub active: usize,
+    pub configured: usize,
+    pub idle: usize,
+}
+
+pub(super) fn compute_roster_counts(
+    members: &[UserSummary],
+    commits_by_login: &BTreeMap<String, u64>,
+    configured_logins: &HashSet<String>,
+) -> RosterCounts {
+    let all = members.len();
+    let active = members
+        .iter()
+        .filter(|m| {
+            commits_by_login
+                .get(&m.login.to_ascii_lowercase())
+                .copied()
+                .unwrap_or(0)
+                > 0
+        })
+        .count();
+    let configured = members
+        .iter()
+        .filter(|m| configured_logins.contains(&m.login.to_ascii_lowercase()))
+        .count();
+    RosterCounts {
+        all,
+        active,
+        configured,
+        idle: all.saturating_sub(active),
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -68,17 +116,41 @@ fn stat_card(label: &str, value: impl Into<String>, cx: &App) -> gpui_kit::Div {
         )
 }
 
+pub(super) struct RosterContext<'a> {
+    pub org: &'a str,
+    pub favorite_users: &'a [String],
+    pub commits_by_login: &'a BTreeMap<String, u64>,
+    pub configured_logins: &'a HashSet<String>,
+}
+
 pub(super) fn filter_and_sort_members<'a>(
     members: &'a [UserSummary],
     query: &str,
+    filter: RosterFilter,
     sort: RosterSort,
-    org: &str,
-    favorite_users: &[String],
+    ctx: &RosterContext<'_>,
 ) -> Vec<&'a UserSummary> {
     let q = query.trim().to_lowercase();
+    let commits_for = |login: &str| -> u64 {
+        ctx.commits_by_login
+            .get(&login.to_ascii_lowercase())
+            .copied()
+            .unwrap_or(0)
+    };
     let mut list: Vec<&UserSummary> = members
         .iter()
         .filter(|m| {
+            let status_ok = match filter {
+                RosterFilter::All => true,
+                RosterFilter::Active => commits_for(&m.login) > 0,
+                RosterFilter::Configured => ctx
+                    .configured_logins
+                    .contains(&m.login.to_ascii_lowercase()),
+                RosterFilter::Idle => commits_for(&m.login) == 0,
+            };
+            if !status_ok {
+                return false;
+            }
             q.is_empty()
                 || m.login.to_lowercase().contains(&q)
                 || m.name
@@ -101,10 +173,23 @@ pub(super) fn filter_and_sort_members<'a>(
                     .cmp(&a.login.to_ascii_lowercase())
             });
         }
+        RosterSort::Commits => {
+            list.sort_by(|a, b| {
+                commits_for(&b.login)
+                    .cmp(&commits_for(&a.login))
+                    .then_with(|| {
+                        a.login
+                            .to_ascii_lowercase()
+                            .cmp(&b.login.to_ascii_lowercase())
+                    })
+            });
+        }
         RosterSort::FavoritesFirst => {
             list.sort_by(|a, b| {
-                let fa = buddy_core::github::is_favorite_user(favorite_users, org, &a.login);
-                let fb = buddy_core::github::is_favorite_user(favorite_users, org, &b.login);
+                let fa =
+                    buddy_core::github::is_favorite_user(ctx.favorite_users, ctx.org, &a.login);
+                let fb =
+                    buddy_core::github::is_favorite_user(ctx.favorite_users, ctx.org, &b.login);
                 fb.cmp(&fa).then_with(|| {
                     a.login
                         .to_ascii_lowercase()
@@ -176,7 +261,11 @@ impl GitHubView {
             .open_prs_count
             .map(|n| n.to_string())
             .unwrap_or_else(|| "—".into());
-        let members_label = meta.insights.members.len().to_string();
+        let members_label = if meta.insights.members_truncated {
+            format!("{}+", meta.insights.members.len())
+        } else {
+            meta.insights.members.len().to_string()
+        };
 
         let mut section = v_flex().gap_3().child(
             h_flex()
@@ -200,6 +289,10 @@ impl GitHubView {
             .configured_accounts
             .iter()
             .filter(|a| a.organization().eq_ignore_ascii_case(&org))
+            .collect();
+        let configured_logins: HashSet<String> = org_accounts
+            .iter()
+            .map(|a| a.username().to_ascii_lowercase())
             .collect();
         if !org_accounts.is_empty() {
             let mut acct_row = h_flex().flex_wrap().items_center().gap_2().child(
@@ -259,18 +352,34 @@ impl GitHubView {
             );
         }
 
-        // Member roster with filter, sort, and spotlight.
+        // Member roster with status filters, search, sort, and spotlight (no silent truncation).
         if !meta.insights.members.is_empty() {
             let query = self.org_member_filter.read(cx).value().to_string();
             let favorites = &Settings::global(cx).config.ui.favorite_users;
+            let counts = compute_roster_counts(
+                &meta.insights.members,
+                &meta.insights.commits_today_by_login,
+                &configured_logins,
+            );
+            let roster_ctx = RosterContext {
+                org: &org,
+                favorite_users: favorites,
+                commits_by_login: &meta.insights.commits_today_by_login,
+                configured_logins: &configured_logins,
+            };
             let visible = filter_and_sort_members(
                 &meta.insights.members,
                 &query,
+                self.org_roster_filter,
                 self.org_roster_sort,
-                &org,
-                favorites,
+                &roster_ctx,
             );
 
+            let total_suffix = if meta.insights.members_truncated {
+                "+"
+            } else {
+                ""
+            };
             let mut controls = h_flex()
                 .flex_wrap()
                 .items_center()
@@ -280,9 +389,10 @@ impl GitHubView {
                         .text_size(zpx(13.0))
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .child(format!(
-                            "Member Roster ({}/{})",
+                            "Member Roster ({} of {}{})",
                             visible.len(),
-                            meta.insights.members.len()
+                            meta.insights.members.len(),
+                            total_suffix
                         )),
                 )
                 .child(
@@ -294,6 +404,7 @@ impl GitHubView {
                     [
                         (RosterSort::NameAsc, "A–Z"),
                         (RosterSort::NameDesc, "Z–A"),
+                        (RosterSort::Commits, "Commits"),
                         (RosterSort::FavoritesFirst, "Favorites"),
                     ]
                     .into_iter()
@@ -310,6 +421,30 @@ impl GitHubView {
                     }),
                 );
 
+            let filter_bar = h_flex().flex_wrap().items_center().gap_1().children(
+                [
+                    (RosterFilter::All, format!("All ({})", counts.all)),
+                    (RosterFilter::Active, format!("Active ({})", counts.active)),
+                    (
+                        RosterFilter::Configured,
+                        format!("Configured ({})", counts.configured),
+                    ),
+                    (RosterFilter::Idle, format!("Idle ({})", counts.idle)),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(idx, (filter, label))| {
+                    Button::new(format!("github-roster-filter-{idx}"))
+                        .small()
+                        .label(label)
+                        .selected(self.org_roster_filter == filter)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.org_roster_filter = filter;
+                            cx.notify();
+                        }))
+                }),
+            );
+
             let spotlight_member = self
                 .org_spotlight_member
                 .as_deref()
@@ -323,6 +458,24 @@ impl GitHubView {
 
             if let Some(member) = spotlight_member {
                 let open_login = member.login.clone();
+                let member_commits = meta
+                    .insights
+                    .commits_today_by_login
+                    .get(&member.login.to_ascii_lowercase())
+                    .copied()
+                    .unwrap_or(0);
+                let spotlight_label = if member_commits > 0 {
+                    format!(
+                        "Spotlight: {} · {} today",
+                        member.name.as_deref().unwrap_or(&member.login),
+                        member_commits
+                    )
+                } else {
+                    format!(
+                        "Spotlight: {}",
+                        member.name.as_deref().unwrap_or(&member.login)
+                    )
+                };
                 controls = controls.child(
                     h_flex()
                         .items_center()
@@ -334,10 +487,7 @@ impl GitHubView {
                         .border_1()
                         .border_color(cx.theme().border)
                         .child(initials_badge(&member.login, cx))
-                        .child(div().text_size(zpx(12.0)).child(format!(
-                            "Spotlight: {}",
-                            member.name.as_deref().unwrap_or(&member.login)
-                        )))
+                        .child(div().text_size(zpx(12.0)).child(spotlight_label))
                         .child(
                             Button::new("github-roster-spotlight-open")
                                 .small()
@@ -353,16 +503,30 @@ impl GitHubView {
             }
 
             let mut roster_chips = h_flex().flex_wrap().gap_1();
-            for (idx, member) in visible.into_iter().take(40).enumerate() {
+            let visible_empty = visible.is_empty();
+            for (idx, member) in visible.into_iter().enumerate() {
                 let spotlight_login = member.login.clone();
                 let is_spotlight = self
                     .org_spotlight_member
                     .as_deref()
                     .is_some_and(|s| s.eq_ignore_ascii_case(&member.login));
+                let commits = meta
+                    .insights
+                    .commits_today_by_login
+                    .get(&member.login.to_ascii_lowercase())
+                    .copied()
+                    .unwrap_or(0);
+                let is_configured = configured_logins.contains(&member.login.to_ascii_lowercase());
+                let chip_label = match (commits > 0, is_configured) {
+                    (true, true) => format!("@{} · {} today · configured", member.login, commits),
+                    (true, false) => format!("@{} · {} today", member.login, commits),
+                    (false, true) => format!("@{} · configured", member.login),
+                    (false, false) => format!("@{}", member.login),
+                };
                 roster_chips = roster_chips.child(
                     Button::new(format!("github-roster-member-{idx}"))
                         .small()
-                        .label(format!("@{}", member.login))
+                        .label(chip_label)
                         .selected(is_spotlight)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if this
@@ -382,16 +546,35 @@ impl GitHubView {
                 );
             }
 
-            section = section.child(
-                v_flex()
-                    .gap_2()
-                    .p_3()
-                    .rounded(zpx(6.0))
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .child(controls)
-                    .child(roster_chips),
-            );
+            let mut roster_card = v_flex()
+                .gap_2()
+                .p_3()
+                .rounded(zpx(6.0))
+                .border_1()
+                .border_color(cx.theme().border)
+                .child(controls)
+                .child(filter_bar);
+            if visible_empty {
+                roster_card = roster_card.child(
+                    div()
+                        .text_size(zpx(12.0))
+                        .text_color(cx.theme().muted_foreground)
+                        .child("No members match the current filter."),
+                );
+            } else {
+                roster_card = roster_card.child(roster_chips);
+            }
+            if meta.insights.members_truncated {
+                roster_card = roster_card.child(
+                    div()
+                        .text_size(zpx(11.0))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(
+                            "Showing the first 500 organization members. Open GitHub for the complete directory.",
+                        ),
+                );
+            }
+            section = section.child(roster_card);
         }
 
         section
@@ -594,48 +777,141 @@ impl GitHubView {
 mod tests {
     use super::*;
 
+    fn member(login: &str, name: Option<&str>) -> UserSummary {
+        UserSummary {
+            login: login.into(),
+            name: name.map(Into::into),
+            kind: "User".into(),
+            url: None,
+        }
+    }
+
     #[test]
-    fn roster_filter_and_sort_support_search_alpha_and_favorites() {
+    fn roster_filter_and_sort_support_search_status_commits_and_favorites() {
         let members = vec![
-            UserSummary {
-                login: "charlie".into(),
-                name: Some("Charlie Dev".into()),
-                kind: "User".into(),
-                url: None,
-            },
-            UserSummary {
-                login: "alice".into(),
-                name: Some("Alice Eng".into()),
-                kind: "User".into(),
-                url: None,
-            },
-            UserSummary {
-                login: "bob".into(),
-                name: None,
-                kind: "User".into(),
-                url: None,
-            },
+            member("charlie", Some("Charlie Dev")),
+            member("alice", Some("Alice Eng")),
+            member("bob", None),
+            member("dana", Some("Dana Ops")),
         ];
         let favs = vec!["TeamOrg/charlie".to_string()];
+        let mut commits = BTreeMap::new();
+        commits.insert("bob".into(), 5);
+        commits.insert("alice".into(), 2);
+        let configured: HashSet<String> = ["alice".into(), "dana".into()].into_iter().collect();
 
-        let asc = filter_and_sort_members(&members, "", RosterSort::NameAsc, "TeamOrg", &favs);
+        let counts = compute_roster_counts(&members, &commits, &configured);
         assert_eq!(
-            asc.iter().map(|m| m.login.as_str()).collect::<Vec<_>>(),
-            vec!["alice", "bob", "charlie"]
+            counts,
+            RosterCounts {
+                all: 4,
+                active: 2,
+                configured: 2,
+                idle: 2,
+            }
         );
 
-        let fav_first =
-            filter_and_sort_members(&members, "", RosterSort::FavoritesFirst, "TeamOrg", &favs);
+        let roster_ctx = RosterContext {
+            org: "TeamOrg",
+            favorite_users: &favs,
+            commits_by_login: &commits,
+            configured_logins: &configured,
+        };
+
+        let asc = filter_and_sort_members(
+            &members,
+            "",
+            RosterFilter::All,
+            RosterSort::NameAsc,
+            &roster_ctx,
+        );
+        assert_eq!(
+            asc.iter().map(|m| m.login.as_str()).collect::<Vec<_>>(),
+            vec!["alice", "bob", "charlie", "dana"]
+        );
+
+        let by_commits = filter_and_sort_members(
+            &members,
+            "",
+            RosterFilter::All,
+            RosterSort::Commits,
+            &roster_ctx,
+        );
+        assert_eq!(
+            by_commits
+                .iter()
+                .map(|m| m.login.as_str())
+                .collect::<Vec<_>>(),
+            vec!["bob", "alice", "charlie", "dana"]
+        );
+
+        let active_only = filter_and_sort_members(
+            &members,
+            "",
+            RosterFilter::Active,
+            RosterSort::Commits,
+            &roster_ctx,
+        );
+        assert_eq!(
+            active_only
+                .iter()
+                .map(|m| m.login.as_str())
+                .collect::<Vec<_>>(),
+            vec!["bob", "alice"]
+        );
+
+        let configured_only = filter_and_sort_members(
+            &members,
+            "",
+            RosterFilter::Configured,
+            RosterSort::NameAsc,
+            &roster_ctx,
+        );
+        assert_eq!(
+            configured_only
+                .iter()
+                .map(|m| m.login.as_str())
+                .collect::<Vec<_>>(),
+            vec!["alice", "dana"]
+        );
+
+        let idle_only = filter_and_sort_members(
+            &members,
+            "",
+            RosterFilter::Idle,
+            RosterSort::NameAsc,
+            &roster_ctx,
+        );
+        assert_eq!(
+            idle_only
+                .iter()
+                .map(|m| m.login.as_str())
+                .collect::<Vec<_>>(),
+            vec!["charlie", "dana"]
+        );
+
+        let fav_first = filter_and_sort_members(
+            &members,
+            "",
+            RosterFilter::All,
+            RosterSort::FavoritesFirst,
+            &roster_ctx,
+        );
         assert_eq!(
             fav_first
                 .iter()
                 .map(|m| m.login.as_str())
                 .collect::<Vec<_>>(),
-            vec!["charlie", "alice", "bob"]
+            vec!["charlie", "alice", "bob", "dana"]
         );
 
-        let filtered =
-            filter_and_sort_members(&members, "eng", RosterSort::NameAsc, "TeamOrg", &favs);
+        let filtered = filter_and_sort_members(
+            &members,
+            "eng",
+            RosterFilter::All,
+            RosterSort::NameAsc,
+            &roster_ctx,
+        );
         assert_eq!(
             filtered
                 .iter()
@@ -643,5 +919,93 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["alice"]
         );
+    }
+
+    #[gpui_kit::test]
+    fn org_roster_renders_more_than_40_members_and_switches_status_filters_and_commit_sort(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::AppContext as _;
+        use gpui_kit::test::TestWindowExt as _;
+
+        let mut members: Vec<UserSummary> = (1..=55)
+            .map(|i| member(&format!("member-{i:02}"), Some(&format!("Member {i:02}"))))
+            .collect();
+        members.push(member("First", Some("Configured Primary")));
+        let mut commits = BTreeMap::new();
+        commits.insert("member-55".into(), 9);
+        commits.insert("first".into(), 4);
+        commits.insert("member-42".into(), 2);
+
+        let (handle, view) = cx
+            .foreground_executor()
+            .clone()
+            .block_test(cx.update(|cx| {
+                super::super::tests::setup(cx);
+                gpui_kit::open_window(Default::default(), cx, move |window, cx| {
+                    cx.new(|cx| {
+                        let mut view = GitHubView::new(window, cx);
+                        view.change_account(Some(super::super::tests::account("First")), cx);
+                        view.route = Route::Organization;
+                        view.data = Some(super::super::data::PageData {
+                            title: "team".into(),
+                            org_overview: Some(OrgOverviewMeta {
+                                repo_count: 3,
+                                stars: 12,
+                                insights: OrganizationInsights {
+                                    members,
+                                    members_truncated: false,
+                                    open_prs_count: Some(2),
+                                    commits_today: Some(15),
+                                    commits_today_by_login: commits,
+                                    top_contributors: vec![("member-55".into(), 9)],
+                                },
+                            }),
+                            ..Default::default()
+                        });
+                        view
+                    })
+                })
+            }))
+            .unwrap();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            // All 56 members render without truncating at 40.
+            assert!(window.try_find("github-roster-member-0").is_some());
+            assert!(window.try_find("github-roster-member-40").is_some());
+            assert!(window.try_find("github-roster-member-55").is_some());
+
+            // Click Active filter (`github-roster-filter-1`): exactly 3 active members remain.
+            window.click("github-roster-filter-1", cx);
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).org_roster_filter, RosterFilter::Active);
+            assert!(window.try_find("github-roster-member-0").is_some());
+            assert!(window.try_find("github-roster-member-2").is_some());
+            assert!(window.try_find("github-roster-member-3").is_none());
+
+            // Click Configured filter (`github-roster-filter-2`): only `First` matches.
+            window.click("github-roster-filter-2", cx);
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).org_roster_filter, RosterFilter::Configured);
+            assert!(window.try_find("github-roster-member-0").is_some());
+            assert!(window.try_find("github-roster-member-1").is_none());
+
+            // Click Idle filter (`github-roster-filter-3`): 53 idle members remain (past 40!).
+            window.click("github-roster-filter-3", cx);
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).org_roster_filter, RosterFilter::Idle);
+            assert!(window.try_find("github-roster-member-52").is_some());
+            assert!(window.try_find("github-roster-member-53").is_none());
+
+            // Switch back to All (`github-roster-filter-0`) and sort by Commits (`github-roster-sort-2`).
+            window.click("github-roster-filter-0", cx);
+            window.click("github-roster-sort-2", cx);
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).org_roster_filter, RosterFilter::All);
+            assert_eq!(view.read(cx).org_roster_sort, RosterSort::Commits);
+            assert!(window.try_find("github-roster-member-55").is_some());
+        })
+        .unwrap();
     }
 }

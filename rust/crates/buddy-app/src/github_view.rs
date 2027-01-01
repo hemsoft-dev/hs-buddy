@@ -302,6 +302,7 @@ pub struct GitHubView {
     clear_reply_draft: Option<String>,
     /// Organization member roster filter, sort, and spotlight state (`Route::Organization`).
     org_member_filter: Entity<InputState>,
+    org_roster_filter: org_user::RosterFilter,
     org_roster_sort: org_user::RosterSort,
     org_spotlight_member: Option<String>,
     /// Tests: entering the view does not read the Convex preferences, which
@@ -462,6 +463,7 @@ impl GitHubView {
             reply_draft,
             clear_reply_draft: None,
             org_member_filter,
+            org_roster_filter: org_user::RosterFilter::All,
             org_roster_sort: org_user::RosterSort::NameAsc,
             org_spotlight_member: None,
             #[cfg(test)]
@@ -921,6 +923,8 @@ impl GitHubView {
         self.data = None;
         self.data_from_disk_cache = false;
         self.reset_pr_detail_state();
+        self.org_roster_filter = org_user::RosterFilter::All;
+        self.org_spotlight_member = None;
         self.pending = None;
         self.pending_list = None;
         self.status = None;
