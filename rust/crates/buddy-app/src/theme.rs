@@ -181,11 +181,15 @@ fn apply_user_overrides(config: &AppConfig, palette: &mut BuddyPalette, cx: &mut
     // The theme JSON names Inter even on systems that do not ship it.
     // Resolve CSS's system-ui fallback before GPUI substitutes an arbitrary
     // face for missing weights.
-    let font_family = installed
-        .iter()
-        .find(|name| name.eq_ignore_ascii_case(ui.font_family.trim()))
-        .map(|name| SharedString::from(name.clone()))
-        .unwrap_or_else(|| gpui_kit::base::TypographyTokens::default().sans);
+    let font_family = if ui.font_family.trim().eq_ignore_ascii_case("system-ui") {
+        gpui_kit::base::TypographyTokens::default().sans
+    } else {
+        installed
+            .iter()
+            .find(|name| name.eq_ignore_ascii_case(ui.font_family.trim()))
+            .map(|name| SharedString::from(name.clone()))
+            .unwrap_or_else(|| gpui_kit::base::TypographyTokens::default().sans)
+    };
     let mono_font_family = installed
         .iter()
         .find(|name| name.eq_ignore_ascii_case(&ui.mono_font_family))
@@ -351,6 +355,25 @@ mod tests {
             config.ui.theme = ThemeName::Light;
             install(&config, cx);
             assert_eq!(Theme::global(cx).mono_font_family, expected);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn system_ui_font_setting_resolves_to_platform_sans_in_both_themes(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            let mut config = AppConfig::default();
+            config.ui.font_family = "system-ui".into();
+            for mode in [ThemeName::Dark, ThemeName::Light] {
+                config.ui.theme = mode;
+                install(&config, cx);
+                assert_eq!(
+                    Theme::global(cx).font_family,
+                    gpui_kit::base::TypographyTokens::default().sans
+                );
+            }
         });
     }
 

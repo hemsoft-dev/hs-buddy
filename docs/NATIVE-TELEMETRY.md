@@ -49,12 +49,12 @@ or globally accessible OTel provider through which arbitrary records can escape.
 
 ## Aspire launch
 
-The existing [AppHost](../aspire-apphost/apphost.mts) still starts Electron by
-default. Set `BUDDY_ASPIRE_NATIVE=1` in the launching shell and run `aspire run`
-from the repository. The additional `buddy-native` resource runs `native:dev`
-with `.withOtlpExporter()`, using Aspire's injected OTLP endpoint/headers.
-Both runtimes can remain open for comparison. No endpoint or header value
-should be copied into qualification receipts or logs.
+The [AppHost](../aspire-apphost/apphost.mts) starts Convex and `buddy-native`
+(`native:dev` with `.withOtlpExporter()`) by default when running `aspire run`
+from the repository. Set `BUDDY_ASPIRE_ELECTRON=1` to run the legacy Vite +
+Electron resource alongside native, or combine it with `BUDDY_ASPIRE_NATIVE=0`
+to run Electron alone. No endpoint or header value should be copied into
+qualification receipts or logs.
 
 The [Rust OTLP SDK](https://docs.rs/opentelemetry-otlp/0.31.1/opentelemetry_otlp/)
 implements HTTP protobuf. The exporter protocol and signal URLs are explicit;

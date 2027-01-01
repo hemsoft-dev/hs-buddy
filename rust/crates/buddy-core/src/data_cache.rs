@@ -42,8 +42,13 @@ pub const MAX_FILE_BYTES: u64 = 12 * 1024 * 1024;
 /// Maximum allowed cache key length in bytes.
 pub const MAX_KEY_LEN: usize = 512;
 
-const HOUR_MS: i64 = 60 * 60 * 1000;
+const MINUTE_MS: i64 = 60 * 1000;
+const HOUR_MS: i64 = 60 * MINUTE_MS;
 const DAY_MS: i64 = 24 * HOUR_MS;
+/// Weather forecast cache TTL (`useWeather.ts`: 30 minutes).
+pub const WEATHER_TTL_MS: i64 = 30 * MINUTE_MS;
+/// Pollen forecast cache TTL (`usePollen.ts`: 2 hours).
+pub const POLLEN_TTL_MS: i64 = 2 * HOUR_MS;
 
 const STARTUP_PREFIXES: &[&str] = &[
     "pr:",
@@ -54,6 +59,8 @@ const STARTUP_PREFIXES: &[&str] = &[
     "tempo:accountId:",
     "dashboard:active-prs:",
     "dashboard:command-center:",
+    "dashboard:weather:",
+    "dashboard:pollen:",
 ];
 
 const DETAIL_PREFIXES: &[&str] = &[
@@ -116,6 +123,52 @@ pub struct CachedValue<T> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CachedActivePrs {
     pub total: u64,
+}
+
+/// Persisted weather forecast without the user's saved location label or coordinates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CachedWeather {
+    pub temperature: i32,
+    pub temperature_unit: String,
+    pub weather_code: u16,
+    pub description: String,
+    pub humidity: u8,
+    pub wind_speed: i32,
+    pub high: i32,
+    pub low: i32,
+    pub forecast: Vec<crate::weather::ForecastDay>,
+}
+
+impl CachedWeather {
+    pub fn from_weather(weather: &crate::weather::WeatherData) -> Self {
+        Self {
+            temperature: weather.temperature,
+            temperature_unit: weather.temperature_unit.clone(),
+            weather_code: weather.weather_code,
+            description: weather.description.clone(),
+            humidity: weather.humidity,
+            wind_speed: weather.wind_speed,
+            high: weather.high,
+            low: weather.low,
+            forecast: weather.forecast.clone(),
+        }
+    }
+
+    pub fn into_weather(self, location_name: String) -> crate::weather::WeatherData {
+        crate::weather::WeatherData {
+            temperature: self.temperature,
+            temperature_unit: self.temperature_unit,
+            weather_code: self.weather_code,
+            description: self.description,
+            humidity: self.humidity,
+            wind_speed: self.wind_speed,
+            high: self.high,
+            low: self.low,
+            location_name,
+            forecast: self.forecast,
+        }
+    }
 }
 
 /// Persisted repository open issue/PR counts (`repo-counts:<account>:<repo>`).
@@ -184,6 +237,12 @@ pub fn is_startup_critical(key: &str) -> bool {
 
 /// Entry lifetime in milliseconds (`getCacheTtlMs`).
 pub fn ttl_ms(key: &str) -> i64 {
+    if key.starts_with("dashboard:weather:") {
+        return WEATHER_TTL_MS;
+    }
+    if key.starts_with("dashboard:pollen:") {
+        return POLLEN_TTL_MS;
+    }
     if key.starts_with("tempo:accountId:") {
         // Matches Electron's `tempo:accountId` policy: persists indefinitely
         // until explicitly invalidated on auth failure or connection removal.
@@ -231,6 +290,39 @@ pub fn tempo_issue_cache_key(scope: &str, issue_id: u64) -> String {
 
 pub fn tempo_capex_cache_key(scope: &str, issue_key: &str) -> String {
     format!("tempo:capex:{scope}:{issue_key}")
+}
+
+/// Privacy-preserving coordinate bucket digest (~1 km resolution, matching
+/// Electron's `COORD_TOLERANCE = 0.01`) so saved weather coordinates never
+/// appear in plaintext inside `native-data-cache.json`.
+fn weather_coord_digest(latitude: f64, longitude: f64) -> String {
+    use sha2::{Digest as _, Sha256};
+    let lat_bucket = (latitude * 100.0).round() as i64;
+    let lon_bucket = (longitude * 100.0).round() as i64;
+    let mut hasher = Sha256::new();
+    hasher.update(lat_bucket.to_be_bytes());
+    hasher.update(lon_bucket.to_be_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(32);
+    for byte in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+pub fn weather_cache_key(latitude: f64, longitude: f64) -> String {
+    format!(
+        "dashboard:weather:{}",
+        weather_coord_digest(latitude, longitude)
+    )
+}
+
+pub fn pollen_cache_key(latitude: f64, longitude: f64) -> String {
+    format!(
+        "dashboard:pollen:{}",
+        weather_coord_digest(latitude, longitude)
+    )
 }
 
 fn serialized_len(data: &Value) -> Option<usize> {

@@ -223,7 +223,7 @@ impl TodoistView {
         struct SectionGroup {
             collapse_key: String,
             heading: String,
-            date: Option<jiff::civil::Date>,
+            quick_add: Option<InlineAddTarget>,
             tasks: Vec<Task>,
         }
 
@@ -253,7 +253,7 @@ impl TodoistView {
                     sections.push(SectionGroup {
                         collapse_key: "Project tasks".to_owned(),
                         heading: "Project tasks".to_owned(),
-                        date: None,
+                        quick_add: None,
                         tasks,
                     });
                 }
@@ -275,8 +275,13 @@ impl TodoistView {
             ) {
                 Ok(groups) => {
                     for group in groups {
-                        let (collapse_key, heading, date) = match group.kind {
-                            DayKind::Overdue => ("Overdue".to_owned(), "Overdue".to_owned(), None),
+                        let (collapse_key, heading, quick_add, keep_when_empty) = match group.kind {
+                            DayKind::Overdue => (
+                                "Overdue".to_owned(),
+                                "Overdue".to_owned(),
+                                Some(InlineAddTarget::Overdue(today)),
+                                false,
+                            ),
                             DayKind::Date(day) => {
                                 let formatted = day.strftime("%a, %b %-d, %Y").to_string();
                                 let heading = if day == today {
@@ -286,18 +291,21 @@ impl TodoistView {
                                 } else {
                                     formatted.clone()
                                 };
-                                (formatted, heading, Some(day))
+                                (
+                                    formatted,
+                                    heading,
+                                    Some(InlineAddTarget::Day(day)),
+                                    self.pane == Pane::Upcoming && needle.is_empty(),
+                                )
                             }
                         };
                         let tasks: Vec<Task> =
                             group.tasks.into_iter().filter(&matches_filter).collect();
-                        let keep_empty =
-                            self.pane == Pane::Upcoming && needle.is_empty() && date.is_some();
-                        if !tasks.is_empty() || keep_empty {
+                        if !tasks.is_empty() || keep_when_empty {
                             sections.push(SectionGroup {
                                 collapse_key,
                                 heading,
-                                date,
+                                quick_add,
                                 tasks,
                             });
                         }
@@ -380,25 +388,24 @@ impl TodoistView {
                     .text_lg()
                     .child(format!("{} ({})", section.heading, section.tasks.len())),
             );
-            if let Some(day) = section.date {
-                let day_str = day.to_string();
+            if let Some(target) = section.quick_add {
                 header_row = header_row.child(
-                    Button::new(format!("todoist-day-add-{day_str}"))
+                    Button::new(target.button_id())
                         .small()
                         .label("+")
-                        .accessibility_label(format!("Add task for {day_str}"))
+                        .accessibility_label(target.accessibility_label())
                         .disabled(!self.can_create() || self.editor.is_some())
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_inline_add(day, window, cx);
+                            this.open_inline_add(target, window, cx);
                         })),
                 );
             }
             list = list.child(header_row);
 
-            if let Some((active_day, input)) = &self.inline_add
-                && section.date == Some(*active_day)
+            if let Some((active_target, input)) = &self.inline_add
+                && section.quick_add == Some(*active_target)
             {
-                let submit_day = *active_day;
+                let submit_target = *active_target;
                 list = list.child(
                     h_flex()
                         .gap_2()
@@ -415,7 +422,7 @@ impl TodoistView {
                                 .label("Add")
                                 .disabled(!self.can_create())
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.submit_inline_add(submit_day, cx);
+                                    this.submit_inline_add(submit_target, cx);
                                 })),
                         )
                         .child(

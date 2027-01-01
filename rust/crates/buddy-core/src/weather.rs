@@ -2,12 +2,12 @@
 //! tables from `useWeather.ts` and `WeatherCard.tsx`.
 
 use jiff::civil::Weekday;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 pub use crate::config::WeatherLocation;
 use crate::http::{describe_error, encode_component};
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ForecastDay {
     /// ISO date, used as the row key.
     pub date: String,
@@ -18,7 +18,7 @@ pub struct ForecastDay {
     pub low: i32,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WeatherData {
     pub temperature: i32,
     pub temperature_unit: String,

@@ -355,3 +355,33 @@ fn global_tab_long_label_truncates_inside_frame_and_keeps_actions_clickable(
         assert_eq!(&*closed.borrow(), &["long"]);
     });
 }
+
+#[gpui_kit::test]
+fn global_tab_bar_collapses_when_no_tabs_are_open(cx: &mut gpui_kit::TestAppContext) {
+    use gpui_kit::test::TestWindowExt as _;
+    if status_click_child("app::tests::global_tab_bar_collapses_when_no_tabs_are_open") {
+        return;
+    }
+    let (handle, shell, _) = global_tab_context_fixture(cx);
+    let mut visual = gpui_kit::VisualTestContext::from_window(handle, cx);
+    visual.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(("global-tab", 0usize)).is_some());
+    });
+    assert!(
+        visual.debug_bounds("global-tabs").is_some(),
+        "TabBar should render when tabs are open"
+    );
+    visual.update(|window, cx| {
+        shell.update(cx, |app, cx| {
+            app.tabs.close_all();
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find(("global-tab", 0usize)).is_none());
+    });
+    assert!(
+        visual.debug_bounds("global-tabs").is_none(),
+        "TabBar should collapse cleanly when zero tabs are open"
+    );
+}

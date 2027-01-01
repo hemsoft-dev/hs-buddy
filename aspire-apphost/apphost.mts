@@ -1,5 +1,5 @@
 // hs-buddy Aspire AppHost
-// Orchestrates the Convex backend and Vite+Electron frontend
+// Orchestrates the Convex backend and the native GPUI desktop app (with opt-in Vite+Electron)
 // Run with: aspire run (or: bun run aspire)
 // Docs: https://aspire.dev
 
@@ -16,23 +16,26 @@ const convex = await builder
   .withBun({ install: false })
   .withRunScript('convex:dev')
 
-// Vite dev server + Electron (vite-plugin-electron handles Electron launch)
-await builder
-  .addViteApp('buddy', '..')
-  .withBun({ install: false })
-  .withReference(convex)
-  .waitFor(convex)
-  .withExternalHttpEndpoints()
-  .withOtlpExporter()
-
-// Opt in alongside Electron. Electron remains the primary/default app.
-if (process.env.BUDDY_ASPIRE_NATIVE === '1') {
+// Native GPUI desktop app is the default Aspire desktop target.
+// Set BUDDY_ASPIRE_NATIVE=0 to disable it when running Electron alone.
+if (process.env.BUDDY_ASPIRE_NATIVE !== '0') {
   await builder
     .addJavaScriptApp('buddy-native', '..')
     .withBun({ install: false })
     .withRunScript('native:dev')
     .withReference(convex)
     .waitFor(convex)
+    .withOtlpExporter()
+}
+
+// Vite dev server + Electron remains available via BUDDY_ASPIRE_ELECTRON=1 (or BUDDY_DEBUG_PORT).
+if (process.env.BUDDY_ASPIRE_ELECTRON === '1' || Boolean(process.env.BUDDY_DEBUG_PORT)) {
+  await builder
+    .addViteApp('buddy', '..')
+    .withBun({ install: false })
+    .withReference(convex)
+    .waitFor(convex)
+    .withExternalHttpEndpoints()
     .withOtlpExporter()
 }
 

@@ -504,3 +504,65 @@ fn projects_render_continuously_beyond_old_eight_project_cap(cx: &mut gpui_kit::
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn overdue_section_renders_inline_quick_add_control(cx: &mut gpui_kit::TestAppContext) {
+    use buddy_core::todoist::parse_tasks;
+    use gpui_kit::test::TestWindowExt as _;
+    use serde_json::json;
+    let (handle, view) = today_view(cx);
+    let overdue_tasks = parse_tasks(
+        &serde_json::to_vec(&json!({
+            "results": [
+                {
+                    "id": "overdue-1",
+                    "content": "Follow up on backlog",
+                    "description": "",
+                    "project_id": "alpha",
+                    "priority": 4,
+                    "labels": [],
+                    "checked": false,
+                    "child_order": 0,
+                    "due": { "date": "2026-10-31", "is_recurring": false }
+                }
+            ],
+            "next_cursor": null
+        }))
+        .unwrap(),
+    )
+    .unwrap()
+    .items;
+    let today = jiff::civil::date(2026, 11, 2);
+    let overdue_target = InlineAddTarget::Overdue(today);
+    assert_eq!(overdue_target.due_date(), today);
+    assert_eq!(overdue_target.button_id(), "todoist-day-add-overdue");
+    assert_eq!(overdue_target.accessibility_label(), "Add task for Overdue");
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |view, cx| {
+            let prev = view.data.as_ref().unwrap();
+            view.data = Some(Arc::new(Dataset {
+                account: prev.account.clone(),
+                calendar: prev.calendar.clone(),
+                tasks: overdue_tasks,
+                projects: prev.projects.clone(),
+                read_at: prev.read_at,
+                coverage: prev.coverage.clone(),
+                fixed_now: prev.fixed_now,
+            }));
+            view.pane = Pane::Today;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        let add_btn = window.find("todoist-day-add-overdue");
+        assert_eq!(add_btn.label(), Some("Add task for Overdue"));
+        view.update(cx, |view, cx| {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder("Task name…"));
+            view.inline_add = Some((overdue_target, input));
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("todoist-inline-add-submit").is_some());
+        assert!(window.try_find("todoist-inline-add-cancel").is_some());
+    })
+    .unwrap();
+}

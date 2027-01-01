@@ -59,6 +59,20 @@ fn menu_button(id: &'static str, label: &'static str) -> Button {
         .child(div().text_size(zpx(13.0)).child(label))
 }
 
+/// Platform-correct tooltip for the TitleBar's Toggle Terminal button.
+pub(crate) fn terminal_toggle_tooltip(macos: bool) -> &'static str {
+    if macos {
+        "Toggle Terminal (Cmd+`)"
+    } else {
+        "Toggle Terminal (Ctrl+`)"
+    }
+}
+
+/// TitleBar background token from the active Buddy theme (`#333333` dark, `#dddddd` light).
+pub(crate) fn title_bar_background(cx: &gpui_kit::App) -> gpui_kit::Hsla {
+    cx.theme().title_bar
+}
+
 pub fn render(
     _app: &BuddyApp,
     window: &mut Window,
@@ -69,8 +83,8 @@ pub fn render(
         let ui = &Settings::global(cx).config.ui;
         (ui.assistant_open, ui.terminal_open)
     };
+    let title_bar_bg = title_bar_background(cx);
     let theme = cx.theme();
-    let title_bar_bg = theme.background;
     let foreground = theme.foreground;
     let border = theme.secondary;
     // Center against the window, including the platform controls. At narrow
@@ -161,7 +175,7 @@ pub fn render(
                                 .w(zpx(42.0))
                                 .child(Icon::new(IconName::SquareTerminal).size(zpx(14.0)))
                                 .accessibility_label("Toggle Terminal")
-                                .tooltip("Toggle Terminal (Ctrl+`)")
+                                .tooltip(terminal_toggle_tooltip(cfg!(target_os = "macos")))
                                 .selected(terminal_open)
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.toggle_terminal(window, cx);
@@ -205,4 +219,41 @@ pub fn render(
 /// An open menu drops over the content area, where a web page would hide it.
 fn menu_overlay(open: &bool, _: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
     crate::browser_view::Overlays::set(*open, cx);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use buddy_core::application_settings::LocalEdit;
+    use buddy_core::config::{AppConfig, ThemeName};
+
+    #[test]
+    fn terminal_toggle_tooltip_uses_cmd_on_macos_and_ctrl_elsewhere() {
+        assert_eq!(terminal_toggle_tooltip(true), "Toggle Terminal (Cmd+`)");
+        assert_eq!(terminal_toggle_tooltip(false), "Toggle Terminal (Ctrl+`)");
+    }
+
+    #[gpui_kit::test]
+    fn title_bar_uses_theme_title_bar_token_in_dark_and_light_modes(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            for (mode, expected) in [
+                (ThemeName::Dark, crate::theme::hex("#333333")),
+                (ThemeName::Light, crate::theme::hex("#dddddd")),
+            ] {
+                let mut config = AppConfig::default();
+                LocalEdit::Theme(mode).apply(&mut config).unwrap();
+                crate::theme::install(&config, cx);
+                let bg = title_bar_background(cx);
+                assert_eq!(bg, expected, "unexpected title_bar color for {mode:?}");
+                assert_ne!(
+                    bg,
+                    cx.theme().background,
+                    "title_bar should contrast with theme.background in {mode:?}"
+                );
+            }
+        });
+    }
 }

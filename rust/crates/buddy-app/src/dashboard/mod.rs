@@ -43,8 +43,10 @@ use crate::zoom::{scaled, zpx};
 /// Below this window width the grid collapses to one column (`@media (max-width: 860px)`).
 const SINGLE_COLUMN_MAX_WIDTH: f32 = 860.0;
 const MAX_CONTENT_WIDTH: f32 = 1200.0;
-const WEATHER_DEFAULT_INTERVAL_MINUTES: u32 = 30;
-const FINANCE_DEFAULT_INTERVAL_MINUTES: u32 = 15;
+/// Electron's `useAutoRefresh.ts` defaults card auto-refresh to Off (`0`) unless
+/// the user explicitly chooses an interval in `native.autoRefresh`.
+const WEATHER_DEFAULT_INTERVAL_MINUTES: u32 = 0;
+const FINANCE_DEFAULT_INTERVAL_MINUTES: u32 = 0;
 const CONVEX_STARTUP_GRACE: Duration = Duration::from_secs(20);
 
 pub enum DashboardEvent {
@@ -454,7 +456,7 @@ impl DashboardView {
             return;
         }
         if self.weather_refresh.is_due() && self.card_visible(CardId::Weather, cx) {
-            self.refresh_weather(cx);
+            self.refresh_weather_tick(cx);
         }
         if self.finance_refresh.is_due() && self.card_visible(CardId::Finance, cx) {
             self.refresh_finance(cx);
@@ -577,8 +579,8 @@ impl DashboardView {
 
     fn start_weather_if_visible(&mut self, cx: &mut Context<Self>) {
         if self.card_visible(CardId::Weather, cx) && !self.restore_pending {
-            self.load_weather(cx);
-            self.load_pollen(true, cx);
+            self.load_weather(false, cx);
+            self.load_pollen(false, cx);
         }
     }
 
@@ -630,20 +632,72 @@ impl DashboardView {
         self.weather_generation
     }
 
-    fn load_weather(&mut self, cx: &mut Context<Self>) {
+    fn restore_cached_weather(&mut self, cx: &App) -> bool {
+        let Some(cache) = crate::data_cache::cache(cx) else {
+            return false;
+        };
+        let now_ms = jiff::Timestamp::now().as_millisecond();
+        let key = buddy_core::data_cache::weather_cache_key(
+            self.weather_location.latitude,
+            self.weather_location.longitude,
+        );
+        let Some(cached) = cache.get::<buddy_core::data_cache::CachedWeather>(&key, now_ms) else {
+            return false;
+        };
+        let age = Duration::from_millis(now_ms.saturating_sub(cached.fetched_at_ms).max(0) as u64);
+        let refreshed_at = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
+        self.weather = Some(cached.data.into_weather(self.weather_location.name.clone()));
+        self.weather_error = None;
+        self.weather_refresh.loading = false;
+        self.weather_refresh.last_refreshed = Some(refreshed_at);
+        self.weather_refresh.last_attempt = Some(refreshed_at);
+        true
+    }
+
+    fn restore_cached_pollen(&mut self, cx: &App) -> bool {
+        let Some(cache) = crate::data_cache::cache(cx) else {
+            return false;
+        };
+        let now_ms = jiff::Timestamp::now().as_millisecond();
+        let key = buddy_core::data_cache::pollen_cache_key(
+            self.weather_location.latitude,
+            self.weather_location.longitude,
+        );
+        let Some(cached) = cache.get::<PollenData>(&key, now_ms) else {
+            return false;
+        };
+        self.pollen = Some(cached.data);
+        self.pollen_error = None;
+        true
+    }
+
+    fn load_weather(&mut self, force: bool, cx: &mut Context<Self>) {
+        if !force && self.restore_cached_weather(cx) {
+            return;
+        }
         self.weather_refresh.loading = true;
         let http = self.http.clone();
         let location = self.weather_location.clone();
+        let cache = crate::data_cache::cache(cx);
+        let clear_gen = cache.as_ref().map(|c| c.clear_generation()).unwrap_or(0);
+        let cache_key =
+            buddy_core::data_cache::weather_cache_key(location.latitude, location.longitude);
         let generation = self.next_weather_generation();
         self.run(
             cx,
             async move { weather::fetch_weather(&http, &location).await },
-            move |this, result, _| {
+            move |this, result, cx| {
                 if generation != this.weather_generation {
                     return;
                 }
                 match result {
                     Ok(data) => {
+                        if let Some(cache) = cache {
+                            let now_ms = jiff::Timestamp::now().as_millisecond();
+                            let cached = buddy_core::data_cache::CachedWeather::from_weather(&data);
+                            let write = cache.put(clear_gen, cache_key, &cached, now_ms);
+                            crate::data_cache::persist(write, cx);
+                        }
                         this.weather = Some(data);
                         this.weather_error = None;
                         this.weather_refresh.mark_refreshed();
@@ -687,31 +741,48 @@ impl DashboardView {
                     }
                 };
                 let force = std::mem::take(&mut this.pollen_force_pending);
-                if force || key != this.loaded_pollen_key {
-                    this.fetch_pollen_with_key(key, cx);
+                if force || key != this.loaded_pollen_key || this.pollen.is_none() {
+                    this.fetch_pollen_with_key(key, force, cx);
                 }
             },
         );
     }
 
-    fn fetch_pollen_with_key(&mut self, key: String, cx: &mut Context<Self>) {
+    fn fetch_pollen_with_key(&mut self, key: String, force: bool, cx: &mut Context<Self>) {
+        self.loaded_pollen_key = key.clone();
+        if key.trim().is_empty() {
+            self.pollen_generation += 1;
+            self.pollen = None;
+            self.pollen_error = None;
+            return;
+        }
+        if !force && self.restore_cached_pollen(cx) {
+            return;
+        }
         let http = self.http.clone();
         let (lat, lon) = (
             self.weather_location.latitude,
             self.weather_location.longitude,
         );
-        self.loaded_pollen_key = key.clone();
+        let cache = crate::data_cache::cache(cx);
+        let clear_gen = cache.as_ref().map(|c| c.clear_generation()).unwrap_or(0);
+        let cache_key = buddy_core::data_cache::pollen_cache_key(lat, lon);
         self.pollen_generation += 1;
         let generation = self.pollen_generation;
         self.run(
             cx,
             async move { pollen::fetch_pollen(&http, lat, lon, &key).await },
-            move |this, result, _| {
+            move |this, result, cx| {
                 if generation != this.pollen_generation {
                     return;
                 }
                 match result {
                     Ok(data) => {
+                        if let Some(cache) = cache {
+                            let now_ms = jiff::Timestamp::now().as_millisecond();
+                            let write = cache.put(clear_gen, cache_key, &data, now_ms);
+                            crate::data_cache::persist(write, cx);
+                        }
                         this.pollen = Some(data);
                         this.pollen_error = None;
                     }
@@ -951,8 +1022,8 @@ impl DashboardView {
         self.weather = None;
         self.pollen = None;
         self.persist_weather_location(cx);
-        self.load_weather(cx);
-        self.load_pollen(true, cx);
+        self.load_weather(false, cx);
+        self.load_pollen(false, cx);
     }
 
     // ── State accessors used by the cards ───────────────────────────────
@@ -1244,8 +1315,18 @@ impl DashboardView {
         if self.weather_refresh.loading {
             return;
         }
-        self.load_weather(cx);
+        self.load_weather(true, cx);
         self.load_pollen(true, cx);
+        cx.notify();
+    }
+
+    /// Scheduled weather tick refreshes Weather without bypassing Pollen's 2-hour TTL cache.
+    fn refresh_weather_tick(&mut self, cx: &mut Context<Self>) {
+        if self.weather_refresh.loading {
+            return;
+        }
+        self.load_weather(true, cx);
+        self.load_pollen(false, cx);
         cx.notify();
     }
 
@@ -1825,5 +1906,107 @@ mod tests {
         assert_eq!(usage(100.0), 4);
         assert_eq!(usage(150.0), 2);
         assert_eq!(usage(300.0), 1);
+    }
+
+    #[gpui_kit::test]
+    fn weather_and_pollen_default_to_auto_refresh_off_and_reuse_fresh_disk_cache(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::AppContext as _;
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let data_path = dir.path().join(buddy_core::data_cache::FILE_NAME);
+        let now_ms = jiff::Timestamp::now().as_millisecond();
+        let cache = Arc::new(buddy_core::data_cache::DataCache::open(
+            Some(data_path),
+            now_ms,
+        ));
+        let loc = weather::default_location();
+        let weather_sample = WeatherData {
+            temperature: 72,
+            temperature_unit: "°F".into(),
+            weather_code: 0,
+            description: "Clear sky".into(),
+            humidity: 45,
+            wind_speed: 6,
+            high: 78,
+            low: 61,
+            location_name: loc.name.clone(),
+            forecast: Vec::new(),
+        };
+        let pollen_sample = PollenData {
+            tree: 3,
+            grass: 1,
+            weed: 0,
+            species: Vec::new(),
+            health_recommendations: vec!["Stay indoors during peak hours.".into()],
+        };
+        let weather_key = buddy_core::data_cache::weather_cache_key(loc.latitude, loc.longitude);
+        let pollen_key = buddy_core::data_cache::pollen_cache_key(loc.latitude, loc.longitude);
+        assert_eq!(
+            buddy_core::data_cache::ttl_ms(&weather_key),
+            buddy_core::data_cache::WEATHER_TTL_MS
+        );
+        assert_eq!(
+            buddy_core::data_cache::ttl_ms(&pollen_key),
+            buddy_core::data_cache::POLLEN_TTL_MS
+        );
+        // Insert in chronological order (older pollen first, newer weather second).
+        let _ = cache.put(
+            cache.clear_generation(),
+            pollen_key.clone(),
+            &pollen_sample,
+            now_ms - 45 * 60 * 1000,
+        );
+        let _ = cache.put(
+            cache.clear_generation(),
+            weather_key.clone(),
+            &buddy_core::data_cache::CachedWeather::from_weather(&weather_sample),
+            now_ms - 5 * 60 * 1000,
+        );
+
+        let (_, dashboard) = cx
+            .foreground_executor()
+            .clone()
+            .block_test(cx.update(|cx| {
+                gpui_kit::init(cx);
+                let config = buddy_core::config::AppConfig::default();
+                crate::theme::install(&config, cx);
+                cx.set_global(Settings::new(config));
+                let clients =
+                    buddy_core::github::GitHubClients::configured().with_data_cache(cache.clone());
+                crate::data_cache::install_for_test(cache.clone(), None, clients, cx);
+                gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                    cx.new(|cx| DashboardView::new(window, cx, false))
+                })
+            }))
+            .unwrap();
+
+        cx.update(|cx| {
+            dashboard.update(cx, |view, cx| {
+                // Default auto-refresh intervals match Electron: Off (0) until opted in.
+                assert_eq!(view.weather_refresh.interval_minutes, 0);
+                assert_eq!(view.finance_refresh.interval_minutes, 0);
+                assert!(!view.weather_refresh.is_due());
+                assert!(!view.finance_refresh.is_due());
+
+                // Fresh cached weather (<30m) and pollen (<2h) hydrate without network fetches.
+                assert!(view.restore_cached_weather(cx));
+                assert_eq!(view.weather.as_ref().unwrap().temperature, 72);
+                assert_eq!(view.weather.as_ref().unwrap().location_name, loc.name);
+                assert!(view.weather_refresh.last_refreshed.is_some());
+
+                view.fetch_pollen_with_key("test-key".into(), false, cx);
+                assert_eq!(view.pollen.as_ref().unwrap().tree, 3);
+                assert_eq!(view.pollen_generation, 0);
+            });
+        });
+
+        // Expired entries (>30m weather, >2h pollen) are NOT reused.
+        let expired_weather = cache
+            .get::<buddy_core::data_cache::CachedWeather>(&weather_key, now_ms + 31 * 60 * 1000);
+        assert!(expired_weather.is_none());
+        let expired_pollen = cache.get::<PollenData>(&pollen_key, now_ms + 121 * 60 * 1000);
+        assert!(expired_pollen.is_none());
     }
 }
