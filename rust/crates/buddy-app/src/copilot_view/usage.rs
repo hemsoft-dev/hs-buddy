@@ -893,7 +893,7 @@ impl UsageView {
                             .text_color(if over.is_some() { theme.warning } else { muted })
                             .child(match over {
                                 Some(diff) => format!(
-                                    "Projected spend: ${proj:.2} (over budget by ${diff:.2})"
+                                    "Projected period spend: ${proj:.2} (over budget by ${diff:.2})"
                                 ),
                                 None => format!("Projected period spend: ${proj:.2}"),
                             })
@@ -1306,6 +1306,10 @@ impl Render for UsageView {
                     ),
             );
 
+        if let Some(notice) = &self.notice {
+            view = view.child(div().text_color(muted).child(notice.clone()));
+        }
+
         // Header Org Pool & aggregate summary bar across all loaded accounts.
         if !self.account_snapshots.is_empty() {
             let mut total_used = 0i64;
@@ -1547,9 +1551,6 @@ impl Render for UsageView {
             view = view.child(grid);
         }
 
-        if let Some(notice) = &self.notice {
-            view = view.child(div().text_color(muted).child(notice.clone()));
-        }
         view = view
             .child(div().text_lg().child("Copilot billing history"))
             .child(

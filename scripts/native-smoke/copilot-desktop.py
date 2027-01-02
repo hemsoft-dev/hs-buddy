@@ -458,14 +458,21 @@ def require_review_publications(requests, results):
     return dict(attempts=2, acknowledged=1, unconfirmed=1, refreshReplay=0)
 
 
+CODEX_ACCOUNT_BUTTON = 'codex-fixture / fixture-org Codex'
+
+
 def usage_pages(driver):
     usage = driver.drive('usage-light', [
-        ('content', 'Copilot Usage'), ('content', 'Refresh usage'), ('wait_text', 'Billing snapshot saved'),
-        ('content', 'Load period'), ('wait_text', 'Showing'), ('wait_text', 'Open Copilot settings on GitHub'),
+        ('content', 'Copilot Usage'),
+        ('wait_text', 'Refreshed all configured accounts.'),
+        ('content', 'Refresh usage'), ('wait_text', 'Billing snapshot saved'),
+        ('wheel', -560), ('content', 'Load period'), ('wait_text', 'Showing'),
+        ('wait_text', 'Open Copilot settings on GitHub'),
         ('capture', 'usage-history-light'),
         ('wheel', -600), ('content', 'Load metrics file'), ('wait_scroll_text', 'fixture-member'), ('capture', 'enterprise-users-light'),
-        ('wheel', 1200), ('content', 'codex-fixture'), ('content', 'Refresh usage'),
-        ('wait_text', 'Weekly allowance'), ('capture', 'codex-allowances-light'),
+        ('wheel', 2400), ('content', CODEX_ACCOUNT_BUTTON), ('content', 'Refresh usage'),
+        ('wait_text', 'Weekly allowance'), ('wait_scroll_text', '5-hour allowance'),
+        ('capture', 'codex-allowances-light'),
         ('wait_scroll_text', 'Usage settings'), ('capture', 'codex-usage-settings-light'),
     ])
     # Both OCR engines read this font's "AI" prefix as "Al" on the actual
@@ -477,6 +484,18 @@ def usage_pages(driver):
     github.check(usage / 'enterprise-users-light.png', 'Enterprise users', 'fixture-member')
     github.check(usage / 'codex-allowances-light.png', 'Weekly allowance', '5-hour allowance', 'remaining')
     github.check(usage / 'codex-usage-settings-light.png', 'Usage settings')
+
+
+def codex_auth_error(driver):
+    missing = driver.drive('codex-auth-error-light', [
+        ('content', 'Copilot Usage'),
+        ('wait_text', 'Refreshed all configured accounts.'),
+        ('content', CODEX_ACCOUNT_BUTTON),
+        ('content', 'Refresh usage'),
+        ('wait_text', 'No Codex ChatGPT login found'),
+        ('capture', 'codex-auth-error-light'),
+    ])
+    github.check(missing / 'codex-auth-error-light.png', 'No Codex ChatGPT login found')
 
 
 def qualify(executable, output, session, version, backend, api):
@@ -533,8 +552,7 @@ def qualify(executable, output, session, version, backend, api):
             usage_pages(driver)
             code_copy(driver, 'light')
             with environment(dict(BUDDY_CODEX_FIXTURE_SCENARIO='missing-auth')):
-                missing = driver.drive('codex-auth-error-light', [('content', 'Copilot Usage'), ('content', 'codex-fixture'), ('content', 'Refresh usage'), ('wait_text', 'No Codex ChatGPT login found'), ('capture', 'codex-auth-error-light')])
-                github.check(missing / 'codex-auth-error-light.png', 'No Codex ChatGPT login found')
+                codex_auth_error(driver)
             sessions = driver.drive('sessions-light', [
                 ('content', 'Session Explorer'), ('input', 'VS Code User directory', str(user_directory), 'Scan folder'), ('content', 'Scan folder'),
                 ('wait_text', 'Synthetic session'), ('content', 'Synthetic session'), ('wait_text', '100 prompt tokens'),

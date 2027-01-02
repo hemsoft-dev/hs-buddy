@@ -92,7 +92,7 @@ class Replay:
         name, mode = Path(args[1]).name, str(args[args.index("--psm") + 1])
         suffix = name.replace("capture.browser-ocr", "").replace(".png", "")
         self.content_calls.append((suffix, mode))
-        return self.content(suffix, mode, LAYOUTS["contentText"][suffix][mode])
+        return self.content(suffix, mode, LAYOUTS["contentText"].get(suffix, {}).get(mode, ""))
 
     def engine(self, command, **_kwargs):
         name, mode = Path(command[1]).name, command[command.index("--psm") + 1]
@@ -260,7 +260,7 @@ class RetainedCompactCapture(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "one OCR layout") as caught:
                     self.check(replay)
                 self.assertIsInstance(caught.exception.__cause__, settings.MissingVisibleText)
-                self.assertEqual(len(replay.content_calls), 9)
+                self.assertEqual(len(replay.content_calls), 12)
                 self.assertEqual(replay.crops, ["crop=iw:628:0:0:exact=1"])
 
     def test_footer_text_cannot_supply_a_body_marker(self):
@@ -268,7 +268,7 @@ class RetainedCompactCapture(unittest.TestCase):
         with Replay(self.directory) as replay:
             with patch.object(desktop.sys, "platform", "linux"), self.assertRaisesRegex(RuntimeError, "one OCR layout"):
                 desktop.check(replay.image, "schedules", browser=True)
-            self.assertEqual(len(replay.content_calls), 9)
+            self.assertEqual(len(replay.content_calls), 12)
 
     def test_an_absent_marker_in_any_attempted_layout_fails(self):
         def content(suffix, _mode, text):

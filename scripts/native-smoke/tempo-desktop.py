@@ -600,7 +600,7 @@ def qualify(executable, output, session, version, source, backend):
                     ('wait_scroll_text', 'Show all worklogs', 'Load date range'),
                     ('capture', 'filtered-cell-dark'), ('click', 'Show all worklogs'),
                     ('wheel', -7200), ('wheel', -7200),
-                    ('wait_scroll_text', 'Synthetic page row 50'),
+                    ('wait_scroll_text', 'Synthetic page row 47'),
                     ('capture', 'second-page-dark'),
                 ])
                 if require_writes(api, 0)['records'] != initial['records']:

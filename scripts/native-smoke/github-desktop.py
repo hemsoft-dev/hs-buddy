@@ -94,7 +94,6 @@ def browser_analysis(path):
     # footer permits the existing Linux contrast profile; ambiguity and tool
     # failures still stop immediately. Use the selected profile for the body.
     smooth = sys.platform == "linux"
-    dark_footer = False
     try:
         image = settings.ocr.status_content_image(path, settings.run, suffix=".browser-ocr.png", smooth_inverted=smooth)
     except settings.ocr.MissingStatusFooter:
@@ -113,7 +112,6 @@ def browser_analysis(path):
                     raise
                 bottom = int(footer["top"] - footer["height"] / 2)
                 image = settings.ocr.crop_content_image(path, bottom, settings.run, ".browser-ocr.png")
-                dark_footer = True
         else:
             # A bright white web page over the Wave 1 dark status bar (#9d9d9d on #181818)
             # can defeat default Tesseract binarization on Linux/macOS too; a 3x negated
@@ -133,17 +131,15 @@ def browser_analysis(path):
                 raise
             bottom = int((footer["top"] - footer["height"] / 2) / 3)
             image = settings.ocr.crop_content_image(path, bottom, settings.run, ".browser-ocr.png")
-            dark_footer = True
     yield from settings.ocr.analysis_images(image, settings.run, smooth_inverted=smooth)
-    if dark_footer or sys.platform in ("darwin", "win32"):
-        # Muted dark-theme inactive tabs (#9d9d9d on #2d2d2d) above a bright white
-        # web page wash out in plain grayscale negation; on macOS and Windows this
-        # also happens when the status footer already read on the initial pass (#1113, #1171).
-        boosted = image.with_suffix(".ocr-scale3-inverted-gamma.png")
-        settings.run("ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", image,
-            "-vf", "scale=iw*3:ih*3:flags=neighbor,format=gray,negate,eq=gamma=0.45",
-            "-frames:v", "1", boosted)
-        yield boosted
+    # Muted dark-theme inactive tabs (#9d9d9d on #2d2d2d) above a bright white
+    # web page wash out in plain grayscale negation across macOS, Windows, and
+    # Linux even when the status footer already read on the initial pass (#1113, #1171, #1173).
+    boosted = image.with_suffix(".ocr-scale3-inverted-gamma.png")
+    settings.run("ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", image,
+        "-vf", "scale=iw*3:ih*3:flags=neighbor,format=gray,negate,eq=gamma=0.45",
+        "-frames:v", "1", boosted)
+    yield boosted
 
 
 def has_marker(text, marker):
