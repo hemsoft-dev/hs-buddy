@@ -1221,6 +1221,13 @@ impl GitHubView {
             && let Some((org, _)) = meta.repo_display.split_once('/')
         {
             header_row = header_row.child(self.avatar_or_initials(org, None, 18.0, cx));
+        } else if let Some(Route::User(login, _)) = &row.route {
+            header_row = header_row.child(self.avatar_or_initials(
+                login,
+                row.avatar_url.as_deref(),
+                18.0,
+                cx,
+            ));
         }
         if let Some(route) = &row.route {
             let route = route.clone();
@@ -1330,7 +1337,9 @@ impl GitHubView {
             }
         }
         let mut links = h_flex().flex_wrap().items_center().gap_2();
-        if let Some(author) = &row.author {
+        if let Some(author) = &row.author
+            && !matches!(&row.route, Some(Route::User(login, _)) if login == author)
+        {
             let login = author.clone();
             let row_account = row.account.clone();
             if row.pull_meta.is_some()
@@ -1341,7 +1350,6 @@ impl GitHubView {
                         | Route::Issue(_, _)
                         | Route::Pull(_, PullTab::Reviews | PullTab::Commits)
                         | Route::Repository(_, RepoTab::Commits)
-                        | Route::Members
                 )
             {
                 links = links.child(self.avatar_or_initials(

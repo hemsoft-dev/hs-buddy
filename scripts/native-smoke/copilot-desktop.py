@@ -399,6 +399,7 @@ def review_pull_request(driver):
         ('reveal_text', 'Publish to PR', 'Captured review'), ('content', 'Publish to PR'),
         ('wait_scroll_text', 'Confirm publication', RESULT_PANE), ('capture', 'publish-confirmation-dark'),
         ('content', 'Cancel publication'), ('wait_scroll_up', 'Publish to PR'), ('content', 'Publish to PR'),
+        ('wait_scroll_text', 'Confirm publication', RESULT_PANE),
         ('content', 'Confirm publication'), ('wait_scroll_text', 'Review comment published', RESULT_PANE),
         ('capture', 'publish-acknowledged-dark'), ('wait_scroll_up', 'Refresh this result', 'Review comment published'), ('content', 'Refresh this result'),
         ('wait_scroll_text', 'Review comment published', RESULT_PANE), ('capture', 'publish-retained-dark'),

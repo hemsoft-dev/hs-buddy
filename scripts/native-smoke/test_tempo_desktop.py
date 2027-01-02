@@ -522,7 +522,7 @@ class CellInput(unittest.TestCase):
         cleared = actions.index(('click', 'Show all worklogs'))
         waiting = next(index for index, action in enumerate(actions) if action[:2] == ('wait_scroll_text', 'Synthetic page row 50'))
         self.assertEqual(len(actions[waiting]), 2)
-        self.assertIn(('wheel', -7200), actions[cleared + 1:waiting])
+        self.assertGreaterEqual(actions[cleared + 1:waiting].count(('wheel', -7200)), 2)
         self.assertIn(('capture', 'second-page-dark'), actions[waiting + 1:])
 
     @staticmethod

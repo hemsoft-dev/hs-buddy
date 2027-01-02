@@ -268,13 +268,20 @@ def workspace_target(image, labels):
     except AmbiguousLabel:
         raise
     except RuntimeError:
-        try:
-            top, bottom = workspace_geometry(image)
-        except RuntimeError:
-            # Wave 1 centers the version badge near x=60%, which can intersect
-            # the default (0.6, 0.25) strip; retry on the farther-right blank
-            # strip that still enforces every chrome-band layout guard.
-            top, bottom = workspace_geometry(image, strip=(.8, .1))
+        geometry_error = None
+        for strip in (None, (.8, .1), (.86, .05)):
+            try:
+                # Wave 1 centers the version badge near x=60%, and keeping the
+                # 260px Bookmarks sidebar open beside a 4-tab Browser shifts tabs
+                # past x=80%; try progressively farther-right blank strips that
+                # still enforce every chrome-band layout guard.
+                top, bottom = (workspace_geometry(image) if strip is None
+                    else workspace_geometry(image, strip=strip))
+                break
+            except RuntimeError as error:
+                geometry_error = error
+        else:
+            raise geometry_error
         cropped = image.with_suffix('.workspace-band.png')
         flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 

@@ -3143,3 +3143,100 @@ fn commit_detail_renders_collapsible_colorized_file_diffs_and_paginates(
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn organization_member_row_shows_one_profile_button_without_duplicate_author_chip(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use gpui_kit::test::TestWindowExt as _;
+
+    struct MembersFixture;
+
+    impl github::Transport for MembersFixture {
+        fn request<'a>(
+            &'a self,
+            _: &'a AccountScope,
+            request: github::ApiRequest,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<github::ApiResponse, GitHubError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                let body = if request.path.starts_with("/orgs/team/members") {
+                    serde_json::json!([{
+                        "login": "fixture-author",
+                        "name": "Demo Contributor",
+                        "type": "User",
+                        "avatar_url": null,
+                        "html_url": "https://github.com/fixture-author"
+                    }])
+                } else if request.path == "/users/team" || request.path == "/orgs/team" {
+                    serde_json::json!({
+                        "login": "team",
+                        "type": "Organization"
+                    })
+                } else {
+                    serde_json::json!({
+                        "login": "fixture-author",
+                        "name": "Demo Contributor",
+                        "type": "User",
+                        "avatar_url": null,
+                        "html_url": "https://github.com/fixture-author"
+                    })
+                };
+                Ok(github::ApiResponse {
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    body,
+                })
+            })
+        }
+    }
+
+    let (handle, view) = cx
+        .foreground_executor()
+        .clone()
+        .block_test(cx.update(|cx| {
+            setup(cx);
+            cx.set_global(Runtime::for_test(cx.background_executor().clone()));
+            gpui_kit::open_window(Default::default(), cx, move |window, cx| {
+                cx.new(|cx| {
+                    let mut view = GitHubView::new(window, cx);
+                    view.active = true;
+                    view.clients = GitHubClients::with_transport(Arc::new(MembersFixture));
+                    view.change_account(Some(account("First")), cx);
+                    view.navigate(Route::Members, cx);
+                    view
+                })
+            })
+        }))
+        .unwrap();
+
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("github-item-0").is_some(),
+            "member row must expose its primary profile button"
+        );
+        assert!(
+            window.try_find("github-item-author-0").is_none(),
+            "member row must not render a duplicate @login author button"
+        );
+        let row = &view
+            .read(cx)
+            .data
+            .as_ref()
+            .expect("members route must populate rows")
+            .rows[0];
+        assert_eq!(row.title, "fixture-author");
+        assert_eq!(
+            row.route,
+            Some(Route::User("fixture-author".into(), UserTab::Overview))
+        );
+    })
+    .unwrap();
+}
