@@ -617,9 +617,14 @@ def qualify(executable, output, session, version, source, backend):
                     ('capture', 'prior-month-issues-dark'), ('cell', 'FIX-17', '14 Oct'),
                     ('wait_scroll_up', 'Hours or H:MM:SS'),
                     ('wait_scroll_text', 'Synthetic prior month template', 'Hours or H:MM:SS'),
-                    ('wait_scroll_text', 'No billing account', 'Description'),
+                    # Use a bounded scroll plus fine reveal so Create worklog
+                    # and No billing account enter view without a coarse Mac
+                    # scroll clamping to the bottom and clipping Description.
+                    ('wheel', -480),
+                    ('reveal_text', 'Create worklog', 'Description'),
+                    ('wait_text', 'No billing account'),
                     ('capture', 'template-new-draft-dark'),
-                    ('wait_scroll_text', 'Create worklog', 'Description'), ('click', 'Create worklog'),
+                    ('click', 'Create worklog'),
                     ('wait_scroll_up', 'This captured change has not been sent'),
                     ('capture', 'unsent-captured-change-dark'),
                     ('key', 'Escape'),

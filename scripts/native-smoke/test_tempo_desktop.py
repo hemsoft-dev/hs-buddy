@@ -704,6 +704,17 @@ class CellInput(unittest.TestCase):
         # worklog, is the visible proof that this is a new draft.
         self.assertNotIn('Log time', markers)
         self.assertEqual(markers, ['Create worklog', 'No billing account', 'Synthetic prior month template'])
+        # Capture uses a bounded wheel hop and fine reveal instead of a coarse
+        # scroll that clamps to the bottom on Mac and clips the description.
+        template = self.stage_actions('template-dark', 'x11')
+        capture = template.index(('capture', 'template-new-draft-dark'))
+        self.assertEqual(template[capture - 4:capture], [
+            ('wait_scroll_text', 'Synthetic prior month template', 'Hours or H:MM:SS'),
+            ('wheel', -480),
+            ('reveal_text', 'Create worklog', 'Description'),
+            ('wait_text', 'No billing account'),
+        ])
+        self.assertEqual(template[capture + 1], ('click', 'Create worklog'))
 
     def test_upward_wait_scrolls_the_owned_pane_up_and_requires_fresh_visible_text(self):
         driver = object.__new__(desktop.settings.Driver)
