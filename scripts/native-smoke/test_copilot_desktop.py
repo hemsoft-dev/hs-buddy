@@ -435,22 +435,50 @@ class CopilotQualificationTests(unittest.TestCase):
         self.assertEqual(checks.call_count, 4)
 
     def test_usage_pages_waits_for_autoload_scrolls_history_and_selects_codex_unambiguously(self):
-        actions = []
+        recorded = {}
         class RecordingUsageDriver:
             def drive(self, name, steps):
-                actions.extend(steps)
+                recorded[name] = list(steps)
                 return Path('unused-owned-usage-output')
         with patch.object(copilot.github, 'check'):
             copilot.usage_pages(RecordingUsageDriver())
+            copilot.codex_auth_error(RecordingUsageDriver())
+        actions = recorded['usage-light']
         opened = actions.index(('content', 'Copilot Usage'))
         refreshed = actions.index(('content', 'Refresh usage'))
         self.assertIn(('wait_text', 'Refreshed all configured accounts.'), actions[opened + 1:refreshed])
         load_period = actions.index(('content', 'Load period'))
         self.assertEqual(actions[load_period - 1], ('wheel', -560))
-        self.assertIn(('content', 'codex-fixture / fixture-org'), actions)
+        self.assertIn(('content', copilot.CODEX_ACCOUNT_BUTTON), actions)
         self.assertNotIn(('content', 'codex-fixture'), actions)
+        self.assertNotIn(('content', 'codex-fixture / fixture-org'), actions)
         codex_capture = actions.index(('capture', 'codex-allowances-light'))
         self.assertEqual(actions[codex_capture - 1], ('wait_scroll_text', '5-hour allowance'))
+
+        auth_actions = recorded['codex-auth-error-light']
+        auth_opened = auth_actions.index(('content', 'Copilot Usage'))
+        auth_select = auth_actions.index(('content', copilot.CODEX_ACCOUNT_BUTTON))
+        self.assertIn(('wait_text', 'Refreshed all configured accounts.'), auth_actions[auth_opened + 1:auth_select])
+        self.assertNotIn(('content', 'codex-fixture'), auth_actions)
+
+        # Verify the selector resolves to the clickable top button, never the
+        # non-clickable card heading, under both split-pill and merged OCR lines.
+        def word(text, left, top, width=None):
+            return dict(text=text, left=left, top=top, width=width or 8 * len(text), height=14, line=f'{top}')
+
+        chrome = [
+            word('File', 12, 10), word('Edit', 50, 10), word('View', 90, 10), word('Help', 130, 10),
+            word('Dashboard', 320, 40), word('Copilot', 440, 40), word('Usage', 510, 40),
+        ]
+        button = [word('codex-fixture', 646, 152, 90), word('fixture-org', 744, 152, 74), word('Codex', 826, 152, 44)]
+        for case, heading in (
+            ('split-normal', [word('@codex-fixture', 810, 345, 98), word('fixture-org', 916, 345, 72), word('Codex', 1008, 345, 44), word('synthetic', 1060, 345, 64)]),
+            ('merged-normal', [word('@codex-fixture', 810, 345, 98), word('fixture-org', 916, 345, 72), word('Codex', 994, 345, 44), word('synthetic', 1044, 345, 64)]),
+            ('missing-auth', [word('@codex-fixture', 810, 345, 98), word('fixture-org', 916, 345, 72), word('Codex', 994, 345, 44), word('Codex', 1044, 345, 44)]),
+        ):
+            with self.subTest(case=case):
+                hit = copilot.settings.ocr.find_label(chrome + button + heading, copilot.CODEX_ACCOUNT_BUTTON, content=True)
+                self.assertEqual((hit['left'], hit['top']), (646, 152))
 
     def test_streaming_capture_handshake_is_scoped_and_restored_after_failure(self):
         with TemporaryDirectory() as temporary, patch.dict(os.environ, {'BUDDY_COPILOT_STREAM_CAPTURE': 'previous'}):
