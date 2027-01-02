@@ -49,7 +49,7 @@ class CapturedLinuxAnalysis(unittest.TestCase):
         for platform, smooth in (("linux", True), ("win32", False), ("darwin", False)):
             image = Path("capture.png")
             boosted = image.with_suffix(".ocr-scale3-inverted-gamma.png")
-            expected = [image, boosted] if platform in ("darwin", "win32") else [image]
+            expected = [image, boosted]
             with self.subTest(platform=platform), patch.object(desktop.sys, "platform", platform), \
                     patch.object(desktop.settings.ocr, "status_content_image", return_value=image) as status, \
                     patch.object(desktop.settings.ocr, "analysis_images", return_value=iter([image])) as analysis, \
@@ -57,11 +57,8 @@ class CapturedLinuxAnalysis(unittest.TestCase):
                 self.assertEqual(list(desktop.browser_analysis(image)), expected)
                 self.assertEqual(status.call_args.kwargs, dict(suffix=".browser-ocr.png", smooth_inverted=smooth))
                 self.assertEqual(analysis.call_args.kwargs, dict(smooth_inverted=smooth))
-                if platform in ("darwin", "win32"):
-                    self.assertEqual(run.call_count, 1)
-                    self.assertIn("eq=gamma=0.45", run.call_args.args[run.call_args.args.index("-vf") + 1])
-                else:
-                    self.assertEqual(run.call_count, 0)
+                self.assertEqual(run.call_count, 1)
+                self.assertIn("eq=gamma=0.45", run.call_args.args[run.call_args.args.index("-vf") + 1])
 
     def test_macos_dark_inactive_tabs_above_white_page_pass_via_gamma_fallback(self):
         filters = []
@@ -76,7 +73,7 @@ class CapturedLinuxAnalysis(unittest.TestCase):
         with TemporaryDirectory() as temporary:
             image = Path(temporary) / "blocked-dark.png"
             image.write_bytes((HERE / "fixtures/ubuntu-73d-browser-content.png").read_bytes())
-            for platform in ("darwin", "win32"):
+            for platform in ("darwin", "win32", "linux"):
                 filters.clear()
                 with self.subTest(platform=platform), \
                         patch.object(desktop.sys, "platform", platform), \

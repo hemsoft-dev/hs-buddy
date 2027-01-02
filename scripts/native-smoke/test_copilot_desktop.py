@@ -434,6 +434,24 @@ class CopilotQualificationTests(unittest.TestCase):
         self.assertTrue(driver.captured)
         self.assertEqual(checks.call_count, 4)
 
+    def test_usage_pages_waits_for_autoload_scrolls_history_and_selects_codex_unambiguously(self):
+        actions = []
+        class RecordingUsageDriver:
+            def drive(self, name, steps):
+                actions.extend(steps)
+                return Path('unused-owned-usage-output')
+        with patch.object(copilot.github, 'check'):
+            copilot.usage_pages(RecordingUsageDriver())
+        opened = actions.index(('content', 'Copilot Usage'))
+        refreshed = actions.index(('content', 'Refresh usage'))
+        self.assertIn(('wait_text', 'Refreshed all configured accounts.'), actions[opened + 1:refreshed])
+        load_period = actions.index(('content', 'Load period'))
+        self.assertEqual(actions[load_period - 1], ('wheel', -560))
+        self.assertIn(('content', 'codex-fixture / fixture-org'), actions)
+        self.assertNotIn(('content', 'codex-fixture'), actions)
+        codex_capture = actions.index(('capture', 'codex-allowances-light'))
+        self.assertEqual(actions[codex_capture - 1], ('wait_scroll_text', '5-hour allowance'))
+
     def test_streaming_capture_handshake_is_scoped_and_restored_after_failure(self):
         with TemporaryDirectory() as temporary, patch.dict(os.environ, {'BUDDY_COPILOT_STREAM_CAPTURE': 'previous'}):
             output = Path(temporary)

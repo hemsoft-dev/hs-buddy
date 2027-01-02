@@ -413,6 +413,7 @@ class CachedFinance(unittest.TestCase):
             f"{BODY} Version 0.1.1700",
             f"BUDDY | v0.1.1700 {BODY}",
             f"BUDDY | V0.1.1700 {BODY}",
+            f"BUDDY | v0.1.1700_ {BODY}",
         ):
             with self.subTest(good=good):
                 require_dashboard(good, "0.1.1700")

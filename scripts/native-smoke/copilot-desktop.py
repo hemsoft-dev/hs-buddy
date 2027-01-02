@@ -460,12 +460,16 @@ def require_review_publications(requests, results):
 
 def usage_pages(driver):
     usage = driver.drive('usage-light', [
-        ('content', 'Copilot Usage'), ('content', 'Refresh usage'), ('wait_text', 'Billing snapshot saved'),
-        ('content', 'Load period'), ('wait_text', 'Showing'), ('wait_text', 'Open Copilot settings on GitHub'),
+        ('content', 'Copilot Usage'),
+        ('wait_text', 'Refreshed all configured accounts.'),
+        ('content', 'Refresh usage'), ('wait_text', 'Billing snapshot saved'),
+        ('wheel', -560), ('content', 'Load period'), ('wait_text', 'Showing'),
+        ('wait_text', 'Open Copilot settings on GitHub'),
         ('capture', 'usage-history-light'),
         ('wheel', -600), ('content', 'Load metrics file'), ('wait_scroll_text', 'fixture-member'), ('capture', 'enterprise-users-light'),
-        ('wheel', 1200), ('content', 'codex-fixture'), ('content', 'Refresh usage'),
-        ('wait_text', 'Weekly allowance'), ('capture', 'codex-allowances-light'),
+        ('wheel', 2400), ('content', 'codex-fixture / fixture-org'), ('content', 'Refresh usage'),
+        ('wait_text', 'Weekly allowance'), ('wait_scroll_text', '5-hour allowance'),
+        ('capture', 'codex-allowances-light'),
         ('wait_scroll_text', 'Usage settings'), ('capture', 'codex-usage-settings-light'),
     ])
     # Both OCR engines read this font's "AI" prefix as "Al" on the actual
