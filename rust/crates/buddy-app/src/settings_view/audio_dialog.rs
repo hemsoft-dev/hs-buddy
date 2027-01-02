@@ -6,6 +6,7 @@ use futures::channel::oneshot;
 
 /// Supported audio extensions matching `buddy_core::application_settings::supported_sound_path`.
 pub(super) const AUDIO_EXTENSIONS: &[&str] = &["mp3", "wav", "ogg", "flac", "aac", "m4a"];
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 pub(super) const AUDIO_FILTER_NAME: &str = "Audio Files";
 
 /// Semicolon-delimited glob pattern for Windows `COMDLG_FILTERSPEC`.

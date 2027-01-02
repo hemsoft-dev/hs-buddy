@@ -959,6 +959,21 @@ class LabelGuards(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     ocr.workspace_target(image, "Repositories")
                 self.assertEqual(native.call_count, 2)
+            # When an open Bookmarks sidebar shifts tabs across the (0.8, 0.1) strip,
+            # workspace_target falls back to the farther-right blank strip (0.86, 0.05).
+            strips = []
+            def geometry_fallback(path, strip=None):
+                strips.append(strip)
+                if strip == (.86, .05):
+                    return (31, 66)
+                raise RuntimeError("The workspace chrome bands do not match the shell layout")
+            with patch.object(ocr.sys, "platform", "linux"), \
+                    patch.object(ocr, "workspace_geometry", side_effect=geometry_fallback), \
+                    patch.object(ocr.subprocess, "run"), \
+                    patch.object(ocr, "recognize", side_effect=[misread_full, misread_crop, scaled_hit]):
+                found = ocr.workspace_target(image, "Repositories")
+                self.assertEqual(found, dict(left=359.0, top=41.0, width=63.0, height=9.0))
+            self.assertEqual(strips, [None, (.8, .1), (.86, .05)])
 
     def test_icon_prefixed_control_label_beats_prose_without_hiding_competing_controls(self):
         # Apple Vision reads RefreshCw + "Refresh" as ["S", "Refresh"] alongside

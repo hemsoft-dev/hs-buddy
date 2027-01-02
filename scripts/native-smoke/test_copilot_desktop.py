@@ -32,6 +32,9 @@ class ReviewPublication(unittest.TestCase):
                 self.assertTrue(any('confirmation' in capture for capture in captures))
                 self.assertTrue(any('retained' in capture for capture in captures))
                 self.assertIn(('content', 'Confirm publication'), actions)
+                confirm = actions.index(('content', 'Confirm publication'))
+                publish = max(i for i, a in enumerate(actions[:confirm]) if a == ('content', 'Publish to PR'))
+                self.assertIn(('wait_scroll_text', 'Confirm publication', copilot.RESULT_PANE), actions[publish + 1:confirm])
                 self.assertIn(('content', 'Refresh this result'), actions)
 
     def test_retained_unconfirmed_capture_waits_for_the_whole_status(self):

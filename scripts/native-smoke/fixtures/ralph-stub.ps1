@@ -11,7 +11,8 @@ param(
     [switch]$Autopilot,
     [switch]$NoAudio,
     [switch]$NoPR,
-    [switch]$SkipReview
+    [switch]$SkipReview,
+    [switch]$MergeWhenClean
 )
 $ErrorActionPreference = 'Stop'
 $mode = (Get-Content -Raw -LiteralPath $Prompt).Trim()
